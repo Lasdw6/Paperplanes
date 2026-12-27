@@ -1,7 +1,7 @@
 use super::{Config, S3, s3::Owner};
 use pp_api::{BackupError, BackupProcess};
 use ring::signature::{ED25519, UnparsedPublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -170,6 +170,14 @@ fn process_namespace() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+fn time_namespace() -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self/ns/time")
+        .ok()
+        .map(|ns| ns.ino())
+}
+
+#[cfg(target_os = "linux")]
 fn process_start(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (leader, rest) = stat.rsplit_once(')')?;
@@ -180,34 +188,52 @@ fn process_start(pid: u32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct LocalProcess {
+    #[serde(flatten)]
+    identity: BackupProcess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_namespace: Option<u64>,
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn local_process() -> Option<BackupProcess> {
+pub(super) fn local_process() -> Option<LocalProcess> {
     let pid = std::process::id();
-    Some(BackupProcess {
-        pid,
-        start_ticks: process_start(pid)?,
-        pid_namespace: process_namespace()?,
+    Some(LocalProcess {
+        identity: BackupProcess {
+            pid,
+            start_ticks: process_start(pid)?,
+            pid_namespace: process_namespace()?,
+        },
+        time_namespace: time_namespace(),
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn local_process() -> Option<BackupProcess> {
+pub(super) fn local_process() -> Option<LocalProcess> {
     None
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn require_local_exit(owner: &Owner) -> Result<(), FenceError> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    let process = owner.process().ok_or(FenceError::Mismatch)?;
+    let process: LocalProcess = owner
+        .extra
+        .get("process")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .ok_or(FenceError::Mismatch)?;
+    let identity = process.identity;
     if owner.boot_id.is_none()
         || owner.boot_id != crate::machine_boot_id()
-        || process_namespace() != Some(process.pid_namespace)
-        || !(1..=i32::MAX as u32).contains(&process.pid)
+        || process_namespace() != Some(identity.pid_namespace)
+        || process.time_namespace.is_none()
+        || time_namespace() != process.time_namespace
+        || !(1..=i32::MAX as u32).contains(&identity.pid)
     {
         return Err(FenceError::Mismatch);
     }
     // Unlike an absent procfs path, ESRCH also rules out a process hidden by hidepid.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid as libc::pid_t, 0) };
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, identity.pid as libc::pid_t, 0) };
     if fd < 0 {
         return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(())
@@ -216,7 +242,7 @@ pub(super) fn require_local_exit(owner: &Owner) -> Result<(), FenceError> {
         };
     }
     let _pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-    if process_start(process.pid).is_some_and(|start| start != process.start_ticks) {
+    if process_start(identity.pid).is_some_and(|start| start != identity.start_ticks) {
         return Ok(());
     }
     Err(FenceError::Unfenced)
@@ -267,6 +293,36 @@ pub async fn clear_local_backup_registration(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_fencing_requires_the_recorded_time_namespace() {
+        let Some(mut process) = local_process() else {
+            // This host has no time namespace or cannot identify its procfs.
+            return;
+        };
+        let Some(current) = process.time_namespace else {
+            return;
+        };
+        // Simulate an environment where procfs reports different boot-relative
+        // ticks for the same live PID. That must never prove exit.
+        process.identity.start_ticks = process.identity.start_ticks.wrapping_add(1);
+        for recorded in [None, Some(current.wrapping_add(1))] {
+            process.time_namespace = recorded;
+            let owner = Owner {
+                host_id: "local-test".into(),
+                boot_id: crate::machine_boot_id(),
+                extra: std::collections::BTreeMap::from([(
+                    "process".into(),
+                    serde_json::to_value(&process).unwrap(),
+                )]),
+            };
+            assert!(matches!(
+                require_local_exit(&owner),
+                Err(FenceError::Mismatch)
+            ));
+        }
+    }
+
     use super::*;
     use ring::{
         rand::SystemRandom,
@@ -332,11 +388,19 @@ mod tests {
             boot_id: crate::machine_boot_id(),
             extra: [("process".into(), json!(current))].into(),
         };
+        if current.time_namespace.is_none() {
+            assert!(matches!(
+                require_local_exit(&owner),
+                Err(FenceError::Mismatch)
+            ));
+            return;
+        }
         assert!(matches!(
             require_local_exit(&owner),
             Err(FenceError::Unfenced)
         ));
-        owner.extra.get_mut("process").unwrap()["start_ticks"] = json!(current.start_ticks + 1);
+        owner.extra.get_mut("process").unwrap()["start_ticks"] =
+            json!(current.identity.start_ticks + 1);
         assert!(require_local_exit(&owner).is_ok());
         owner.boot_id = Some(Uuid::new_v4());
         assert!(matches!(

@@ -1177,11 +1177,9 @@ pub async fn collect_backup_garbage(
     if apply {
         config.host_id = cleanup_host(host_id)?.to_owned();
     }
-    let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
-    S3::new(config)
-        .await
-        .gc(now as i64, retention_days.get(), apply)
-        .await
+    let store = S3::new(config).await;
+    let now = store.cleanup_now().await?;
+    store.gc(now, retention_days.get(), apply).await
 }
 
 fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {

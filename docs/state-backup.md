@@ -188,10 +188,14 @@ snapshot of each generation unless the shared prefix records retirement.
 A hosted delete durably queues a marker covering that generation and every
 earlier generation of the same sandbox. The marker never covers a later
 generation. Expiry is recorded only after the disk has been reclaimed. The
-last snapshot of that generation stays protected until the retention period
-has passed since its lease expiry. The runtime retries delivery after
-failures, including after a restart. Missing retirement evidence keeps the
-snapshot.
+last snapshot of that generation stays protected for a full retention
+period from the later of its lease expiry and the storage service's marker
+timestamp. A backup published at or after the marker invalidates that expiry
+evidence. Cleanup uses the storage service's clock to judge age and its
+publication timestamps to identify the newest snapshot. If publication
+and capture time identify different newest snapshots, it keeps both.
+The runtime retries retirement delivery after failures, including after a
+restart. Missing retirement evidence keeps the snapshot.
 
 A hosted restore pins its exact source snapshot before releasing its
 transfer registration. That snapshot stays eligible for restore even if
@@ -293,7 +297,9 @@ For a terminated instance use <code>{"kind":"terminated"}</code>.
 ~~~
 
 Clearing is conditional on the current registration and removes only the
-named holder. For entries without trustworthy ownership, stop all nodes
+named holder. If the registration belongs to a node process that is
+still running, restart that node first. Then use the exact local exit
+proof for the previous process, or a signed receipt if its boot ended. For entries without trustworthy ownership, stop all nodes
 and maintenance processes using the prefix. After observing them stopped,
 wait at least 15 minutes before removing the current
 <code>coordination.json</code> object with the maintenance credential.

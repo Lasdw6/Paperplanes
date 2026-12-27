@@ -420,6 +420,7 @@ async fn minio_state_backup_round_trip_generation_deletion_and_expiry_grace() {
     let oldest = snapshot(&store, &placement(sandbox, 1), 1, false).await;
     let next = snapshot(&store, &placement(sandbox, 2), 2, true).await;
     let current = snapshot(&store, &placement(sandbox, 3), 3, true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let now = pp_vmm::unix_millis().unwrap();
     let expiry = now + 2 * ORPHAN_GRACE_MS as u64;
     let cutoff = expiry as i64 + 7 * ORPHAN_GRACE_MS;
@@ -455,4 +456,224 @@ async fn minio_state_backup_round_trip_generation_deletion_and_expiry_grace() {
         store.manifest(current.id, Some(sandbox)).await,
         Err(BackupError::Missing)
     );
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_keeps_publication_and_capture_clock_winners() {
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let discard = snapshot(&store, &source, 1, true).await;
+    let capture_winner = snapshot(&store, &source, 999, true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let publish_winner = snapshot(&store, &source, 2, true).await;
+    let later = store.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
+    let report = store.gc(later, 7, true).await.unwrap();
+    assert_eq!(report.expired_manifests, 1);
+    assert_eq!(
+        store.manifest(discard.id, Some(source.sandbox_id)).await,
+        Err(BackupError::Missing)
+    );
+    for winner in [capture_winner, publish_winner] {
+        assert_eq!(
+            store
+                .manifest(winner.id, Some(source.sandbox_id))
+                .await
+                .unwrap(),
+            winner
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_rejects_stale_or_contradicted_expiry() {
+    let store = create_bucket().await;
+    let reclaimed = placement(Uuid::new_v4(), 1);
+    let still_running = placement(Uuid::new_v4(), 1);
+    let previous = snapshot(&store, &reclaimed, 17, true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    store.mark_retired(&reclaimed, Some(1)).await.unwrap();
+    store.mark_retired(&still_running, Some(1)).await.unwrap();
+    let now = store.cleanup_now().await.unwrap();
+    let premature = store
+        .retired_placements(now - ORPHAN_GRACE_MS)
+        .await
+        .unwrap();
+    assert!(!premature.contains(reclaimed.sandbox_id, reclaimed.generation));
+    assert!(!premature.contains(still_running.sandbox_id, still_running.generation));
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let contradiction = snapshot(&store, &still_running, 18, true).await;
+    let later = store.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
+    let report = store.gc(later, 7, true).await.unwrap();
+    assert_eq!(report.expired_manifests, 1);
+    assert_eq!(
+        store
+            .manifest(previous.id, Some(reclaimed.sandbox_id))
+            .await,
+        Err(BackupError::Missing)
+    );
+    assert_eq!(
+        store
+            .manifest(contradiction.id, Some(still_running.sandbox_id))
+            .await
+            .unwrap(),
+        contradiction
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_reread_refuses_a_replaced_manifest() {
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let mut first = snapshot(&store, &source, 18, true).await;
+    let prefix = store.manifest_key(first.id, Some(source.sandbox_id));
+    let matching = store
+        .client
+        .list_objects_v2()
+        .bucket(&store.bucket)
+        .prefix(&prefix)
+        .send()
+        .await
+        .unwrap();
+    let (record, _) = store
+        .listed_snapshot(&matching.contents()[0])
+        .await
+        .unwrap();
+
+    store.delete(&prefix).await.unwrap();
+    first.captured_at_ms += 1;
+    let mut transfer = store.transfer().await.unwrap();
+    transfer.commit(&first, source.generation).await.unwrap();
+    transfer.release().await.unwrap();
+    assert_eq!(
+        store.read_same_snapshot(&record).await,
+        Err(BackupError::Busy)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings; run in an otherwise idle test process"]
+async fn minio_cleanup_compact_memory_2400_full_manifests() {
+    use tokio::task::JoinSet;
+
+    const SANDBOXES: usize = 2400;
+    const CHUNKS: usize = 1024;
+    const PRIVATE: usize = 128;
+    const MAX_RSS_GROWTH_KIB: u64 = 128 * 1024;
+
+    fn peak_rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let store = create_bucket().await;
+    let mut writes = JoinSet::new();
+    for sandbox in 0..SANDBOXES {
+        let store = store.clone();
+        writes.spawn(async move {
+            let mut object = manifest();
+            object.account_id = Some(ACCOUNT.into());
+            object.source.id = Uuid::new_v4();
+            object.disk.bytes = CHUNKS as u64 * CHUNK;
+            object.chunks = (0..CHUNKS)
+                .map(|index| {
+                    let digest = if index < PRIVATE {
+                        CHUNKS + sandbox * PRIVATE + index
+                    } else {
+                        index
+                    };
+                    Chunk {
+                        index: index as u64,
+                        sha256: format!("{digest:064x}"),
+                    }
+                })
+                .collect();
+            object.uploaded_bytes = object.disk.bytes;
+            object.validate(object.id).unwrap();
+            store
+                .put(
+                    &store.manifest_key(object.id, Some(object.source.id)),
+                    serde_json::to_vec(&object).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap()
+        });
+        if writes.len() >= 16 {
+            assert!(writes.join_next().await.unwrap().unwrap());
+        }
+    }
+    while let Some(written) = writes.join_next().await {
+        assert!(written.unwrap());
+    }
+
+    let before = peak_rss_kib();
+    let cutoff = store.cleanup_now().await.unwrap() + 8 * ORPHAN_GRACE_MS;
+    let report = store.gc(cutoff, 7, true).await.unwrap();
+    assert_eq!(report.expired_manifests, 0);
+    let peak = peak_rss_kib();
+    let growth = peak.saturating_sub(before);
+    println!(
+        "cleanup {SANDBOXES} full manifests, {CHUNKS} chunk references each: peak RSS {peak} KiB, growth {growth} KiB"
+    );
+    assert!(
+        growth < MAX_RSS_GROWTH_KIB,
+        "cleanup grew peak RSS by {growth} KiB"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_uses_the_successful_s3_response_date() {
+    use aws_sdk_s3::config::Credentials;
+    use axum::{Router, body::Body, http::Response};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().fallback(|| async {
+                Response::builder()
+                    .header("date", "Wed, 01 Jan 2020 00:00:00 GMT")
+                    .header("content-type", "application/xml")
+                    .body(Body::from(
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                    ))
+                    .unwrap()
+            }),
+        )
+        .await
+        .unwrap()
+    });
+    let store = S3 {
+        client: Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new("us-east-1"))
+                .endpoint_url(endpoint)
+                .credentials_provider(Credentials::new("local", "fixture", None, None, "test"))
+                .force_path_style(true)
+                .build(),
+        ),
+        bucket: "local-bucket".into(),
+        account: None,
+        host_id: "local-host".into(),
+        prefix: "test/".into(),
+        encryption: Encryption::Bucket,
+    };
+    let result = store.cleanup_now().await;
+    server.abort();
+    assert_eq!(result, Ok(1_577_836_800_000));
 }
