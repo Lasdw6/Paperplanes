@@ -125,6 +125,11 @@ impl From<RuntimeError> for HttpError {
                 message: "sandbox capacity reached",
                 details: Some(details),
             },
+            RuntimeError::WakeCapacity => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                "not enough room to wake the sandbox",
+            ),
             RuntimeError::Driver(VmmError::SleepUnavailable) => Self::new(
                 StatusCode::NOT_IMPLEMENTED,
                 ErrorCode::NotImplemented,

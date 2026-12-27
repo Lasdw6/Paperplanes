@@ -605,7 +605,7 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
         }
         Request::Wake { unix_ns, seed } => reseed(seed)
             .and_then(|()| set_clock(unix_ns))
-            .map(|()| Reply::Ok),
+            .map(|()| Reply::WakeReady),
         Request::Exec {
             argv,
             timeout_ms,
@@ -1023,6 +1023,7 @@ fn reseed(seed: [u8; 32]) -> io::Result<()> {
         bytes: seed,
     };
     let add_entropy = libc::_IOW::<[libc::c_int; 2]>(u32::from(b'R'), 0x03);
+    // RNDRESEEDCRNG moves the supplied entropy into the active generator.
     let reseed = libc::_IO(u32::from(b'R'), 0x07);
     syscall_result(unsafe { libc::ioctl(random.as_raw_fd(), add_entropy, ptr::from_ref(&seed)) })?;
     syscall_result(unsafe { libc::ioctl(random.as_raw_fd(), reseed) })

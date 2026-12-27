@@ -2,8 +2,10 @@
 
 Sleep is an explicit operation. Start the node with `--sleep-enabled` or
 `PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
-The defaults keep sleep disabled. The guest needs agent protocol 8 and an
-active VMGenID driver. Use the runtime's pinned Firecracker and guest kernel.
+The defaults keep sleep disabled. The guest needs agent protocol 8. The
+activity report also shows whether VMGenID is bound. The pinned Firecracker
+1.14.1 exposes an ACPI ID that the pinned Linux 6.1 guest driver does not
+bind. The Firecracker upgrade is separate work.
 
 ```json
 {
@@ -36,7 +38,10 @@ Sleep flushes the writable disk, pauses the VM, and syncs the image and
 journal before ending the Firecracker process. The sandbox keeps its disk
 and network slot identity. Wake restores a single-use memory image on the
 same boot, or uses the kept disk if the caller explicitly permits memory
-loss. Incompatible images are never sent to Firecracker. A cold boot
+loss. The restored guest must acknowledge a forced kernel reseed with fresh
+host entropy and a synchronized clock before network and guest access
+reopen. If that acknowledgment fails, the runtime terminates the restored
+VM and can boot again from disk with the caller's permission. Incompatible images are never sent to Firecracker. A cold boot
 increments `boot`. After a host reboot, wake remains blocked pending
 placement confirmation. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one

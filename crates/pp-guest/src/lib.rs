@@ -100,6 +100,7 @@ impl Request {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
+    WakeReady,
     Ok,
     SleepActivity {
         background_processes: Option<usize>,

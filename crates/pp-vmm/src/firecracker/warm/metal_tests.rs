@@ -1050,7 +1050,10 @@ fn setup_sleep_guest(vmm: &Firecracker, id: Uuid) {
         id,
         "cat /etc/machine-id >/root/before-sleep; echo present >/dev/shm/sleep-marker; (sleep 120) </dev/null >/dev/null 2>&1 & echo $! >/root/sleep-pid",
     );
-    assert!(vmm.sandbox_activity(id).unwrap().vmgenid);
+    eprintln!(
+        "Guest VMGenID driver bound: {}",
+        vmm.sandbox_activity(id).unwrap().vmgenid
+    );
 }
 
 #[test]
@@ -1095,7 +1098,12 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
             0o600
         );
         assert!(!vmm.inventory().unwrap().contains(&id));
-        assert!(vmm.wake(id, false).unwrap());
+        thread::scope(|scope| {
+            let wake = scope.spawn(|| vmm.wake(id, false));
+            wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Waking);
+            assert!(matches!(vmm.wake(id, false), Err(VmmError::SleepBusy)));
+            assert!(wake.join().unwrap().unwrap());
+        });
         let now = crate::unix_millis().unwrap() / 1000;
         let guest_now: u64 = exec(&vmm, id, "date +%s").trim().parse().unwrap();
         assert!(guest_now.abs_diff(now) < 5, "guest clock was not corrected");
@@ -1132,6 +1140,7 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         ("paused", pp_api::power::SleepState::Awake),
         ("saved", pp_api::power::SleepState::Asleep),
         ("loaded", pp_api::power::SleepState::Asleep),
+        ("consumed_names_present", pp_api::power::SleepState::Failed),
         ("consumed", pp_api::power::SleepState::Failed),
         ("resumed", pp_api::power::SleepState::Failed),
     ] {
@@ -1148,6 +1157,9 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         match power {
             pp_api::power::SleepState::Asleep => assert!(vmm.wake(id, false).unwrap()),
             pp_api::power::SleepState::Failed => {
+                let vm = vmm.machine(id).unwrap();
+                assert!(!vm.root().join("sleep-memory").exists());
+                assert!(!vm.root().join("sleep-vmstate").exists());
                 assert!(matches!(
                     vmm.wake(id, false),
                     Err(VmmError::WakeMemoryLossRequired)
@@ -1161,4 +1173,96 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         exec(&vmm, id, "cmp /etc/machine-id /root/before-sleep");
         vmm.delete(id).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_controls_cannot_resume_committed_source() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    let vm = vmm.machine(id).unwrap();
+
+    crate::firecracker::sleep::HOLD_SAVED_SOURCE.with(|held| held.set(true));
+    let capture = vmm.sleep(id, sleep_policy());
+    crate::firecracker::sleep::HOLD_SAVED_SOURCE.with(|held| held.set(false));
+    assert!(
+        matches!(capture, Err(VmmError::Driver(message)) if message == "injected sleep teardown failure")
+    );
+    assert!(vm.alive().unwrap());
+    assert!(crate::firecracker::sleep::has_marker(&vm.directory).unwrap());
+
+    for (label, result) in [
+        ("start", vmm.start_checked(id, CreateCheck::default())),
+        ("pause", vmm.pause(id)),
+        ("resume", vmm.resume(id)),
+        ("snapshot", vmm.snapshot(id).map(drop)),
+        ("backup capture", vmm.capture_disk(id).map(drop)),
+        ("guest", vmm.guest(id, pp_guest::Request::Health).map(drop)),
+        (
+            "attach watchdog",
+            vmm.install_hosted_lease(id, 30, 60).map(drop),
+        ),
+        ("wake while the source lives", vmm.wake(id, false).map(drop)),
+    ] {
+        assert!(result.is_err(), "{label} reached a committed source");
+        assert_eq!(
+            vm.state(CreateCheck::default(), Duration::from_secs(3))
+                .unwrap(),
+            "Paused"
+        );
+    }
+    for (method, path) in [
+        ("PATCH", "/vm"),
+        ("PUT", "/snapshot/create"),
+        ("PUT", "/snapshot/load"),
+        ("PUT", "/actions"),
+    ] {
+        assert_eq!(
+            vm.api(method, path, serde_json::Value::Null)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    fs::write(vm.directory.join("backup-pause.json"), b"null").unwrap();
+    let failed = AtomicBool::new(false);
+    assert!(
+        crate::firecracker::backup::recover_capture_pause(
+            id,
+            &vm.directory,
+            vm.uid(),
+            "Paused",
+            &failed
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        vm.state(CreateCheck::default(), Duration::from_secs(3))
+            .unwrap(),
+        "Paused"
+    );
+    fs::remove_file(vm.directory.join("backup-pause.json")).unwrap();
+
+    vmm.expire_sleep(&vm).unwrap();
+    assert!(!vm.alive().unwrap());
+    assert_eq!(
+        vmm.sandbox_power(id).unwrap().power,
+        pp_api::power::SleepState::Asleep
+    );
+    crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(true));
+    let wake = vmm.wake(id, false);
+    crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(false));
+    assert!(matches!(wake, Err(VmmError::WakeMemoryLossRequired)));
+    assert!(!vm.alive().unwrap());
+    assert!(!vm.root().join("sleep-memory").exists());
+    assert!(matches!(
+        vmm.wake(id, false),
+        Err(VmmError::WakeMemoryLossRequired)
+    ));
+    assert!(!vmm.wake(id, true).unwrap());
+    assert_eq!(vmm.sandbox_power(id).unwrap().boot, 2);
+    vmm.delete(id).unwrap();
 }

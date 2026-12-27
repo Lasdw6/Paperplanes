@@ -76,12 +76,7 @@ impl Firecracker {
                 id,
                 operation: "capture disk during a lifecycle transition",
             })?;
-        if machine.sleep_state().is_some() {
-            return Err(VmmError::InvalidState {
-                id,
-                operation: "back up a sleeping sandbox",
-            });
-        }
+        machine.require_unparked().map_err(driver_error)?;
         let config = &machine.record.config;
         let layout = DiskLayout {
             bytes: u64::from(config.resources.disk_mb.get()) * MIB,
@@ -217,6 +212,7 @@ fn resume_capture(
     uid: u32,
     resume_failed: &AtomicBool,
 ) -> Result<(), VmmError> {
+    sleep::require_awake_jail(directory).map_err(driver_error)?;
     resume_after_capture(
         id,
         resume_failed,
@@ -320,6 +316,7 @@ fn resume_after_capture(
 }
 
 fn set_state(directory: &Path, uid: u32, state: &str) -> Result<(), VmmError> {
+    sleep::require_awake_jail(directory).map_err(driver_error)?;
     api(
         &directory.join("root/api.sock"),
         uid,

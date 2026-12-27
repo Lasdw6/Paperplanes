@@ -112,6 +112,31 @@ pub(super) fn has_marker(directory: &Path) -> io::Result<bool> {
         .is_some_and(|journal| !matches!(journal.phase, Phase::Awake | Phase::AbortingCapture)))
 }
 
+pub(super) fn require_awake_jail(directory: &Path) -> io::Result<()> {
+    if has_marker(directory)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VM is fenced by its sleep journal",
+        ));
+    }
+    Ok(())
+}
+
+enum CheckpointCall {
+    Pause,
+    Save,
+    AbortCapture,
+    LoadPaused,
+    ResumeConsumed,
+    BootDisk,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HOLD_SAVED_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Journal {
     fn save(&self, directory: &Path) -> io::Result<()> {
         write_json(&directory.join(JOURNAL), self)
@@ -156,6 +181,7 @@ pub(super) fn recover(
         }
         let live = survivor_populated(cgroups, physical)?;
         if journal.phase == Phase::Awake && live {
+            discard_files(&record.root)?;
             continue;
         }
         if live
@@ -194,6 +220,70 @@ pub(super) fn recover(
 }
 
 impl Machine {
+    pub(super) fn require_unparked(&self) -> io::Result<()> {
+        if self.sleep_state().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "VM is changing power state or sleeping",
+            ));
+        }
+        require_awake_jail(&self.directory)
+    }
+
+    fn checkpoint_api(&self, call: CheckpointCall, check: CreateCheck<'_>) -> io::Result<()> {
+        let journal = read_journal(&self.directory)?.ok_or(io::ErrorKind::InvalidData)?;
+        let (method, path, body) = match (call, journal.phase) {
+            (CheckpointCall::Pause, Phase::Capturing) => {
+                ("PATCH", "/vm", json!({"state":"Paused"}))
+            }
+            (CheckpointCall::Save, Phase::Capturing) => (
+                "PUT",
+                "/snapshot/create",
+                json!({
+                    "snapshot_type":"Full",
+                    "snapshot_path":format!("/{SLEEP_VMSTATE}"),
+                    "mem_file_path":format!("/{SLEEP_MEMORY}"),
+                }),
+            ),
+            (CheckpointCall::AbortCapture, Phase::Capturing) => {
+                ("PATCH", "/vm", json!({"state":"Resumed"}))
+            }
+            (CheckpointCall::LoadPaused, Phase::Loading) => (
+                "PUT",
+                "/snapshot/load",
+                json!({
+                    "snapshot_path":format!("/{SLEEP_VMSTATE}"),
+                    "mem_backend":{"backend_type":"File","backend_path":format!("/{SLEEP_MEMORY}")},
+                    "resume_vm":false,
+                }),
+            ),
+            (CheckpointCall::ResumeConsumed, Phase::Waking) => {
+                for name in [SLEEP_MEMORY, SLEEP_VMSTATE] {
+                    match fs::symlink_metadata(self.root().join(name)) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => {
+                            return Err(io::Error::other("sleep checkpoint name still exists"));
+                        }
+                    }
+                }
+                ("PATCH", "/vm", json!({"state":"Resumed"}))
+            }
+            (CheckpointCall::BootDisk, Phase::Waking)
+                if journal.memory_bytes == 0 && journal.state_bytes == 0 =>
+            {
+                ("PUT", "/actions", json!({"action_type":"InstanceStart"}))
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid sleep checkpoint transition",
+                ));
+            }
+        };
+        self.raw_api(method, path, body, check).map(drop)
+    }
+
     pub(super) fn sleep_state(&self) -> Option<SleepState> {
         match self.sleep_phase.load(Ordering::Acquire) {
             1 => Some(SleepState::Sleeping),
@@ -259,15 +349,7 @@ impl Machine {
         let root = self.root();
         let memory = snapshot_file(&root.join(SLEEP_MEMORY), self.uid())?;
         let state = snapshot_file(&root.join(SLEEP_VMSTATE), self.uid())?;
-        self.api(
-            "PUT",
-            "/snapshot/create",
-            json!({
-                "snapshot_type": "Full",
-                "snapshot_path": format!("/{SLEEP_VMSTATE}"),
-                "mem_file_path": format!("/{SLEEP_MEMORY}"),
-            }),
-        )?;
+        self.checkpoint_api(CheckpointCall::Save, CreateCheck::default())?;
         // Reopen after the API call so we verify the same files that restore will open.
         let memory = seal_snapshot(&root.join(SLEEP_MEMORY), &memory, self.uid())?;
         let state = seal_snapshot(&root.join(SLEEP_VMSTATE), &state, self.uid())?;
@@ -539,9 +621,6 @@ impl Firecracker {
         policy: pp_profile::SleepPolicy,
     ) -> Result<(), VmmError> {
         let activity = vm.sleep_probe(false).map_err(driver_error)?;
-        if !activity.vmgenid {
-            return Err(VmmError::SleepUnavailable);
-        }
         if !policy.enabled || !idle_for_sleep(&activity, policy) {
             return Err(VmmError::SleepBusy);
         }
@@ -588,11 +667,11 @@ impl Firecracker {
         let capture = (|| {
             // Check again after guest sync, immediately before stopping vCPUs.
             let flushed = vm.sleep_probe(true).map_err(driver_error)?;
-            if !flushed.vmgenid || !idle_for_sleep(&flushed, policy) {
+            if !idle_for_sleep(&flushed, policy) {
                 return Err(VmmError::SleepBusy);
             }
             paused_since = Some(Instant::now());
-            vm.api("PATCH", "/vm", json!({"state":"Paused"}))
+            vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
                 .map_err(driver_error)?;
             #[cfg(test)]
             checkpoint_test_fault("paused");
@@ -616,7 +695,7 @@ impl Firecracker {
             let rollback = (|| -> io::Result<()> {
                 discard_files(vm.root())?;
                 if vm.state(CreateCheck::default(), Duration::from_secs(3))? == "Paused" {
-                    vm.api("PATCH", "/vm", json!({"state":"Resumed"}))?;
+                    vm.checkpoint_api(CheckpointCall::AbortCapture, CreateCheck::default())?;
                 }
                 journal.phase = Phase::Awake;
                 journal.memory_bytes = 0;
@@ -646,6 +725,10 @@ impl Firecracker {
             disk_mib(&vm.record.config.resources) + journal.storage_mib(),
             Ordering::Release,
         );
+        #[cfg(test)]
+        if HOLD_SAVED_SOURCE.with(std::cell::Cell::get) {
+            return Err(VmmError::Driver("injected sleep teardown failure".into()));
+        }
         self.release_sleep_compute(vm).map_err(driver_error)?;
         self.leases.remove(id);
         vm.set_sleep_state(Some(SleepState::Asleep));
@@ -680,7 +763,7 @@ impl Firecracker {
         let vm = self.machine(id)?;
         self.check_sleep_upgrade(id)?;
         vm.signal_sleep_demand();
-        let _lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        let lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
         if vm.sleep_state().is_none() && vm.alive().map_err(driver_error)? {
             return Ok(read_journal(&vm.directory)
                 .map_err(driver_error)?
@@ -736,10 +819,11 @@ impl Firecracker {
             return Err(driver_error(error));
         }
         let check = CreateCheck::default().for_sandbox(id);
+        let mut wake_unconfirmed = false;
         let result = (|| -> io::Result<()> {
             self.check_sleep_upgrade(id).map_err(io::Error::other)?;
             vm.record_disk_rate_limit(self.launch_disk_rate_limit(id, &vm.record.config)?)?;
-            self.spawn(&vm, check)?;
+            self.spawn_in_jail(&vm, check)?;
             // Establish the production firewall and its capacity claim before
             // loading memory. Keep external traffic blocked until guest Wake.
             vm.record
@@ -757,21 +841,20 @@ impl Firecracker {
                 }
             }
             if memory_restored {
-                vm.api_checked("PUT", "/snapshot/load", json!({
-                    "snapshot_path": format!("/{SLEEP_VMSTATE}"),
-                    "mem_backend": {"backend_type":"File","backend_path":format!("/{SLEEP_MEMORY}")},
-                    "resume_vm": false,
-                }), check)?;
+                vm.checkpoint_api(CheckpointCall::LoadPaused, check)?;
                 #[cfg(test)]
                 checkpoint_test_fault("loaded");
+                vm.update_disk_rate_limit(vm.disk_rate_limit()?, true, check)?;
+                vm.update_internet_rate_limit(self.logical_cpus, check)?;
                 journal.phase = Phase::Waking;
                 journal.save(&vm.directory)?;
+                #[cfg(test)]
+                checkpoint_test_fault("consumed_names_present");
                 discard_files(vm.root())?;
                 #[cfg(test)]
                 checkpoint_test_fault("consumed");
-                vm.update_disk_rate_limit(vm.disk_rate_limit()?, true, check)?;
-                vm.update_internet_rate_limit(self.logical_cpus, check)?;
-                vm.api("PATCH", "/vm", json!({"state":"Resumed"}))?;
+                wake_unconfirmed = true;
+                vm.checkpoint_api(CheckpointCall::ResumeConsumed, check)?;
                 #[cfg(test)]
                 checkpoint_test_fault("resumed");
                 vm.wait_guest(None, check)?;
@@ -786,12 +869,17 @@ impl Firecracker {
                         Duration::from_secs(3),
                         None
                     )?,
-                    Reply::Ok
+                    Reply::WakeReady
                 ) {
                     return Err(io::Error::other(
                         "guest wake clock or entropy initialization failed",
                     ));
                 }
+                #[cfg(test)]
+                if DROP_WAKE_ACK.with(std::cell::Cell::get) {
+                    return Err(io::Error::other("injected lost guest Wake confirmation"));
+                }
+                wake_unconfirmed = false;
             } else {
                 discard_files(vm.root())?;
                 journal.memory_bytes = 0;
@@ -801,7 +889,8 @@ impl Firecracker {
                     .checked_add(1)
                     .ok_or(io::ErrorKind::InvalidData)?;
                 journal.save(&vm.directory)?;
-                vm.cold_boot(false, self.logical_cpus, check)?;
+                vm.configure_cold_boot(false, self.logical_cpus, check)?;
+                vm.checkpoint_api(CheckpointCall::BootDisk, check)?;
                 vm.finish_boot(None, check)?;
             }
             if vm.lease_expired.load(Ordering::Acquire) || !vm.alive()? {
@@ -823,6 +912,13 @@ impl Firecracker {
                 vm.set_sleep_state(Some(SleepState::Asleep));
             } else {
                 self.fail_sleep(&vm, &mut journal).map_err(driver_error)?;
+            }
+            if wake_unconfirmed {
+                if allow_memory_loss {
+                    drop(lifecycle);
+                    return self.unpark(id, true);
+                }
+                return Err(VmmError::WakeMemoryLossRequired);
             }
             return Err(driver_error(error));
         }

@@ -47,6 +47,8 @@ pub enum RuntimeError {
     BadRequest(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("sandbox wake capacity exhausted")]
+    WakeCapacity,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("invalid profile {id}: {source}")]
@@ -1059,11 +1061,16 @@ impl Runtime {
         let lock = self.sandbox_lock(id, "wake")?;
         let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
         let sandbox = self.power_target(id, hosted)?;
-        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
-            id,
-            allow_memory_loss,
-        })?
-        else {
+        let reply = self
+            .call_live_vm(NodeRequest::Wake {
+                id,
+                allow_memory_loss,
+            })
+            .map_err(|error| match error {
+                RuntimeError::Driver(VmmError::HostCapacity { .. }) => RuntimeError::WakeCapacity,
+                other => other,
+            })?;
+        let NodeReply::Woke(memory_restored) = reply else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
         Ok(pp_api::power::WakeResult {

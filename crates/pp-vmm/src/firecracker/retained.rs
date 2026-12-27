@@ -73,6 +73,7 @@ impl Firecracker {
         }
         let machine = self.machine(id)?;
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        machine.require_unparked().map_err(driver_error)?;
         if machine.internal.load(Ordering::Acquire)
             || machine.removing.load(Ordering::Acquire)
             || !machine.alive().map_err(driver_error)?

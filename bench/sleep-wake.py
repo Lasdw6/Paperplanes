@@ -52,15 +52,20 @@ def run(args, token):
     baseline = sample_neighbour(base, token, args.neighbour, args.baseline_seconds)
     sleep_times, pause_times, wake_times = [], [], []
     images, neighbour_times = [], []
+    expected_memory_bytes = args.memory_mib * 1024 ** 2
+    maximum_state_bytes = 16 * 1024 ** 2
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(args.sandbox) + 1) as pool:
         for _ in range(args.rounds):
             sleeping = list(pool.map(lambda sandbox: request(sandbox, "sleep", {}), args.sandbox))
             for result, elapsed_ms in sleeping:
-                if result["power"] != "asleep" or result["snapshot_bytes"] < args.memory_mib * 1024 ** 2:
+                checkpoint = result["snapshot_bytes"]
+                if result["power"] != "asleep" or not (
+                    expected_memory_bytes < checkpoint <= expected_memory_bytes + maximum_state_bytes
+                ):
                     raise RuntimeError("Sandbox checkpoint does not match the requested VM size")
                 sleep_times.append(elapsed_ms)
                 pause_times.append(result["pause_ms"])
-                images.append(result["snapshot_bytes"])
+                images.append(checkpoint)
             stop = threading.Event()
             neighbour = pool.submit(sample_neighbour, base, token, args.neighbour, None, stop)
             try:

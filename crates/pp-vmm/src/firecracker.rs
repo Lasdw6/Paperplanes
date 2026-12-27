@@ -1115,6 +1115,11 @@ impl Firecracker {
     }
 
     fn spawn(&self, machine: &Machine, check: CreateCheck<'_>) -> io::Result<()> {
+        machine.require_unparked()?;
+        self.spawn_in_jail(machine, check)
+    }
+
+    fn spawn_in_jail(&self, machine: &Machine, check: CreateCheck<'_>) -> io::Result<()> {
         check.check().map_err(io::Error::other)?;
         if machine.removing.load(Ordering::Acquire) || !machine.root().is_dir() {
             return Err(io::Error::new(
@@ -1171,6 +1176,11 @@ impl Firecracker {
             let run = open_child_directory(&root_dir, c"run")?;
             unlink_at(&root_dir, c"api.sock")?;
             unlink_at(&run, c"guest.sock")?;
+            clear_jailer_devices(&root_dir)?;
+            let binary = self.binary.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let pid_file = std::ffi::CString::new([binary.as_bytes(), b".pid"].concat())
+                .map_err(io::Error::other)?;
+            unlink_at(&root_dir, &pid_file)?;
         }
         let uid = machine.uid().to_string();
         let mut command = Command::new(&self.jailer);
@@ -2062,6 +2072,10 @@ impl Machine {
                 operation: "guest access during initialization",
             });
         }
+        if self.require_unparked().is_err() {
+            self.signal_sleep_demand();
+            return Err(VmmError::SleepBusy);
+        }
         self.guest_operations
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < self.guest_concurrency_limit().get()).then(|| current + 1)
@@ -2597,6 +2611,19 @@ impl Machine {
         body: serde_json::Value,
         check: CreateCheck<'_>,
     ) -> io::Result<serde_json::Value> {
+        if method != "GET" && matches_power_api(path) {
+            self.require_unparked()?;
+        }
+        self.raw_api(method, path, body, check)
+    }
+
+    fn raw_api(
+        &self,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+        check: CreateCheck<'_>,
+    ) -> io::Result<serde_json::Value> {
         api(
             &self.root().join("api.sock"),
             self.uid(),
@@ -2637,6 +2664,22 @@ impl Machine {
     }
 
     fn cold_boot(
+        &self,
+        notify_ready: bool,
+        logical_cpus: u64,
+        check: CreateCheck<'_>,
+    ) -> io::Result<()> {
+        self.configure_cold_boot(notify_ready, logical_cpus, check)?;
+        self.api_checked(
+            "PUT",
+            "/actions",
+            json!({"action_type": "InstanceStart"}),
+            check,
+        )?;
+        Ok(())
+    }
+
+    fn configure_cold_boot(
         &self,
         notify_ready: bool,
         logical_cpus: u64,
@@ -2699,12 +2742,6 @@ impl Machine {
             "PUT",
             "/vsock",
             json!({"guest_cid": 3, "uds_path": "/run/guest.sock"}),
-            check,
-        )?;
-        self.api_checked(
-            "PUT",
-            "/actions",
-            json!({"action_type": "InstanceStart"}),
             check,
         )?;
         Ok(())
@@ -2831,6 +2868,7 @@ impl Machine {
         bases: &rootfs::VerifiedBases,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
+        self.require_unparked()?;
         let root = self.root();
         for name in ["snapshot-memory", "snapshot-state"] {
             let target = root.join(name);
@@ -3303,6 +3341,28 @@ impl Placement<'_> {
         }
         ceiling
     }
+}
+
+fn clear_jailer_devices(root: &File) -> io::Result<()> {
+    // The jailer recreates its devices on every launch. Unlink only its
+    // fixed device names after the previous process and cgroup are gone.
+    let dev = match open_child_directory(root, c"dev") {
+        Ok(dev) => dev,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for name in [c"kvm", c"urandom", c"userfaultfd"] {
+        unlink_at(&dev, name)?;
+    }
+    match open_child_directory(&dev, c"net") {
+        Ok(net) => unlink_at(&net, c"tun"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn matches_power_api(path: &str) -> bool {
+    path == "/actions" || path == "/vm" || path.starts_with("/snapshot/")
 }
 
 fn active_sandboxes(machines: &HashMap<Uuid, Arc<Machine>>) -> u64 {
