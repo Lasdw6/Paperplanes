@@ -99,6 +99,8 @@ pub(crate) enum NodeRequest {
     CancelIdleSleep {
         id: Uuid,
         attempt: u64,
+        #[serde(default)]
+        wait: bool,
     },
     Sleep {
         id: Uuid,
@@ -999,7 +1001,13 @@ pub(crate) fn apply(
             policy,
             attempt,
         } => vmm.idle_sleep(id, policy, attempt)?,
-        NodeRequest::CancelIdleSleep { id, attempt } => vmm.cancel_idle_sleep(id, attempt)?,
+        NodeRequest::CancelIdleSleep { id, attempt, wait } => {
+            if wait {
+                vmm.wait_idle_sleep(id, attempt)?;
+            } else {
+                vmm.cancel_idle_sleep(id, attempt)?;
+            }
+        }
         NodeRequest::Wake {
             id,
             allow_memory_loss,

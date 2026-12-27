@@ -69,13 +69,16 @@ impl Firecracker {
             Err(VmmError::NotFound(_)) => return self.capture_retained_backup(id),
             Err(error) => return Err(error),
         };
-        let _lifecycle = machine
-            .lifecycle
-            .try_lock()
-            .map_err(|_| VmmError::InvalidState {
-                id,
-                operation: "capture disk during a lifecycle transition",
-            })?;
+        let _lifecycle = machine.lifecycle.try_lock().map_err(|_| {
+            if machine.sleep_state().is_some() {
+                VmmError::SleepBusy
+            } else {
+                VmmError::InvalidState {
+                    id,
+                    operation: "capture disk during a lifecycle transition",
+                }
+            }
+        })?;
         let parked = machine.releases_compute() && !machine.removing.load(Ordering::Acquire);
         if parked {
             if machine.alive().map_err(driver_error)? {

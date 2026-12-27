@@ -1347,6 +1347,45 @@ mod tests {
     }
 
     #[test]
+    fn idle_catalog_honors_publication_reclaim_and_teardown_fences() {
+        let (store, id) = idle_catalog();
+        let eligible =
+            |now| store.idle_sleep_candidates("node", now, Some(id)).unwrap()[&id].eligible;
+        store
+            .db
+            .execute("UPDATE sandboxes SET ready=1, unpublished_since_ms=1", [])
+            .unwrap();
+        assert!(!eligible(50_000));
+        store
+            .db
+            .execute(
+                "UPDATE sandboxes SET unpublished_since_ms=NULL, reclaiming=1",
+                [],
+            )
+            .unwrap();
+        assert!(!eligible(50_000));
+        store
+            .db
+            .execute("UPDATE sandboxes SET reclaiming=0", [])
+            .unwrap();
+        assert!(eligible(50_000));
+        store.db.execute(
+            "UPDATE admission_control SET teardown_fence_token = X'01', teardown_fence_expires_at_ms=51000",
+            [],
+        ).unwrap();
+        assert!(!eligible(50_000));
+        assert!(eligible(51_000));
+        store
+            .db
+            .execute(
+                "UPDATE admission_control SET teardown_destroy_started=1",
+                [],
+            )
+            .unwrap();
+        assert!(!eligible(51_000));
+    }
+
+    #[test]
     fn idle_catalog_respects_drain_and_lease_cutoffs() {
         let (store, id) = idle_catalog();
         store

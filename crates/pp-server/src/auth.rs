@@ -178,7 +178,18 @@ async fn require_scope(
             .uri()
             .path()
             .strip_prefix("/v0/sandboxes/")
-            .and_then(|path| path.split('/').next())
+            .and_then(|path| {
+                let (id, action) = path.split_once('/').unwrap_or((path, ""));
+                match (request.method().as_str(), action) {
+                    ("GET", "files")
+                    | ("PUT", "files")
+                    | ("DELETE", "")
+                    | ("POST", "exec" | "pause" | "resume" | "sleep" | "wake" | "snapshots") => {
+                        Some(id)
+                    }
+                    _ => None,
+                }
+            })
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
             .and_then(|id| runtime.track_idle_request(id, false))
     } else {

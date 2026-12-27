@@ -456,6 +456,9 @@ pub trait Vmm: Send + Sync {
     fn cancel_idle_sleep(&self, _id: Uuid, _attempt: u64) -> Result<(), VmmError> {
         Err(VmmError::SleepUnavailable)
     }
+    fn wait_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
+        self.cancel_idle_sleep(id, attempt)
+    }
     fn wake(&self, _id: Uuid, _allow_memory_loss: bool) -> Result<bool, VmmError> {
         Err(VmmError::SleepUnavailable)
     }

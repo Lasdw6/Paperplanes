@@ -1,6 +1,6 @@
 use super::{Backend, Runtime, RuntimeError, now_ms};
-use crate::node::NodeRequest;
-use pp_api::power::{IdleSleepHealth, IdleSleepRefusal, SleepState};
+use crate::node::{NodeReply, NodeRequest};
+use pp_api::power::{IdleSleepHealth, IdleSleepRefusal, IdleSleepStatus, SleepState};
 use pp_store::IdleSleepCandidate;
 use pp_vmm::{IdleSleepAttempt, VmmError, create_clock_us};
 use std::{
@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -18,9 +18,12 @@ use uuid::Uuid;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const CONCURRENT_ATTEMPTS: usize = 4;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(3600);
+const WAIT_FOR_IDLE_SLEEP: Duration = Duration::from_secs(30);
+const START_RETRY: Duration = Duration::from_secs(5);
 
 pub(super) struct IdleSleep {
-    enabled: bool,
+    support: AtomicU8,
     tracking: AtomicBool,
     state: Mutex<Schedule>,
 }
@@ -36,9 +39,11 @@ struct Entry {
     last_activity: Instant,
     active: usize,
     attempt: Option<u64>,
+    uncertain_attempt: Option<u64>,
     cancelled: bool,
     retry_at: Instant,
     failures: u32,
+    capture_failures: u32,
     parked: bool,
     check_power: bool,
     woke_during_attempt: bool,
@@ -51,9 +56,11 @@ impl Entry {
             last_activity: now,
             active: 0,
             attempt: None,
+            uncertain_attempt: None,
             cancelled: false,
             retry_at: now,
             failures: 0,
+            capture_failures: 0,
             parked: false,
             check_power: true,
             woke_during_attempt: false,
@@ -64,6 +71,7 @@ impl Entry {
         self.last_activity = now;
         self.retry_at = now;
         self.failures = 0;
+        self.capture_failures = 0;
     }
 
     fn due(&self, now: Instant, idle: Duration, jitter: Duration) -> bool {
@@ -84,9 +92,19 @@ impl Entry {
         ) {
             self.last_activity = now;
         }
-        self.failures = self.failures.saturating_add(1);
-        let delay = Duration::from_secs(1 << self.failures.min(6));
-        self.retry_at = now + (delay + jitter).min(MAX_BACKOFF);
+        match reason {
+            IdleSleepRefusal::Request => {}
+            IdleSleepRefusal::Failed | IdleSleepRefusal::CaptureFailed => {
+                self.capture_failures = self.capture_failures.saturating_add(1);
+                let delay = Duration::from_secs(30 << self.capture_failures.min(7));
+                self.retry_at = now + (delay + jitter).min(MAX_CAPTURE_BACKOFF);
+            }
+            _ => {
+                self.failures = self.failures.saturating_add(1);
+                let delay = Duration::from_secs(1 << self.failures.min(6));
+                self.retry_at = now + (delay + jitter).min(MAX_BACKOFF);
+            }
+        }
     }
 }
 
@@ -98,6 +116,7 @@ impl Schedule {
         entry.activity(now);
         entry.woke_during_attempt = entry.attempt.is_some();
         entry.check_power = false;
+        entry.uncertain_attempt = None;
         let was_parked = std::mem::take(&mut entry.parked);
         self.health.wakes += u64::from(was_parked);
         was_parked
@@ -124,10 +143,13 @@ fn jitter(id: Uuid) -> Duration {
 }
 
 impl IdleSleep {
-    pub(super) fn new(enabled: bool, candidates: HashMap<Uuid, IdleSleepCandidate>) -> Self {
+    pub(super) fn new(
+        status: IdleSleepStatus,
+        candidates: HashMap<Uuid, IdleSleepCandidate>,
+    ) -> Self {
         let now = Instant::now();
         Self {
-            enabled,
+            support: AtomicU8::new(status as u8),
             tracking: AtomicBool::new(!candidates.is_empty()),
             state: Mutex::new(Schedule {
                 entries: candidates
@@ -139,8 +161,16 @@ impl IdleSleep {
         }
     }
 
+    fn status(&self) -> IdleSleepStatus {
+        match self.support.load(Ordering::Acquire) {
+            value if value == IdleSleepStatus::Ready as u8 => IdleSleepStatus::Ready,
+            value if value == IdleSleepStatus::Starting as u8 => IdleSleepStatus::Starting,
+            _ => IdleSleepStatus::Disabled,
+        }
+    }
+
     pub(super) fn enabled(&self) -> bool {
-        self.enabled
+        self.status() != IdleSleepStatus::Disabled
     }
 
     pub(super) fn check_power_on_request(&self, id: Uuid) {
@@ -160,11 +190,13 @@ impl IdleSleep {
     }
 
     pub(super) fn health(&self) -> Option<IdleSleepHealth> {
-        self.enabled.then(|| self.schedule().health.clone())
+        let mut health = self.schedule().health.clone();
+        health.status = self.status();
+        Some(health)
     }
 
     pub(super) fn track(&self, store: &pp_store::Store, id: Uuid, hosted: bool) {
-        if self.enabled
+        if self.enabled()
             && matches!(store.sandbox_sleep_policy(id), Ok(Some(policy)) if policy.enabled)
         {
             let mut schedule = self.schedule();
@@ -204,6 +236,20 @@ impl Drop for IdleRequest {
 }
 
 impl Runtime {
+    #[cfg(test)]
+    pub(crate) fn seed_idle_request_tracking(&self, id: Uuid, hosted: bool, at: Instant) {
+        self.idle_sleep
+            .schedule()
+            .entries
+            .insert(id, Entry::new(at, hosted));
+        self.idle_sleep.tracking.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_last_activity(&self, id: Uuid) -> Instant {
+        self.idle_sleep.schedule().entries[&id].last_activity
+    }
+
     pub(crate) fn tracks_idle_requests(&self) -> bool {
         self.idle_sleep.tracking()
     }
@@ -239,7 +285,11 @@ impl Runtime {
     }
 
     fn cancel_idle_attempt(&self, id: Uuid, attempt: u64) {
-        let request = NodeRequest::CancelIdleSleep { id, attempt };
+        let request = NodeRequest::CancelIdleSleep {
+            id,
+            attempt,
+            wait: false,
+        };
         let result = match &self.backend {
             Backend::Node(node) => node.call_with_timeout(request, Some(Duration::from_secs(3))),
             Backend::Fake(vmm) => crate::node::apply(vmm, request, Default::default()),
@@ -250,6 +300,59 @@ impl Runtime {
                 "idle sleep cancellation could not reach the sandbox"
             );
         }
+    }
+
+    // Call under the sandbox lock. A worker that has not yet dispatched
+    // cannot pass its recheck, and a dispatched worker is fenced on the node.
+    // Keep the disk if the node cannot confirm that its lifecycle lock cleared.
+    pub(super) fn wait_for_idle_sleep(&self, id: Uuid) -> Result<(), RuntimeError> {
+        if !self.idle_sleep.tracking() {
+            return Ok(());
+        }
+        let attempt = {
+            let mut schedule = self.idle_sleep.schedule();
+            schedule.entries.get_mut(&id).and_then(|entry| {
+                let attempt = entry.attempt.or(entry.uncertain_attempt)?;
+                entry.cancelled = true;
+                Some(attempt)
+            })
+        };
+        let Some(attempt) = attempt else {
+            return Ok(());
+        };
+        let request = NodeRequest::CancelIdleSleep {
+            id,
+            attempt,
+            wait: true,
+        };
+        let result = match &self.backend {
+            Backend::Node(node) => node.call_with_timeout(request, Some(WAIT_FOR_IDLE_SLEEP)),
+            Backend::Fake(vmm) => crate::node::apply(vmm, request, Default::default()),
+        };
+        match result {
+            Ok(NodeReply::Ok) | Err(VmmError::NotFound(_)) => Ok(()),
+            _ => Err(VmmError::SleepBusy.into()),
+        }
+    }
+
+    pub(super) fn idle_capture_pending(&self, id: Uuid) -> bool {
+        self.idle_sleep.tracking()
+            && self
+                .idle_sleep
+                .schedule()
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.attempt.is_some())
+    }
+
+    pub(super) fn idle_may_need_wake(&self, id: Uuid) -> bool {
+        self.idle_sleep.tracking()
+            && self
+                .idle_sleep
+                .schedule()
+                .entries
+                .get(&id)
+                .is_some_and(|entry| entry.attempt.is_some() || entry.check_power || entry.parked)
     }
 
     pub(super) fn cancel_idle_sleeps(&self) {
@@ -399,10 +502,12 @@ impl Runtime {
         let Some(entry) = schedule.entries.get_mut(&id) else {
             return;
         };
-        entry.attempt = None;
+        let attempt = entry.attempt.take();
         match refusal {
             None => {
                 entry.parked = !entry.woke_during_attempt;
+                entry.capture_failures = 0;
+                entry.uncertain_attempt = None;
                 let woke = entry.woke_during_attempt;
                 schedule.health.sleeps += 1;
                 schedule.health.wakes += u64::from(woke);
@@ -411,14 +516,25 @@ impl Runtime {
                 entry.parked = !entry.woke_during_attempt;
             }
             Some(reason) => {
+                if matches!(
+                    reason,
+                    IdleSleepRefusal::Failed | IdleSleepRefusal::CaptureFailed
+                ) {
+                    entry.check_power = true;
+                    entry.uncertain_attempt = attempt;
+                }
                 entry.refused(now, reason, jitter(id));
-                *schedule.health.refusals.entry(reason).or_default() += 1;
+                *schedule
+                    .health
+                    .refusals
+                    .entry(reason.as_str().into())
+                    .or_default() += 1;
             }
         }
     }
 
     pub(crate) fn idle_sleep_scheduler(self: &Arc<Self>, gate: Option<Arc<PathBuf>>) {
-        if !self.idle_sleep.enabled {
+        if !self.idle_sleep.enabled() {
             return;
         }
         let runtime = Arc::downgrade(self);
@@ -427,18 +543,35 @@ impl Runtime {
 
     pub(crate) fn wake_standalone_idle(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.authorize_guest(id, false, None)?;
+        let lock = self.sandbox_lock(id, "wake_standalone_idle")?;
+        let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        let sandbox = self.power_target(id, false)?;
+        self.wait_for_idle_sleep(id)?;
         let power = self.power(id)?;
         if power.power != SleepState::Awake {
-            self.wake(id, false, false)?;
+            self.wake_locked(sandbox, false, false)?;
         } else if let Some(entry) = self.idle_sleep.schedule().entries.get_mut(&id) {
             entry.check_power = false;
+            entry.uncertain_attempt = None;
         }
         Ok(())
     }
 }
 
+pub(super) fn begin_idle_sleep(backend: &Backend) -> IdleSleepStatus {
+    let Backend::Node(node) = backend else {
+        return IdleSleepStatus::Disabled;
+    };
+    match node.call_with_timeout(NodeRequest::BeginIdleSleep, Some(Duration::from_secs(2))) {
+        Ok(NodeReply::SleepSupported(true)) => IdleSleepStatus::Ready,
+        Ok(NodeReply::SleepSupported(false)) => IdleSleepStatus::Disabled,
+        _ => IdleSleepStatus::Starting,
+    }
+}
+
 async fn run_scheduler(runtime: Weak<Runtime>, gate: Option<Arc<PathBuf>>) {
     let mut workers = JoinSet::new();
+    let mut retry_at = tokio::time::Instant::now() + START_RETRY;
     let mut ticks = tokio::time::interval(SCAN_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -447,6 +580,27 @@ async fn run_scheduler(runtime: Weak<Runtime>, gate: Option<Arc<PathBuf>>) {
         let Some(runtime) = runtime.upgrade() else {
             break;
         };
+        match runtime.idle_sleep.status() {
+            IdleSleepStatus::Starting => {
+                if tokio::time::Instant::now() >= retry_at {
+                    retry_at = tokio::time::Instant::now() + START_RETRY;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let status = begin_idle_sleep(&runtime.backend);
+                        if status == IdleSleepStatus::Disabled {
+                            runtime.idle_sleep.tracking.store(false, Ordering::Release);
+                        }
+                        runtime
+                            .idle_sleep
+                            .support
+                            .store(status as u8, Ordering::Release);
+                    })
+                    .await;
+                }
+                continue;
+            }
+            IdleSleepStatus::Disabled => break,
+            IdleSleepStatus::Ready => {}
+        }
         let gate = gate.clone();
         if workers.len() < CONCURRENT_ATTEMPTS
             && runtime.idle_sleep.tracking.load(Ordering::Acquire)
@@ -594,6 +748,26 @@ mod tests {
         assert_eq!(schedule.select(&candidates, start + 2 * IDLE), Some(oldest));
         candidates.remove(&oldest);
         assert_eq!(schedule.select(&candidates, start + 2 * IDLE), Some(newer));
+    }
+
+    #[test]
+    fn idle_capture_failures_back_off_up_to_an_hour() {
+        let start = Instant::now();
+        let mut entry = Entry::new(start, false);
+        for (i, seconds) in [60, 120, 240, 480, 960, 1920, 3600, 3600]
+            .into_iter()
+            .enumerate()
+        {
+            let now = start + MAX_CAPTURE_BACKOFF * i as u32;
+            entry.refused(now, IdleSleepRefusal::CaptureFailed, Duration::ZERO);
+            assert_eq!(entry.retry_at, now + Duration::from_secs(seconds));
+        }
+        let request = start + MAX_CAPTURE_BACKOFF * 8;
+        entry.activity(request);
+        entry.refused(request, IdleSleepRefusal::Request, Duration::ZERO);
+        assert_eq!(entry.retry_at, request);
+        entry.refused(request, IdleSleepRefusal::CaptureFailed, Duration::ZERO);
+        assert_eq!(entry.retry_at, request + Duration::from_secs(60));
     }
 
     #[test]

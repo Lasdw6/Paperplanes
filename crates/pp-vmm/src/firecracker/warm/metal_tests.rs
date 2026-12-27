@@ -1253,36 +1253,71 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
     assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
     assert!(!crate::firecracker::sleep::has_marker(&vmm.machine(id).unwrap().directory).unwrap());
 
-    let (entered, capture_paused) = std::sync::mpsc::channel();
-    let (release, proceed) = std::sync::mpsc::channel();
-    let attempt = attempt();
-    thread::scope(|scope| {
-        let capture = scope.spawn(|| {
-            crate::firecracker::sleep::PAUSE_SAVE_TEST.with(|gate| {
-                *gate.borrow_mut() = Some(crate::firecracker::sleep::SaveTestGate {
+    use crate::firecracker::sleep::{
+        FAIL_IDLE_DIGEST, PAUSE_COMMIT_TEST, PAUSE_SAVE_TEST, STALE_IDLE_REPORT, SaveTestGate,
+    };
+    STALE_IDLE_REPORT.with(|value| value.set(true));
+    let stale = vmm.idle_sleep(id, sleep_policy(), attempt());
+    STALE_IDLE_REPORT.with(|value| value.set(false));
+    assert!(matches!(
+        stale,
+        Err(VmmError::IdleSleepRefused(
+            IdleSleepRefusal::ActivityUnknown
+        ))
+    ));
+
+    for before_commit in [false, true] {
+        let (entered, capture_paused) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let attempt = attempt();
+        thread::scope(|scope| {
+            let capture = scope.spawn(|| {
+                let gate = SaveTestGate {
                     entered,
                     release: proceed,
-                });
+                };
+                if before_commit {
+                    PAUSE_COMMIT_TEST.with(|slot| *slot.borrow_mut() = Some(gate));
+                } else {
+                    FAIL_IDLE_DIGEST.with(|value| value.set(true));
+                    PAUSE_SAVE_TEST.with(|slot| *slot.borrow_mut() = Some(gate));
+                }
+                vmm.idle_sleep(id, sleep_policy(), attempt)
             });
-            vmm.idle_sleep(id, sleep_policy(), attempt)
+            capture_paused
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+            vmm.cancel_idle_sleep(id, attempt.number).unwrap();
+            release.send(()).unwrap();
+            assert!(matches!(
+                capture.join().unwrap(),
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request))
+            ));
         });
-        capture_paused
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap();
-        vmm.cancel_idle_sleep(id, attempt.number).unwrap();
-        release.send(()).unwrap();
-        assert!(matches!(
-            capture.join().unwrap(),
-            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request))
-        ));
-    });
-    assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
+        assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
+    }
+
     exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
-    let next = crate::IdleSleepAttempt {
-        number: crate::create_clock_us(),
-        lease_cutoff_ms: None,
-    };
-    vmm.idle_sleep(id, sleep_policy(), next).unwrap();
+    let (entered, saving) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            PAUSE_SAVE_TEST.with(|slot| {
+                *slot.borrow_mut() = Some(SaveTestGate {
+                    entered,
+                    release: proceed,
+                })
+            });
+            vmm.idle_sleep(id, sleep_policy(), attempt())
+        });
+        saving.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Another sandbox starts waking after this capture has paused.
+        vmm.wake_slots.store(1, Ordering::Release);
+        release.send(()).unwrap();
+        let result = capture.join().unwrap();
+        vmm.wake_slots.store(0, Ordering::Release);
+        result.unwrap();
+    });
     assert_eq!(vmm.power(id).unwrap().power, SleepState::Asleep);
     assert!(vmm.wake(id, false).unwrap());
     exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");

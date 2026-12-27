@@ -755,6 +755,9 @@ impl BackupService {
             .try_acquire_owned()
             .map_err(|_| BackupError::Busy)?;
         let (mut disk, layout, captured_at_ms) = vmm.capture_disk(source.id).map_err(|error| {
+            if matches!(error, VmmError::SleepBusy) {
+                return BackupError::Busy;
+            }
             tracing::warn!(sandbox = %source.id, %error, "could not capture sandbox disk");
             self.record(Err(BackupError::Capture), RecoveryErrorClass::Node);
             BackupError::Capture

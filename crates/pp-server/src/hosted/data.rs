@@ -360,18 +360,13 @@ impl DataState {
         request_access: RequestAccess,
         request: GuestRequest,
     ) -> Result<Reply, DataFailure> {
-        let hold = match request {
-            GuestRequest::Exec { timeout_ms, .. } => {
-                Duration::from_millis(u64::from(pp_guest::exec_timeout(timeout_ms)))
-                    .min(Duration::from_secs(30))
-            }
-            _ => Duration::from_secs(30),
+        let Some(wake) = request_access.wake.as_ref() else {
+            return self
+                .dispatch_guest(request_access, request, Duration::ZERO)
+                .await;
         };
-        if request_access.wake.is_none() {
-            return self.dispatch_guest(request_access, request, hold).await;
-        }
-        retry_sleep_dispatch(hold, |remaining| {
-            self.dispatch_guest(request_access.clone(), request.clone(), remaining)
+        retry_sleep_dispatch(wake.until, request, |request, remaining| {
+            self.dispatch_guest(request_access.clone(), request, remaining)
         })
         .await
     }
@@ -501,17 +496,17 @@ impl DataState {
 }
 
 async fn retry_sleep_dispatch<T, F: std::future::Future<Output = Result<T, DataFailure>>>(
-    hold: Duration,
-    mut dispatch: impl FnMut(Duration) -> F,
+    until: tokio::time::Instant,
+    request: GuestRequest,
+    mut dispatch: impl FnMut(GuestRequest, Duration) -> F,
 ) -> Result<T, DataFailure> {
-    let until = tokio::time::Instant::now() + hold;
     loop {
         let remaining = until.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(DataFailure::wake_queue("waking"));
         }
         // SleepBusy is returned by the node before the guest call is sent.
-        match dispatch(remaining).await {
+        match dispatch(request.clone(), remaining).await {
             Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => {}
             result => return result,
         }

@@ -354,10 +354,6 @@ async fn list_snapshots(
     {
         return Err(HostedFailure::invalid());
     }
-    let _activity = state
-        .app
-        .runtime
-        .track_idle_request(source.sandbox_id, true);
     Ok(Json(
         state
             .app
@@ -377,10 +373,6 @@ async fn get_snapshot(
         .snapshot_id
         .filter(|_| request.cursor.is_none())
         .ok_or_else(HostedFailure::invalid)?;
-    let _activity = state
-        .app
-        .runtime
-        .track_idle_request(source.sandbox_id, true);
     Ok(Json(
         state
             .app
@@ -442,10 +434,6 @@ async fn get_sandbox(
     {
         return Err(HostedFailure::hidden());
     }
-    let _activity = state
-        .app
-        .runtime
-        .track_idle_request(request.target.sandbox_id, true);
     Ok(Json(
         state
             .app

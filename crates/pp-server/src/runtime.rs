@@ -302,12 +302,10 @@ impl Runtime {
                 protocol_version: NODE_PROTOCOL_VERSION.into(),
             },
         )?;
-        let idle_sleep_enabled = matches!(&backend, Backend::Node(node)
-            if matches!(node.call_with_timeout(NodeRequest::BeginIdleSleep, Some(Duration::from_secs(2))),
-                Ok(NodeReply::SleepSupported(true))));
+        let idle_sleep_status = idle_sleep::begin_idle_sleep(&backend);
         let idle_sleep = idle_sleep::IdleSleep::new(
-            idle_sleep_enabled,
-            if idle_sleep_enabled {
+            idle_sleep_status,
+            if idle_sleep_status != pp_api::power::IdleSleepStatus::Disabled {
                 store.idle_sleep_candidates(backend.id(), now_ms()?, None)?
             } else {
                 HashMap::new()
@@ -1070,6 +1068,7 @@ impl Runtime {
             .sandbox_sleep_policy(sandbox.id)?
             .filter(|policy| policy.enabled)
             .ok_or(VmmError::SleepUnavailable)?;
+        self.wait_for_idle_sleep(id)?;
         drop(_guard);
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
         let power = self.power(id)?;
@@ -1100,6 +1099,17 @@ impl Runtime {
         let lock = self.sandbox_lock(id, "wake")?;
         let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
         let sandbox = self.power_target(id, hosted)?;
+        self.wait_for_idle_sleep(id)?;
+        self.wake_locked(sandbox, hosted, allow_memory_loss)
+    }
+
+    fn wake_locked(
+        &self,
+        sandbox: Sandbox,
+        hosted: bool,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        let id = sandbox.id;
         let reply = self
             .call_live_vm(NodeRequest::Wake {
                 id,
@@ -1277,6 +1287,13 @@ impl Runtime {
         }
 
         self.storage.require_available()?;
+        self.wait_for_idle_sleep(id)?;
+        if state == SandboxState::Paused
+            && self.idle_may_need_wake(id)
+            && self.power(id)?.power != pp_api::power::SleepState::Awake
+        {
+            self.wake_locked(sandbox.clone(), false, false)?;
+        }
         self.set_vm_state(id, state)?;
         let updated = self
             .store()?
@@ -1318,6 +1335,7 @@ impl Runtime {
         if self.has_hosted() {
             self.resolve_hosted_lease(id)?;
         }
+        self.wait_for_idle_sleep(id)?;
         if sandbox.state != SandboxState::Dead && self.backup_policy().on_stop {
             self.capture_on_transition(&sandbox);
         }

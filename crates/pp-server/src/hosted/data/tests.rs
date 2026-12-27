@@ -690,7 +690,11 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         .await
         .unwrap();
     busy.dispatch().unwrap();
+    let runtime = &state.host.app.runtime;
+    let before = std::time::Instant::now() - Duration::from_secs(1);
+    runtime.seed_idle_request_tracking(target.sandbox_id, true, before);
     check(StatusCode::CONFLICT, "guest_busy", None).await;
+    assert!(runtime.idle_last_activity(target.sandbox_id) > before);
     drop(busy);
 
     let mut running = state
@@ -989,13 +993,31 @@ fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
 #[tokio::test]
 async fn retry_dispatch_after_a_sleep_race_sends_only_the_undispatched_request() {
     let mut attempts = 0;
-    let result = retry_sleep_dispatch(Duration::from_secs(1), |_| {
+    let short_exec = GuestRequest::Exec {
+        argv: vec!["true".into()],
+        timeout_ms: Some(1),
+        vm_stats: false,
+    };
+    let until = tokio::time::Instant::now() + Duration::from_secs(1);
+    let result = retry_sleep_dispatch(until, short_exec, |request, remaining| {
+        assert!(remaining > Duration::from_millis(1));
+        assert!(matches!(
+            request,
+            GuestRequest::Exec {
+                timeout_ms: Some(1),
+                ..
+            }
+        ));
         attempts += 1;
-        std::future::ready(if attempts == 1 {
-            Err(DataFailure::wake_queue("sleep_transition"))
-        } else {
-            Ok(42)
-        })
+        let first = attempts == 1;
+        async move {
+            if first {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err(DataFailure::wake_queue("sleep_transition"))
+            } else {
+                Ok(42)
+            }
+        }
     })
     .await;
     assert_eq!(result.unwrap(), 42);

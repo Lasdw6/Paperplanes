@@ -21,8 +21,9 @@ requires the guest's reseed confirmation regardless of that binding.
 ```
 
 Automatic sleep starts after the sandbox has been idle for `idle_seconds`.
-A request resets the clock when it finishes. The clock also restarts after a
-wake or an API restart. The node tries the longest-idle eligible sandbox
+Guest operations reset the clock when they finish. Status, activity, metrics
+and snapshot lookup reads leave the clock alone. The clock also restarts
+after a wake or an API restart. The node tries the longest-idle eligible sandbox
 first and checks a few guests at a time. A refusal delays the next check.
 Sleep depends only on the sandbox's own activity and works when the
 Console or manager is unavailable.
@@ -36,15 +37,19 @@ need to reconnect after wake.
 
 The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
-disk space before pausing. A request can cancel a capture before it commits.
-A request that arrives after commit uses the wake path. Standalone data
+disk space before pausing. Automatic sleep is refused if the node estimates
+it would take more than 20 seconds to abort. It uses a recent save rate
+when available and starts with a conservative 125 MiB/s. A request can
+cancel a capture before it commits. A request that arrives after commit
+uses the wake path. Standalone data
 requests can restore memory automatically. Starting a standalone sandbox
 from disk still requires an explicit wake with consent.
 
 `GET /v0/healthz` reports process-local counters under `recovery.idle_sleep`
 for automatic sleeps, wakes observed by the scheduler and refusals by reason.
-Running out of space for an image counts as a refusal. An image can be kept
-for up to `max_sleep_seconds`. A later wake may need to start from disk.
+Health also shows whether the support check is starting, ready, or disabled.
+Saved memory is discarded after `max_sleep_seconds`. After that, a standalone
+sandbox can start from disk once its owner accepts memory loss.
 
 On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `POST /v0/sandboxes/{id}/wake` with `{"allow_memory_loss":false}`, and
@@ -92,7 +97,8 @@ VM. Firecracker can still map the unlinked memory file until it exits.
 Sleeping images are local only. Configured backups clone the quiescent
 writable disk and upload it in the background. Sleeping lease expiry
 discards the memory image and retains the disk for final backup and release.
-Wake or delete sleeping sandboxes before replacing the runtime.
+A sleeping sandbox blocks a runtime upgrade. Wake or delete sleeping
+sandboxes before upgrading the runtime.
 
 At startup, a jail with damaged records is renamed to
 `<id>.quarantined-<id>` in the instances directory instead of being deleted.

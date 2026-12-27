@@ -170,6 +170,11 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
+        if trigger == Trigger::Request {
+            self.wait_for_idle_sleep(id)?;
+        } else if self.idle_capture_pending(id) {
+            return Err(RuntimeError::Backup(BackupError::Busy));
+        }
         let reuse_unchanged = trigger != Trigger::Request;
         if let Some(epoch) = self.parked_backup_epoch(id)? {
             return self.capture_parked(sandbox, account, epoch, reuse_unchanged);
@@ -221,7 +226,14 @@ impl Runtime {
         if !self.sleep_enabled() {
             return Ok(None);
         }
-        Ok(self.power(id)?.parked_at_ms)
+        let power = self.power(id)?;
+        if matches!(
+            power.power,
+            pp_api::power::SleepState::Sleeping | pp_api::power::SleepState::Waking
+        ) {
+            return Err(RuntimeError::Backup(BackupError::Busy));
+        }
+        Ok(power.parked_at_ms)
     }
 
     // The sleep call runs without the sandbox lock. Take it again so a wake,

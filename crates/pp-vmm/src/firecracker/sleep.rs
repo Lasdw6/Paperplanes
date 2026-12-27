@@ -14,6 +14,40 @@ const VERIFYING: u8 = 4;
 const STATE_BUDGET_MIB: u64 = 16;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_PROBE_FRESHNESS: Duration = Duration::from_secs(1);
+const IDLE_ABORT_LIMIT: Duration = Duration::from_secs(20);
+const IDLE_RESUME_ALLOWANCE: Duration = Duration::from_secs(4);
+const INITIAL_SAVE_MIB_PER_SEC: u64 = 125;
+const SAVE_RATE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+
+pub(super) struct SaveRate {
+    at: Instant,
+    mib_per_sec: u64,
+}
+
+impl SaveRate {
+    fn observed(mib: u64, elapsed: Duration, at: Instant) -> Self {
+        let secs = elapsed.as_millis().max(1);
+        let rate = (u128::from(mib) * 1000 / secs).clamp(1, u128::from(u64::MAX));
+        Self {
+            at,
+            mib_per_sec: rate as u64,
+        }
+    }
+}
+
+fn idle_abort_budget(
+    image_mib: u64,
+    write_limit: u32,
+    recent: Option<&SaveRate>,
+    now: Instant,
+) -> Duration {
+    let rate = recent
+        .filter(|sample| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE)
+        .map_or(INITIAL_SAVE_MIB_PER_SEC, |sample| sample.mib_per_sec)
+        .min(u64::from(write_limit));
+    Duration::from_secs(image_mib.div_ceil(rate)) + IDLE_RESUME_ALLOWANCE
+}
+
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
 // A checkpoint that stays unreadable for this long is treated as lost.
 const MAX_UNREADABLE_MS: u64 = 20_000;
@@ -247,6 +281,9 @@ pub(super) struct SaveTestGate {
 #[cfg(test)]
 thread_local! {
     pub(super) static PAUSE_SAVE_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
+    pub(super) static PAUSE_COMMIT_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
+    pub(super) static FAIL_IDLE_DIGEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static STALE_IDLE_REPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_RECOVERY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_SLEEP_ABORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_SLEEP_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -827,14 +864,31 @@ fn activity_refusal(
 }
 
 fn snapshot_digests(root: &Path) -> io::Result<[String; 2]> {
+    snapshot_digests_checked(root, || Ok(()), std::convert::identity)
+}
+
+fn snapshot_digests_checked<E>(
+    root: &Path,
+    check: impl Fn() -> Result<(), E>,
+    map_error: impl Fn(io::Error) -> E,
+) -> Result<[String; 2], E> {
     use sha2::{Digest, Sha256};
-    let hash = |name| -> io::Result<String> {
+    let mut buffer = vec![0; 256 * 1024];
+    let mut hash = |name| -> Result<String, E> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(root.join(name))?;
+            .open(root.join(name))
+            .map_err(&map_error)?;
         let mut digest = Sha256::new();
-        io::copy(&mut file, &mut digest)?;
+        loop {
+            check()?;
+            let bytes = file.read(&mut buffer).map_err(&map_error)?;
+            if bytes == 0 {
+                break;
+            }
+            digest.update(&buffer[..bytes]);
+        }
         Ok(format!("{:x}", digest.finalize()))
     };
     Ok([hash(SLEEP_MEMORY)?, hash(SLEEP_VMSTATE)?])
@@ -1136,7 +1190,9 @@ impl Firecracker {
         let vm = self.machine(id)?;
         self.check_sleep_enabled(&vm)?;
         self.check_sleep_upgrade(id)?;
+        self.check_idle_capture(&vm, automatic, true)?;
         let _lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        self.check_idle_capture(&vm, automatic, true)?;
         if automatic.is_some() && vm.releases_compute() {
             return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AlreadyParked));
         }
@@ -1189,7 +1245,7 @@ impl Firecracker {
         result
     }
 
-    fn check_idle_capture(
+    fn check_capture_cancelled(
         &self,
         vm: &Machine,
         automatic: Option<crate::IdleSleepAttempt>,
@@ -1202,13 +1258,23 @@ impl Firecracker {
             {
                 return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request));
             }
-            if self.wake_slots.load(Ordering::Acquire) > 0 {
-                return Err(VmmError::SleepBusy);
-            }
-            if check_spot_drain().is_err() {
-                return Err(VmmError::SleepBusy);
-            }
         } else if vm.sleep_capture_cancelled() {
+            return Err(VmmError::SleepBusy);
+        }
+        Ok(())
+    }
+
+    fn check_idle_capture(
+        &self,
+        vm: &Machine,
+        automatic: Option<crate::IdleSleepAttempt>,
+        before_pause: bool,
+    ) -> Result<(), VmmError> {
+        self.check_capture_cancelled(vm, automatic)?;
+        if automatic.is_some()
+            && ((before_pause && self.wake_slots.load(Ordering::Acquire) > 0)
+                || check_spot_drain().is_err())
+        {
             return Err(VmmError::SleepBusy);
         }
         Ok(())
@@ -1224,11 +1290,12 @@ impl Firecracker {
         let budget = &self.limits.disk_budget;
         let bandwidth = budget.bandwidth_mib_per_sec.get();
         let image_mib = u64::from(vm.record.config.resources.memory_mb.get()) + STATE_BUDGET_MIB;
+        let write_limit = budget
+            .write_mib_per_sec
+            .map_or(bandwidth, |limit| limit.get());
         let pause_budget = capture_pause_budget(
             image_mib,
-            budget
-                .write_mib_per_sec
-                .map_or(bandwidth, |limit| limit.get()),
+            write_limit,
             budget
                 .read_mib_per_sec
                 .map_or(bandwidth, |limit| limit.get()),
@@ -1273,11 +1340,25 @@ impl Firecracker {
             } if automatic.is_some() => VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace),
             error => error,
         };
+        let check_abort_budget = |rate: Option<&SaveRate>| {
+            if automatic.is_some()
+                && idle_abort_budget(image_mib, write_limit, rate, Instant::now())
+                    > IDLE_ABORT_LIMIT
+            {
+                return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow));
+            }
+            Ok(())
+        };
         if automatic.is_some() {
-            self.check_idle_capture(vm, automatic)?;
+            self.check_idle_capture(vm, automatic, true)?;
             check_lease(current_lease()?)?;
             self.check_disk(&*self.machines()?, image_mib)
                 .map_err(space_error)?;
+            let writer = self
+                .sleep_writer
+                .try_lock()
+                .map_err(|_| VmmError::SleepBusy)?;
+            check_abort_budget(writer.as_ref())?;
         }
         if vm
             .state(CreateCheck::default(), Duration::from_secs(3))
@@ -1312,14 +1393,21 @@ impl Firecracker {
         };
         check_activity(&probe(false, probe_timeout)?)?;
         // Flush before taking the host-wide writer so a slow probe can be bypassed.
-        self.check_idle_capture(vm, automatic)?;
+        self.check_idle_capture(vm, automatic, true)?;
         check_activity(&probe(true, probe_timeout)?)?;
         let sampled = Instant::now();
-        self.check_idle_capture(vm, automatic)?;
-        let _writer = self
+        #[cfg(test)]
+        let sampled = if STALE_IDLE_REPORT.with(std::cell::Cell::get) {
+            sampled - 2 * IDLE_PROBE_FRESHNESS
+        } else {
+            sampled
+        };
+        self.check_idle_capture(vm, automatic, true)?;
+        let mut writer = self
             .sleep_writer
             .try_lock()
             .map_err(|_| VmmError::SleepBusy)?;
+        check_abort_budget(writer.as_ref())?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self.sleep_compatibility(vm).map_err(driver_error)?;
         let lease = current_lease()?;
@@ -1363,7 +1451,7 @@ impl Firecracker {
             } else {
                 check_activity(&probe(true, Duration::from_secs(5))?)?;
             }
-            self.check_idle_capture(vm, automatic)?;
+            self.check_idle_capture(vm, automatic, true)?;
             self.check_sleep_upgrade(id)?;
             check_lease(lease)?;
             paused_since = Some(Instant::now());
@@ -1372,14 +1460,31 @@ impl Firecracker {
             #[cfg(test)]
             checkpoint_test_fault("paused");
             discard_files(vm.root()).map_err(driver_error)?;
+            let saving = Instant::now();
             (journal.memory_bytes, journal.state_bytes) =
                 vm.save_sleep_files(pause_budget).map_err(driver_error)?;
-            self.check_idle_capture(vm, automatic)?;
-            journal.digests = Some(snapshot_digests(vm.root()).map_err(driver_error)?);
+            let saved = Instant::now();
+            *writer = Some(SaveRate::observed(
+                (journal.memory_bytes + journal.state_bytes).div_ceil(MIB),
+                saved.duration_since(saving),
+                saved,
+            ));
+            self.check_idle_capture(vm, automatic, false)?;
+            #[cfg(test)]
+            if FAIL_IDLE_DIGEST.with(std::cell::Cell::get) {
+                return Err(VmmError::Driver(
+                    "digest must not start after cancellation".into(),
+                ));
+            }
+            journal.digests = Some(snapshot_digests_checked(
+                vm.root(),
+                || self.check_capture_cancelled(vm, automatic),
+                driver_error,
+            )?);
             if paused_since.is_some_and(|start| start.elapsed() > MAX_CAPTURE_PAUSE) {
                 return Err(VmmError::SleepBusy);
             }
-            self.check_idle_capture(vm, automatic)?;
+            self.check_idle_capture(vm, automatic, false)?;
             self.check_sleep_upgrade(id)?;
             if vm.lease_expired.load(Ordering::Acquire) {
                 return Err(VmmError::InvalidState {
@@ -1388,6 +1493,14 @@ impl Firecracker {
                 });
             }
             journal.invalidate_backup_epoch(crate::unix_millis()?);
+            #[cfg(test)]
+            if let Some(barrier) = PAUSE_COMMIT_TEST.with(|slot| slot.borrow_mut().take()) {
+                barrier.entered.send(()).unwrap();
+                barrier
+                    .release
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+            }
             let lease_guard = vm.sleep_lease_updates.lock().map_err(lock_error)?;
             // Serialize cancellation with the commit decision. This also covers
             // requests whose cancellation RPC arrived before the capture RPC.
@@ -1403,15 +1516,37 @@ impl Firecracker {
             };
             vm.sleep_demand
                 .compare_exchange(CAPTURING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| VmmError::SleepBusy)?;
+                .map_err(|state| {
+                    if automatic.is_some() && state == REQUESTED {
+                        VmmError::IdleSleepRefused(IdleSleepRefusal::Request)
+                    } else {
+                        VmmError::SleepBusy
+                    }
+                })?;
             drop(idle_fence);
             committed_lease = Some(lease_guard);
             Ok(())
         })();
+        let capture_failed = |error| {
+            if automatic.is_some() {
+                tracing::warn!("automatic sleep failed after pausing");
+                VmmError::IdleSleepRefused(IdleSleepRefusal::CaptureFailed)
+            } else {
+                error
+            }
+        };
         if let Err(error) = capture {
             self.abort_sleep_capture(vm, &mut journal, paused_since.is_some())
-                .map_err(driver_error)?;
-            return Err(error);
+                .map_err(|error| capture_failed(driver_error(error)))?;
+            return Err(
+                if paused_since.is_some()
+                    && !matches!(error, VmmError::IdleSleepRefused(IdleSleepRefusal::Request))
+                {
+                    capture_failed(error)
+                } else {
+                    error
+                },
+            );
         }
         // Commit the complete, synced checkpoint before terminating its source.
         journal.phase = Phase::Asleep;
@@ -1423,8 +1558,8 @@ impl Firecracker {
         drop(committed_lease);
         if let Err(error) = saved {
             self.abort_sleep_capture(vm, &mut journal, true)
-                .map_err(driver_error)?;
-            return Err(driver_error(error));
+                .map_err(|error| capture_failed(driver_error(error)))?;
+            return Err(capture_failed(driver_error(error)));
         }
         #[cfg(test)]
         checkpoint_test_fault("saved");
@@ -1433,9 +1568,12 @@ impl Firecracker {
             .store(journal.storage_mib(), Ordering::Release);
         #[cfg(test)]
         if HOLD_SAVED_SOURCE.with(std::cell::Cell::get) {
-            return Err(VmmError::Driver("injected sleep teardown failure".into()));
+            return Err(capture_failed(VmmError::Driver(
+                "injected sleep teardown failure".into(),
+            )));
         }
-        self.release_sleep_compute(vm).map_err(driver_error)?;
+        self.release_sleep_compute(vm)
+            .map_err(|error| capture_failed(driver_error(error)))?;
         self.leases.remove(id);
         vm.set_sleep_state(Some(SleepState::Asleep));
         Ok(())
@@ -1540,6 +1678,9 @@ impl Firecracker {
                 .is_some_and(|journal| {
                     journal.phase == Phase::Awake && journal.memory_bytes != 0
                 }));
+        }
+        if vm.sleep_state() == Some(SleepState::Sleeping) {
+            return Err(VmmError::SleepBusy);
         }
         if !vm.releases_compute()
             || vm.removing.load(Ordering::Acquire)
@@ -2215,6 +2356,18 @@ mod tests {
         assert!(idle_attempt_cancelled(100, 90, 100));
         assert!(idle_attempt_cancelled(100, 101, 99));
         assert!(!idle_attempt_cancelled(102, 101, 100));
+    }
+
+    #[test]
+    fn idle_abort_budget_uses_recent_save_rate_and_write_ceiling() {
+        let now = Instant::now();
+        assert!(idle_abort_budget(2016, 500, None, now) > IDLE_ABORT_LIMIT);
+        assert_eq!(idle_abort_budget(2000, 500, None, now), IDLE_ABORT_LIMIT);
+        let fast = SaveRate::observed(1024, Duration::from_secs(2), now);
+        assert!(idle_abort_budget(4096, 500, Some(&fast), now) < IDLE_ABORT_LIMIT);
+        assert!(idle_abort_budget(4096, 100, Some(&fast), now) > IDLE_ABORT_LIMIT);
+        let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
+        assert!(idle_abort_budget(4096, 500, Some(&fast), later) > IDLE_ABORT_LIMIT);
     }
 
     #[test]

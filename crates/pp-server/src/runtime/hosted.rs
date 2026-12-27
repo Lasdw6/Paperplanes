@@ -529,12 +529,14 @@ impl Runtime {
         match self.backend.call(NodeRequest::HostedLeaseStatus { id })? {
             NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
             NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
+                self.wait_for_idle_sleep(id)?;
                 if !self.release_hosted_disks.load(Ordering::Acquire) {
                     self.capture_on_hosted_stop(id);
                 }
                 Ok(self.store()?.finish_hosted_expiry(id)?)
             }
             NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {
+                self.wait_for_idle_sleep(id)?;
                 if !self.release_hosted_disks.load(Ordering::Acquire) {
                     self.capture_on_hosted_stop(id);
                 }
@@ -689,6 +691,7 @@ impl Runtime {
         if disk.is_released() {
             return Ok(false);
         }
+        self.wait_for_idle_sleep(id)?;
         // The runtime only supplies Dead to a capture request after the
         // node confirmed the sandbox stopped. A scheduled export can still
         // be pending when that happens, then complete with a Running source.
@@ -1066,6 +1069,7 @@ impl Runtime {
         let released = store.hosted_disk(&request.target)?.is_released();
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {
+            self.wait_for_idle_sleep(id)?;
             if !released {
                 self.capture_on_hosted_stop(id);
             }

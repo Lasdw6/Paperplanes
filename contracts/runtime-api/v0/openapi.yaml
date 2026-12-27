@@ -1619,26 +1619,22 @@ components:
             minimum: 0
           propertyNames:
             type: string
-            enum:
-            - activity_unknown
-            - background
-            - connections
-            - cpu_busy
-            - busy
-            - disk_space
-            - lease
-            - unavailable
-            - request
-            - already_parked
-            - failed
         sleeps:
           type: integer
           format: int64
           minimum: 0
+        status:
+          $ref: '#/components/schemas/IdleSleepStatus'
         wakes:
           type: integer
           format: int64
           minimum: 0
+    IdleSleepStatus:
+      type: string
+      enum:
+      - ready
+      - starting
+      - disabled
     InitialExec:
       oneOf:
       - type: object
