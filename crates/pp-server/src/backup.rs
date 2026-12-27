@@ -1395,40 +1395,29 @@ impl Drop for DiskPriority {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BackupGcOptions {
-    pub tiered_retention: bool,
-    pub max_delete_objects: Option<NonZeroU64>,
-    pub max_delete_bytes: Option<NonZeroU64>,
-}
+pub use s3::gc::{
+    CleanupPolicy, CleanupPreview, CleanupResult, CleanupStatus, CleanupStopReason, CleanupTiming,
+};
 
-#[derive(Debug, Serialize)]
-pub struct GarbageCollection {
-    expired_manifests: usize,
-    expired_manifest_bytes: Option<u64>,
-    unreferenced_chunks: usize,
-    unreferenced_chunk_bytes: Option<u64>,
-    limit_reached: bool,
-    applied: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    registrations: Option<s3::Registrations>,
-}
-
-pub async fn collect_backup_garbage(
-    retention_days: NonZeroU16,
-    apply: bool,
-    host_id: Option<&str>,
-    options: BackupGcOptions,
-) -> Result<GarbageCollection, BackupError> {
-    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
-    if apply {
-        config.host_id = cleanup_host(host_id)?.to_owned();
-    }
+pub async fn preview_backup_garbage(policy: CleanupPolicy) -> Result<CleanupPreview, BackupError> {
+    let config = Config::from_env()?.ok_or(BackupError::Disabled)?;
     let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
-    S3::new(config)
+    S3::new(config).await.preview_gc(now as i64, policy).await
+}
+
+pub async fn apply_backup_garbage(
+    preview: CleanupPreview,
+    host_id: Option<&str>,
+    timing: CleanupTiming,
+    cancelled: &AtomicBool,
+) -> Result<CleanupResult, BackupError> {
+    let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
+    config.host_id = cleanup_host(host_id)?.to_owned();
+    let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
+    Ok(S3::new(config)
         .await
-        .gc_with_options(now as i64, retention_days.get(), apply, options)
-        .await
+        .apply_gc_until(now as i64, preview, timing, cancelled)
+        .await)
 }
 
 fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {

@@ -1,5 +1,5 @@
 use super::{
-    BackupGcOptions, Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
+    Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
     fence::{Evidence, FenceError, local_process, require_local_exit},
 };
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
@@ -19,10 +19,9 @@ use std::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+pub(super) mod gc;
 mod retention;
 mod self_test;
-
-use retention::{Budget, Keep, ManifestKey, SnapshotTime, Tallies};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFESTS: &str = "manifests/";
@@ -133,7 +132,7 @@ impl Owner {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Registrations {
     pub(super) gc: Option<BackupRegistration>,
     pub(super) transfers: Vec<BackupRegistration>,
@@ -380,6 +379,16 @@ impl S3 {
     where
         E: From<BackupError>,
     {
+        self.update_coordination_revision(update).await.map(drop)
+    }
+
+    async fn update_coordination_revision<E>(
+        &self,
+        update: impl Fn(&mut Coordination) -> Result<(), E>,
+    ) -> Result<Uuid, E>
+    where
+        E: From<BackupError>,
+    {
         let key = format!("{}{COORDINATION}", self.prefix);
         for _ in 0..COORDINATION_ATTEMPTS {
             let (mut state, etag) = self.read_coordination(&key).await?;
@@ -393,7 +402,7 @@ impl S3 {
                 .conditional_put(&key, body, "application/json", etag.as_deref(), None)
                 .await
             {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(state.revision),
                 Ok(false) | Err(MutationError::Conflict) => {}
                 Err(error) => return Err(error.backup_error().into()),
             }
@@ -485,6 +494,16 @@ impl S3 {
     }
 
     async fn acquire(&self, gc: bool, host_id: Option<&str>) -> Result<Guard<'_>, BackupError> {
+        self.acquire_at(gc, host_id, None, None).await
+    }
+
+    async fn acquire_at(
+        &self,
+        gc: bool,
+        host_id: Option<&str>,
+        expected: Option<Uuid>,
+        retirement_proof: Option<&str>,
+    ) -> Result<Guard<'_>, BackupError> {
         let id = Uuid::new_v4();
         let entry = Registration::Timed {
             holder: id,
@@ -500,15 +519,20 @@ impl S3 {
             }),
             extra: BTreeMap::new(),
         };
-        // All transfers register before accessing chunks. Apply GC takes the
-        // same record exclusively before scanning and through its final delete.
+        // The cleanup CAS binds a read-only inventory to this exclusive batch.
         let result = self
             .update_coordination(|state| {
-                if state.gc.is_some() || (gc && !state.transfers.is_empty()) {
+                if expected.is_some_and(|revision| revision != state.revision)
+                    || state.gc.is_some()
+                    || (gc && !state.transfers.is_empty())
+                {
                     return Err(BackupError::Busy);
                 }
                 if gc {
                     state.gc = Some(entry.clone());
+                    if let Some(proof) = retirement_proof {
+                        state.remember_cleanup_proof(proof);
+                    }
                 } else {
                     state.transfers.push(entry.clone());
                 }
@@ -654,168 +678,6 @@ impl S3 {
         (self.manifest_key(id, source) == key).then_some((id, source))
     }
 
-    #[cfg(test)]
-    pub(super) async fn gc(
-        &self,
-        now_ms: i64,
-        retention_days: u16,
-        apply: bool,
-    ) -> Result<super::GarbageCollection, BackupError> {
-        self.gc_with_options(now_ms, retention_days, apply, BackupGcOptions::default())
-            .await
-    }
-
-    pub(super) async fn gc_with_options(
-        &self,
-        now_ms: i64,
-        retention_days: u16,
-        apply: bool,
-        options: BackupGcOptions,
-    ) -> Result<super::GarbageCollection, BackupError> {
-        if apply {
-            let mut guard = self.acquire(true, None).await?;
-            let result = self
-                .scan_garbage(now_ms, retention_days, Some(&mut guard), options)
-                .await;
-            let release = guard.release().await;
-            result.and_then(|report| release.map(|()| report))
-        } else {
-            let registrations = self.registrations().await?;
-            let mut report = self
-                .scan_garbage(now_ms, retention_days, None, options)
-                .await?;
-            report.registrations = Some(registrations);
-            Ok(report)
-        }
-    }
-
-    async fn scan_garbage(
-        &self,
-        now_ms: i64,
-        retention_days: u16,
-        mut guard: Option<&mut Guard<'_>>,
-        options: BackupGcOptions,
-    ) -> Result<super::GarbageCollection, BackupError> {
-        let cutoff = now_ms.saturating_sub(i64::from(retention_days) * ORPHAN_GRACE_MS);
-        let (retired, pins) = if self.account.is_some() {
-            let retired = self.retired_placements(cutoff).await?;
-            let pins = self.source_pins(&retired).await?;
-            (retired, pins)
-        } else {
-            (Retired::default(), HashSet::new())
-        };
-
-        // Validate every manifest before any deletion. Keep only identities
-        // for retention candidates and read the surviving references below.
-        let mut reachable = HashSet::new();
-        let mut pending = Vec::new();
-        let mut keep = Keep::new(now_ms, cutoff, options.tiered_retention);
-        let mut pages = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(self.manifest_prefix(None))
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = page.map_err(|_| BackupError::Unavailable)?;
-            for object in page.contents() {
-                let key = object.key().ok_or(BackupError::Corrupt)?;
-                let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
-                let (manifest, stored) = self.read_manifest(id, source).await?;
-                let generation = stored.generation()?;
-                let sandbox = manifest.source.id;
-                let live = source.map_or(options.tiered_retention, |_| {
-                    !retired.contains(sandbox, generation)
-                });
-                let pinned = source.is_some_and(|source| pins.contains(&(source, id)));
-                let at = object.last_modified().and_then(|at| at.to_millis().ok());
-                let entry = ManifestKey { id, source };
-                if keep.register(
-                    entry,
-                    sandbox,
-                    generation,
-                    live,
-                    SnapshotTime {
-                        captured_at: manifest.captured_at_ms,
-                        published_at: at,
-                    },
-                ) || pinned
-                {
-                    reachable.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
-                } else {
-                    pending.push((entry, object.size().and_then(|size| size.try_into().ok())));
-                }
-            }
-        }
-
-        let retained = keep.retained();
-        let mut budget = Budget::new(options);
-        let mut manifests = Tallies::default();
-        let mut expired = Vec::new();
-        for (entry, size) in pending {
-            if !retained.contains(&entry) && budget.reserve(size) {
-                manifests.add(size);
-                expired.push(entry);
-            } else {
-                // A manifest deferred by the deletion limit still owns all
-                // its chunks. Read it before applying any part of the plan.
-                let manifest = self.manifest(entry.id, entry.source).await?;
-                reachable.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
-            }
-        }
-        if let Some(guard) = guard.as_deref_mut() {
-            for entry in expired {
-                guard
-                    .delete(&self.manifest_key(entry.id, entry.source))
-                    .await?;
-            }
-        }
-
-        let mut chunks = Tallies::default();
-        let mut pages = self
-            .client
-            .list_objects_v2()
-            .bucket(&self.bucket)
-            .prefix(format!("{}{CHUNKS}", self.prefix))
-            .into_paginator()
-            .send();
-        while let Some(page) = pages.next().await {
-            let page = page.map_err(|_| BackupError::Unavailable)?;
-            for object in page.contents() {
-                let key = object.key().ok_or(BackupError::Corrupt)?;
-                let digest = key
-                    .strip_prefix(&self.prefix)
-                    .and_then(|key| key.strip_prefix(CHUNKS))
-                    .ok_or(BackupError::Corrupt)?;
-                let size = object.size().and_then(|size| size.try_into().ok());
-                if super::valid_digest(digest)
-                    && !reachable.contains(digest)
-                    && object
-                        .last_modified()
-                        .and_then(|at| at.to_millis().ok())
-                        .is_some_and(|at| at < now_ms.saturating_sub(ORPHAN_GRACE_MS))
-                    && budget.reserve(size)
-                {
-                    if let Some(guard) = guard.as_deref_mut() {
-                        guard.delete(key).await?;
-                    }
-                    chunks.add(size);
-                }
-            }
-        }
-
-        Ok(super::GarbageCollection {
-            expired_manifests: manifests.count,
-            expired_manifest_bytes: manifests.bytes,
-            unreferenced_chunks: chunks.count,
-            unreferenced_chunk_bytes: chunks.bytes,
-            limit_reached: budget.limited,
-            applied: guard.is_some(),
-            registrations: None,
-        })
-    }
-
     pub(super) async fn mark_retired(
         &self,
         placement: &Placement,
@@ -825,9 +687,14 @@ impl S3 {
             None => self.placement_key(DELETIONS, placement),
             Some(at) => format!("{}/{at}", self.placement_key(EXPIRATIONS, placement)),
         };
-        self.put(&key, Vec::new(), "application/octet-stream")
-            .await
-            .map(drop)
+        // Retirement evidence participates in the cleanup revision, just like pins.
+        let mut guard = self.transfer_as(None).await?;
+        let put = self
+            .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
+            .await;
+        let result = guard.finish_mutation(put.map(drop));
+        let release = guard.release().await;
+        result.and(release)
     }
 
     fn placement_key(&self, kind: &str, placement: &Placement) -> String {
@@ -1016,6 +883,7 @@ impl Guard<'_> {
         self.finish_mutation(put.and(Err(MutationError::Refused)))
     }
 
+    #[cfg(test)]
     async fn delete(&mut self, key: &str) -> Result<(), BackupError> {
         let result = self.store.delete(key).await;
         self.finish_mutation(result)
@@ -1029,13 +897,17 @@ impl Guard<'_> {
     }
 
     pub(super) async fn release(self) -> Result<(), BackupError> {
+        self.release_revision().await.map(drop)
+    }
+
+    async fn release_revision(self) -> Result<Uuid, BackupError> {
         if self.unresolved_write {
             tracing::error!(operation = %self.id, gc = self.gc, "state backup coordination retained after an unacknowledged S3 write");
             return Err(BackupError::Unavailable);
         }
         let result = self
             .store
-            .update_coordination(|state| {
+            .update_coordination_revision(|state| {
                 if self.gc {
                     if state.gc.as_ref().map(Registration::holder) != Some(self.id) {
                         return Err(BackupError::Corrupt);
@@ -1083,11 +955,22 @@ struct Retired {
 }
 
 impl Retired {
-    fn contains(&self, sandbox: Uuid, generation: NonZeroU64) -> bool {
-        self.deleted
+    fn reason(&self, sandbox: Uuid, generation: NonZeroU64) -> Option<gc::CleanupReason> {
+        if self
+            .deleted
             .get(&sandbox)
             .is_some_and(|through| generation <= *through)
-            || self.expired.contains(&(sandbox, generation))
+        {
+            Some(gc::CleanupReason::Deleted)
+        } else if self.expired.contains(&(sandbox, generation)) {
+            Some(gc::CleanupReason::Expired)
+        } else {
+            None
+        }
+    }
+
+    fn contains(&self, sandbox: Uuid, generation: NonZeroU64) -> bool {
+        self.reason(sandbox, generation).is_some()
     }
 }
 
@@ -1629,9 +1512,10 @@ mod tests {
             service.record(failed, RecoveryErrorClass::Backup);
             assert!(service.status(false).1.check.degraded);
             let expire = handle.block_on(store.gc(later, 1, true)).unwrap();
-            assert_eq!(expire.expired_manifests, 2);
-            assert_eq!(expire.unreferenced_chunks, 2);
-            assert!(service.list(None, None).unwrap().items.is_empty());
+            assert_eq!(expire.status, gc::CleanupStatus::SafetyStop);
+            assert_eq!(expire.expired_manifests, 0);
+            assert_eq!(expire.unreferenced_chunks, 0);
+            assert_eq!(service.list(None, None).unwrap().items.len(), 2);
         })
         .await
         .unwrap();

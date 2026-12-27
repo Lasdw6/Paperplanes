@@ -17,8 +17,9 @@ mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
 pub use backup::{
-    BackupGcOptions, BackupService, clear_backup_registration, clear_local_backup_registration,
-    collect_backup_garbage,
+    BackupService, CleanupPolicy, CleanupPreview, CleanupResult, CleanupStatus, CleanupStopReason,
+    CleanupTiming, apply_backup_garbage, clear_backup_registration,
+    clear_local_backup_registration, preview_backup_garbage,
 };
 pub use http_timing::serve_api;
 pub use node::{

@@ -1,4 +1,4 @@
-use super::{BackupGcOptions, NonZeroU64, Uuid};
+use super::{NonZeroU64, Uuid};
 use std::collections::{HashMap, HashSet};
 
 const HOUR_MS: i64 = 3_600_000;
@@ -104,65 +104,6 @@ impl Keep {
     }
 }
 
-pub(super) struct Budget {
-    options: BackupGcOptions,
-    objects: u64,
-    bytes: u64,
-    pub(super) limited: bool,
-}
-
-impl Budget {
-    pub(super) fn new(options: BackupGcOptions) -> Self {
-        Self {
-            options,
-            objects: 0,
-            bytes: 0,
-            limited: false,
-        }
-    }
-
-    pub(super) fn reserve(&mut self, size: Option<u64>) -> bool {
-        if self
-            .options
-            .max_delete_objects
-            .is_some_and(|max| self.objects >= max.get())
-            || self.options.max_delete_bytes.is_some_and(|max| {
-                size.is_none_or(|size| size > max.get().saturating_sub(self.bytes))
-            })
-        {
-            self.limited = true;
-            return false;
-        }
-        self.objects += 1;
-        self.bytes = self.bytes.saturating_add(size.unwrap_or(0));
-        true
-    }
-}
-
-pub(super) struct Tallies {
-    pub(super) count: usize,
-    pub(super) bytes: Option<u64>,
-}
-
-impl Default for Tallies {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            bytes: Some(0),
-        }
-    }
-}
-
-impl Tallies {
-    pub(super) fn add(&mut self, size: Option<u64>) {
-        self.count += 1;
-        self.bytes = self
-            .bytes
-            .zip(size)
-            .map(|(total, size)| total.saturating_add(size));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,20 +144,5 @@ mod tests {
             keys.push(key);
         }
         assert_eq!(keep.retained(), HashSet::from([keys[1], keys[3], keys[4]]));
-    }
-
-    #[test]
-    fn object_and_byte_budgets_are_shared_and_unknown_sizes_are_conservative() {
-        let mut budget = Budget::new(BackupGcOptions {
-            max_delete_objects: NonZeroU64::new(2),
-            max_delete_bytes: NonZeroU64::new(10),
-            ..Default::default()
-        });
-        assert!(!budget.reserve(None));
-        assert!(budget.reserve(Some(6)));
-        assert!(!budget.reserve(Some(5)));
-        assert!(budget.reserve(Some(4)));
-        assert!(!budget.reserve(Some(0)));
-        assert!(budget.limited);
     }
 }

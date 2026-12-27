@@ -238,40 +238,57 @@ upgrading all servers sharing the backup bucket and the maintenance binary.
 An earlier cleanup binary can delete protected snapshots. An earlier server
 can lose registration ownership or omit a restore source pin.
 
-The preview can run during transfers. It reports what its scan observed
-and includes each holder's operation ID, age in seconds, and owner when
-known.
+The preview can run during transfers and writes JSON to standard output.
+It includes the exact object keys, ETags, sizes and modification times,
+totals per reason (<code>retention_schedule</code>, <code>deleted</code>,
+<code>expired</code>), and the current registration holders. Save that
+JSON for apply. Apply rechecks eligibility against the current inventory
+and deletes only object versions listed in the preview. Reapplying the
+same file skips objects already removed or that have become ineligible.
+The coordination record keeps recent verified retirement proofs so a
+replayed preview can still explain an orphan chunk after an earlier batch
+removed its retired manifest.
 
-Exports and restores register in <code>coordination.json</code> at the root of
-the standalone or account-specific namespace.
-Applying GC requires exclusive access to that record from the first manifest
-scan through the last delete. Applying GC returns busy while a transfer is
-registered. Transfers return busy while applying GC holds the record. The
-record uses strongly consistent reads and ETag-conditional PUTs, including
-<code>If-None-Match</code> for creation and <code>If-Match</code> for updates.
-Use an S3-compatible endpoint that implements both conditions atomically.
-Upgrade all nodes and maintenance clients sharing the prefix before using
-GC, and leave object lifecycle rules for current backup keys disabled.
+Exports and restores register in <code>coordination.json</code> at the
+root of the prefix. Cleanup reads the inventory without the lock, then
+uses the coordination revision to verify that the inventory is still
+current when it acquires the lock. Each delete uses its approved ETag.
+Cleanup releases the lock between batches to give exports and restores
+a chance to register. Use <code>--lock-seconds</code> to change the
+60-second batch window or <code>--max-run-seconds</code> to change the
+30-minute total apply window.
+
+Apply stops before its first delete if the approved, eligible objects
+would remove the last snapshot of a live sandbox or account for more
+than half of the stored snapshots or bytes without verified deletion
+or expiry evidence. Apply prints JSON with the deleted, skipped and
+remaining totals, the outcome and a stable reason code. If later
+batches detect a safety issue, the report includes deletes from prior
+batches. Exit status 3 indicates a safety stop, 4 indicates a blocked
+lock at the deadline, and 5 indicates the total time limit. A blocked
+result identifies the registrations observed at the lock deadline. On
+Ctrl-C or SIGTERM, apply finishes the current delete, releases the batch
+lock and reports exit status 6. If forced termination leaves an
+unconfirmed lock, use the fenced recovery procedure below before replaying
+the preview.
+
+Use an S3-compatible endpoint that implements conditional PUT and DELETE
+atomically. Keep current-key object lifecycle rules disabled and upgrade
+every server and maintenance binary sharing the bucket before applying
+cleanup. If a conditional write or lock release cannot be confirmed, the
+runtime reports that state and preserves the registration for fenced
+recovery rather than letting a transfer overlap an uncertain delete.
 
 ~~~sh
-paperplanes backup-gc --retain-days 7
-paperplanes backup-gc --retain-days 7 --apply --host-id maintenance-1
+paperplanes backup-gc --retain-days 7 > backup-preview.json
+paperplanes backup-gc --apply --preview backup-preview.json --host-id maintenance-1
 ~~~
 
-Pass <code>--tiered-retention</code> to keep every snapshot from the last
-two hours, the latest snapshot in each UTC hour through 24 hours, and the
-latest snapshot on each UTC day through the retention limit. Sampling is
-per sandbox and generation. The latest live snapshot and pinned restore
-sources remain protected. Without that flag, age-based retention applies.
-
-The preview reports selected manifest and chunk counts and bytes. Bound
-an apply or preview with <code>--max-delete-objects</code> and
-<code>--max-delete-bytes</code>. Both limits include manifests and chunks.
-Cleanup retains the chunks referenced by any manifest deferred by a limit.
-
-~~~sh
-paperplanes backup-gc --tiered-retention --max-delete-objects 5000 --max-delete-bytes 1073741824
-~~~
+Pass <code>--tiered-retention</code> to preview a schedule that keeps
+every snapshot for two hours, the latest snapshot in each UTC hour
+through 24 hours, and the latest snapshot on each UTC day through the
+retention limit. Sampling is per sandbox and generation. The latest
+live snapshot and pinned restore sources stay protected.
 
 Registrations have no automatic expiry. A crashed transfer or an
 unacknowledged manifest write can leave a registration that blocks GC.

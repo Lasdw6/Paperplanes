@@ -10,7 +10,7 @@ use std::{
     error::Error,
     fs, io,
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    num::{NonZeroU16, NonZeroU32},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -66,11 +66,11 @@ enum Command {
         #[arg(long)]
         fake: bool,
     },
-    /// Preview or apply retention and garbage collection for an offline backup prefix.
+    /// Preview cleanup in JSON or apply an approved preview in short exclusive batches.
     BackupGc {
         #[arg(long, env = "PP_BACKUP_RETENTION_DAYS", default_value = "7")]
         retain_days: NonZeroU16,
-        /// Apply deletions after stopping exports and restores on every node using the prefix.
+        /// Apply only the object versions in the supplied preview.
         #[arg(long)]
         apply: bool,
         /// Inventory ID of this host. Required when applying cleanup.
@@ -79,12 +79,15 @@ enum Command {
         /// Keep all snapshots for two hours, then hourly for one day and daily thereafter.
         #[arg(long)]
         tiered_retention: bool,
-        /// Maximum number of manifest and chunk objects to delete in this run.
-        #[arg(long)]
-        max_delete_objects: Option<NonZeroU64>,
-        /// Maximum total bytes of manifest and chunk objects to delete in this run.
-        #[arg(long)]
-        max_delete_bytes: Option<NonZeroU64>,
+        /// JSON from a previous backup-gc preview. Required with --apply.
+        #[arg(long, requires = "apply")]
+        preview: Option<PathBuf>,
+        /// Maximum lock window per batch, in seconds.
+        #[arg(long, default_value = "60", value_parser = clap::value_parser!(u32).range(3..))]
+        lock_seconds: u32,
+        /// Total apply time limit, in seconds.
+        #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u32).range(1..))]
+        max_run_seconds: u32,
     },
     /// Clear a single backup registration with a trusted fencing receipt.
     BackupClearRegistration {
@@ -205,14 +208,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
     }
     let targets = tracing_targets(std::env::var("RUST_LOG").as_deref().unwrap_or(""));
+    let log_writer = if matches!(&cli.command, Command::BackupGc { .. }) {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stdout)
+    };
     // Install tracing directly. The log bridge would forward raw node HTTP trace dumps.
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_filter(
-                tracing_subscriber::filter::filter_fn(|metadata| {
-                    !metadata.target().starts_with("aws_")
-                }),
-            ))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(log_writer)
+                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                        !metadata.target().starts_with("aws_")
+                    })),
+            )
             .with(targets),
     )?;
     tokio::runtime::Builder::new_multi_thread()
@@ -436,29 +446,84 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             apply,
             host_id,
             tiered_retention,
-            max_delete_objects,
-            max_delete_bytes,
+            preview,
+            lock_seconds,
+            max_run_seconds,
         } => {
-            if apply && host_id.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "backup-gc --apply requires --host-id or PP_BACKUP_HOST_ID",
-                )
-                .into());
-            }
-            let result = pp_server::collect_backup_garbage(
-                retain_days,
-                apply,
-                host_id.as_deref(),
-                pp_server::BackupGcOptions {
+            use pp_server::{
+                CleanupPolicy, CleanupResult, CleanupStatus, CleanupStopReason, CleanupTiming,
+            };
+            let result = if apply {
+                match (host_id.as_deref(), preview) {
+                    (Some(host_id), Some(path)) => match read_cleanup_preview(&path) {
+                        Some(preview) => {
+                            use std::sync::{
+                                Arc,
+                                atomic::{AtomicBool, Ordering},
+                            };
+                            let cancelled = Arc::new(AtomicBool::new(false));
+                            let on_stop = Arc::clone(&cancelled);
+                            let watcher = tokio::spawn(async move {
+                                shutdown().await;
+                                on_stop.store(true, Ordering::Release);
+                            });
+                            let result = pp_server::apply_backup_garbage(
+                                preview,
+                                Some(host_id),
+                                CleanupTiming {
+                                    lock_limit: std::time::Duration::from_secs(u64::from(
+                                        lock_seconds,
+                                    )),
+                                    run_limit: std::time::Duration::from_secs(u64::from(
+                                        max_run_seconds,
+                                    )),
+                                },
+                                &cancelled,
+                            )
+                            .await
+                            .unwrap_or_else(|_| {
+                                CleanupResult::stopped(
+                                    CleanupStatus::StorageError,
+                                    CleanupStopReason::StorageUnavailable,
+                                )
+                            });
+                            watcher.abort();
+                            result
+                        }
+                        None => CleanupResult::stopped(
+                            CleanupStatus::InvalidPreview,
+                            CleanupStopReason::InvalidPreview,
+                        ),
+                    },
+                    _ => CleanupResult::stopped(
+                        CleanupStatus::InvalidPreview,
+                        CleanupStopReason::InvalidPreview,
+                    ),
+                }
+            } else {
+                match pp_server::preview_backup_garbage(CleanupPolicy {
+                    retention_days: retain_days,
                     tiered_retention,
-                    max_delete_objects,
-                    max_delete_bytes,
-                },
-            )
-            .await
-            .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+                })
+                .await
+                {
+                    Ok(preview) => {
+                        println!("{}", serde_json::to_string(&preview)?);
+                        return Ok(());
+                    }
+                    Err(_) => CleanupResult::stopped(
+                        CleanupStatus::StorageError,
+                        CleanupStopReason::StorageUnavailable,
+                    ),
+                }
+            };
+            println!("{}", serde_json::to_string(&result)?);
+            let status = result.exit_code();
+            if status != 0 {
+                use std::io::Write as _;
+                io::stdout().flush()?;
+                std::process::exit(status);
+            }
         }
         Command::BackupClearRegistration {
             evidence,
@@ -494,6 +559,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn read_cleanup_preview(path: &Path) -> Option<pp_server::CleanupPreview> {
+    use std::io::Read as _;
+    const PLAN_LIMIT: u64 = 128 * 1024 * 1024;
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(PLAN_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > PLAN_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn tracing_targets(config: &str) -> Targets {

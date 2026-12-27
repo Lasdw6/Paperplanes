@@ -585,91 +585,308 @@ async fn minio_state_backup_round_trip_idle_puts_and_restart_comparison() {
     .unwrap();
 }
 
+fn cleanup_policy(days: u16, tiered: bool) -> gc::CleanupPolicy {
+    gc::CleanupPolicy {
+        retention_days: std::num::NonZeroU16::new(days).unwrap(),
+        tiered_retention: tiered,
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
-async fn minio_state_backup_round_trip_tiered_cleanup_respects_preview_and_delete_budgets() {
+async fn minio_state_backup_round_trip_cleanup_rechecks_preview_after_changes_and_resumes() {
+    use super::gc::{CleanupKind, CleanupStatus, CleanupTiming};
+
     let store = create_bucket().await;
     let source = placement(Uuid::new_v4(), 1);
-    let pinned = snapshot(&store, &source, 1, true).await;
-    let older = snapshot(&store, &source, 2, true).await;
-    let next = snapshot(&store, &source, 3, true).await;
-    let newest = snapshot(&store, &source, 4, true).await;
-    let mut transfer = store.transfer().await.unwrap();
-    transfer
-        .pin_source(&placement(Uuid::new_v4(), 1), source.sandbox_id, pinned.id)
-        .await
-        .unwrap();
-    transfer.release().await.unwrap();
-    let later = pp_vmm::unix_millis().unwrap() as i64 + 3 * ORPHAN_GRACE_MS;
-    let tiered = BackupGcOptions {
-        tiered_retention: true,
-        ..Default::default()
-    };
-    let capped = BackupGcOptions {
-        max_delete_objects: NonZeroU64::new(1),
-        ..tiered
-    };
+    let pinned = snapshot(&store, &source, 21, true).await;
+    let changed = snapshot(&store, &source, 22, true).await;
+    let removed = snapshot(&store, &source, 23, true).await;
+    let copy = placement(Uuid::new_v4(), 1);
+    store.mark_retired(&source, None).await.unwrap();
+    let later = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
     let preview = store
-        .gc_with_options(later, 7, false, capped)
+        .preview_gc(later, cleanup_policy(7, true))
         .await
         .unwrap();
-    assert_eq!(
-        (preview.expired_manifests, preview.unreferenced_chunks),
-        (1, 0)
-    );
-    assert!(preview.expired_manifest_bytes.unwrap() > 0);
-    assert!(preview.limit_reached && !preview.applied);
-    assert_eq!(
-        store
-            .list(None, Some(source.sandbox_id))
-            .await
-            .unwrap()
-            .items
-            .len(),
-        4
-    );
+    assert_eq!(preview.totals.snapshots, 3);
+    assert_eq!(preview.totals.chunks, 3);
+    assert_eq!(preview.by_reason.deleted, preview.totals);
+    assert!(preview.totals.bytes > 3 * CHUNK);
+    assert!(preview.safety_stop.is_none());
 
-    let applied = store.gc_with_options(later, 7, true, capped).await.unwrap();
-    assert_eq!(
-        (applied.expired_manifests, applied.unreferenced_chunks),
-        (1, 0)
-    );
-    let remaining = store
-        .list(None, Some(source.sandbox_id))
+    let live = store.transfer().await.unwrap();
+    let blocked = store
+        .apply_gc(
+            later,
+            serde_json::from_value(serde_json::to_value(&preview).unwrap()).unwrap(),
+            CleanupTiming {
+                run_limit: Duration::from_millis(300),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(blocked.status, CleanupStatus::Blocked);
+    assert_eq!(blocked.registrations.unwrap().transfers[0].holder, live.id);
+    live.release().await.unwrap();
+
+    let cancelled = store
+        .apply_gc_until(
+            later,
+            serde_json::from_value(serde_json::to_value(&preview).unwrap()).unwrap(),
+            CleanupTiming::default(),
+            &std::sync::atomic::AtomicBool::new(true),
+        )
+        .await;
+    assert_eq!(cancelled.status, CleanupStatus::Cancelled);
+    assert_eq!(cancelled.deleted, Default::default());
+
+    let timed = store
+        .apply_gc(
+            later,
+            serde_json::from_value(serde_json::to_value(&preview).unwrap()).unwrap(),
+            CleanupTiming {
+                run_limit: Duration::from_millis(1),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(timed.status, CleanupStatus::TimeLimit);
+    assert_eq!(timed.deleted.snapshots, 0);
+    assert_eq!(timed.remaining, preview.totals);
+
+    let new_snapshot = snapshot(&store, &source, 24, true).await;
+    let mut guard = store.transfer().await.unwrap();
+    guard
+        .pin_source(&copy, source.sandbox_id, pinned.id)
         .await
-        .unwrap()
-        .items;
-    assert_eq!(remaining.len(), 3);
-    for candidate in [&pinned, &older, &next, &newest] {
-        if remaining.contains(&candidate.id) {
-            assert!(
-                store
-                    .get_chunk(&candidate.chunks[0].sha256, CHUNK as usize)
-                    .await
-                    .is_ok()
-            );
-        }
+        .unwrap();
+    let changed_key = store.manifest_key(changed.id, Some(source.sandbox_id));
+    store.delete(&changed_key).await.unwrap();
+    let mut replacement = changed;
+    replacement.captured_at_ms += 1;
+    guard.commit(&replacement, source.generation).await.unwrap();
+    guard.release().await.unwrap();
+
+    let report = store
+        .apply_gc(
+            later,
+            serde_json::from_value(serde_json::to_value(&preview).unwrap()).unwrap(),
+            CleanupTiming::default(),
+        )
+        .await;
+    assert_eq!(report.status, CleanupStatus::Complete);
+    assert_eq!((report.deleted.snapshots, report.deleted.chunks), (1, 1));
+    assert_eq!((report.skipped.snapshots, report.skipped.chunks), (2, 2));
+    assert!(preview.objects.iter().all(|entry| {
+        entry.object.kind == CleanupKind::Chunk
+            || !entry
+                .object
+                .key
+                .ends_with(&format!("{}.json", new_snapshot.id))
+    }));
+    assert_eq!(
+        store.manifest(removed.id, Some(source.sandbox_id)).await,
+        Err(BackupError::Missing)
+    );
+    for known in [pinned, replacement, new_snapshot] {
+        assert_eq!(
+            store
+                .manifest(known.id, Some(source.sandbox_id))
+                .await
+                .unwrap(),
+            known
+        );
+        assert!(
+            store
+                .get_chunk(&known.chunks[0].sha256, CHUNK as usize)
+                .await
+                .is_ok()
+        );
     }
 
-    let bytes = BackupGcOptions {
-        max_delete_bytes: NonZeroU64::new(1),
-        ..tiered
-    };
-    let limited = store.gc_with_options(later, 7, true, bytes).await.unwrap();
-    assert_eq!(
-        (limited.expired_manifests, limited.unreferenced_chunks),
-        (0, 0)
-    );
-    assert!(limited.limit_reached);
-    let rest = store.gc_with_options(later, 7, true, tiered).await.unwrap();
-    assert_eq!((rest.expired_manifests, rest.unreferenced_chunks), (1, 2));
-    assert_eq!(rest.unreferenced_chunk_bytes, Some(2 * CHUNK));
-    let remaining = store
-        .list(None, Some(source.sandbox_id))
+    let repeated = store
+        .apply_gc(later, preview, CleanupTiming::default())
+        .await;
+    assert_eq!(repeated.status, CleanupStatus::Complete);
+    assert_eq!(repeated.deleted, Default::default());
+    assert_eq!(repeated.remaining, Default::default());
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_cleanup_safety_stop_deletes_nothing() {
+    use super::gc::{CleanupStatus, CleanupStopReason, CleanupTiming};
+
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let mut snapshots = Vec::new();
+    for tick in 1..=5 {
+        snapshots.push(snapshot(&store, &source, tick, true).await);
+    }
+    let now = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
+    let preview = store
+        .preview_gc(now, cleanup_policy(7, false))
         .await
+        .unwrap();
+    assert_eq!(preview.totals.snapshots, 4);
+    assert_eq!(
+        preview.safety_stop,
+        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
+    );
+    let mut preview = preview;
+    for entry in &mut preview.objects {
+        entry.reason = gc::CleanupReason::Deleted;
+    }
+    preview.safety_stop = None;
+    let result = store.apply_gc(now, preview, CleanupTiming::default()).await;
+    assert_eq!(result.status, CleanupStatus::SafetyStop);
+    assert_eq!(
+        result.reason,
+        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
+    );
+    assert_eq!(result.exit_code(), 3);
+    assert_eq!(result.deleted, Default::default());
+    for m in snapshots {
+        assert!(store.manifest(m.id, Some(source.sandbox_id)).await.is_ok());
+        assert!(
+            store
+                .get_chunk(&m.chunks[0].sha256, CHUNK as usize)
+                .await
+                .is_ok()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_cleanup_yields_to_exports_at_2400_snapshots() {
+    use super::gc::{CleanupStatus, CleanupTiming};
+    use tokio::{task::JoinSet, time::Instant};
+
+    const SNAPSHOTS: u64 = 2400;
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let mut writes = JoinSet::new();
+    for number in 0..SNAPSHOTS {
+        let store = store.clone();
+        let id = source.sandbox_id;
+        writes.spawn(async move {
+            let mut object = manifest();
+            object.account_id = Some(ACCOUNT.into());
+            object.source.id = id;
+            object.captured_at_ms = number + 1;
+            let key = store.manifest_key(object.id, Some(id));
+            store
+                .put(
+                    &key,
+                    serde_json::to_vec(&object).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap()
+        });
+        if writes.len() >= 24 {
+            assert!(writes.join_next().await.unwrap().unwrap());
+        }
+    }
+    while let Some(written) = writes.join_next().await {
+        assert!(written.unwrap());
+    }
+    store.mark_retired(&source, None).await.unwrap();
+
+    let now = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
+    let preview = store
+        .preview_gc(now, cleanup_policy(7, true))
+        .await
+        .unwrap();
+    assert_eq!(preview.totals.snapshots, SNAPSHOTS);
+    let worker = store.clone();
+    let apply = tokio::spawn(async move {
+        worker
+            .apply_gc(now, preview, CleanupTiming::default())
+            .await
+    });
+    let mut waits = Vec::new();
+    while !apply.is_finished() && waits.len() < 3 {
+        if store.registrations().await.unwrap().gc.is_some() {
+            let waiting = Instant::now();
+            loop {
+                match store.transfer().await {
+                    Ok(transfer) => {
+                        waits.push(waiting.elapsed().as_millis());
+                        let data = Uuid::new_v4().as_bytes().to_vec();
+                        transfer.put_chunk(&checksum(&data), data).await.unwrap();
+                        transfer.release().await.unwrap();
+                        break;
+                    }
+                    Err(BackupError::Busy) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(other) => panic!("export registration failed: {other:?}"),
+                }
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let report = apply.await.unwrap();
+    assert_eq!(report.status, CleanupStatus::Complete);
+    assert_eq!(report.deleted.snapshots, SNAPSHOTS);
+    assert_eq!(report.remaining, Default::default());
+    assert_eq!(waits.len(), 3);
+    println!("cleanup {SNAPSHOTS} snapshots, export lock waits (ms): {waits:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_cleanup_replays_verified_retirement_after_partial_apply() {
+    use super::gc::{CleanupKind, CleanupStatus, CleanupTiming};
+
+    let store = create_bucket().await;
+    let source = placement(Uuid::new_v4(), 1);
+    let saved = snapshot(&store, &source, 31, true).await;
+    store.mark_retired(&source, None).await.unwrap();
+    let now = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
+    let preview = store
+        .preview_gc(now, cleanup_policy(7, false))
+        .await
+        .unwrap();
+    assert!(preview.safety_stop.is_none());
+    assert_eq!(preview.by_reason.deleted.chunks, 1);
+    let key = format!("{}{COORDINATION}", store.prefix);
+    let (state, _) = store.read_coordination(&key).await.unwrap();
+    let digest = preview.retirement_digest().unwrap().unwrap();
+    let mut guard = store
+        .acquire_at(true, None, Some(state.revision), Some(&digest))
+        .await
+        .unwrap();
+    let snapshot = &preview
+        .objects
+        .iter()
+        .find(|entry| entry.object.kind == CleanupKind::Snapshot)
         .unwrap()
-        .items;
-    assert_eq!(remaining.len(), 2);
-    assert!(remaining.contains(&pinned.id));
-    assert!(remaining.contains(&newest.id));
+        .object;
+    assert!(guard.delete_approved(snapshot).await.unwrap());
+    guard.release().await.unwrap();
+
+    assert_eq!(
+        store
+            .preview_gc(now, cleanup_policy(7, false))
+            .await
+            .unwrap()
+            .safety_stop,
+        Some(gc::CleanupStopReason::MoreThanHalfOfBytes)
+    );
+    let restarted = open_store(store.bucket.clone(), "replacement").await;
+    let report = restarted
+        .apply_gc(now, preview, CleanupTiming::default())
+        .await;
+    assert_eq!(report.status, CleanupStatus::Complete);
+    assert_eq!(report.by_reason.deleted.chunks, 1);
+    assert_eq!(report.skipped.snapshots, 1);
+    assert_eq!(
+        store
+            .get_chunk(&saved.chunks[0].sha256, CHUNK as usize)
+            .await,
+        Err(BackupError::Corrupt)
+    );
 }
