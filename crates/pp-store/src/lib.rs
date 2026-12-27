@@ -27,7 +27,12 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
+
+pub struct BackupCandidate {
+    pub account: Option<String>,
+    pub paused_at_ms: Option<u64>,
+}
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -275,7 +280,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=10 => {
+            0..=11 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -321,7 +326,10 @@ impl Store {
                 if version < 10 {
                     tx.execute_batch(include_str!("../migrations/0010_hosted_boot.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
+                if version < 11 {
+                    tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0012_pause_backup.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -550,6 +558,22 @@ impl Store {
         })
     }
 
+    /// Read the live catalog without taking the server's exclusive writer lock.
+    pub fn sandbox_deleted(
+        path: &Path,
+        account: &str,
+        id: Uuid,
+    ) -> Result<Option<bool>, StoreError> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(db
+            .query_row(
+                "SELECT deleted FROM sandboxes WHERE account_id=?1 AND id=?2",
+                params![account, id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Reads a claim and whether it can be replayed, including completed claims later deleted.
     pub fn reservation_result(&self, id: Uuid) -> Result<Option<(Sandbox, bool)>, StoreError> {
         self.find(
@@ -652,20 +676,39 @@ impl Store {
     pub fn backup_candidates(
         &self,
         hosted: bool,
-    ) -> Result<std::collections::HashMap<Uuid, Option<String>>, StoreError> {
+    ) -> Result<std::collections::HashMap<Uuid, BackupCandidate>, StoreError> {
         let mut statement = self.db.prepare_cached(
-            "SELECT s.id, h.account_id FROM sandboxes s
+            "SELECT s.id, h.account_id, s.backup_paused_at_ms FROM sandboxes s
              LEFT JOIN hosted_sandboxes h ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
              WHERE s.account_id = ?1 AND s.deleted = 0 AND s.dead = 0 AND s.ready = 1
                AND s.reclaiming = 0 AND s.unpublished_since_ms IS NULL
-               AND (h.account_id IS NOT NULL) = ?2",
+               AND (h.account_id IS NOT NULL) = ?2
+               AND (s.state = 'running' OR (
+                   NOT ?2 AND s.state = 'paused' AND s.backup_paused_at_ms IS NOT NULL
+               ))",
         )?;
         statement
             .query_map(params![self.account_id, hosted], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((
+                    row.get(0)?,
+                    BackupCandidate {
+                        account: row.get(1)?,
+                        paused_at_ms: row.get::<_, Option<i64>>(2)?.map(|ms| ms as u64),
+                    },
+                ))
             })?
             .collect::<Result<_, _>>()
             .map_err(Into::into)
+    }
+
+    pub fn finish_paused_backup(&self, id: Uuid, paused_at_ms: u64) -> Result<(), StoreError> {
+        let paused_at_ms = i64::try_from(paused_at_ms).map_err(|_| StoreError::Timestamp)?;
+        self.db.execute(
+            "UPDATE sandboxes SET backup_paused_at_ms = NULL
+             WHERE account_id = ?1 AND id = ?2 AND state = 'paused' AND backup_paused_at_ms = ?3",
+            params![self.account_id, id, paused_at_ms],
+        )?;
+        Ok(())
     }
 
     /// Returns the last sandbox representation and whether it was deleted.
@@ -700,10 +743,20 @@ impl Store {
     }
 
     pub fn update_sandbox_state(&self, id: Uuid, state: SandboxState) -> Result<(), StoreError> {
+        let paused_at = if state == SandboxState::Paused {
+            Some(i64::try_from(self.wall_clock_ms()?).map_err(|_| StoreError::Timestamp)?)
+        } else {
+            None
+        };
         self.update_sandbox(
             id,
-            "UPDATE sandboxes SET state = ?3 WHERE account_id = ?1 AND id = ?2 AND deleted = 0 AND dead = 0",
-            params![self.account_id, id, sandbox_state_name(state)],
+            "UPDATE sandboxes SET state = ?3,
+                 backup_paused_at_ms = CASE
+                     WHEN ?3 = 'paused' AND state = 'paused' THEN backup_paused_at_ms
+                     ELSE ?4
+                 END
+             WHERE account_id = ?1 AND id = ?2 AND deleted = 0 AND dead = 0",
+            params![self.account_id, id, sandbox_state_name(state), paused_at],
         )
     }
 
@@ -1142,6 +1195,68 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn a_paused_standalone_sandbox_stays_due_until_its_pause_is_checked() {
+        let mut store = Store::in_memory("local-backup").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: store.wall_clock_ms().unwrap(),
+        };
+        let prepared = PreparedReservation::new(&sandbox).unwrap();
+        store.reserve_sandbox(&prepared, None, 2, 2).unwrap();
+        store
+            .write_reservations([ReservationWrite::Ready(sandbox.id)])
+            .unwrap();
+        store.publish_sandbox(sandbox.id).unwrap();
+
+        store
+            .update_sandbox_state(sandbox.id, SandboxState::Paused)
+            .unwrap();
+        let paused = store.backup_candidates(false).unwrap()[&sandbox.id]
+            .paused_at_ms
+            .unwrap();
+        assert!(store.backup_candidates(true).unwrap().is_empty());
+        store.finish_paused_backup(sandbox.id, paused + 1).unwrap();
+        assert_eq!(
+            store.backup_candidates(false).unwrap()[&sandbox.id].paused_at_ms,
+            Some(paused)
+        );
+        store.finish_paused_backup(sandbox.id, paused).unwrap();
+        assert!(store.backup_candidates(false).unwrap().is_empty());
+
+        store
+            .update_sandbox_state(sandbox.id, SandboxState::Paused)
+            .unwrap();
+        assert!(store.backup_candidates(false).unwrap().is_empty());
+        store
+            .update_sandbox_state(sandbox.id, SandboxState::Running)
+            .unwrap();
+        assert_eq!(
+            store.backup_candidates(false).unwrap()[&sandbox.id].paused_at_ms,
+            None
+        );
+        store
+            .update_sandbox_state(sandbox.id, SandboxState::Paused)
+            .unwrap();
+        assert!(
+            store.backup_candidates(false).unwrap()[&sandbox.id]
+                .paused_at_ms
+                .is_some()
+        );
     }
 
     #[test]

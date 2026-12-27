@@ -536,6 +536,7 @@ pub fn node_router_with_backup(
     crate::health_router().merge(
         Router::new()
             .route("/node", post(handle_node))
+            .route("/hosted/v1/backup-self-test", post(node_backup_self_test))
             .layer(DefaultBodyLimit::max(pp_guest::MAX_FRAME + 4096))
             .with_state(NodeState {
                 vmm,
@@ -587,6 +588,22 @@ fn node_message(
         return Err(StatusCode::CONFLICT);
     }
     Ok(request.message)
+}
+
+async fn node_backup_self_test(
+    State(state): State<NodeState>,
+    headers: HeaderMap,
+) -> Result<Json<backup::BackupSelfTest>, StatusCode> {
+    if !state.auth.permits_admin(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let result = match state.backup {
+        Some(service) => service.self_test(None).await,
+        None => backup::BackupSelfTest::Failed {
+            reason: backup::BackupSelfTestFailure::NotConfigured,
+        },
+    };
+    Ok(Json(result))
 }
 
 async fn handle_node(

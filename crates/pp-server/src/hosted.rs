@@ -84,6 +84,7 @@ fn management_router(state: HostedState) -> Router {
         .route("/hosted/v1/create-status", post(status))
         .route("/hosted/v1/capacity", get(capacity))
         .route("/hosted/v1/features", get(features))
+        .route("/hosted/v1/backup-self-test", post(hosted_backup_self_test))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
         .route("/hosted/v1/snapshots/get", post(get_snapshot))
@@ -446,7 +447,25 @@ async fn features(
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
-    Ok(Json(Features { capabilities: &[] }))
+    Ok(Json(Features {
+        capabilities: &["backup_self_test"],
+    }))
+}
+
+async fn hosted_backup_self_test(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+) -> HostedResponse<crate::backup::BackupSelfTest> {
+    if !state.lifecycle.permits_admin(&headers) {
+        return Err(HostedFailure::denied());
+    }
+    let account = state.enrollment.account_id.clone();
+    Ok(Json(
+        state
+            .app
+            .run(move |runtime| Ok(runtime.hosted_backup_self_test(account)))
+            .await?,
+    ))
 }
 
 async fn capacity(

@@ -31,12 +31,43 @@ async fn features_require_lifecycle_credentials_and_advertise_only_supported_rou
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"capabilities": []})
+        json!({"capabilities": ["backup_self_test"]})
     );
     let denied = request(&app.management, "GET", path, DELETE, ()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let hidden = request(&app.standalone, "GET", path, STANDALONE, ()).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn backup_self_test_is_local_and_requires_administration_credentials() {
+    let path = "/hosted/v1/backup-self-test";
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 2).await;
+    let node = pp_server::node_router(
+        pp_vmm::FakeVmm::default(),
+        RuntimeToken::new(MANAGEMENT).unwrap(),
+    );
+    assert_eq!(
+        request(&node, "POST", path, DELETE, ()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(&app.management, "POST", path, DELETE, ())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for router in [&node, &app.management] {
+        let result: Value = posted(router, path, MANAGEMENT, ()).await;
+        assert_eq!(result, json!({"status":"failed","reason":"not_configured"}));
+    }
+    assert_eq!(
+        request(&app.standalone, "POST", path, STANDALONE, ())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1696,8 +1727,8 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         json!({"result":"lease_updated","value":true})
                     }
                     "release_hosted_disk" if retry.load(Ordering::SeqCst) => {
-                        assert_eq!(input["probe_only"], true);
-                        json!({"result":"lease_updated","value":false})
+                        assert_ne!(input["probe_only"], input["captured"]);
+                        json!({"result":"lease_updated","value":input["captured"]})
                     }
                     "release_hosted_disk" if matches!(case, WrongSandboxCapture | FailedRunningRelease) => {
                         assert_eq!(input["probe_only"], case == WrongSandboxCapture);
@@ -1734,7 +1765,11 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     }
     let capture = uuid::Uuid::new_v4();
     let (disk, status) = match case {
-        CompletedRunningCapture => (HostedDisk::Capture(Some(capture)), "complete"),
+        CompletedRunningCapture => {
+            // Background observation can already have marked the sandbox dead.
+            source.state = pp_api::SandboxState::Running;
+            (HostedDisk::Capture(Some(capture)), "complete")
+        }
         WrongSandboxCapture => {
             source.state = pp_api::SandboxState::Dead;
             source.id = uuid::Uuid::new_v4();
@@ -1782,6 +1817,23 @@ async fn check_stop_disk_case(case: StopDiskCase) {
             store.hosted_disk(&ready.target).unwrap(),
             HostedDisk::Capture(Some(_))
         ));
+        old_snapshot.lock().unwrap()["status"] = json!("complete");
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        let store = open_store(&db).await;
+        assert_eq!(
+            store.hosted_disk(&ready.target).unwrap(),
+            HostedDisk::Released
+        );
+        assert_eq!(
+            store
+                .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+                .unwrap()
+                .disk_mib,
+            0
+        );
     } else if case == OwnerlessJail {
         let record = store.hosted_record(&ready.target).unwrap().unwrap();
         assert_eq!(record.sandbox.state, wire::SandboxState::Stopped);
