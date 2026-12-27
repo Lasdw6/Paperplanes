@@ -3,9 +3,10 @@
 Sleep is an explicit operation. Start the node with `--sleep-enabled` or
 `PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
 The defaults keep sleep disabled. The guest needs agent protocol 8. The
-activity report also shows whether VMGenID is bound. The pinned Firecracker
-1.14.1 exposes an ACPI ID that the pinned Linux 6.1 guest driver does not
-bind. The Firecracker upgrade is separate work.
+activity report checks for a VMGenID driver on either the ACPI or platform
+bus. Firecracker 1.14.1 uses an older ACPI hardware ID. The pinned Linux
+6.1.155 guest bound its platform driver in the local KVM fixture. Wake
+requires the guest's reseed confirmation regardless of that binding.
 
 ```json
 {
