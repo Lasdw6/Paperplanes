@@ -1,6 +1,6 @@
 | Trial | N | vCPU:pCPU | Create p50/p95 ms | Exec p50/p95 ms | RSS median MiB/VM | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Baseline | 1 | â€” | 147.45 / 166.74 | 42.85 / 142.76 | â€” | single VM |
+| Baseline | 1 | — | 147.45 / 166.74 | 42.85 / 142.76 | — | single VM |
 | density-2-attempt-1 | 2 | 0.25 | 146.13 / 169.53 | 77.00 / 289.64 | 169.3 | degraded (exec p50/p95 regression) |
 | density-2-attempt-2 | 2 | 0.25 | 161.69 / 193.12 | 39.24 / 147.74 | 169.4 | pass |
 | density-2-attempt-3 | 2 | 0.25 | 167.69 / 191.69 | 40.82 / 46.75 | 169.3 | pass |
