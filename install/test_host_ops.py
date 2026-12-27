@@ -291,8 +291,8 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_sandboxes (account_id,host_id,sandbox_id,runtime_account_id,expires_at_ms,summary)
                 VALUES ('a','h',?,'a',1000,?)
             """, (sandbox.bytes, json.dumps(summary)))
-            db.execute("INSERT INTO hosted_attempts VALUES ('a','h','attempt','launch',X'00','a',?,1,'{}')",
-                       (sandbox.bytes,))
+            db.execute("INSERT INTO hosted_attempts VALUES ('a','h',?,?,X'00','a',?,1,'{}')",
+                       (str(sandbox), str(sandbox), sandbox.bytes))
             db.execute("INSERT INTO hosted_mutations VALUES ('a','h','disk-release',?,'1',X'',?)",
                        (str(sandbox), json.dumps({"Capture": str(capture)})))
         archive = self.sandboxes / "retained" / str(sandbox)
@@ -888,7 +888,7 @@ class CutoverTest(unittest.TestCase):
         def health(*_, rollback=False):
             if not rollback:
                 self.assertEqual(ops.retained_hold_owner(), OPERATION)
-                ops.sandbox_path.side_effect = PermissionError("sandbox mount unavailable")
+                ops.sandbox_path.side_effect = PermissionError("sandbox mount unavailable: " + "x" * 2000)
                 raise RuntimeError("injected candidate health failure")
 
         self.healthy.side_effect = health
@@ -899,8 +899,11 @@ class CutoverTest(unittest.TestCase):
         work = self.state / "work" / OPERATION
         self.assertEqual(self.runtime.read_bytes(), OLD)
         self.assertEqual(self.phase(), "recovery_required")
-        self.assertEqual(json.loads(self.result.read_bytes()),
-                         {"phase": "recovery_required", "reason": "recovery_required"})
+        result = json.loads(self.result.read_bytes())
+        self.assertEqual(result["phase"], "recovery_required")
+        self.assertIn("sandbox mount unavailable", result["reason"])
+        self.assertEqual(len(result["reason"]), 1024)
+        self.assertTrue(result["reason"].endswith("..."))
         self.assertTrue(active.exists())
         self.assertTrue((work / "retry-retained-rollback").exists())
         self.assertTrue((self.state / "runtime-offline").exists())
@@ -964,8 +967,10 @@ class CutoverTest(unittest.TestCase):
                 ops.poll_inbox()
             self.assertEqual(self.phase(), "recovery_required")
             self.assertEqual(self.runtime.read_bytes(), OLD)
-            self.assertEqual(json.loads(self.result.read_bytes()),
-                             {"phase": "recovery_required", "reason": "recovery_required"})
+            result = json.loads(self.result.read_bytes())
+            self.assertEqual(result["phase"], "recovery_required")
+            self.assertIn(str(archive / "retain.json"), result["reason"])
+            self.assertIn("retained marker read error", result["reason"])
             self.assertTrue((self.state / "runtime-offline").exists())
             self.assertEqual(ops.retained_hold_owner(), OPERATION)
             ops.poll_inbox()
@@ -978,6 +983,189 @@ class CutoverTest(unittest.TestCase):
         self.assertIsNone(ops.retained_hold_owner())
         self.assertFalse((self.state / "runtime-offline").exists())
         self.assertEqual(self.retained_state(sandbox, archive), before)
+
+    def test_rollback_reports_a_definite_blocker_alongside_a_persistent_read_error(self):
+        _, unreadable = self.seed_retained_disk()
+        _, invalid = self.seed_retained_disk()
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        read = ops.read_archive_record
+        unavailable = False
+
+        def health(*_, rollback=False):
+            nonlocal unavailable
+            if not rollback:
+                unavailable = True
+                (invalid / "retain.json").write_text("corrupt")
+                raise RuntimeError("candidate verification failed")
+
+        def read_marker(path):
+            if unavailable and path == unreadable / "retain.json":
+                raise OSError(errno.EIO, "retained marker read error", str(path))
+            return read(path)
+
+        self.healthy.side_effect = health
+        with (patch.object(ops, "read_request", return_value=self.request),
+              patch.object(ops, "read_archive_record", side_effect=read_marker)):
+            ops.poll_inbox()
+            for _ in range(2):
+                result = json.loads(self.result.read_bytes())
+                self.assertEqual(result["phase"], "recovery_required")
+                self.assertIn(str(invalid / "retain.json"), result["reason"])
+                self.assertIn(str(unreadable / "retain.json"), result["reason"])
+                self.assertIn("retained marker read error", result["reason"])
+                self.assertTrue((self.state / "work" / OPERATION / "retry-retained-rollback").exists())
+                ops.poll_inbox()
+
+    def test_missing_symlink_and_directory_markers_are_permanent_blockers(self):
+        _, archive = self.seed_retained_disk()
+        release = self.release_manifest()
+        marker = archive / "retain.json"
+        original = marker.read_bytes()
+        alternate = archive / "saved-marker"
+        alternate.write_bytes(original)
+        marker.unlink()
+        for kind in ("missing", "symlink", "directory", "eisdir"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    marker.symlink_to(alternate)
+                elif kind == "directory":
+                    marker.mkdir()
+                read = ops.read_archive_record
+
+                def read_marker(path):
+                    if kind == "eisdir" and path == marker:
+                        raise IsADirectoryError(errno.EISDIR, "Is a directory", str(marker))
+                    return read(path)
+
+                with patch.object(ops, "read_archive_record", side_effect=read_marker):
+                    with self.assertRaises(ops.RetainedArchiveUncertain) as error:
+                        ops.check_offline_archives(release, hold_supported=True)
+                self.assertNotIsInstance(error.exception, ops.RetainedStorageUnavailable)
+                self.assertIn(str(marker), str(error.exception))
+                if kind == "symlink":
+                    marker.unlink()
+                elif kind == "directory":
+                    marker.rmdir()
+
+    def test_read_error_while_draining_is_a_bounded_wait(self):
+        _, archive = self.seed_retained_disk()
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        read = ops.read_archive_record
+
+        def read_marker(path):
+            if path == archive / "retain.json":
+                raise OSError(errno.EIO, "cannot read marker: " + "x" * 1600, str(path))
+            return read(path)
+
+        with patch.object(ops, "read_archive_record", side_effect=read_marker):
+            self.execute()
+        result = json.loads(self.result.read_bytes())
+        self.assertEqual(result["phase"], "draining")
+        self.assertEqual(result["blockers"]["retained"], 1)
+        self.assertIn("cannot read marker", result["reason"])
+        self.assertEqual(len(result["reason"]), 1024)
+        self.assertTrue(result["reason"].endswith("..."))
+        self.systemctl.assert_not_called()
+
+    def test_archive_reason_limits_each_blocker_before_joining_the_result(self):
+        _, archive = self.seed_retained_disk()
+        with patch.object(ops, "check_retained_archive", side_effect=ValueError("x" * 1600)):
+            with self.assertRaises(ops.RetainedArchiveUncertain) as error:
+                ops.check_offline_archives(self.release_manifest(), hold_supported=True)
+        self.assertEqual(len(str(error.exception)), 256)
+        self.assertIn(archive.name, str(error.exception))
+        self.assertTrue(str(error.exception).endswith("..."))
+
+    def test_terminal_rollback_reason_is_bounded(self):
+        def health(*_, rollback=False):
+            if not rollback:
+                raise RuntimeError("candidate failed: " + "x" * 1600)
+
+        self.healthy.side_effect = health
+        self.execute()
+        result = json.loads(self.result.read_bytes())
+        self.assertEqual(result["phase"], "rolled_back")
+        self.assertIn("candidate failed: ", result["reason"])
+        self.assertEqual(len(result["reason"]), 1024)
+        self.assertTrue(result["reason"].endswith("..."))
+
+    def fail_cutover_with_corrupt_retained_archive(self, archive):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        inbox = self.state / "inbox/request.json"
+        inbox.write_text(json.dumps(self.request))
+        install = ops.install
+
+        def corrupt_after_install(path, source, mode):
+            install(path, source, mode)
+            if path == self.runtime and path.read_bytes() == NEW:
+                (archive / "retain.json").write_text("corrupt")
+
+        with (patch.object(ops, "read_request", return_value=self.request),
+              patch.object(ops, "install", side_effect=corrupt_after_install)):
+            ops.poll_inbox()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn(str(archive / "retain.json"), self.result.read_text())
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertFalse(any(call.args[:2] == ("systemctl", "start")
+                             for call in self.systemctl.call_args_list))
+        return inbox
+
+    def test_one_command_resumes_after_a_corrupt_archive_is_repaired(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.fail_cutover_with_corrupt_retained_archive(archive)
+        ops.poll_inbox()
+        self.assertEqual(self.phase(), "recovery_required")
+        with self.assertRaisesRegex(RuntimeError, "active, uncommitted retained cutover"):
+            ops.resume_retained_recovery(str(uuid4()))
+        (archive / "retain.json").write_bytes(before[3])
+        ops.resume_retained_recovery(OPERATION)
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertFalse((self.state / "runtime-offline").exists())
+        self.assertFalse(ops.already_draining())
+        self.assertFalse((self.state / "active-v2.json").exists())
+
+    def test_unrepairable_archive_is_moved_aside_before_clearing_hold_and_starting(self):
+        sandbox, damaged = self.seed_retained_disk()
+        healthy_id, healthy_archive = self.seed_retained_disk()
+        before = self.retained_state(healthy_id, healthy_archive)
+        inbox = self.fail_cutover_with_corrupt_retained_archive(damaged)
+        active = self.state / "active-v2.json"
+        work = self.state / "work" / OPERATION
+        with self.assertRaisesRegex(RuntimeError, "active host operation"):
+            ops.clear_orphaned_retained_hold(OPERATION)
+
+        # The documented operator route preserves the old binary, journal and
+        # catalog, and removes only the damaged archive from the node's scan.
+        self.runtime.write_bytes(OLD)
+        moved = self.sandboxes / "retained-recovery" / OPERATION / damaged.name
+        moved.parent.mkdir(parents=True)
+        damaged.rename(moved)
+        inbox.rename(work / "inbox-request.json")
+        active.rename(work / active.name)
+        ops.clear_orphaned_retained_hold(OPERATION)
+
+        def start(*args, **_):
+            if args[:2] == ("systemctl", "start"):
+                self.assertIsNone(ops.retained_hold_owner())
+                self.assertFalse((self.state / "runtime-offline").exists())
+                self.assertFalse(damaged.exists())
+                self.assertEqual((moved / "retain.json").read_text(), "corrupt")
+                self.assertTrue(ops.already_draining())
+
+        self.systemctl.side_effect = start
+        ops.start_runtime()
+        self.systemctl.assert_any_call("systemctl", "start", ops.SOCKET, ops.NODE, ops.SERVER, timeout=400)
+        self.assertTrue((work / active.name).exists())
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertEqual(self.retained_state(healthy_id, healthy_archive), before)
+        with ops.open_db(ops.DATABASE) as db:
+            self.assertIsNotNone(db.execute("SELECT summary FROM hosted_sandboxes WHERE sandbox_id=?",
+                                           (sandbox.bytes,)).fetchone())
 
     def test_archive_changes_before_commit_block_cutover_and_bound_the_result(self):
         _, archive = self.seed_retained_disk()

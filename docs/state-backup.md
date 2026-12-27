@@ -390,11 +390,14 @@ paperplanes backup-gc --retain-days 7 > backup-preview.json
 paperplanes backup-gc --apply --preview backup-preview.json --host-id maintenance-1
 ~~~
 
-Grant <code>s3:ListBucket</code> on the backup bucket and
-<code>s3:GetObject</code> on manifest objects and the four control objects
-below. <code>HeadObject</code> on a control object uses
-<code>s3:GetObject</code> authorization. These names are relative to the
-full backup prefix shown in the preview.
+Grant <code>s3:ListBucket</code> on the backup bucket, with an
+<code>s3:prefix</code> condition that covers the full keys inside the
+account's backup prefix, including the four control objects below.
+Grant <code>s3:GetObject</code> on those controls and on every object the
+cleaner can delete. S3 requires <code>GetObject</code> authorization for
+conditional deletes with <code>If-Match</code> and for <code>HeadObject</code>.
+The cleanup role can read backup contents inside the customer's backup
+namespace.
 
 | Control object | Mutation actions |
 | --- | --- |
@@ -403,9 +406,9 @@ full backup prefix shown in the preview.
 | <code>maintenance/cleanup-policy.json</code> | <code>s3:PutObject</code> |
 | <code>maintenance/cleanup-chunks-v1.json</code> | <code>s3:PutObject</code>, <code>s3:DeleteObject</code> |
 
-Grant <code>s3:DeleteObject</code> on eligible state data in
+Grant <code>s3:GetObject</code> and <code>s3:DeleteObject</code> on eligible state data in
 <code>manifests/</code> and <code>chunks/</code>. For each host using
-backup self-test, also grant <code>s3:DeleteObject</code> on
+backup self-test, also grant <code>s3:GetObject</code> and <code>s3:DeleteObject</code> on
 <code>self-test/&lt;host-id&gt;/manifest.json</code>,
 <code>self-test/&lt;host-id&gt;/chunk</code>, and
 <code>self-test/&lt;host-id&gt;/lease</code>. Cleanup uses a local manifest

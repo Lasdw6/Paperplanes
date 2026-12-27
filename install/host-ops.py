@@ -545,11 +545,17 @@ def retained_archive_entries():
 
 def read_archive_record(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, encoding="utf-8") as source:
-        info = os.fstat(source.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError(f"{path}: invalid archived ownership record")
-        return json.load(source)
+        with os.fdopen(fd, encoding="utf-8", closefd=False) as source:
+            try:
+                return json.load(source)
+            except ValueError as error:
+                raise ValueError(f"{path}: {error}") from error
+    finally:
+        os.close(fd)
 
 
 def retained_hold_path():
@@ -620,10 +626,7 @@ def check_retained_archive(path, sandbox, disk_mib):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError(f"{path}: invalid retained sandbox directory")
     marker_path = path / "retain.json"
-    try:
-        marker = read_archive_record(marker_path)
-    except ValueError as error:
-        raise ValueError(f"{marker_path}: {error}") from error
+    marker = read_archive_record(marker_path)
     if not isinstance(marker, dict):
         raise ValueError(f"{marker_path}: expected a retained disk record")
     lease = marker.get("lease")
@@ -658,7 +661,7 @@ def check_retained_archive(path, sandbox, disk_mib):
         raise ValueError(f"{writable}: missing or invalid retained writable disk")
 
 
-def blockers(*, include_node=True, release=None, hold_supported=False, reasons=None):
+def blockers(*, include_node=True, release=None, hold_supported=False, reasons=None, read_errors=None):
     # Use one database snapshot for quota, lease intents and catalog ownership.
     with open_db(DATABASE) as db:
         db.execute("BEGIN")
@@ -751,12 +754,12 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
                             raise ValueError("invalid final capture receipt")
                 check_retained_archive(path, sandbox, record["disk_mib"])
             except (OSError, TypeError, ValueError, AttributeError, KeyError) as error:
-                if (not include_node and isinstance(error, OSError)
-                        and not isinstance(error, (FileNotFoundError, NotADirectoryError))
-                        and error.errno != errno.ELOOP):
-                    raise RetainedStorageUnavailable(f"Could not read retained archive {sandbox}: {error}") from error
                 retained += 1
-                note(f"{sandbox}: {error}")
+                if (read_errors is not None and not include_node and isinstance(error, OSError)
+                        and error.errno not in {errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP}):
+                    read_errors.append(f"{sandbox}: could not read retained archive: {error}")
+                else:
+                    note(f"{sandbox}: {error}")
     retained += len(archives)
     for path in archives.values():
         note(f"{path}: unidentified retained archive or unfinished archive removal")
@@ -1077,14 +1080,18 @@ def summarize_archive_blockers(reasons):
 
 def check_offline_archives(release, *, hold_supported):
     reasons = []
+    read_errors = []
     try:
-        counts = blockers(include_node=False, release=release, hold_supported=hold_supported, reasons=reasons)
-    except RetainedStorageUnavailable:
-        raise
+        counts = blockers(include_node=False, release=release, hold_supported=hold_supported,
+                          reasons=reasons, read_errors=read_errors)
     except (OSError, SandboxMountUnavailable) as error:
         raise RetainedStorageUnavailable(f"Could not read retained archives before restart: {error}") from error
     except OP_ERRORS as error:
         raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
+    if read_errors:
+        # Reserve room for both definite blockers and a read failure.
+        details = reasons[:2] + read_errors + reasons[2:]
+        raise RetainedStorageUnavailable(summarize_archive_blockers(details))
     if any(counts.values()):
         raise RetainedArchiveUncertain(summarize_archive_blockers(reasons))
 
@@ -1440,7 +1447,7 @@ def execute(request, *, accepted_deadline=None):
             except OP_ERRORS as fence_error:
                 print(f"Host operation {operation} could not stop the runtime: {fence_error}", file=sys.stderr)
         save(status.with_suffix(".result.json"),
-             {"phase": "recovery_required", "reason": "recovery_required" if retry_rollback else bounded_reason(str(error))}, 0o644)
+             {"phase": "recovery_required", "reason": bounded_reason(str(error))}, 0o644)
         progress("recovery_required")
 
     try:
@@ -1721,6 +1728,31 @@ def complete_executor_update():
     return True
 
 
+def resume_retained_recovery(operation):
+    if not OP_ID.fullmatch(operation):
+        raise ValueError("Expected the operation ID printed in the retained cutover hold")
+    active = STATE / "active.json"
+    if active.exists():
+        request = json.loads(active.read_text())
+    else:
+        active = STATE / "active-v2.json"
+        if not active.exists():
+            raise RuntimeError("No active host operation to resume")
+        request = json.loads(active.read_text())["request"]
+    status = STATE / "status" / f"{operation}.json"
+    work = STATE / "work" / operation
+    if (request["id"] != operation or retained_hold_owner() != operation
+            or "runtime" not in request["releases"] or not status.exists()
+            or json.loads(status.read_text()) != "recovery_required"
+            or not (work / "prepared.json").is_file() or (work / "committed").exists()):
+        raise RuntimeError("Expected an active, uncommitted retained cutover in recovery_required")
+    final = work / "finish.json"
+    if not final.exists() or json.loads(final.read_text())["phase"] != "rolling_back":
+        save(final, {"phase": "rolling_back", "reason": "operator_resumed_retained_recovery"})
+    save(work / "retry-retained-rollback", True)
+    poll_inbox()
+
+
 def poll_inbox():
     legacy = STATE / "active.json"
     active = STATE / "active-v2.json"
@@ -1765,11 +1797,15 @@ def poll_inbox():
 if __name__ == "__main__":
     args = sys.argv[1:]
     clear_hold = len(args) == 2 and args[0] == "--clear-retained-hold"
-    if os.geteuid() != 0 or (not clear_hold and args not in ([], ["--enable"], ["--enable", "--guided"], ["--self-check"])):
-        sys.exit("Usage: sudo paperplanes-host-ops [--enable [--guided] | --clear-retained-hold OPERATION]")
+    resume_hold = len(args) == 2 and args[0] == "--resume-retained-recovery"
+    operator_recovery = clear_hold or resume_hold
+    if os.geteuid() != 0 or (not operator_recovery
+            and args not in ([], ["--enable"], ["--enable", "--guided"], ["--self-check"])):
+        sys.exit("Usage: sudo paperplanes-host-ops [--enable [--guided] | --clear-retained-hold OPERATION"
+                 " | --resume-retained-recovery OPERATION]")
     if args == ["--self-check"]:
         executor_self_check()
-    elif args and not clear_hold:
+    elif args and not operator_recovery:
         guided = "--guided" in args
         if guided:
             data = sys.stdin.buffer.read(16385)
@@ -1777,17 +1813,19 @@ if __name__ == "__main__":
                 sys.exit("Guided host operations configuration is too large")
             prepare_guided_setup(json.loads(data))
         enable(guided=guided)
-    elif clear_hold or STATE.is_dir():
+    elif operator_recovery or STATE.is_dir():
         protected_directory(STATE)
         fd = os.open(STATE / "executor.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "wb") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if clear_hold:
+                if operator_recovery:
                     sys.exit("The host operations executor is still active")
                 sys.exit(0)
             if clear_hold:
                 clear_orphaned_retained_hold(args[1])
+            elif resume_hold:
+                resume_retained_recovery(args[1])
             else:
                 poll_inbox()
