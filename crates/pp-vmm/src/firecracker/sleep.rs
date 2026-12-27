@@ -16,6 +16,55 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
 // A checkpoint that stays unreadable for this long is treated as lost.
 const MAX_UNREADABLE_MS: u64 = 20_000;
+// Failures further apart than this are separate outages. Callers that retry a
+// wake do so well within it.
+const MAX_UNREADABLE_GAP_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Unreadable {
+    since_ms: u64,
+    last_ms: u64,
+    lost: bool,
+}
+
+impl Unreadable {
+    // A lost image stays lost, so a caller can come back later to accept that.
+    fn after_failure(previous: Option<Self>, now_ms: u64) -> Self {
+        match previous {
+            Some(seen)
+                if seen.lost || now_ms.saturating_sub(seen.last_ms) <= MAX_UNREADABLE_GAP_MS =>
+            {
+                Self {
+                    last_ms: now_ms,
+                    lost: seen.lost || now_ms.saturating_sub(seen.since_ms) >= MAX_UNREADABLE_MS,
+                    ..seen
+                }
+            }
+            _ => Self {
+                since_ms: now_ms,
+                last_ms: now_ms,
+                lost: false,
+            },
+        }
+    }
+}
+
+#[test]
+fn only_one_continuous_outage_discards_saved_memory() {
+    let fail = |seen, now| Some(Unreadable::after_failure(seen, now));
+    let lost = |seen: Option<Unreadable>| seen.unwrap().lost;
+    let first = fail(None, 1_000);
+    assert!(!lost(first));
+    assert!(!lost(fail(first, 20_999)));
+    let gone = fail(first, 21_000);
+    assert!(lost(gone));
+    assert!(lost(fail(gone, 3_600_000)));
+    // An error an hour later starts a new clock.
+    let later = fail(first, 3_600_000);
+    assert!(!lost(later));
+    assert!(!lost(fail(later, 3_610_000)));
+    assert!(lost(fail(later, 3_620_000)));
+}
 
 fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec: u32) -> Duration {
     // Snapshot write and sync, then one full verification read, with fixed RPC headroom.
@@ -202,6 +251,14 @@ thread_local! {
     pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// A guest that is too busy to answer in time stays awake.
+fn probe_error(error: io::Error) -> VmmError {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => VmmError::SleepBusy,
+        _ => driver_error(error),
+    }
+}
+
 impl Journal {
     fn invalidate_backup_epoch(&mut self, now: u64) {
         self.parked_at_ms = Some(now.max(self.parked_at_ms.unwrap_or_default().saturating_add(1)));
@@ -359,6 +416,17 @@ fn restore_quarantine(instances: &Path, directory: &Path, original: &Path) -> io
     File::open(instances)?.sync_all()
 }
 
+impl Phase {
+    // A failed sleep or disk start needs a new backup of the writable disk.
+    // Loading and Asleep still hold the disk that was backed up.
+    fn guest_may_have_written(self) -> bool {
+        matches!(
+            self,
+            Self::Capturing | Self::AbortingCapture | Self::Waking | Self::Awake
+        )
+    }
+}
+
 fn checkpoint_phase_after_departure(phase: Phase) -> Option<Phase> {
     match phase {
         Phase::Awake => None,
@@ -442,7 +510,7 @@ fn normalize_departed_journal(
         }
         Some(Phase::Failed) if journal.phase != Phase::Failed => {
             discard_files(root)?;
-            if journal.phase == Phase::Waking {
+            if journal.phase.guest_may_have_written() {
                 journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
             }
             journal.phase = Phase::Failed;
@@ -571,20 +639,22 @@ impl Machine {
         );
     }
 
-    // Data and management wakes retry read errors. The first failure starts
-    // the clock, and a successful check resets it.
     fn sleep_image_lost(&self, now_ms: u64) -> bool {
-        let now_ms = now_ms.max(1);
-        let since = match self.sleep_unreadable_ms.compare_exchange(
-            0,
-            now_ms,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => now_ms,
-            Err(since) => since,
-        };
-        now_ms.saturating_sub(since) >= MAX_UNREADABLE_MS
+        let mut unreadable = self
+            .sleep_unreadable
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = Unreadable::after_failure(*unreadable, now_ms);
+        *unreadable = Some(current);
+        current.lost
+    }
+
+    // The next failure belongs to a different image or a different outage.
+    fn sleep_image_readable(&self) {
+        *self
+            .sleep_unreadable
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     pub(super) fn releases_compute(&self) -> bool {
@@ -597,17 +667,22 @@ impl Machine {
     // The only sender of SleepActivity. A VM reaches Wake only after this
     // succeeds, so a guest that does not advertise sleep receives neither.
     fn sleep_probe(&self, sync_disks: bool, timeout: Duration) -> io::Result<SandboxActivity> {
+        let deadline = Instant::now() + timeout;
         let health: pp_guest::HealthReply = guest(
             &self.root().join("run/guest.sock"),
             self.uid(),
             Request::Health,
-            Duration::from_secs(5),
+            timeout.min(Duration::from_secs(5)),
             None,
         )?;
         if !health.supports_sleep() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let reply = self.guest(Request::SleepActivity { sync_disks }, timeout, None)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let reply = self.guest(Request::SleepActivity { sync_disks }, remaining, None)?;
         match reply {
             Reply::SleepActivity {
                 background_processes,
@@ -1071,7 +1146,7 @@ impl Firecracker {
             vm.sleep_probe(false, PROBE_TIMEOUT)
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::Unsupported => VmmError::SleepUnavailable,
-                    _ => driver_error(error),
+                    _ => probe_error(error),
                 })?;
         if !idle_for_sleep(&activity, policy) {
             #[cfg(test)]
@@ -1096,7 +1171,13 @@ impl Firecracker {
         }
         // Flush before taking the host-wide writer, so an unresponsive guest
         // cannot stop other sandboxes from sleeping while it times out.
-        vm.sleep_probe(true, PROBE_TIMEOUT).map_err(driver_error)?;
+        if vm.sleep_capture_cancelled() {
+            return Err(VmmError::SleepBusy);
+        }
+        vm.sleep_probe(true, PROBE_TIMEOUT).map_err(probe_error)?;
+        if vm.sleep_capture_cancelled() {
+            return Err(VmmError::SleepBusy);
+        }
         let _writer = self
             .sleep_writer
             .try_lock()
@@ -1152,7 +1233,7 @@ impl Firecracker {
             // flush, so a guest that needs longer stays awake.
             let flushed = vm
                 .sleep_probe(true, Duration::from_secs(5))
-                .map_err(driver_error)?;
+                .map_err(probe_error)?;
             if !idle_for_sleep(&flushed, policy) {
                 #[cfg(test)]
                 if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
@@ -1215,6 +1296,7 @@ impl Firecracker {
         }
         #[cfg(test)]
         checkpoint_test_fault("saved");
+        vm.sleep_image_readable();
         vm.sleep_image_mib
             .store(journal.storage_mib(), Ordering::Release);
         #[cfg(test)]
@@ -1294,7 +1376,7 @@ impl Firecracker {
         self.release_sleep_compute(vm)?;
         self.leases.remove(journal.id);
         discard_files(vm.root())?;
-        if matches!(journal.phase, Phase::Waking | Phase::Awake) {
+        if journal.phase.guest_may_have_written() {
             journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
         }
         journal.phase = Phase::Failed;
@@ -1403,7 +1485,7 @@ impl Firecracker {
             }
             match usable {
                 Ok(usable) => {
-                    vm.sleep_unreadable_ms.store(0, Ordering::Release);
+                    vm.sleep_image_readable();
                     usable
                 }
                 Err(error) if leases::boot_millis().is_ok_and(|now| vm.sleep_image_lost(now)) => {
@@ -1653,7 +1735,7 @@ impl Firecracker {
                 reserved_disk_mib: AtomicU64::new(reserved),
                 sleep_image_mib: AtomicU64::new(journal.storage_mib()),
                 verified_sleep_image: Mutex::new(None),
-                sleep_unreadable_ms: 0.into(),
+                sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(journal.lease.is_some()),
                 hosted: AtomicBool::new(journal.lease.is_some()),
                 lease_expired: AtomicBool::new(false),

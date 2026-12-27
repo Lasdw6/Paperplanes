@@ -967,21 +967,21 @@ fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
     let holds = Arc::new(Mutex::new(WakeHolds::default()));
     let sandbox = Uuid::new_v4();
     let mut first = (0..8)
-        .map(|_| WakeHold::acquire(&holds, sandbox).unwrap())
+        .map(|_| WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT).unwrap())
         .collect::<Vec<_>>();
     assert!(matches!(
-        WakeHold::acquire(&holds, sandbox),
+        WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT),
         Err(DataFailure(_, "guest_queue_timeout", _, _))
     ));
     drop(first.pop());
-    first.push(WakeHold::acquire(&holds, sandbox).unwrap());
+    first.push(WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT).unwrap());
 
     let host = (0..56)
-        .map(|_| WakeHold::acquire(&holds, Uuid::new_v4()).unwrap())
+        .map(|_| WakeHold::acquire(&holds, Uuid::new_v4(), WakeHold::SANDBOX_LIMIT).unwrap())
         .collect::<Vec<_>>();
-    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_err());
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4(), WakeHold::SANDBOX_LIMIT).is_err());
     drop(host);
-    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_ok());
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4(), WakeHold::SANDBOX_LIMIT).is_ok());
     drop(first);
     assert!(holds.lock().unwrap().per_sandbox.is_empty());
 }
@@ -1007,7 +1007,7 @@ fn awake_requests_do_not_consume_a_wake_hold() {
     let holds = Arc::new(Mutex::new(WakeHolds::default()));
     let id = Uuid::new_v4();
     let _saturated = (0..8)
-        .map(|_| WakeHold::acquire(&holds, id).unwrap())
+        .map(|_| WakeHold::acquire(&holds, id, WakeHold::SANDBOX_LIMIT).unwrap())
         .collect::<Vec<_>>();
     let request = RequestWake {
         until: tokio::time::Instant::now(),
@@ -1030,12 +1030,17 @@ fn awake_requests_do_not_consume_a_wake_hold() {
 fn stalled_uploads_are_limited_for_each_sandbox_and_only_with_sleep() {
     let holds = Arc::new(Mutex::new(WakeHolds::default()));
     let id = Uuid::new_v4();
-    let _stalled = (0..8)
-        .map(|_| upload_hold(&holds, id, true).unwrap())
+    let _stalled = (0..5)
+        .map(|_| upload_hold(&holds, id, Some(5)).unwrap())
         .collect::<Vec<_>>();
-    assert!(upload_hold(&holds, id, true).is_err());
-    assert!(upload_hold(&holds, Uuid::new_v4(), true).unwrap().is_some());
-    assert!(upload_hold(&holds, id, false).unwrap().is_none());
+    assert!(upload_hold(&holds, id, Some(5)).is_err());
+    assert!(upload_hold(&holds, id, Some(6)).unwrap().is_some());
+    assert!(
+        upload_hold(&holds, Uuid::new_v4(), Some(5))
+            .unwrap()
+            .is_some()
+    );
+    assert!(upload_hold(&holds, id, None).unwrap().is_none());
 }
 
 #[test]

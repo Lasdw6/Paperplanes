@@ -83,14 +83,19 @@ struct WakeHold {
 }
 
 impl WakeHold {
-    fn acquire(holds: &Arc<Mutex<WakeHolds>>, id: Uuid) -> Result<Self, DataFailure> {
+    const SANDBOX_LIMIT: usize = 8;
+
+    fn acquire(
+        holds: &Arc<Mutex<WakeHolds>>,
+        id: Uuid,
+        sandbox_limit: usize,
+    ) -> Result<Self, DataFailure> {
         const HOST_LIMIT: usize = 64;
-        const SANDBOX_LIMIT: usize = 8;
         let mut count = holds
             .lock()
             .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
         if count.total >= HOST_LIMIT
-            || count.per_sandbox.get(&id).copied().unwrap_or(0) >= SANDBOX_LIMIT
+            || count.per_sandbox.get(&id).copied().unwrap_or(0) >= sandbox_limit
         {
             return Err(DataFailure::wake_queue("hold_limit"));
         }
@@ -139,7 +144,7 @@ impl RequestWake {
             .lock()
             .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
         if permit.is_none() {
-            *permit = Some(WakeHold::acquire(holds, id)?);
+            *permit = Some(WakeHold::acquire(holds, id, WakeHold::SANDBOX_LIMIT)?);
         }
         Ok(true)
     }
@@ -809,7 +814,10 @@ async fn write_file(
     let _upload = upload_hold(
         &state.upload_bodies,
         access.access.grant.target.sandbox_id,
-        access.wake.is_some(),
+        access
+            .wake
+            .is_some()
+            .then(|| state.host.app.guests.sandbox_capacity()),
     )?;
     let body = Bytes::from_request(request, &());
     let body = match access.wake.as_ref() {
@@ -835,15 +843,15 @@ async fn write_file(
 }
 
 // Bounds the bodies buffered while sandboxes wake, in total and for each
-// sandbox. Without sleep, uploads reach guest admission directly and a
+// sandbox up to what the guest queue accepts. Without sleep, uploads reach guest admission directly and a
 // stalled client cannot block others.
 fn upload_hold(
     holds: &Arc<Mutex<WakeHolds>>,
     id: Uuid,
-    sleep_enabled: bool,
+    sandbox_limit: Option<usize>,
 ) -> Result<Option<WakeHold>, DataFailure> {
-    sleep_enabled
-        .then(|| WakeHold::acquire(holds, id))
+    sandbox_limit
+        .map(|limit| WakeHold::acquire(holds, id, limit))
         .transpose()
         .map_err(|_| VmmError::GuestQueueFull.into())
 }

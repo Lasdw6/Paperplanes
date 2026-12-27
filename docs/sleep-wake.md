@@ -56,7 +56,8 @@ enabled, upload bodies have the same limits, counted separately. After a host
 reboot, a hosted sandbox stays asleep pending placement confirmation. A
 standalone sandbox starts from disk once its owner sends
 `"allow_memory_loss":true`. If the saved memory cannot be read for 20
-seconds, wake treats it as lost. Lease renewals continue while wake verifies
+seconds, wake treats it as lost. Errors more than a minute apart count as
+separate outages. Lease renewals continue while wake verifies
 the image. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or

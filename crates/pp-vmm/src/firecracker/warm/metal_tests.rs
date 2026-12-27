@@ -1566,6 +1566,13 @@ fn sleep_wake_unreadable_image_starts_from_disk() {
     FAIL_SLEEP_VERIFY.with(|fail| fail.set(false));
     assert!(!restored);
     assert!(started.elapsed() >= Duration::from_secs(20));
+
+    // The next image starts with a new clock, so one read error is retried.
+    vmm.sleep(id, sleep_policy()).unwrap();
+    FAIL_SLEEP_VERIFY.with(|fail| fail.set(true));
+    assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+    FAIL_SLEEP_VERIFY.with(|fail| fail.set(false));
+    assert!(vmm.wake(id, true).unwrap());
     vmm.delete(id).unwrap();
 }
 
