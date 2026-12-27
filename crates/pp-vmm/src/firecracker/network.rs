@@ -5,7 +5,7 @@ mod pool;
 pub(super) use pool::NetworkPool;
 
 use internet::{InternetBudget, InternetCapacity, tracking_policy};
-use link_ioctl::{fence_links_without_dump, link_is_up, lower_link};
+use link_ioctl::{fence_links_without_dump, link_is_up, lower_link, startup_interface_names};
 use pp_profile::{Egress, EgressMode};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,7 +49,7 @@ pub(super) fn fence_unverified_startup_links(
     max_sandboxes: u32,
     verify_sandboxes: impl FnOnce(BTreeMap<String, (u64, bool)>) -> BTreeSet<String>,
 ) -> io::Result<()> {
-    let links = match startup_links() {
+    let links = match startup_links(startup_command("ip")) {
         Ok(links) => links,
         Err(error) => return Err(fence_after_failed_dump(error)),
     };
@@ -158,10 +158,13 @@ fn startup_command(program: &str) -> Command {
     cmd
 }
 
-fn startup_links() -> io::Result<Vec<serde_json::Value>> {
-    let output =
-        output(startup_command("ip").args(["-j", "-d", "address", "show", "type", "veth"]))?;
-    parse_startup_links(&output)
+fn startup_links(mut ip: Command) -> io::Result<Vec<serde_json::Value>> {
+    let output = output(ip.args(["-j", "-d", "address", "show", "type", "veth"]))?;
+    let links = parse_startup_links(&output)?;
+    // Check the current network namespace independently of ip's type filter.
+    // A private network namespace may still have a sysfs mount from the host.
+    verify_startup_link_names(&links, &startup_interface_names()?)?;
+    Ok(links)
 }
 
 fn fence_after_failed_dump(error: io::Error) -> io::Error {
@@ -172,7 +175,10 @@ fn fence_after_failed_dump(error: io::Error) -> io::Error {
 }
 
 fn parse_startup_links(output: &[u8]) -> io::Result<Vec<serde_json::Value>> {
-    let links: Vec<serde_json::Value> = serde_json::from_slice(output).map_err(io::Error::other)?;
+    let mut links: Vec<serde_json::Value> =
+        serde_json::from_slice(output).map_err(io::Error::other)?;
+    // iproute2 6.1 writes an empty object for each link excluded by the type filter.
+    links.retain(|link| !link.as_object().is_some_and(serde_json::Map::is_empty));
     if links.iter().any(|link| {
         link["ifname"].as_str().is_none()
             || link["flags"].as_array().is_none()
@@ -182,6 +188,24 @@ fn parse_startup_links(output: &[u8]) -> io::Result<Vec<serde_json::Value>> {
         return Err(io::Error::other("invalid startup veth inventory"));
     }
     Ok(links)
+}
+
+fn verify_startup_link_names(
+    links: &[serde_json::Value],
+    names: &BTreeSet<String>,
+) -> io::Result<()> {
+    let reported: BTreeSet<_> = links
+        .iter()
+        .filter_map(|link| link["ifname"].as_str())
+        .collect();
+    if let Some(missing) = names.iter().find(|name| {
+        !name.bytes().any(|byte| byte.is_ascii_uppercase()) && !reported.contains(name.as_str())
+    }) {
+        return Err(io::Error::other(format!(
+            "startup veth inventory is missing managed interface {missing}"
+        )));
+    }
+    Ok(())
 }
 
 struct SharedPolicy<'a> {
@@ -336,12 +360,7 @@ impl HostNetwork {
     }
 
     pub(super) fn fence_inventory_links(&self) -> io::Result<()> {
-        let links = output(
-            self.command("ip")
-                .args(["-j", "-d", "address", "show", "type", "veth"]),
-        )
-        .and_then(|links| parse_startup_links(&links))
-        .map_err(fence_after_failed_dump)?;
+        let links = startup_links(self.command("ip")).map_err(fence_after_failed_dump)?;
         fence_inventory_devices(
             links.iter().filter_map(open_runtime_link),
             |device| match self.ip(&[
@@ -1669,6 +1688,34 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn startup_inventory_ignores_only_empty_filter_placeholders() {
+        assert!(parse_startup_links(b"[{},{}]").unwrap().is_empty());
+        let links = parse_startup_links(
+            br#"[{},{"ifname":"ppv001aabbccdd","flags":["UP"],"ifindex":3,
+                  "linkinfo":{"info_kind":"veth"},"ifalias":"paperplanes:ppv001aabbccdd"},{}]"#,
+        )
+        .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(open_runtime_link(&links[0]), Some("ppv001aabbccdd"));
+        let names = BTreeSet::from(["ppv001aabbccdd".to_owned()]);
+        verify_startup_link_names(&links, &names).unwrap();
+        assert!(verify_startup_link_names(&[], &names).is_err());
+
+        for malformed in [
+            "[{},null]",
+            "[{},[]]",
+            r#"[{},{"unexpected":null}]"#,
+            r#"[{},{"ifname":"ppv001aabbccdd","flags":[],"linkinfo":{"info_kind":"veth"}}]"#,
+            r#"[{},{"ifname":"ppv001aabbccdd","flags":[],"ifindex":3,"linkinfo":{"info_kind":"dummy"}}]"#,
+        ] {
+            assert!(
+                parse_startup_links(malformed.as_bytes()).is_err(),
+                "{malformed}"
+            );
+        }
+    }
 
     #[test]
     fn inventory_fences_only_up_runtime_veths() {

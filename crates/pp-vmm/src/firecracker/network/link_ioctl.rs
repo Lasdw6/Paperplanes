@@ -23,22 +23,7 @@ pub(super) fn fence_links_without_dump() -> io::Result<()> {
     // A service can have a private network namespace and an older sysfs
     // mount. Include the kernel's names for the current namespace as well.
     let mut devices = managed_names(sysfs, runtime_device).unwrap_or_default();
-    let (send, receive) = mpsc::sync_channel(1);
-    let enumerate = thread::Builder::new()
-        .name("startup-interface-fallback".into())
-        .spawn(move || {
-            let _ = send.send(interface_names());
-        });
-    let names = enumerate.and_then(|_| {
-        receive
-            .recv_timeout(Duration::from_millis(500))
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "kernel interface enumeration did not finish: {error}"
-                ))
-            })?
-    });
-    match names {
+    match startup_interface_names() {
         Ok(names) => devices.extend(names),
         Err(error) if devices.is_empty() => return Err(error),
         Err(error) => {
@@ -73,6 +58,24 @@ pub(super) fn fence_links_without_dump() -> io::Result<()> {
             && link_is_up(device).unwrap_or(true)
     });
     fence_startup_devices(&devices)
+}
+
+pub(super) fn startup_interface_names() -> io::Result<BTreeSet<String>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    let enumerate = thread::Builder::new()
+        .name("startup-interface-inventory".into())
+        .spawn(move || {
+            let _ = send.send(interface_names());
+        });
+    enumerate.and_then(|_| {
+        receive
+            .recv_timeout(Duration::from_millis(500))
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "kernel interface enumeration did not finish: {error}"
+                ))
+            })?
+    })
 }
 
 fn interface_names() -> io::Result<BTreeSet<String>> {
