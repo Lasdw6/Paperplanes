@@ -1,6 +1,6 @@
 //! Durable single-use checkpoints for VMs that keep their writable drive and identity.
 use super::*;
-use pp_api::power::{SandboxActivity, SandboxPower, SleepState};
+use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState};
 use std::io::Read;
 
 const JOURNAL: &str = "sleep.json";
@@ -13,6 +13,7 @@ const COMMITTING: u8 = 3;
 const VERIFYING: u8 = 4;
 const STATE_BUDGET_MIB: u64 = 16;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_PROBE_FRESHNESS: Duration = Duration::from_secs(1);
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
 // A checkpoint that stays unreadable for this long is treated as lost.
 const MAX_UNREADABLE_MS: u64 = 20_000;
@@ -794,16 +795,35 @@ fn seal_snapshot(path: &Path, created: &File, uid: u32) -> io::Result<u64> {
 }
 
 fn idle_for_sleep(activity: &SandboxActivity, policy: pp_profile::SleepPolicy) -> bool {
-    policy.enabled
-        && activity
-            .cpu_busy_percent
-            .is_some_and(|percent| percent <= 5)
-        && activity
-            .background_processes
-            .is_some_and(|count| count == 0 || policy.allow_background)
-        && activity
-            .network_may_be_active
-            .is_some_and(|active| !active || policy.allow_connections)
+    policy.enabled && activity_refusal(activity, policy).is_none()
+}
+
+fn idle_attempt_cancelled(attempt: u64, epoch: u64, cancelled: u64) -> bool {
+    attempt < epoch || attempt <= cancelled
+}
+
+fn idle_report_is_fresh(sampled: Instant, now: Instant) -> bool {
+    now.checked_duration_since(sampled)
+        .is_some_and(|age| age <= IDLE_PROBE_FRESHNESS)
+}
+
+fn activity_refusal(
+    activity: &SandboxActivity,
+    policy: pp_profile::SleepPolicy,
+) -> Option<IdleSleepRefusal> {
+    use IdleSleepRefusal::*;
+    match (
+        activity.cpu_busy_percent,
+        activity.background_processes,
+        activity.network_may_be_active,
+    ) {
+        _ if activity.guest_operations != 0 || activity.changing_state => Some(Busy),
+        (None, _, _) | (_, None, _) | (_, _, None) => Some(ActivityUnknown),
+        (Some(cpu), _, _) if cpu > 5 => Some(CpuBusy),
+        (_, Some(count), _) if count > 0 && !policy.allow_background => Some(Background),
+        (_, _, Some(true)) if !policy.allow_connections => Some(Connections),
+        _ => None,
+    }
 }
 
 fn snapshot_digests(root: &Path) -> io::Result<[String; 2]> {
@@ -1107,36 +1127,53 @@ impl Firecracker {
         })
     }
 
-    pub(super) fn park(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
+    pub(super) fn park(
+        &self,
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+        automatic: Option<crate::IdleSleepAttempt>,
+    ) -> Result<(), VmmError> {
         let vm = self.machine(id)?;
         self.check_sleep_enabled(&vm)?;
         self.check_sleep_upgrade(id)?;
         let _lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        if automatic.is_some() && vm.releases_compute() {
+            return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AlreadyParked));
+        }
         if vm.sleep_state() == Some(SleepState::Asleep) {
             return Ok(());
+        }
+        if !policy.enabled {
+            return Err(if automatic.is_some() {
+                VmmError::SleepUnavailable
+            } else {
+                VmmError::SleepBusy
+            });
         }
         if vm.sleep_state().is_some()
             || vm.internal.load(Ordering::Acquire)
             || vm.clone_pending.load(Ordering::Acquire)
             || vm.removing.load(Ordering::Acquire)
             || vm.lease_expired.load(Ordering::Acquire)
+            || vm.reattached_paused.load(Ordering::Acquire)
             || !vm.alive().map_err(driver_error)?
-            || vm
-                .state(CreateCheck::default(), Duration::from_secs(3))
-                .map_err(driver_error)?
-                != "Running"
         {
             return Err(VmmError::InvalidState {
                 id,
                 operation: "sleep",
             });
         }
-        vm.guest_operations
-            .compare_exchange(0, BLOCK_GUESTS, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| VmmError::SleepBusy)?;
         vm.sleep_demand.store(CAPTURING, Ordering::Release);
+        if vm
+            .guest_operations
+            .compare_exchange(0, BLOCK_GUESTS, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            vm.sleep_demand.store(0, Ordering::Release);
+            return Err(VmmError::SleepBusy);
+        }
         vm.set_sleep_state(Some(SleepState::Sleeping));
-        let result = self.park_quiesced(id, &vm, policy);
+        let result = self.park_quiesced(id, &vm, policy, automatic);
         let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
         vm.sleep_demand.store(0, Ordering::Release);
         if vm.sleep_state() == Some(SleepState::Sleeping)
@@ -1152,29 +1189,43 @@ impl Firecracker {
         result
     }
 
+    fn check_idle_capture(
+        &self,
+        vm: &Machine,
+        automatic: Option<crate::IdleSleepAttempt>,
+    ) -> Result<(), VmmError> {
+        if let Some(attempt) = automatic {
+            let epoch = *self.idle_sleep_epoch.lock().map_err(lock_error)?;
+            let cancelled = *vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
+            if idle_attempt_cancelled(attempt.number, epoch, cancelled)
+                || vm.sleep_capture_cancelled()
+            {
+                return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request));
+            }
+            if self.wake_slots.load(Ordering::Acquire) > 0 {
+                return Err(VmmError::SleepBusy);
+            }
+            if check_spot_drain().is_err() {
+                return Err(VmmError::SleepBusy);
+            }
+        } else if vm.sleep_capture_cancelled() {
+            return Err(VmmError::SleepBusy);
+        }
+        Ok(())
+    }
+
     fn park_quiesced(
         &self,
         id: Uuid,
         vm: &Machine,
         policy: pp_profile::SleepPolicy,
+        automatic: Option<crate::IdleSleepAttempt>,
     ) -> Result<(), VmmError> {
-        let activity =
-            vm.sleep_probe(false, PROBE_TIMEOUT)
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::Unsupported => VmmError::SleepUnavailable,
-                    _ => probe_error(error),
-                })?;
-        if !idle_for_sleep(&activity, policy) {
-            #[cfg(test)]
-            if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
-                eprintln!("sleep admission refused before sync: {activity:?}");
-            }
-            return Err(VmmError::SleepBusy);
-        }
         let budget = &self.limits.disk_budget;
         let bandwidth = budget.bandwidth_mib_per_sec.get();
+        let image_mib = u64::from(vm.record.config.resources.memory_mb.get()) + STATE_BUDGET_MIB;
         let pause_budget = capture_pause_budget(
-            u64::from(vm.record.config.resources.memory_mb.get()) + STATE_BUDGET_MIB,
+            image_mib,
             budget
                 .write_mib_per_sec
                 .map_or(bandwidth, |limit| limit.get()),
@@ -1185,38 +1236,94 @@ impl Firecracker {
         if pause_budget > MAX_CAPTURE_PAUSE {
             return Err(VmmError::SleepUnavailable);
         }
-        // Flush before taking the host-wide writer, so an unresponsive guest
-        // cannot stop other sandboxes from sleeping while it times out.
-        if vm.sleep_capture_cancelled() {
-            return Err(VmmError::SleepBusy);
+        let check_lease = |lease: Option<SleepLease>| {
+            if vm.hosted.load(Ordering::Acquire) != lease.is_some()
+                || lease.is_some_and(|lease| !lease.can_pause(pause_budget))
+                || automatic
+                    .and_then(|attempt| attempt.lease_cutoff_ms)
+                    .is_some_and(|cutoff| {
+                        crate::unix_millis().map_or(true, |now| {
+                            cutoff.saturating_sub(now) <= (pause_budget.as_secs() + 15) * 1000
+                        })
+                    })
+            {
+                return Err(if automatic.is_some() {
+                    VmmError::IdleSleepRefused(IdleSleepRefusal::Lease)
+                } else {
+                    VmmError::InvalidState {
+                        id,
+                        operation: "sleep without a current lease",
+                    }
+                });
+            }
+            Ok(())
+        };
+        let current_lease = || {
+            Ok::<_, VmmError>(self.leases.sleep_window(id).map_err(driver_error)?.map(
+                |(lease, window, boot_ms)| SleepLease {
+                    lease,
+                    window,
+                    boot_ms,
+                },
+            ))
+        };
+        let space_error = |error| match error {
+            VmmError::HostCapacity {
+                resource: "disk", ..
+            } if automatic.is_some() => VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace),
+            error => error,
+        };
+        if automatic.is_some() {
+            self.check_idle_capture(vm, automatic)?;
+            check_lease(current_lease()?)?;
+            self.check_disk(&*self.machines()?, image_mib)
+                .map_err(space_error)?;
         }
-        vm.sleep_probe(true, PROBE_TIMEOUT).map_err(probe_error)?;
-        if vm.sleep_capture_cancelled() {
-            return Err(VmmError::SleepBusy);
+        if vm
+            .state(CreateCheck::default(), Duration::from_secs(3))
+            .map_err(driver_error)?
+            != "Running"
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "sleep",
+            });
         }
+        let probe_timeout = if automatic.is_some() {
+            Duration::from_secs(5)
+        } else {
+            PROBE_TIMEOUT
+        };
+        let probe = |sync, timeout| {
+            vm.sleep_probe(sync, timeout).map_err(|error| {
+                if error.kind() == io::ErrorKind::Unsupported {
+                    VmmError::SleepUnavailable
+                } else if automatic.is_some() {
+                    VmmError::IdleSleepRefused(IdleSleepRefusal::ActivityUnknown)
+                } else {
+                    probe_error(error)
+                }
+            })
+        };
+        let check_activity = |activity: &SandboxActivity| match activity_refusal(activity, policy) {
+            Some(reason) if automatic.is_some() => Err(VmmError::IdleSleepRefused(reason)),
+            _ if !idle_for_sleep(activity, policy) => Err(VmmError::SleepBusy),
+            _ => Ok(()),
+        };
+        check_activity(&probe(false, probe_timeout)?)?;
+        // Flush before taking the host-wide writer so a slow probe can be bypassed.
+        self.check_idle_capture(vm, automatic)?;
+        check_activity(&probe(true, probe_timeout)?)?;
+        let sampled = Instant::now();
+        self.check_idle_capture(vm, automatic)?;
         let _writer = self
             .sleep_writer
             .try_lock()
             .map_err(|_| VmmError::SleepBusy)?;
-        let _disk = self.reserve_sleep_disk(vm)?;
+        let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self.sleep_compatibility(vm).map_err(driver_error)?;
-        let lease =
-            self.leases
-                .sleep_window(id)
-                .map_err(driver_error)?
-                .map(|(lease, window, boot_ms)| SleepLease {
-                    lease,
-                    window,
-                    boot_ms,
-                });
-        if vm.hosted.load(Ordering::Acquire) != lease.is_some()
-            || lease.is_some_and(|lease| !lease.can_pause(pause_budget))
-        {
-            return Err(VmmError::InvalidState {
-                id,
-                operation: "sleep without a current lease",
-            });
-        }
+        let lease = current_lease()?;
+        check_lease(lease)?;
         let previous = read_journal(&vm.directory).map_err(driver_error)?;
         let boot = previous.as_ref().map_or(1, |journal| journal.boot);
         let mapped_mib = previous
@@ -1245,23 +1352,20 @@ impl Firecracker {
         let mut paused_since = None;
         let mut committed_lease = None;
         let capture = (|| {
-            // Check again immediately before stopping vCPUs. Little is left to
-            // flush, so a guest that needs longer stays awake.
-            let flushed = vm
-                .sleep_probe(true, Duration::from_secs(5))
-                .map_err(probe_error)?;
-            if !idle_for_sleep(&flushed, policy) {
-                #[cfg(test)]
-                if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
-                    eprintln!("sleep admission refused after sync: {flushed:?}");
+            // Automatic capture keeps all guest calls outside the writer. If
+            // journal I/O delayed us, discard the report rather than pausing.
+            if automatic.is_some() {
+                if !idle_report_is_fresh(sampled, Instant::now()) {
+                    return Err(VmmError::IdleSleepRefused(
+                        IdleSleepRefusal::ActivityUnknown,
+                    ));
                 }
-                return Err(VmmError::SleepBusy);
+            } else {
+                check_activity(&probe(true, Duration::from_secs(5))?)?;
             }
-            if vm.sleep_capture_cancelled()
-                || lease.is_some_and(|lease| !lease.can_pause(pause_budget))
-            {
-                return Err(VmmError::SleepBusy);
-            }
+            self.check_idle_capture(vm, automatic)?;
+            self.check_sleep_upgrade(id)?;
+            check_lease(lease)?;
             paused_since = Some(Instant::now());
             vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
                 .map_err(driver_error)?;
@@ -1270,13 +1374,12 @@ impl Firecracker {
             discard_files(vm.root()).map_err(driver_error)?;
             (journal.memory_bytes, journal.state_bytes) =
                 vm.save_sleep_files(pause_budget).map_err(driver_error)?;
-            if vm.sleep_demand.load(Ordering::Acquire) == REQUESTED {
-                return Err(VmmError::SleepBusy);
-            }
+            self.check_idle_capture(vm, automatic)?;
             journal.digests = Some(snapshot_digests(vm.root()).map_err(driver_error)?);
             if paused_since.is_some_and(|start| start.elapsed() > MAX_CAPTURE_PAUSE) {
                 return Err(VmmError::SleepBusy);
             }
+            self.check_idle_capture(vm, automatic)?;
             self.check_sleep_upgrade(id)?;
             if vm.lease_expired.load(Ordering::Acquire) {
                 return Err(VmmError::InvalidState {
@@ -1286,9 +1389,22 @@ impl Firecracker {
             }
             journal.invalidate_backup_epoch(crate::unix_millis()?);
             let lease_guard = vm.sleep_lease_updates.lock().map_err(lock_error)?;
+            // Serialize cancellation with the commit decision. This also covers
+            // requests whose cancellation RPC arrived before the capture RPC.
+            let idle_fence = if let Some(attempt) = automatic {
+                let epoch = self.idle_sleep_epoch.lock().map_err(lock_error)?;
+                let cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
+                if idle_attempt_cancelled(attempt.number, *epoch, *cancelled) {
+                    return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request));
+                }
+                Some((epoch, cancelled))
+            } else {
+                None
+            };
             vm.sleep_demand
                 .compare_exchange(CAPTURING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| VmmError::SleepBusy)?;
+            drop(idle_fence);
             committed_lease = Some(lease_guard);
             Ok(())
         })();
@@ -1411,8 +1527,12 @@ impl Firecracker {
         reset_cold_attempts: bool,
     ) -> Result<bool, VmmError> {
         let vm = self.machine(id)?;
-        self.check_sleep_upgrade(id)?;
         vm.signal_sleep_demand();
+        if self.sleep_enabled {
+            let mut cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
+            *cancelled = (*cancelled).max(crate::create_clock_us());
+        }
+        self.check_sleep_upgrade(id)?;
         let lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
         if vm.sleep_state().is_none() && vm.alive().map_err(driver_error)? {
             return Ok(read_journal(&vm.directory)
@@ -1752,6 +1872,7 @@ impl Firecracker {
                 guest_operations: AtomicUsize::new(BLOCK_GUESTS),
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
+                idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(reserved),
                 sleep_image_mib: AtomicU64::new(journal.storage_mib()),
                 verified_sleep_image: Mutex::new(None),
@@ -1965,6 +2086,144 @@ mod tests {
                 changing_state: false,
             },
             policy
+        ));
+    }
+
+    fn idle_report() -> SandboxActivity {
+        SandboxActivity {
+            guest_operations: 0,
+            background_processes: Some(0),
+            network_may_be_active: Some(false),
+            vmgenid: true,
+            cpu_busy_percent: Some(0),
+            changing_state: false,
+        }
+    }
+
+    fn idle_policy() -> pp_profile::SleepPolicy {
+        pp_profile::SleepPolicy {
+            enabled: true,
+            idle_seconds: std::num::NonZeroU32::MIN,
+            max_sleep_seconds: std::num::NonZeroU32::MIN,
+            allow_background: false,
+            allow_connections: false,
+        }
+    }
+
+    #[test]
+    fn idle_sleep_busy_guests_are_refused_even_with_allowances() {
+        let policy = pp_profile::SleepPolicy {
+            allow_background: true,
+            allow_connections: true,
+            ..idle_policy()
+        };
+        for report in [
+            SandboxActivity {
+                guest_operations: 1,
+                ..idle_report()
+            },
+            SandboxActivity {
+                changing_state: true,
+                ..idle_report()
+            },
+        ] {
+            assert_eq!(
+                activity_refusal(&report, policy),
+                Some(IdleSleepRefusal::Busy)
+            );
+        }
+        let cpu = SandboxActivity {
+            cpu_busy_percent: Some(6),
+            ..idle_report()
+        };
+        assert_eq!(
+            activity_refusal(&cpu, policy),
+            Some(IdleSleepRefusal::CpuBusy)
+        );
+    }
+
+    #[test]
+    fn idle_sleep_background_and_connections_require_their_own_allowances() {
+        let background = SandboxActivity {
+            background_processes: Some(1),
+            ..idle_report()
+        };
+        let connections = SandboxActivity {
+            network_may_be_active: Some(true),
+            ..idle_report()
+        };
+        let policy = idle_policy();
+        assert_eq!(
+            activity_refusal(&background, policy),
+            Some(IdleSleepRefusal::Background)
+        );
+        assert_eq!(
+            activity_refusal(&connections, policy),
+            Some(IdleSleepRefusal::Connections)
+        );
+        let allow_background = pp_profile::SleepPolicy {
+            allow_background: true,
+            ..policy
+        };
+        let allow_connections = pp_profile::SleepPolicy {
+            allow_connections: true,
+            ..policy
+        };
+        assert_eq!(activity_refusal(&background, allow_background), None);
+        assert_eq!(activity_refusal(&connections, allow_connections), None);
+        assert_eq!(
+            activity_refusal(&background, allow_connections),
+            Some(IdleSleepRefusal::Background)
+        );
+        assert_eq!(
+            activity_refusal(&connections, allow_background),
+            Some(IdleSleepRefusal::Connections)
+        );
+    }
+
+    #[test]
+    fn idle_sleep_missing_reports_fail_closed_even_with_allowances() {
+        let policy = pp_profile::SleepPolicy {
+            allow_background: true,
+            allow_connections: true,
+            ..idle_policy()
+        };
+        for report in [
+            SandboxActivity {
+                background_processes: None,
+                ..idle_report()
+            },
+            SandboxActivity {
+                network_may_be_active: None,
+                ..idle_report()
+            },
+            SandboxActivity {
+                cpu_busy_percent: None,
+                ..idle_report()
+            },
+        ] {
+            assert_eq!(
+                activity_refusal(&report, policy),
+                Some(IdleSleepRefusal::ActivityUnknown)
+            );
+        }
+    }
+
+    #[test]
+    fn idle_sleep_cancel_or_restart_fences_earlier_attempts() {
+        assert!(!idle_attempt_cancelled(100, 90, 99));
+        assert!(idle_attempt_cancelled(100, 90, 100));
+        assert!(idle_attempt_cancelled(100, 101, 99));
+        assert!(!idle_attempt_cancelled(102, 101, 100));
+    }
+
+    #[test]
+    fn idle_sleep_old_reports_cannot_authorize_a_pause() {
+        let sample = Instant::now();
+        assert!(idle_report_is_fresh(sample, sample + IDLE_PROBE_FRESHNESS));
+        assert!(!idle_report_is_fresh(
+            sample,
+            sample + IDLE_PROBE_FRESHNESS + Duration::from_millis(1)
         ));
     }
 

@@ -29,6 +29,13 @@ use uuid::Uuid;
 
 pub const SCHEMA_VERSION: u32 = 13;
 
+pub struct IdleSleepCandidate {
+    pub policy: pp_profile::SleepPolicy,
+    pub eligible: bool,
+    pub hosted: bool,
+    pub lease_cutoff_ms: Option<u64>,
+}
+
 pub struct BackupCandidate {
     pub account: Option<String>,
     pub paused_at_ms: Option<u64>,
@@ -408,6 +415,57 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn idle_sleep_candidates(
+        &self,
+        node: &str,
+        now_ms: u64,
+        only_id: Option<Uuid>,
+    ) -> Result<HashMap<Uuid, IdleSleepCandidate>, StoreError> {
+        let mut statement = self.db.prepare_cached(
+            r#"SELECT p.sandbox_id, p.policy,
+                      s.ready = 1 AND s.state = 'running' AND s.reclaiming = 0
+                        AND s.unpublished_since_ms IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM hosted_enrollment WHERE draining = 1)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM admission_control
+                            WHERE teardown_fence_token IS NOT NULL
+                              AND (teardown_destroy_started = 1 OR teardown_fence_expires_at_ms > ?3)
+                        )
+                        AND (h.sandbox_id IS NULL OR (
+                            json_extract(h.summary, '$.state') = 'running'
+                            AND h.expires_at_ms > ?3 + 15000
+                            AND (l.change IS NULL OR json_extract(l.change, '$.expires_at_ms') > ?3 + 15000)
+                        )),
+                      h.sandbox_id IS NOT NULL,
+                      MIN(h.expires_at_ms, COALESCE(json_extract(l.change, '$.expires_at_ms'), h.expires_at_ms))
+               FROM sandbox_sleep_policies p
+               JOIN sandboxes s ON s.account_id = p.account_id AND s.id = p.sandbox_id
+               LEFT JOIN hosted_sandboxes h ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
+               LEFT JOIN hosted_lease_changes l ON l.runtime_account_id = s.account_id
+                   AND l.sandbox_id = s.id AND l.account_id = h.account_id AND l.host_id = h.host_id
+               WHERE p.account_id = ?1 AND s.node_id = ?2 AND s.deleted = 0 AND s.dead = 0
+                 AND (?4 IS NULL OR s.id = ?4)
+                 AND json_extract(p.policy, '$.enabled') = 1
+                 AND json_type(s.labels, '$."ppr.ignore"') IS NULL"#,
+        )?;
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        let candidates =
+            statement.query_map(params![self.account_id, node, now_ms, only_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    IdleSleepCandidate {
+                        policy: hosted::deserialize_column(row, 1)?,
+                        eligible: row.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                        hosted: row.get(3)?,
+                        lease_cutoff_ms: row
+                            .get::<_, Option<i64>>(4)?
+                            .and_then(|ms| u64::try_from(ms).ok()),
+                    },
+                ))
+            })?;
+        Ok(candidates.collect::<Result<_, _>>()?)
     }
 
     pub fn sandbox_sleep_policy(
@@ -1205,6 +1263,137 @@ mod tests {
             .unwrap();
         store.register_catalog(&profiles, &node).unwrap();
         assert!(store.profile_definitions().unwrap().contains(profile));
+    }
+
+    fn idle_catalog() -> (Store, Uuid) {
+        let mut store = Store::in_memory("idle-catalog").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        store
+            .set_profile_sleep_policy(
+                "agent",
+                pp_profile::SleepPolicy {
+                    enabled: true,
+                    idle_seconds: std::num::NonZeroU32::MIN,
+                    allow_background: false,
+                    allow_connections: false,
+                    max_sleep_seconds: std::num::NonZeroU32::MIN,
+                },
+            )
+            .unwrap();
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 3, 3)
+            .unwrap();
+        (store, sandbox.id)
+    }
+
+    #[test]
+    fn idle_catalog_checks_readiness_and_lifecycle() {
+        let (store, id) = idle_catalog();
+        let candidates = || {
+            store
+                .idle_sleep_candidates("node", 50_000, Some(id))
+                .unwrap()
+        };
+        assert!(
+            !candidates()[&id].eligible,
+            "a pending reservation cannot sleep"
+        );
+        store
+            .db
+            .execute("UPDATE sandboxes SET ready=1", [])
+            .unwrap();
+        assert!(candidates()[&id].eligible);
+        store
+            .update_sandbox_state(id, SandboxState::Paused)
+            .unwrap();
+        assert!(!candidates()[&id].eligible, "a paused sandbox cannot sleep");
+        store
+            .update_sandbox_state(id, SandboxState::Running)
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE sandboxes SET labels = json_object('ppr.ignore', 'yes')",
+                [],
+            )
+            .unwrap();
+        assert!(candidates().is_empty(), "a protected sandbox cannot sleep");
+        store
+            .db
+            .execute("UPDATE sandboxes SET labels = '{}', dead=1", [])
+            .unwrap();
+        assert!(candidates().is_empty(), "a dead sandbox cannot sleep");
+        assert!(
+            store
+                .idle_sleep_candidates("other-node", 50_000, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn idle_catalog_respects_drain_and_lease_cutoffs() {
+        let (store, id) = idle_catalog();
+        store
+            .db
+            .execute("UPDATE sandboxes SET ready=1", [])
+            .unwrap();
+        assert!(
+            store
+                .pin_hosted_enrollment("account", "host", "https://example.test")
+                .unwrap()
+        );
+        let candidates = |ms| store.idle_sleep_candidates("node", ms, Some(id)).unwrap();
+        store.db.execute(
+            "INSERT INTO hosted_sandboxes (account_id, host_id, sandbox_id, runtime_account_id, expires_at_ms, summary)
+             VALUES ('account','host',?1,'idle-catalog',60_000,json_object('state','running'))", [id],
+        ).unwrap();
+        assert!(candidates(44_999)[&id].eligible);
+        assert!(
+            !candidates(45_000)[&id].eligible,
+            "a lease close to expiry cannot sleep"
+        );
+        assert!(
+            !candidates(60_000)[&id].eligible,
+            "an expired lease cannot sleep"
+        );
+        store
+            .db
+            .execute("UPDATE hosted_enrollment SET draining=1", [])
+            .unwrap();
+        assert!(
+            !candidates(40_000)[&id].eligible,
+            "draining blocks automatic sleep"
+        );
+        store
+            .db
+            .execute("UPDATE hosted_enrollment SET draining=0", [])
+            .unwrap();
+        store.db.execute(
+            "INSERT INTO hosted_lease_changes (account_id, host_id, sandbox_id, runtime_account_id, change)
+             VALUES ('account','host',?1,'idle-catalog',json_object('expires_at_ms',50_000))", [id],
+        ).unwrap();
+        let earlier = candidates(40_000);
+        assert!(
+            !earlier[&id].eligible,
+            "a staged earlier lease cutoff must be honored"
+        );
+        assert_eq!(earlier[&id].lease_cutoff_ms, Some(50_000));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub(crate) mod backup;
 pub(crate) mod hosted;
+mod idle_sleep;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
@@ -115,6 +116,7 @@ pub(crate) struct Runtime {
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
     sleep_support: Mutex<Option<(Instant, bool)>>,
+    idle_sleep: idle_sleep::IdleSleep,
     release_hosted_disks: AtomicBool,
     release_cursor: Mutex<Uuid>,
 }
@@ -300,6 +302,17 @@ impl Runtime {
                 protocol_version: NODE_PROTOCOL_VERSION.into(),
             },
         )?;
+        let idle_sleep_enabled = matches!(&backend, Backend::Node(node)
+            if matches!(node.call_with_timeout(NodeRequest::BeginIdleSleep, Some(Duration::from_secs(2))),
+                Ok(NodeReply::SleepSupported(true))));
+        let idle_sleep = idle_sleep::IdleSleep::new(
+            idle_sleep_enabled,
+            if idle_sleep_enabled {
+                store.idle_sleep_candidates(backend.id(), now_ms()?, None)?
+            } else {
+                HashMap::new()
+            },
+        );
         let reader = store.open_reader()?.map(Mutex::new);
         let profiles = store
             .profile_definitions()?
@@ -329,6 +342,7 @@ impl Runtime {
             storage,
             hosted_enabled,
             sleep_support: Mutex::new(None),
+            idle_sleep,
             release_hosted_disks: AtomicBool::new(false),
             release_cursor: Mutex::new(Uuid::nil()),
         };
@@ -403,6 +417,7 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        health.idle_sleep = self.idle_sleep.health();
         health.degraded = health.reconciliation.degraded
             || health.unexpected_paused_sandboxes > 0
             || health.warm_pools.values().any(|pool| pool.degraded)
@@ -936,6 +951,9 @@ impl Runtime {
 
     fn finish_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
         let started = Instant::now();
+        if self.idle_sleep.enabled() {
+            self.idle_sleep.track(&*self.read_store()?, id, false);
+        }
         let committed = self.reservation_writer.write(Write::Ready(id))?;
         CreatePhase::record(id, "ready_store_wait", committed.wait);
         CreatePhase::record(id, "ready_commit", committed.commit);
@@ -1055,15 +1073,21 @@ impl Runtime {
         drop(_guard);
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
         let power = self.power(id)?;
-        let backup = self.backup_policy();
-        if power.parked_at_ms.is_some()
-            && backup.retention_days.is_some()
-            && backup.hosted == hosted
-            && let Err(error) = self.capture_newly_parked(sandbox, hosted)
-        {
-            tracing::warn!(sandbox = %id, %error, "parked disk backup will retry during maintenance");
+        if power.parked_at_ms.is_some() {
+            self.idle_sleep.check_power_on_request(id);
+            self.backup_after_sleep(sandbox, hosted);
         }
         Ok(power)
+    }
+
+    fn backup_after_sleep(&self, sandbox: Sandbox, hosted: bool) {
+        let backup = self.backup_policy();
+        if backup.retention_days.is_some()
+            && backup.hosted == hosted
+            && self.capture_newly_parked(sandbox, hosted).is_err()
+        {
+            tracing::warn!("parked disk backup will retry during maintenance");
+        }
     }
 
     pub(crate) fn wake(
@@ -1089,6 +1113,7 @@ impl Runtime {
         let NodeReply::Woke(memory_restored) = reply else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
+        self.idle_sleep_woke(id);
         let power = self.power(id)?;
         Ok(pp_api::power::WakeResult {
             sandbox,
@@ -1212,6 +1237,7 @@ impl Runtime {
         else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
+        self.idle_sleep_woke(id);
         let power = self.power(id)?;
         Ok((power.boot, power.wake_reason.is_some()))
     }
@@ -1463,6 +1489,8 @@ impl Runtime {
         store.clear_expired_teardown_fence(now)?;
         let (fence, inventory) =
             store.acquire_teardown_fence(&request.operation_id, lease_ms, now, &token)?;
+        drop(store);
+        self.cancel_idle_sleeps();
         Ok(teardown_fence_view(fence, inventory.items))
     }
 

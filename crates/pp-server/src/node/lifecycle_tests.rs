@@ -36,7 +36,24 @@ struct DeleteGate {
     released: AtomicBool,
 }
 
+#[derive(Default)]
+struct IdleSleepFixture {
+    probes: Mutex<Vec<Uuid>>,
+    refuse: Mutex<Option<Uuid>>,
+    hold: Mutex<Option<IdleSleepGate>>,
+    cancelled: Mutex<HashMap<Uuid, u64>>,
+    cancellation: tokio::sync::Notify,
+    parked: Mutex<std::collections::HashSet<Uuid>>,
+}
+
+struct IdleSleepGate {
+    id: Uuid,
+    entered: oneshot::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
 struct TestVmm {
+    idle_sleep: Option<Arc<IdleSleepFixture>>,
     driver: FakeVmm,
     inventory_gap: Arc<AtomicBool>,
     accepted_disk_wake: Option<Arc<AtomicBool>>,
@@ -64,6 +81,7 @@ impl TestVmm {
     fn new(artifacts: PathBuf) -> Self {
         Self {
             driver: FakeVmm::default(),
+            idle_sleep: None,
             inventory_gap: Arc::default(),
             accepted_disk_wake: None,
             artifacts,
@@ -196,7 +214,62 @@ impl Vmm for TestVmm {
         self.driver.pause(id)
     }
 
-    fn wake(&self, _id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+    fn begin_idle_sleep(&self) -> bool {
+        self.idle_sleep.is_some()
+    }
+
+    fn idle_sleep(
+        &self,
+        id: Uuid,
+        _: pp_profile::SleepPolicy,
+        attempt: pp_vmm::IdleSleepAttempt,
+    ) -> Result<(), VmmError> {
+        use pp_api::power::IdleSleepRefusal::*;
+        let fixture = self.idle_sleep.as_ref().unwrap();
+        fixture.probes.lock().unwrap().push(id);
+        let mut refuse = fixture.refuse.lock().unwrap();
+        if *refuse == Some(id) {
+            *refuse = None;
+            return Err(VmmError::IdleSleepRefused(DiskSpace));
+        }
+        drop(refuse);
+        let mut hold = fixture.hold.lock().unwrap();
+        let gate = hold.take_if(|gate| gate.id == id);
+        drop(hold);
+        if let Some(gate) = gate {
+            gate.entered.send(()).unwrap();
+            gate.release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if fixture
+            .cancelled
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|number| *number >= attempt.number)
+        {
+            return Err(VmmError::IdleSleepRefused(Request));
+        }
+        self.driver.pause(id)?;
+        fixture.parked.lock().unwrap().insert(id);
+        Ok(())
+    }
+
+    fn cancel_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
+        let fixture = self.idle_sleep.as_ref().unwrap();
+        let mut cancellations = fixture.cancelled.lock().unwrap();
+        let previous = cancellations.entry(id).or_default();
+        *previous = (*previous).max(attempt);
+        fixture.cancellation.notify_one();
+        Ok(())
+    }
+
+    fn wake(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        if let Some(fixture) = self.idle_sleep.as_ref() {
+            if fixture.parked.lock().unwrap().remove(&id) {
+                self.driver.resume(id)?;
+            }
+            return Ok(true);
+        }
         let accepted = self
             .accepted_disk_wake
             .as_ref()
@@ -208,7 +281,25 @@ impl Vmm for TestVmm {
         Ok(false)
     }
 
-    fn sandbox_power(&self, _id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+    fn sandbox_power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        use pp_api::power::{SandboxPower, SleepState};
+        if let Some(fixture) = self.idle_sleep.as_ref() {
+            let parked = fixture.parked.lock().unwrap().contains(&id);
+            return Ok(SandboxPower {
+                generation: 1,
+                boot: 1,
+                power: if parked {
+                    SleepState::Asleep
+                } else {
+                    SleepState::Awake
+                },
+                snapshot_bytes: 0,
+                wake_reason: None,
+                pause_ms: 0,
+                parked_at_ms: parked.then_some(1),
+                waiting_for_boot_confirmation: false,
+            });
+        }
         if self.accepted_disk_wake.is_none() {
             return Err(VmmError::SleepUnavailable);
         }
@@ -1925,4 +2016,189 @@ fn an_ownerless_jail_does_not_block_concurrent_hosted_creates() {
         }
     });
     assert_eq!(fixture.starts.load(Ordering::Relaxed), concurrent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_sleep_runtime_restarts_tracks_requests_and_bypasses_a_slow_probe() {
+    use axum::{body::Body, http::Request};
+    use pp_api::power::{IdleSleepRefusal, SleepState};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let control = Arc::new(IdleSleepFixture::default());
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.idle_sleep = Some(Arc::clone(&control));
+    let (address, server) = serve_fixture(fixture).await;
+    let database = artifacts.path().join("idle.sqlite");
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    profiles[0].start = StartMode::Cold;
+    let mut disabled = profiles[0].clone();
+    disabled.id = "idle-off".into();
+    let policy = pp_profile::SleepPolicy {
+        enabled: true,
+        idle_seconds: NonZeroU32::MIN,
+        allow_background: false,
+        allow_connections: false,
+        max_sleep_seconds: NonZeroU32::new(3600).unwrap(),
+    };
+    profiles[0].sleep = Some(policy);
+    disabled.sleep = Some(pp_profile::SleepPolicy {
+        enabled: false,
+        ..policy
+    });
+    let profile = profiles[0].id.clone();
+    let disabled_profile = disabled.id.clone();
+    profiles.push(disabled);
+
+    // Leave the clock under test control by constructing the runtime outside Tokio.
+    let open = move || {
+        crate::runtime_state(
+            Store::open(&database, "idle-test").unwrap(),
+            &profiles,
+            Some(client(address)),
+            NonZeroU32::new(3).unwrap(),
+        )
+        .unwrap()
+    };
+    let (state, oldest, newer, disabled) = thread::spawn(move || {
+        let state = open();
+        let create = |profile_id: String, labels| {
+            let request = CreateSandbox { profile_id, labels };
+            let CreateOutcome::Ready(sandbox, _) = state
+                .runtime
+                .create(&request, None, Instant::now(), Instant::now())
+                .unwrap()
+            else {
+                panic!("expected a new sandbox");
+            };
+            state.runtime.publish_sandbox(sandbox.id).unwrap();
+            sandbox.id
+        };
+        let oldest = create(profile.clone(), Default::default());
+        let newer = create(profile.clone(), Default::default());
+        let disabled = create(disabled_profile, Default::default());
+        let extra = CreateSandbox {
+            profile_id: profile,
+            labels: Default::default(),
+        };
+        assert!(matches!(
+            state
+                .runtime
+                .create(&extra, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Capacity(_))
+        ));
+        drop(state);
+        (open(), oldest, newer, disabled)
+    })
+    .join()
+    .unwrap();
+
+    let runtime = Arc::clone(&state.runtime);
+    let select = |at| {
+        let runtime = Arc::clone(&runtime);
+        spawn_blocking(move || runtime.select_idle_sleep(at).unwrap())
+    };
+    let run = |(id, candidate, attempt)| {
+        let runtime = Arc::clone(&runtime);
+        spawn_blocking(move || runtime.run_idle_sleep(id, candidate, attempt, None))
+    };
+    assert!(
+        select(Instant::now()).await.unwrap().is_none(),
+        "restart must reset idle"
+    );
+    assert!(runtime.track_idle_request(disabled, false).is_none());
+    assert!(
+        control.probes.lock().unwrap().is_empty(),
+        "admission pressure cannot trigger sleep"
+    );
+
+    let active = runtime.track_idle_request(newer, false).unwrap();
+    *control.refuse.lock().unwrap() = Some(oldest);
+    let future = || Instant::now() + Duration::from_secs(10);
+    let first = select(future()).await.unwrap().unwrap();
+    assert_eq!(first.0, oldest);
+    run(first).await.unwrap();
+    let idle_boundary = Duration::from_millis(1100 + u64::from(oldest.as_bytes()[15]) * 12);
+    assert!(
+        select(Instant::now() + idle_boundary)
+            .await
+            .unwrap()
+            .is_none(),
+        "refusal must back off"
+    );
+    assert_eq!(
+        runtime.recovery_health().idle_sleep.unwrap().refusals[&IdleSleepRefusal::DiskSpace],
+        1
+    );
+
+    drop(active);
+    let second = select(future()).await.unwrap().unwrap();
+    assert_eq!(second.0, oldest, "the oldest due sandbox goes first");
+    let (entered, wait_for_probe) = oneshot::channel();
+    let (release, probe_gate) = mpsc::channel();
+    *control.hold.lock().unwrap() = Some(IdleSleepGate {
+        id: oldest,
+        entered,
+        release: probe_gate,
+    });
+    let slow = run(second);
+    tokio::time::timeout(Duration::from_secs(3), wait_for_probe)
+        .await
+        .unwrap()
+        .unwrap();
+    let third = select(future()).await.unwrap().unwrap();
+    assert_eq!(third.0, newer);
+    run(third).await.unwrap();
+    assert!(control.parked.lock().unwrap().contains(&newer));
+    assert!(!slow.is_finished(), "the slow probe must still be waiting");
+
+    let app = crate::v0_router(state, RuntimeToken::new(TOKEN).unwrap());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v0/sandboxes/{oldest}"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(3), control.cancellation.notified())
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    slow.await.unwrap();
+    let health = runtime.recovery_health().idle_sleep.unwrap();
+    assert_eq!(health.sleeps, 1);
+    assert_eq!(health.refusals[&IdleSleepRefusal::Request], 1);
+    assert!(!control.parked.lock().unwrap().contains(&oldest));
+
+    let waking = Arc::clone(&runtime);
+    spawn_blocking(move || {
+        assert_eq!(waking.power(newer).unwrap().power, SleepState::Asleep);
+        let result = waking.wake(newer, false, false).unwrap();
+        assert_eq!(result.sandbox.id, newer);
+        assert_eq!(result.sandbox.state, SandboxState::Running);
+        assert_eq!(waking.power(newer).unwrap().power, SleepState::Awake);
+    })
+    .await
+    .unwrap();
+    assert_eq!(runtime.recovery_health().idle_sleep.unwrap().wakes, 1);
+    assert!(
+        select(Instant::now()).await.unwrap().is_none(),
+        "wake restarts the idle interval"
+    );
+    let (id, candidate, attempt) = select(future()).await.unwrap().unwrap();
+    let marker = artifacts.path().join("upgrade");
+    fs::write(&marker, b"").unwrap();
+    spawn_blocking(move || runtime.run_idle_sleep(id, candidate, attempt, Some(&marker)))
+        .await
+        .unwrap();
+    assert_eq!(
+        *control.probes.lock().unwrap(),
+        [oldest, oldest, newer],
+        "an upgrade blocks capture"
+    );
+    server.abort();
 }

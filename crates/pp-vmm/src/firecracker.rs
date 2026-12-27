@@ -120,6 +120,7 @@ pub struct Firecracker {
     metadata: SnapshotMetadata,
     sleep_enabled: bool,
     sleep_writer: Mutex<()>,
+    idle_sleep_epoch: Mutex<u64>,
     wake_slots: AtomicUsize,
     wake_reserve_slots: u32,
     _lock: File,
@@ -174,6 +175,7 @@ struct Machine {
     guest_operations: AtomicUsize,
     sleep_phase: std::sync::atomic::AtomicU8,
     sleep_demand: std::sync::atomic::AtomicU8,
+    idle_sleep_cancelled: Mutex<u64>,
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
@@ -596,6 +598,7 @@ impl Firecracker {
             },
             sleep_enabled: false,
             sleep_writer: Mutex::new(()),
+            idle_sleep_epoch: Mutex::new(0),
             wake_slots: AtomicUsize::new(0),
             wake_reserve_slots: 1,
             _lock: lock,
@@ -653,6 +656,7 @@ impl Firecracker {
                 guest_operations: AtomicUsize::new(0),
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
+                idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
                 verified_sleep_image: Mutex::new(None),
@@ -853,6 +857,7 @@ impl Firecracker {
             guest_operations: AtomicUsize::new(0),
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
+            idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
@@ -1597,7 +1602,36 @@ impl Vmm for Firecracker {
     }
 
     fn sleep(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
-        self.park(id, policy)
+        self.park(id, policy, None)
+    }
+
+    fn begin_idle_sleep(&self) -> bool {
+        if self.sleep_enabled
+            && cfg!(target_arch = "x86_64")
+            && let Ok(mut epoch) = self.idle_sleep_epoch.lock()
+        {
+            // A restarted API has no history of guest activity. Disarm any
+            // attempt its previous process left running on this node.
+            *epoch = crate::create_clock_us();
+            return true;
+        }
+        false
+    }
+
+    fn idle_sleep(
+        &self,
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+        attempt: crate::IdleSleepAttempt,
+    ) -> Result<(), VmmError> {
+        self.park(id, policy, Some(attempt))
+    }
+
+    fn cancel_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
+        let vm = self.machine(id)?;
+        let mut cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
+        *cancelled = (*cancelled).max(attempt);
+        Ok(())
     }
 
     fn wake(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
@@ -4368,6 +4402,7 @@ mod tests {
             guest_operations: AtomicUsize::new(0),
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
+            idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),

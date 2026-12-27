@@ -73,6 +73,29 @@ pub struct PowerCapacity {
     pub wake_reserve: usize,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleSleepRefusal {
+    ActivityUnknown,
+    Background,
+    Connections,
+    CpuBusy,
+    Busy,
+    DiskSpace,
+    Lease,
+    Unavailable,
+    Request,
+    AlreadyParked,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct IdleSleepHealth {
+    pub sleeps: u64,
+    pub wakes: u64,
+    pub refusals: std::collections::BTreeMap<IdleSleepRefusal, u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct HostedCapacity {
     #[serde(flatten)]

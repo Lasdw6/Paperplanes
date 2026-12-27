@@ -569,7 +569,7 @@ async fn require_data_proof(
         request.uri().path()
     );
     let method = request.method().clone();
-    let (access, mut revoked, registration) = state
+    let (access, mut revoked, registration, _activity) = state
         .run(move |state| {
             let mut active = state.active.lock().map_err(|_| DataFailure::UNAVAILABLE)?;
             let mut store = state.host.app.runtime.store()?;
@@ -598,7 +598,9 @@ async fn require_data_proof(
                 active: Arc::clone(&state.active),
                 access: Arc::clone(&access),
             });
-            Ok((access, revoked, registration))
+            drop(store);
+            let activity = state.host.app.runtime.track_idle_request(id, true);
+            Ok((access, revoked, registration, activity))
         })
         .await?;
     // Keep the cancellation sender registered until the final access check.

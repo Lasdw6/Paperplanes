@@ -134,6 +134,8 @@ pub struct RecoveryHealth {
     /// State backup operations on the local node and shared S3 coordination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_sleep: Option<power::IdleSleepHealth>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

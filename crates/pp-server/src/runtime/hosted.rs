@@ -460,6 +460,7 @@ impl Runtime {
                     "hosted attempt is no longer pending",
                 ));
         }
+        self.idle_sleep.track(&store, id, true);
         Ok(store.publish_hosted(
             attempt,
             &HostedRecord {
@@ -1113,6 +1114,10 @@ impl Runtime {
             draining: request.draining,
         };
         store.save_hosted_drain(receipt, &outcome, request.draining)?;
+        drop(store);
+        if request.draining {
+            self.cancel_idle_sleeps();
+        }
         Ok(outcome)
     }
 }

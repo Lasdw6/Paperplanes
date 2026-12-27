@@ -90,6 +90,16 @@ pub(crate) enum NodeRequest {
         paused: bool,
     },
     SleepSupported,
+    BeginIdleSleep,
+    IdleSleep {
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+        attempt: pp_vmm::IdleSleepAttempt,
+    },
+    CancelIdleSleep {
+        id: Uuid,
+        attempt: u64,
+    },
     Sleep {
         id: Uuid,
         policy: pp_profile::SleepPolicy,
@@ -175,6 +185,7 @@ pub(crate) enum NodeReply {
     Activity(pp_api::power::SandboxActivity),
     SleepUnavailable,
     SleepBusy,
+    IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
     ColdWakeExhausted,
     BootConfirmationRequired,
@@ -450,6 +461,7 @@ impl NodeClient {
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
+            NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
             NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
@@ -866,6 +878,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
+        Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
         Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
@@ -978,6 +991,15 @@ pub(crate) fn apply(
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
         NodeRequest::SleepSupported => return Ok(NodeReply::SleepSupported(vmm.sleep_available())),
         NodeRequest::Sleep { id, policy } => vmm.sleep(id, policy)?,
+        NodeRequest::BeginIdleSleep => {
+            return Ok(NodeReply::SleepSupported(vmm.begin_idle_sleep()));
+        }
+        NodeRequest::IdleSleep {
+            id,
+            policy,
+            attempt,
+        } => vmm.idle_sleep(id, policy, attempt)?,
+        NodeRequest::CancelIdleSleep { id, attempt } => vmm.cancel_idle_sleep(id, attempt)?,
         NodeRequest::Wake {
             id,
             allow_memory_loss,

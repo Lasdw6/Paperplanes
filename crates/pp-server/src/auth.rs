@@ -1,4 +1,4 @@
-use crate::http_error::HttpError;
+use crate::{http_error::HttpError, runtime::Runtime};
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, header},
@@ -124,7 +124,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) async fn require_bearer(
-    State(expected): State<RuntimeToken>,
+    State((expected, runtime)): State<(RuntimeToken, Arc<Runtime>)>,
     request: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
@@ -141,19 +141,20 @@ pub(crate) async fn require_bearer(
         }
         _ => Scope::Operate,
     };
-    require_scope(expected, request, next, required).await
+    require_scope(expected, runtime, request, next, required).await
 }
 
 pub(crate) async fn require_admin(
-    State(expected): State<RuntimeToken>,
+    State((expected, runtime)): State<(RuntimeToken, Arc<Runtime>)>,
     request: Request,
     next: Next,
 ) -> Result<Response, HttpError> {
-    require_scope(expected, request, next, Scope::Admin).await
+    require_scope(expected, runtime, request, next, Scope::Admin).await
 }
 
 async fn require_scope(
     expected: RuntimeToken,
+    runtime: Arc<Runtime>,
     request: Request,
     next: Next,
     required: Scope,
@@ -172,5 +173,16 @@ async fn require_scope(
             "insufficient token scope",
         ));
     }
+    let _activity = if runtime.tracks_idle_requests() {
+        request
+            .uri()
+            .path()
+            .strip_prefix("/v0/sandboxes/")
+            .and_then(|path| path.split('/').next())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .and_then(|id| runtime.track_idle_request(id, false))
+    } else {
+        None
+    };
     Ok(next.run(request).await)
 }

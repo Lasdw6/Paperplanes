@@ -143,7 +143,26 @@ impl AppState {
     }
 
     async fn guest(self, id: Uuid, request: GuestRequest) -> Result<Reply, HttpError> {
+        let activity = self.runtime.track_idle_request(id, false);
         let result = async {
+            if activity
+                .as_ref()
+                .is_some_and(|activity| activity.needs_wake_check())
+            {
+                let until = tokio::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    let wake = self
+                        .clone()
+                        .run_runtime(move |runtime| runtime.wake_standalone_idle(id));
+                    match tokio::time::timeout_at(until, wake).await {
+                        Ok(Err(RuntimeError::Driver(pp_vmm::VmmError::SleepBusy))) => {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        Ok(result) => break result?,
+                        Err(_) => return Err(pp_vmm::VmmError::GuestQueueTimeout.into()),
+                    }
+                }
+            }
             let exec = matches!(&request, GuestRequest::Exec { .. });
             let admission = exec.then(Instant::now);
             let authorize = self
@@ -510,6 +529,7 @@ fn runtime_state_with_gate(
         create_queue_limit,
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        state.runtime.idle_sleep_scheduler(gate.clone());
         let backup_runtime = Arc::downgrade(&state.runtime);
         let backup_gate = gate.clone();
         handle.spawn(async move {
@@ -670,7 +690,7 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
         .route("/v0/nodes/{node_id}", get(get_node))
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(middleware::from_fn_with_state(
-            token.clone(),
+            (token.clone(), Arc::clone(&state.runtime)),
             auth::require_bearer,
         ))
         .with_state(state.clone());
@@ -696,7 +716,10 @@ fn v0_router(state: AppState, token: RuntimeToken) -> Router {
             post(begin_teardown_destroy),
         )
         .method_not_allowed_fallback(method_not_allowed)
-        .route_layer(middleware::from_fn_with_state(token, auth::require_admin))
+        .route_layer(middleware::from_fn_with_state(
+            (token, Arc::clone(&state.runtime)),
+            auth::require_admin,
+        ))
         .with_state(state);
     health
         .merge(api)

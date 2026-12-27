@@ -1,7 +1,7 @@
 # Same-host sandbox sleep
 
-Sleep is an explicit operation. Start the node with `--sleep-enabled` or
-`PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
+For explicit or automatic sleep, start the node with `--sleep-enabled` or
+`PP_NODE_SLEEP_ENABLED=true` and enable the sandbox profile's `sleep` policy.
 The defaults keep sleep disabled. Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
 needs agent protocol 7 and must report sleep support in its health reply. The
@@ -20,14 +20,31 @@ requires the guest's reseed confirmation regardless of that binding.
 }
 ```
 
-The idle time is a policy for automatic scheduling. Explicit sleep checks
-current activity. It refuses active guest requests, including commands and
-file operations. The guest samples CPU usage, counts live userspace
-processes, and checks TCP connections. An unknown CPU or process report
-blocks sleep. An unknown TCP report also blocks sleep. Background timers and future UDP traffic cannot be inferred from a
-short sample. Use conservative settings for sandboxes that run unattended
-work. A TCP connection may need reconnecting after the network namespace
-is rebuilt.
+Automatic sleep starts after the sandbox has been idle for `idle_seconds`.
+A request resets the clock when it finishes. The clock also restarts after a
+wake or an API restart. The node tries the longest-idle eligible sandbox
+first and checks a few guests at a time. A refusal delays the next check.
+Sleep depends only on the sandbox's own activity and works when the
+Console or manager is unavailable.
+
+A running command or file operation keeps the sandbox awake. The guest also
+checks CPU use, background processes and TCP connections. Unknown or stale
+reports keep it awake. Enable `allow_background` or `allow_connections`
+only if that work can stop while the sandbox sleeps. Guest timers and
+future UDP traffic are outside the activity report. A TCP connection may
+need to reconnect after wake.
+
+The runtime skips protected, unready, dead, paused and near-expiry
+sandboxes. It skips automatic sleep during upgrades or drain, and checks
+disk space before pausing. A request can cancel a capture before it commits.
+A request that arrives after commit uses the wake path. Standalone data
+requests can restore memory automatically. Starting a standalone sandbox
+from disk still requires an explicit wake with consent.
+
+`GET /v0/healthz` reports process-local counters under `recovery.idle_sleep`
+for automatic sleeps, wakes observed by the scheduler and refusals by reason.
+Running out of space for an image counts as a refusal. An image can be kept
+for up to `max_sleep_seconds`. A later wake may need to start from disk.
 
 On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `POST /v0/sandboxes/{id}/wake` with `{"allow_memory_loss":false}`, and

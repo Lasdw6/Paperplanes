@@ -1233,6 +1233,64 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
+    use pp_api::power::{IdleSleepRefusal, SleepState};
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    let attempt = || crate::IdleSleepAttempt {
+        number: crate::create_clock_us(),
+        lease_cutoff_ms: None,
+    };
+
+    vmm.snapshot_disk_mib.store(u64::MAX / 2, Ordering::Release);
+    assert!(matches!(
+        vmm.idle_sleep(id, sleep_policy(), attempt()),
+        Err(VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace))
+    ));
+    vmm.snapshot_disk_mib.store(0, Ordering::Release);
+    assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
+    assert!(!crate::firecracker::sleep::has_marker(&vmm.machine(id).unwrap().directory).unwrap());
+
+    let (entered, capture_paused) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let attempt = attempt();
+    thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            crate::firecracker::sleep::PAUSE_SAVE_TEST.with(|gate| {
+                *gate.borrow_mut() = Some(crate::firecracker::sleep::SaveTestGate {
+                    entered,
+                    release: proceed,
+                });
+            });
+            vmm.idle_sleep(id, sleep_policy(), attempt)
+        });
+        capture_paused
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        vmm.cancel_idle_sleep(id, attempt.number).unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            capture.join().unwrap(),
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request))
+        ));
+    });
+    assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
+    exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
+    let next = crate::IdleSleepAttempt {
+        number: crate::create_clock_us(),
+        lease_cutoff_ms: None,
+    };
+    vmm.idle_sleep(id, sleep_policy(), next).unwrap();
+    assert_eq!(vmm.power(id).unwrap().power, SleepState::Asleep);
+    assert!(vmm.wake(id, false).unwrap());
+    exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_activity_sampling_does_not_delay_requests() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
