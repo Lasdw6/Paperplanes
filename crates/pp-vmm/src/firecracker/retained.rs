@@ -645,18 +645,32 @@ mod tests {
         assert!(verify_disk_missing(other, &retained, &instances, None).is_ok());
         // With no owner recorded, the disk could belong to any sandbox.
         assert!(verify_disk_missing(other, &retained, &instances, Some(&tracked)).is_err());
-        write_json(
-            &quarantine.join(MARKER),
-            &RetainedDisk {
-                sandbox_id: id,
-                disk_mib: 32,
-                lease: None,
-                expired: false,
-                expiry_observed: false,
-                boot_deadline: None,
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let record = MachineRecord {
+            swap_mib: 0,
+            numa_node: None,
+            id,
+            slot: 0,
+            uid: UID_BASE,
+            root: root.clone(),
+            network: Network::new(id, 0),
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources.clone(),
+                max_per_node: None,
+                egress: profile.egress.clone(),
+                readiness: profile.readiness.clone(),
             },
-        )
-        .unwrap();
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+            owner: Some(MachineOwner::Sandbox(id)),
+            clone_initialized: None,
+            warm_profile: None,
+        };
+        write_json(&quarantine.join("vm.json"), &record).unwrap();
         assert!(verify_disk_missing(other, &retained, &instances, Some(&tracked)).is_ok());
         assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_err());
         fs::remove_file(disk).unwrap();
