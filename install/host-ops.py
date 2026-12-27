@@ -27,7 +27,7 @@ from release_statement import (
     ARCHIVE_FORMAT, EXECUTOR_BUNDLE, EXECUTOR_FILES, MAX_EXECUTOR_BUNDLE, MAX_KEYS_FILE,
     RUNTIME_ARCHIVE, RUNTIME_FILES, ReleaseError, unpack, validate_keys, verify,
 )
-from upgrade_compat import ReleaseCompat, firecracker_version, installed_guest_protocol
+from upgrade_compat import ReleaseCompat, firecracker_version, installed_guest_protocol, require_no_sleep_checkpoints
 from upgrade_node import node_call
 
 STATE = Path("/var/lib/paperplanes-host-ops")
@@ -531,7 +531,7 @@ def blockers(*, include_node=True):
     if not include_node:
         return {"active": active, "retained": retained, "untracked": None}
     inventory = node_call("inventory", CONFIG / "node.token")
-    return {"active": max(active, len(inventory["machines"])),
+    return {"active": max(active, len(inventory["machines"]) + len(inventory.get("sleeping", {}))),
             "retained": retained, "untracked": len(inventory["untracked_jails"])}
 
 
@@ -1161,6 +1161,12 @@ def execute(request, *, accepted_deadline=None):
                 save(status.with_suffix(".result.json"),
                      {"phase": "draining", "blockers": counts, "admission": "drained"}, 0o644)
             if any(counts.values()):
+                return
+        if "runtime" in releases:
+            try:
+                require_no_sleep_checkpoints(sandbox_path())
+            except ValueError:
+                finish("failed", "sleep_checkpoints_present")
                 return
         backup(work, releases)
         if expired():

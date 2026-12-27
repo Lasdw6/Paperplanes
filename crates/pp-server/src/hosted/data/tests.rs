@@ -624,6 +624,8 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         host,
         verifier: Arc::clone(&verifier),
         active: Arc::new(Mutex::new(Vec::new())),
+        wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
+        upload_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
         credentials: Arc::new(HostedDataCredentials {
             trust_admin: RuntimeToken::new("signers").unwrap(),
             local_operator: RuntimeToken::new("operator").unwrap(),
@@ -958,4 +960,76 @@ async fn invalid_management_shapes_reach_the_real_router() {
             );
         }
     }
+}
+
+#[test]
+fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
+    let holds = Arc::new(Mutex::new(WakeHolds::default()));
+    let sandbox = Uuid::new_v4();
+    let mut first = (0..8)
+        .map(|_| WakeHold::acquire(&holds, sandbox).unwrap())
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        WakeHold::acquire(&holds, sandbox),
+        Err(DataFailure(_, "guest_queue_timeout", _, _))
+    ));
+    drop(first.pop());
+    first.push(WakeHold::acquire(&holds, sandbox).unwrap());
+
+    let host = (0..56)
+        .map(|_| WakeHold::acquire(&holds, Uuid::new_v4()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_err());
+    drop(host);
+    assert!(WakeHold::acquire(&holds, Uuid::new_v4()).is_ok());
+    drop(first);
+    assert!(holds.lock().unwrap().per_sandbox.is_empty());
+}
+
+#[tokio::test]
+async fn retry_dispatch_after_a_sleep_race_sends_only_the_undispatched_request() {
+    let mut attempts = 0;
+    let result = retry_sleep_dispatch(Duration::from_secs(1), |_| {
+        attempts += 1;
+        std::future::ready(if attempts == 1 {
+            Err(DataFailure::wake_queue("sleep_transition"))
+        } else {
+            Ok(42)
+        })
+    })
+    .await;
+    assert_eq!(result.unwrap(), 42);
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+fn awake_requests_do_not_consume_a_wake_hold() {
+    let holds = Arc::new(Mutex::new(WakeHolds::default()));
+    let id = Uuid::new_v4();
+    let _saturated = (0..8)
+        .map(|_| WakeHold::acquire(&holds, id).unwrap())
+        .collect::<Vec<_>>();
+    let request = RequestWake {
+        until: tokio::time::Instant::now(),
+        permit: Mutex::new(None),
+        ready: Mutex::new(None),
+    };
+    assert!(
+        !request
+            .hold_for_power(pp_api::power::SleepState::Awake, &holds, id)
+            .unwrap()
+    );
+    assert!(
+        request
+            .hold_for_power(pp_api::power::SleepState::Asleep, &holds, id)
+            .is_err()
+    );
+}
+
+#[test]
+fn stalled_uploads_are_only_limited_when_sleep_is_enabled() {
+    let bodies = tokio::sync::Semaphore::new(1);
+    let _stalled = upload_permit(&bodies, true).unwrap();
+    assert!(upload_permit(&bodies, true).is_err());
+    assert!(upload_permit(&bodies, false).unwrap().is_none());
 }

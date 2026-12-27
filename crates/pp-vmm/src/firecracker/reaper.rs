@@ -102,7 +102,7 @@ impl Firecracker {
                 let _wake = wake;
                 let mut retry = false;
                 loop {
-                    match vmm.exit_events.wait(retry) {
+                    match vmm.exit_events.wait(retry || vmm.checks_sleep_expiry()) {
                         Ok(true) => match vmm.reap_exits() {
                             Ok(pending) => retry = pending,
                             Err(error) => {
@@ -128,7 +128,7 @@ impl Firecracker {
         let machines: Vec<_> = self.machines()?.values().cloned().collect();
         let mut retry = false;
         for machine in machines {
-            match self.reap_exit(&machine) {
+            match self.reap_or_expire_sleep(&machine) {
                 Ok(pending) => retry |= pending,
                 Err(error) => {
                     tracing::warn!(instance = %machine.record.id, %error, "could not reclaim exited Firecracker");
@@ -137,6 +137,13 @@ impl Firecracker {
             }
         }
         Ok(retry)
+    }
+
+    fn reap_or_expire_sleep(&self, machine: &Arc<Machine>) -> Result<bool, VmmError> {
+        if machine.sleep_state().is_some() {
+            return self.expire_sleep(machine);
+        }
+        self.reap_exit(machine)
     }
 
     fn reap_exit(&self, machine: &Arc<Machine>) -> Result<bool, VmmError> {
@@ -150,6 +157,9 @@ impl Firecracker {
             Err(TryLockError::WouldBlock) => return Ok(true),
             Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
         };
+        if machine.sleep_state().is_some() {
+            return Ok(false);
+        }
         let id = {
             let machines = self.machines()?;
             let Some((&id, _)) = machines

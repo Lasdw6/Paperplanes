@@ -2,7 +2,9 @@ use super::*;
 use crate::firecracker::{
     DiskBudget, HostLimits,
     host::{LaunchCredits, cgroup_root, remove_cgroup_at},
+    rootfs,
 };
+use crate::{LeaseStatus, VmLease};
 use std::{
     collections::HashSet,
     env,
@@ -1019,4 +1021,598 @@ fn full_warm_profile_keeps_admitting_after_node_sigkill() {
     for id in customers.into_iter().chain([customer]) {
         vmm.delete(id).unwrap();
     }
+}
+
+fn sleep_policy() -> pp_profile::SleepPolicy {
+    pp_profile::SleepPolicy {
+        enabled: true,
+        idle_seconds: NonZeroU32::MIN,
+        allow_background: true,
+        allow_connections: false,
+        max_sleep_seconds: NonZeroU32::new(900).unwrap(),
+    }
+}
+
+fn sleep_enabled_fixture(fixture: &Fixture) -> Arc<Firecracker> {
+    let mut vmm = fixture.open();
+    Arc::get_mut(&mut vmm).unwrap().set_sleep_options(true, 1);
+    vmm
+}
+
+fn setup_sleep_guest(vmm: &Firecracker, id: Uuid) {
+    let (profile, config) = profile_and_config(vmm);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+        .unwrap();
+    exec(
+        vmm,
+        id,
+        "cat /etc/machine-id >/root/before-sleep; echo present >/dev/shm/sleep-marker; (sleep 120) </dev/null >/dev/null 2>&1 & echo $! >/root/sleep-pid",
+    );
+    eprintln!(
+        "Guest VMGenID driver bound: {}",
+        vmm.sandbox_activity(id).unwrap().vmgenid
+    );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_preserves_memory_identity_and_disk() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    let vm = vmm.machine(id).unwrap();
+    let started = vmm.install_hosted_lease(id, 180, 240).unwrap();
+    assert!(matches!(
+        vmm.sleep(
+            id,
+            pp_profile::SleepPolicy {
+                enabled: false,
+                ..sleep_policy()
+            }
+        ),
+        Err(VmmError::SleepBusy)
+    ));
+    let (entered, saving) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let save = scope.spawn(|| {
+            crate::firecracker::sleep::PAUSE_SAVE_TEST.with(|gate| {
+                *gate.borrow_mut() = Some(crate::firecracker::sleep::SaveTestGate {
+                    entered,
+                    release: proceed,
+                });
+            });
+            vmm.sleep(id, sleep_policy())
+        });
+        saving.recv_timeout(Duration::from_secs(20)).unwrap();
+        let (reply, renewed) = std::sync::mpsc::channel();
+        let renew_vmm = Arc::clone(&vmm);
+        scope.spawn(move || {
+            let _ = reply.send(renew_vmm.set_hosted_lease(
+                id,
+                VmLease {
+                    revision: 2,
+                    expires_at_ms: started + 200_000,
+                },
+            ));
+        });
+        let result = renewed.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        assert!(matches!(result, Ok(Ok(true))));
+        assert!(matches!(save.join().unwrap(), Err(VmmError::SleepBusy)));
+    });
+    let original = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
+    let disk_reservation = vm.reserved_disk_mib.load(Ordering::Acquire);
+    {
+        let _other_capture = vmm.sleep_writer.lock().unwrap();
+        assert!(matches!(
+            vmm.sleep(id, sleep_policy()),
+            Err(VmmError::SleepBusy)
+        ));
+        assert_eq!(
+            vmm.sandbox_power(id).unwrap().power,
+            pp_api::power::SleepState::Awake
+        );
+    }
+    crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(true));
+    assert!(vmm.sleep(id, sleep_policy()).is_err());
+    crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
+    assert_eq!(
+        vmm.sandbox_power(id).unwrap().power,
+        pp_api::power::SleepState::Awake
+    );
+    exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
+    assert!(matches!(
+        vmm.sleep(
+            id,
+            pp_profile::SleepPolicy {
+                allow_background: false,
+                ..sleep_policy()
+            }
+        ),
+        Err(VmmError::SleepBusy)
+    ));
+    thread::scope(|scope| {
+        let capture = scope.spawn(|| vmm.sleep(id, sleep_policy()));
+        wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Sleeping);
+        assert!(matches!(vmm.wake(id, false), Err(VmmError::SleepBusy)));
+        assert!(matches!(capture.join().unwrap(), Err(VmmError::SleepBusy)));
+    });
+    assert!(vm.alive().unwrap());
+    for _ in 0..2 {
+        vmm.sleep(id, sleep_policy()).unwrap();
+        assert!(!vm.alive().unwrap());
+        assert_eq!(
+            vm.reserved_disk_mib.load(Ordering::Acquire),
+            disk_reservation
+        );
+        assert!(vm.sleep_image_mib.load(Ordering::Acquire) > 0);
+        assert_eq!(
+            vmm.sandbox_power(id).unwrap().power,
+            pp_api::power::SleepState::Asleep
+        );
+        assert_eq!(
+            fs::metadata(vm.root().join("sleep-memory"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(!vmm.inventory().unwrap().contains(&id));
+        thread::scope(|scope| {
+            let wake = scope.spawn(|| vmm.wake(id, false));
+            wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Waking);
+            assert!(matches!(vmm.wake(id, false), Err(VmmError::SleepBusy)));
+            assert!(wake.join().unwrap().unwrap());
+        });
+        let now = crate::unix_millis().unwrap() / 1000;
+        let guest_now: u64 = exec(&vmm, id, "date +%s").trim().parse().unwrap();
+        assert!(guest_now.abs_diff(now) < 5, "guest clock was not corrected");
+        assert_eq!(vmm.sandbox_power(id).unwrap().boot, 1);
+        assert!(!vm.root().join("sleep-memory").exists());
+        assert!(!vm.root().join("sleep-vmstate").exists());
+        assert_eq!(
+            fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino(),
+            original
+        );
+        exec(
+            &vmm,
+            id,
+            "cmp /etc/machine-id /root/before-sleep && grep -qx present /dev/shm/sleep-marker && kill -0 $(cat /root/sleep-pid)",
+        );
+    }
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_activity_sampling_does_not_delay_requests() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    thread::scope(|scope| {
+        let sampling = scope.spawn(|| vmm.sandbox_activity(id).unwrap());
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(exec(&vmm, id, "printf ready"), "ready");
+        assert!(!sampling.is_finished(), "exec waited for the CPU sample");
+        assert!(sampling.join().unwrap().cpu_busy_percent.is_some());
+    });
+    vmm.delete(id).unwrap();
+}
+
+// Run with a guest image from a release that has no sleep messages.
+#[test]
+#[ignore = "requires KVM and a guest image from runtime alpha.23"]
+fn older_guest_without_sleep_support_stays_awake() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    let (profile, config) = profile_and_config(&vmm);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+        .unwrap();
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            vmm.sleep(id, sleep_policy()),
+            Err(VmmError::SleepUnavailable)
+        ));
+        assert!(matches!(
+            vmm.sandbox_activity(id),
+            Err(VmmError::SleepUnavailable)
+        ));
+        assert_eq!(exec(&vmm, id, "printf awake"), "awake");
+    }
+    assert!(vmm.machine(id).unwrap().sleep_state().is_none());
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_recovers_at_durable_boundaries() {
+    const CASE: &str = "firecracker::warm::metal_tests::sleep_wake_recovers_at_durable_boundaries";
+    let fixture = Fixture::from_env();
+    if let Ok(id) = env::var("PP_SLEEP_TEST_ID") {
+        let id = id.parse().unwrap();
+        let vmm = sleep_enabled_fixture(&fixture);
+        setup_sleep_guest(&vmm, id);
+        if env::var("PP_SLEEP_TEST_FAULT").as_deref() != Ok("paused") {
+            vmm.install_hosted_lease(id, 180, 240).unwrap();
+        }
+        let fault = env::var("PP_SLEEP_TEST_FAULT").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            eprintln!("crash {fault}: sleep attempt {attempts}");
+            match vmm.sleep(id, sleep_policy()) {
+                Ok(()) => break,
+                Err(VmmError::SleepBusy) if Instant::now() < deadline => {
+                    eprintln!("crash {fault}: sleep attempt {attempts} refused");
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Err(error) => panic!(
+                    "could not park before fault {:?}: {error}",
+                    env::var("PP_SLEEP_TEST_FAULT")
+                ),
+            }
+        }
+        vmm.wake(id, false).unwrap();
+        panic!("fault was not reached");
+    }
+    for (point, power) in [
+        ("paused", pp_api::power::SleepState::Awake),
+        ("saved", pp_api::power::SleepState::Asleep),
+        ("loaded", pp_api::power::SleepState::Asleep),
+        ("consumed_names_present", pp_api::power::SleepState::Failed),
+        ("consumed", pp_api::power::SleepState::Failed),
+        ("resumed", pp_api::power::SleepState::Failed),
+    ] {
+        let id = Uuid::new_v4();
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", CASE, "--nocapture"])
+            .env("PP_SLEEP_TEST_FAULT", point)
+            .env("PP_SLEEP_TEST_ID", id.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(72), "{point}");
+        let vmm = sleep_enabled_fixture(&fixture);
+        assert_eq!(vmm.sandbox_power(id).unwrap().power, power, "{point}");
+        match power {
+            pp_api::power::SleepState::Asleep => assert!(vmm.wake(id, false).unwrap()),
+            pp_api::power::SleepState::Failed => {
+                let vm = vmm.machine(id).unwrap();
+                assert!(!vm.root().join("sleep-memory").exists());
+                assert!(!vm.root().join("sleep-vmstate").exists());
+                assert!(matches!(
+                    vmm.wake(id, false),
+                    Err(VmmError::WakeMemoryLossRequired)
+                ));
+                assert!(!vmm.wake(id, true).unwrap());
+                assert_eq!(vmm.sandbox_power(id).unwrap().boot, 2);
+            }
+            pp_api::power::SleepState::Awake => {}
+            _ => unreachable!(),
+        }
+        exec(&vmm, id, "cmp /etc/machine-id /root/before-sleep");
+        vmm.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_controls_cannot_resume_committed_source() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let vm = vmm.machine(id).unwrap();
+
+    crate::firecracker::sleep::HOLD_SAVED_SOURCE.with(|held| held.set(true));
+    let capture = vmm.sleep(id, sleep_policy());
+    crate::firecracker::sleep::HOLD_SAVED_SOURCE.with(|held| held.set(false));
+    assert!(
+        matches!(capture, Err(VmmError::Driver(message)) if message == "injected sleep teardown failure")
+    );
+    assert!(vm.alive().unwrap());
+    assert!(crate::firecracker::sleep::has_marker(&vm.directory).unwrap());
+
+    for (label, result) in [
+        ("start", vmm.start_checked(id, CreateCheck::default())),
+        ("pause", vmm.pause(id)),
+        ("resume", vmm.resume(id)),
+        ("snapshot", vmm.snapshot(id).map(drop)),
+        ("backup capture", vmm.capture_disk(id).map(drop)),
+        ("guest", vmm.guest(id, pp_guest::Request::Health).map(drop)),
+        (
+            "attach watchdog",
+            vmm.install_hosted_lease(id, 30, 60).map(drop),
+        ),
+        ("wake while the source lives", vmm.wake(id, false).map(drop)),
+    ] {
+        assert!(result.is_err(), "{label} reached a committed source");
+        assert_eq!(
+            vm.state(CreateCheck::default(), Duration::from_secs(3))
+                .unwrap(),
+            "Paused"
+        );
+    }
+    for (method, path) in [
+        ("PATCH", "/vm"),
+        ("PUT", "/snapshot/create"),
+        ("PUT", "/snapshot/load"),
+        ("PUT", "/actions"),
+    ] {
+        assert_eq!(
+            vm.api(method, path, serde_json::Value::Null)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    fs::write(vm.directory.join("backup-pause.json"), b"null").unwrap();
+    let failed = AtomicBool::new(false);
+    assert!(
+        crate::firecracker::backup::recover_capture_pause(
+            id,
+            &vm.directory,
+            vm.uid(),
+            "Paused",
+            &failed
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        vm.state(CreateCheck::default(), Duration::from_secs(3))
+            .unwrap(),
+        "Paused"
+    );
+    fs::remove_file(vm.directory.join("backup-pause.json")).unwrap();
+
+    vmm.expire_sleep(&vm).unwrap();
+    assert!(!vm.alive().unwrap());
+    assert_eq!(
+        vmm.sandbox_power(id).unwrap().power,
+        pp_api::power::SleepState::Asleep
+    );
+    let old_epoch = vmm.sandbox_power(id).unwrap().parked_at_ms.unwrap();
+    crate::firecracker::sleep::FAIL_SLEEP_VERIFY.with(|fail| fail.set(true));
+    assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+    crate::firecracker::sleep::FAIL_SLEEP_VERIFY.with(|fail| fail.set(false));
+    assert_eq!(
+        vmm.sandbox_power(id).unwrap().power,
+        pp_api::power::SleepState::Asleep
+    );
+    assert!(vm.root().join("sleep-memory").exists());
+    crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(true));
+    let wake = vmm.wake(id, false);
+    crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(false));
+    assert!(matches!(wake, Err(VmmError::WakeMemoryLossRequired)));
+    assert!(vmm.sandbox_power(id).unwrap().parked_at_ms.unwrap() > old_epoch);
+    assert!(!vm.alive().unwrap());
+    assert!(!vm.root().join("sleep-memory").exists());
+    assert!(matches!(
+        vmm.wake(id, false),
+        Err(VmmError::WakeMemoryLossRequired)
+    ));
+    assert!(!vmm.wake(id, true).unwrap());
+    assert_eq!(vmm.sandbox_power(id).unwrap().boot, 2);
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_expires_hosted_lease_and_retries_retirement() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    let started = vmm.install_hosted_lease(id, 60, 90).unwrap();
+    vmm.sleep(id, sleep_policy()).unwrap();
+    let vm = vmm.machine(id).unwrap();
+    let inode = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
+    if env::var_os("PP_SLEEP_XFS").is_some() {
+        let (_disk, layout, _) = vmm.capture_disk(id).unwrap();
+        assert!(layout.bytes > 0);
+    }
+    let lease = VmLease {
+        revision: 2,
+        expires_at_ms: started + 18_000,
+    };
+    assert!(vmm.set_hosted_lease(id, lease).unwrap());
+    while crate::unix_millis().unwrap() < lease.expires_at_ms {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let archive = vmm.retained_dir.join(id.to_string());
+    fs::create_dir(&archive).unwrap();
+    fs::write(archive.join("block-retirement"), "fixture").unwrap();
+    assert!(vmm.expire_sleep(&vm).is_err());
+    assert!(vm.removing.load(Ordering::Acquire));
+    fs::remove_dir_all(&archive).unwrap();
+    vmm.expire_sleep(&vm).unwrap();
+    assert!(matches!(
+        vmm.hosted_lease_status(id).unwrap(),
+        LeaseStatus::Retired { expired: true, lease: Some(current) } if current == lease
+    ));
+    assert!(!archive.join("root/sleep-memory").exists());
+    assert_eq!(
+        fs::metadata(archive.join("root").join(rootfs::UPPER))
+            .unwrap()
+            .ino(),
+        inode
+    );
+    if env::var_os("PP_SLEEP_XFS").is_some() {
+        let (_disk, layout, _) = vmm.capture_disk(id).unwrap();
+        assert!(layout.bytes > 0);
+    }
+    assert!(vmm.release_hosted_disk(id).unwrap());
+    assert!(!archive.exists());
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_renewed_hosted_lease_survives_node_exit() {
+    const CASE: &str =
+        "firecracker::warm::metal_tests::sleep_wake_renewed_hosted_lease_survives_node_exit";
+    let fixture = Fixture::from_env();
+    if let Ok(id) = env::var("PP_SLEEP_RENEW_TEST_ID") {
+        let id = id.parse().unwrap();
+        let vmm = sleep_enabled_fixture(&fixture);
+        setup_sleep_guest(&vmm, id);
+        let started = vmm.install_hosted_lease(id, 40, 180).unwrap();
+        vmm.sleep(id, sleep_policy()).unwrap();
+        assert!(vmm.wake(id, false).unwrap());
+        let lease = VmLease {
+            revision: 2,
+            expires_at_ms: started + 170_000,
+        };
+        assert!(vmm.set_hosted_lease(id, lease).unwrap());
+        while crate::unix_millis().unwrap() < started + 40_000 {
+            thread::sleep(Duration::from_millis(50));
+        }
+        std::process::exit(72);
+    }
+    let id = Uuid::new_v4();
+    let status = Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", CASE, "--nocapture"])
+        .env("PP_SLEEP_RENEW_TEST_ID", id.to_string())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(72));
+    let vmm = sleep_enabled_fixture(&fixture);
+    assert!(matches!(
+        vmm.hosted_lease_status(id).unwrap(),
+        LeaseStatus::Retired {
+            expired: false,
+            lease: Some(VmLease { revision: 2, .. })
+        }
+    ));
+    assert!(
+        vmm.retained_dir
+            .join(id.to_string())
+            .join("root")
+            .join(rootfs::UPPER)
+            .is_file()
+    );
+    assert!(vmm.release_hosted_disk(id).unwrap());
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_bounds_hosted_cold_start_retries() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 120, 180).unwrap();
+    vmm.sleep(id, sleep_policy()).unwrap();
+    let vm = vmm.machine(id).unwrap();
+    fs::remove_file(vm.root().join("sleep-memory")).unwrap();
+    crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(true));
+    for retry in [Duration::from_secs(1), Duration::from_secs(2)] {
+        assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+        assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+        thread::sleep(retry);
+    }
+    assert!(matches!(
+        vmm.wake(id, true),
+        Err(VmmError::ColdWakeExhausted)
+    ));
+    crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(false));
+    assert!(matches!(
+        vmm.wake(id, true),
+        Err(VmmError::ColdWakeExhausted)
+    ));
+    assert!(!vm.alive().unwrap());
+    assert!(!vmm.wake_managed(id, true).unwrap());
+    for _ in 0..2 {
+        assert_eq!(
+            vmm.sandbox_power(id).unwrap().wake_reason.as_deref(),
+            Some("memory_checkpoint_unavailable")
+        );
+    }
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_preserves_hosted_disk_on_unresponsive_save_rollback() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let vm = vmm.machine(id).unwrap();
+    crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|fault| fault.set(true));
+    crate::firecracker::sleep::FAIL_SLEEP_ABORT.with(|fault| fault.set(true));
+    let result = vmm.sleep(id, sleep_policy());
+    crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|fault| fault.set(false));
+    crate::firecracker::sleep::FAIL_SLEEP_ABORT.with(|fault| fault.set(false));
+    assert!(result.is_err());
+    assert_eq!(
+        vmm.sandbox_power(id).unwrap().power,
+        pp_api::power::SleepState::Failed
+    );
+    assert!(!vm.alive().unwrap());
+    assert!(vm.root().join(rootfs::UPPER).is_file());
+    assert!(matches!(
+        vmm.hosted_lease_status(id).unwrap(),
+        LeaseStatus::Live
+    ));
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_archives_hosted_disk_with_a_corrupt_journal_at_startup() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    vmm.sleep(id, sleep_policy()).unwrap();
+    let vm = vmm.machine(id).unwrap();
+    let marker = vm.directory.join("sleep.json");
+    let mut journal: serde_json::Value = read_json(&marker).unwrap();
+    journal["phase"] = "loading".into();
+    write_json(&marker, &journal).unwrap();
+    drop(vm);
+    drop(vmm);
+
+    crate::firecracker::sleep::FAIL_RECOVERY_WRITE.with(|fault| fault.set(true));
+    let vmm = sleep_enabled_fixture(&fixture);
+    crate::firecracker::sleep::FAIL_RECOVERY_WRITE.with(|fault| fault.set(false));
+    assert_eq!(
+        vmm.sandbox_power(id).unwrap().power,
+        pp_api::power::SleepState::Asleep
+    );
+    assert!(vmm.wake(id, false).unwrap());
+    vmm.sleep(id, sleep_policy()).unwrap();
+    let vm = vmm.machine(id).unwrap();
+    fs::write(vm.directory.join("sleep.json"), b"bad journal").unwrap();
+    let half_deleted = fixture.jails().join(Uuid::new_v4().to_string());
+    fs::create_dir(&half_deleted).unwrap();
+    fs::write(half_deleted.join("sleep.json"), b"leftover journal").unwrap();
+    drop(vm);
+    drop(vmm);
+    let vmm = sleep_enabled_fixture(&fixture);
+    assert!(matches!(
+        vmm.hosted_lease_status(id).unwrap(),
+        LeaseStatus::Retired { expired: false, .. }
+    ));
+    let root = vmm.retained_dir.join(id.to_string()).join("root");
+    assert!(root.join(rootfs::UPPER).exists());
+    assert!(!root.join("sleep-memory").exists());
+    assert!(!half_deleted.exists());
+    assert!(vmm.release_hosted_disk(id).unwrap());
 }

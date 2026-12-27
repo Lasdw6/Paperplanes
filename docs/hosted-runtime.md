@@ -87,9 +87,9 @@ hosted disks and create outcomes.
 ### Runtime capabilities
 
 Call `GET /hosted/v1/features` on the private management listener with the
-lifecycle credential. It returns `{"capabilities":[]}` when the runtime has no
-optional hosted capabilities available. A 404 from an earlier runtime also
-indicates no optional capabilities.
+lifecycle credential. It lists `backup_self_test`, plus `sandbox_sleep_wake`
+when the node supports sleep. A 404 from an earlier runtime indicates no
+optional capabilities.
 
 ### Finished sandbox disks
 

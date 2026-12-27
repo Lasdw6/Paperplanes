@@ -22,9 +22,24 @@ pub struct Profile {
     pub guest: Guest,
     pub start: StartMode,
     pub lifecycle: Lifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep: Option<SleepPolicy>,
     pub admission: Admission,
     pub readiness: Vec<ReadinessCheck>,
     pub egress: Egress,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SleepPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    pub idle_seconds: NonZeroU32,
+    #[serde(default)]
+    pub allow_background: bool,
+    #[serde(default)]
+    pub allow_connections: bool,
+    pub max_sleep_seconds: NonZeroU32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

@@ -89,6 +89,23 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         paused: bool,
     },
+    SleepSupported,
+    Sleep {
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+    },
+    Wake {
+        id: Uuid,
+        allow_memory_loss: bool,
+        #[serde(default)]
+        management: bool,
+    },
+    Power {
+        id: Uuid,
+    },
+    Activity {
+        id: Uuid,
+    },
     Delete {
         id: Uuid,
     },
@@ -152,8 +169,21 @@ pub(crate) enum NodeReply {
     LeaseStatus(LeaseStatus),
     HostedDiskMissing(bool),
     Capabilities(Capabilities),
+    SleepSupported(bool),
+    Woke(bool),
+    Power(pp_api::power::SandboxPower),
+    Activity(pp_api::power::SandboxActivity),
+    SleepUnavailable,
+    SleepBusy,
+    WakeMemoryLossRequired,
+    ColdWakeExhausted,
+    BootConfirmationRequired,
     Inventory {
         machines: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_reserve_slots: Option<u32>,
         untracked_jails: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reattached_paused: Vec<Uuid>,
@@ -418,6 +448,11 @@ impl NodeClient {
             NodeReply::Error(message) => Err(VmmError::Driver(message)),
             NodeReply::GuestUnavailable => Err(VmmError::GuestUnavailable),
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
+            NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
+            NodeReply::SleepBusy => Err(VmmError::SleepBusy),
+            NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
+            NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
+            NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
             NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
             NodeReply::VmMissing(id) => Err(VmmError::NotFound(id)),
@@ -829,6 +864,11 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Ok(reply) => reply,
         Err(VmmError::GuestUnavailable) => NodeReply::GuestUnavailable,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
+        Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
+        Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
+        Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
+        Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
+        Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
         Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,
         Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),
@@ -862,8 +902,11 @@ pub(crate) fn apply(
             ));
         }
         NodeRequest::Inventory => {
+            let inventory = vmm.power_inventory()?;
             return Ok(NodeReply::Inventory {
-                machines: vmm.inventory()?,
+                machines: inventory.awake,
+                sleeping: inventory.sleeping,
+                wake_reserve_slots: vmm.wake_reserve_slots(),
                 untracked_jails: vmm.untracked_jails()?,
                 reattached_paused: vmm.reattached_paused()?,
                 warm_pools: vmm.warm_pool_health(),
@@ -933,6 +976,22 @@ pub(crate) fn apply(
         }
         NodeRequest::SetPaused { id, paused: true } => vmm.pause(id)?,
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
+        NodeRequest::SleepSupported => return Ok(NodeReply::SleepSupported(vmm.sleep_available())),
+        NodeRequest::Sleep { id, policy } => vmm.sleep(id, policy)?,
+        NodeRequest::Wake {
+            id,
+            allow_memory_loss,
+            management,
+        } => {
+            let restored = if management {
+                vmm.wake_managed(id, allow_memory_loss)?
+            } else {
+                vmm.wake(id, allow_memory_loss)?
+            };
+            return Ok(NodeReply::Woke(restored));
+        }
+        NodeRequest::Power { id } => return Ok(NodeReply::Power(vmm.sandbox_power(id)?)),
+        NodeRequest::Activity { id } => return Ok(NodeReply::Activity(vmm.sandbox_activity(id)?)),
         NodeRequest::Delete { id } => vmm.delete(id)?,
         NodeRequest::SetHostedLease { id, lease } => {
             return Ok(NodeReply::LeaseUpdated(vmm.set_hosted_lease(id, lease)?));

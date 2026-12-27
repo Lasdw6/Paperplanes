@@ -38,6 +38,8 @@ struct DeleteGate {
 
 struct TestVmm {
     driver: FakeVmm,
+    inventory_gap: Arc<AtomicBool>,
+    accepted_disk_wake: Option<Arc<AtomicBool>>,
     artifacts: PathBuf,
     gate: Mutex<Option<Gate>>,
     delay_launch_once: AtomicBool,
@@ -62,6 +64,8 @@ impl TestVmm {
     fn new(artifacts: PathBuf) -> Self {
         Self {
             driver: FakeVmm::default(),
+            inventory_gap: Arc::default(),
+            accepted_disk_wake: None,
             artifacts,
             gate: Mutex::new(None),
             delay_launch_once: AtomicBool::new(false),
@@ -190,6 +194,34 @@ impl Vmm for TestVmm {
 
     fn pause(&self, id: Uuid) -> Result<(), VmmError> {
         self.driver.pause(id)
+    }
+
+    fn wake(&self, _id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        let accepted = self
+            .accepted_disk_wake
+            .as_ref()
+            .ok_or(VmmError::SleepUnavailable)?;
+        if !allow_memory_loss {
+            return Err(VmmError::WakeMemoryLossRequired);
+        }
+        accepted.store(true, Ordering::Release);
+        Ok(false)
+    }
+
+    fn sandbox_power(&self, _id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        if self.accepted_disk_wake.is_none() {
+            return Err(VmmError::SleepUnavailable);
+        }
+        Ok(pp_api::power::SandboxPower {
+            generation: 1,
+            boot: 2,
+            power: pp_api::power::SleepState::Awake,
+            snapshot_bytes: 0,
+            wake_reason: Some("memory_checkpoint_unavailable".into()),
+            pause_ms: 0,
+            parked_at_ms: None,
+            waiting_for_boot_confirmation: false,
+        })
     }
 
     fn resume(&self, id: Uuid) -> Result<(), VmmError> {
@@ -326,6 +358,9 @@ impl Vmm for TestVmm {
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
+        if self.inventory_gap.swap(false, Ordering::AcqRel) {
+            return Ok(Vec::new());
+        }
         self.driver.inventory()
     }
 
@@ -1642,6 +1677,73 @@ async fn reconciliation_overlaps_deletes_and_preserves_capacity_until_cleanup() 
         );
         assert!(artifacts.path().join(failed.to_string()).exists());
         assert!(!artifacts.path().join(healthy.to_string()).exists());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_data_wake_allows_disk_fallback_and_reports_boot() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    let accepted = Arc::new(AtomicBool::new(false));
+    fixture.accepted_disk_wake = Some(Arc::clone(&accepted));
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let runtime = Runtime::new(
+            Store::in_memory("hosted-wake").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        assert_eq!(runtime.wake_for_request(Uuid::new_v4()).unwrap(), (2, true));
+        assert!(accepted.load(Ordering::Acquire));
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconciliation_rechecks_a_sandbox_that_woke_during_inventory() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let fixture = TestVmm::new(artifacts.path().to_owned());
+    let gap = Arc::clone(&fixture.inventory_gap);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let request = CreateSandbox {
+            profile_id: profile.id.clone(),
+            labels: Default::default(),
+        };
+        let runtime = Runtime::new(
+            Store::in_memory("inventory-race").unwrap(),
+            &[profile],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        let CreateOutcome::Ready(sandbox, lease) = runtime
+            .create(&request, None, Instant::now(), Instant::now())
+            .unwrap()
+        else {
+            panic!("expected new sandbox")
+        };
+        runtime.publish_sandbox(sandbox.id).unwrap();
+        drop(lease);
+        gap.store(true, Ordering::Release);
+        runtime.reconcile_node().unwrap();
+        assert!(
+            matches!(client(address).call(NodeRequest::Inventory).unwrap(),
+            NodeReply::Inventory { machines, .. } if machines.contains(&sandbox.id))
+        );
+        assert!(artifacts.path().join(sandbox.id.to_string()).is_dir());
+        assert_eq!(
+            runtime.read_store().unwrap().published_sandboxes().unwrap(),
+            [sandbox]
+        );
     })
     .await
     .unwrap();

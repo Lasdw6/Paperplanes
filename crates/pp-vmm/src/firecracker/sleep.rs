@@ -1,0 +1,1893 @@
+//! Durable single-use checkpoints for VMs that keep their writable drive and identity.
+use super::*;
+use pp_api::power::{SandboxActivity, SandboxPower, SleepState};
+use std::io::Read;
+
+const JOURNAL: &str = "sleep.json";
+const SLEEP_MEMORY: &str = "sleep-memory";
+const SLEEP_VMSTATE: &str = "sleep-vmstate";
+pub(super) const BLOCK_GUESTS: usize = usize::MAX;
+const CAPTURING: u8 = 1;
+const REQUESTED: u8 = 2;
+const COMMITTING: u8 = 3;
+const STATE_BUDGET_MIB: u64 = 16;
+const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
+
+fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec: u32) -> Duration {
+    // Snapshot write and sync, then one full verification read, with fixed RPC headroom.
+    Duration::from_secs(
+        image_mib.div_ceil(u64::from(write_mib_per_sec))
+            + image_mib.div_ceil(u64::from(read_mib_per_sec))
+            + 10,
+    )
+}
+
+#[cfg(test)]
+fn checkpoint_test_fault(point: &str) {
+    if std::env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok(point) {
+        std::process::exit(72);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Capturing,
+    AbortingCapture,
+    Asleep,
+    Loading,
+    Waking,
+    Failed,
+    Awake,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Journal {
+    pub(super) id: Uuid,
+    phase: Phase,
+    compatibility: Compatibility,
+    memory_bytes: u64,
+    #[serde(default)]
+    pause_ms: u64,
+    #[serde(default)]
+    mapped_mib: u64,
+    #[serde(default)]
+    original_disk_mib: Option<u64>,
+    state_bytes: u64,
+    boot: u64,
+    asleep_until_ms: u64,
+    #[serde(default)]
+    parked_at_ms: Option<u64>,
+    #[serde(default)]
+    digests: Option<[String; 2]>,
+    lease: Option<SleepLease>,
+    #[serde(default)]
+    cold_attempts: u8,
+    #[serde(default)]
+    retry_cold_at_ms: u64,
+    #[serde(default)]
+    cold_boot: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+struct SleepLease {
+    lease: VmLease,
+    window: leases::LeaseWindow,
+    boot_ms: u64,
+}
+
+impl SleepLease {
+    fn can_pause(self, pause: Duration) -> bool {
+        const MARGIN_MS: u64 = 15_000;
+        let budget_ms = u64::try_from(pause.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(MARGIN_MS);
+        !self.due(Uuid::nil(), Uuid::nil())
+            && leases::boot_millis().is_ok_and(|boot| self.boot_ms.saturating_sub(boot) > budget_ms)
+            && crate::unix_millis()
+                .is_ok_and(|wall| self.lease.expires_at_ms.saturating_sub(wall) > budget_ms)
+    }
+
+    fn due(self, boot: Uuid, captured_boot: Uuid) -> bool {
+        let now = crate::unix_millis().unwrap_or(u64::MAX);
+        now < self.window.wall_ms
+            || now >= self.lease.expires_at_ms
+            || (boot == captured_boot && leases::boot_millis().unwrap_or(u64::MAX) >= self.boot_ms)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Compatibility {
+    boot_id: Uuid,
+    host_kernel: String,
+    vmm: SnapshotMetadata,
+    executable: FileStamp,
+    firecracker: FileStamp,
+    guest_kernel: FileStamp,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct FileStamp {
+    dev: u64,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let stat = fs::metadata(path)?;
+        Ok(Self {
+            dev: stat.dev(),
+            inode: stat.ino(),
+            size: stat.len(),
+            changed: (stat.mtime(), stat.mtime_nsec()),
+        })
+    }
+}
+
+fn read_journal(directory: &Path) -> io::Result<Option<Journal>> {
+    let path = directory.join(JOURNAL);
+    match fs::symlink_metadata(&path) {
+        Ok(stat) if stat.is_file() && stat.uid() == 0 && stat.mode() & 0o077 == 0 => {
+            serde_json::from_reader(File::open(path)?)
+                .map(Some)
+                .map_err(|error| match error.io_error_kind() {
+                    Some(kind) => io::Error::new(kind, error),
+                    None => io::Error::new(io::ErrorKind::InvalidData, error),
+                })
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid sleep journal permissions",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn has_marker(directory: &Path) -> io::Result<bool> {
+    Ok(read_journal(directory)?
+        .is_some_and(|journal| !matches!(journal.phase, Phase::Awake | Phase::AbortingCapture)))
+}
+
+pub(super) fn require_awake_jail(directory: &Path) -> io::Result<()> {
+    if has_marker(directory)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VM is fenced by its sleep journal",
+        ));
+    }
+    Ok(())
+}
+
+enum CheckpointCall {
+    Pause,
+    Save(Duration),
+    AbortCapture(Duration),
+    LoadPaused,
+    ResumeConsumed,
+    BootDisk,
+}
+
+#[cfg(test)]
+pub(super) struct SaveTestGate {
+    pub(super) entered: std::sync::mpsc::Sender<()>,
+    pub(super) release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PAUSE_SAVE_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
+    pub(super) static FAIL_RECOVERY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_SLEEP_ABORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_SLEEP_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_COLD_WAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static HOLD_SAVED_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Journal {
+    fn invalidate_backup_epoch(&mut self, now: u64) {
+        self.parked_at_ms = Some(now.max(self.parked_at_ms.unwrap_or_default().saturating_add(1)));
+    }
+
+    fn cold_boot(&self) -> Option<u64> {
+        self.cold_boot.or_else(|| {
+            (self.phase == Phase::Awake && self.boot > 1 && self.memory_bytes == 0)
+                .then_some(self.boot)
+        })
+    }
+
+    fn save(&self, directory: &Path) -> io::Result<()> {
+        write_json(&directory.join(JOURNAL), self)
+    }
+
+    fn refresh_lease(&mut self, directory: &Path) -> io::Result<()> {
+        if let Some(current) = &mut self.lease
+            && let Some((lease, boot_ms)) =
+                retained::saved_lease(directory, self.compatibility.boot_id)?
+            && lease.revision > current.lease.revision
+        {
+            current.lease = lease;
+            current.boot_ms = boot_ms;
+        }
+        Ok(())
+    }
+
+    fn storage_mib(&self) -> u64 {
+        self.memory_bytes.div_ceil(MIB) + self.state_bytes.div_ceil(MIB)
+    }
+}
+
+fn discard_files(root: &Path) -> io::Result<()> {
+    unlink(&root.join(SLEEP_MEMORY))?;
+    unlink(&root.join(SLEEP_VMSTATE))?;
+    File::open(root)?.sync_all()
+}
+
+pub(super) fn awake_disk_reservation(directory: &Path, fallback: u64) -> io::Result<(u64, u64)> {
+    Ok(read_journal(directory)?
+        .filter(|journal| matches!(journal.phase, Phase::Awake | Phase::AbortingCapture))
+        .map_or((fallback, 0), |journal| {
+            (
+                journal.original_disk_mib.unwrap_or(fallback),
+                journal.mapped_mib.max(journal.storage_mib()),
+            )
+        }))
+}
+
+pub(super) fn recover(
+    instances: &Path,
+    cgroups: &Path,
+    boot_id: Uuid,
+) -> io::Result<Vec<(MachineRecord, Journal)>> {
+    restore_quarantines(instances)?;
+    let mut parked = Vec::new();
+    for (physical, directory) in vm_entries(instances)? {
+        match recover_one(&directory, cgroups, physical, boot_id) {
+            Ok(Some(sleeper)) => parked.push(sleeper),
+            Ok(None) => {}
+            Err(error) if damaged_record(&error) => {
+                // Only a proven invalid record can change the recovery path. An
+                // I/O error leaves the jail in place for the next startup.
+                if survivor_populated(cgroups, physical)? {
+                    host::remove_cgroup_at(&cgroups.join(physical.to_string()))?;
+                }
+                let trusted = discard_jailed_checkpoint(&directory)?;
+                if trusted && holds_hosted_disk(&directory)? {
+                    // Startup inventories this as an ordinary departed jail.
+                    // retain.json remains authoritative for its identity and lease.
+                    unlink(&directory.join(JOURNAL))?;
+                    File::open(&directory)?.sync_all()?;
+                    tracing::warn!(%physical, %error, "retaining hosted disk with invalid sleep journal");
+                    continue;
+                }
+                let quarantine =
+                    instances.join(format!("{physical}.quarantined-{}", Uuid::new_v4()));
+                fs::rename(&directory, &quarantine)?;
+                File::open(instances)?.sync_all()?;
+                tracing::error!(%physical, path = %quarantine.display(), %error, "quarantined invalid sleep jail");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(parked)
+}
+
+fn discard_jailed_checkpoint(directory: &Path) -> io::Result<bool> {
+    let jail = fs::symlink_metadata(directory)?;
+    if !jail.is_dir() || jail.uid() != 0 || jail.mode() & 0o022 != 0 {
+        return Ok(false);
+    }
+    let root = directory.join("root");
+    match fs::symlink_metadata(&root) {
+        Ok(stat) if stat.is_dir() => discard_files(&root)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(true)
+}
+
+// serde and validation errors carry no OS error code. Filesystem errors do.
+fn damaged_record(error: &io::Error) -> bool {
+    error.raw_os_error().is_none()
+        && matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Other
+        )
+}
+
+fn holds_hosted_disk(directory: &Path) -> io::Result<bool> {
+    match retained::hosted_lease_sandbox(directory) {
+        Ok(owner) => Ok(owner.is_some()),
+        Err(error) if damaged_record(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn restore_quarantines(instances: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((id, suffix)) = name
+            .to_str()
+            .and_then(|name| name.split_once(".quarantined-"))
+        else {
+            continue;
+        };
+        if Uuid::parse_str(id).is_err() || Uuid::parse_str(suffix).is_err() {
+            continue;
+        }
+        // A folder that was already set aside must never stop the node.
+        if let Err(error) = restore_quarantine(instances, &entry.path(), &instances.join(id)) {
+            tracing::error!(path = %entry.path().display(), %error, "quarantined jail needs recovery");
+        }
+    }
+    Ok(())
+}
+
+fn restore_quarantine(instances: &Path, directory: &Path, original: &Path) -> io::Result<()> {
+    if !discard_jailed_checkpoint(directory)? || !holds_hosted_disk(directory)? {
+        return Ok(());
+    }
+    if original.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "quarantined disk conflicts with an existing jail",
+        ));
+    }
+    unlink(&directory.join(JOURNAL))?;
+    File::open(directory)?.sync_all()?;
+    fs::rename(directory, original)?;
+    File::open(instances)?.sync_all()
+}
+
+fn checkpoint_phase_after_departure(phase: Phase) -> Option<Phase> {
+    match phase {
+        Phase::Awake => None,
+        Phase::Asleep | Phase::Loading => Some(Phase::Asleep),
+        // Waking has already consumed the checkpoint before the VM can run.
+        Phase::Capturing | Phase::AbortingCapture | Phase::Waking | Phase::Failed => {
+            Some(Phase::Failed)
+        }
+    }
+}
+
+fn recover_one(
+    directory: &Path,
+    cgroups: &Path,
+    physical: Uuid,
+    boot_id: Uuid,
+) -> io::Result<Option<(MachineRecord, Journal)>> {
+    let Some(mut journal) = read_journal(directory)? else {
+        return Ok(None);
+    };
+    if checkpoint_phase_after_departure(journal.phase).is_none() {
+        // The live lease and any later renewal already reside in retain.json.
+        return Ok(None);
+    }
+    let record: MachineRecord = read_json(&directory.join("vm.json")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(io::ErrorKind::InvalidData, "sleep jail is missing vm.json")
+        } else {
+            error
+        }
+    })?;
+    validate_machine_record(directory, physical, &record)?;
+    if record.owner != Some(MachineOwner::Sandbox(journal.id))
+        || journal.id.is_nil()
+        || retained::hosted_lease_sandbox(directory)? != journal.lease.map(|_| journal.id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sleep journal does not match VM ownership",
+        ));
+    }
+    let live = survivor_populated(cgroups, physical)?;
+    if live
+        && matches!(journal.phase, Phase::Capturing | Phase::AbortingCapture)
+        && journal.lease.is_none()
+        && journal.compatibility.boot_id == boot_id
+        && probe_survivor(&record, cgroups)
+            .is_ok_and(|peer| matches!(peer.state.as_str(), "Running" | "Paused"))
+    {
+        // Let startup prove the recovered network before admitting or resuming the peer.
+        discard_files(&record.root)?;
+        journal.phase = Phase::AbortingCapture;
+        journal.memory_bytes = 0;
+        journal.state_bytes = 0;
+        journal.save(directory)?;
+        return Ok(None);
+    }
+    if live {
+        host::remove_cgroup_at(&cgroups.join(physical.to_string()))?;
+    }
+    let mut candidate = journal.clone();
+    match normalize_departed_journal(directory, &record.root, &mut candidate) {
+        Ok(()) => Ok(Some((record, candidate))),
+        Err(error) => {
+            // The original marker still fences both the disk and any spent
+            // image. Admit the stopped jail and retry recovery before waking it.
+            tracing::warn!(%physical, %error, "sleep journal recovery will retry");
+            Ok(Some((record, journal)))
+        }
+    }
+}
+
+fn normalize_departed_journal(
+    directory: &Path,
+    root: &Path,
+    journal: &mut Journal,
+) -> io::Result<()> {
+    match checkpoint_phase_after_departure(journal.phase) {
+        Some(Phase::Asleep) if journal.phase == Phase::Loading => {
+            journal.phase = Phase::Asleep;
+        }
+        Some(Phase::Failed) if journal.phase != Phase::Failed => {
+            discard_files(root)?;
+            if journal.phase == Phase::Waking {
+                journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
+            }
+            journal.phase = Phase::Failed;
+            journal.memory_bytes = 0;
+            journal.state_bytes = 0;
+        }
+        _ => return Ok(()),
+    }
+    #[cfg(test)]
+    if FAIL_RECOVERY_WRITE.with(std::cell::Cell::get) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    journal.save(directory)
+}
+
+impl Machine {
+    pub(super) fn require_unparked(&self) -> io::Result<()> {
+        if self.sleep_state().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "VM is changing power state or sleeping",
+            ));
+        }
+        require_awake_jail(&self.directory)
+    }
+
+    fn checkpoint_api(&self, call: CheckpointCall, check: CreateCheck<'_>) -> io::Result<()> {
+        let timeout = match call {
+            CheckpointCall::Save(timeout) | CheckpointCall::AbortCapture(timeout) => timeout,
+            _ => Duration::from_secs(30),
+        };
+        let journal = read_journal(&self.directory)?.ok_or(io::ErrorKind::InvalidData)?;
+        let (method, path, body) = match (call, journal.phase) {
+            (CheckpointCall::Pause, Phase::Capturing) => {
+                ("PATCH", "/vm", json!({"state":"Paused"}))
+            }
+            (CheckpointCall::Save(_), Phase::Capturing) => (
+                "PUT",
+                "/snapshot/create",
+                json!({
+                    "snapshot_type":"Full",
+                    "snapshot_path":format!("/{SLEEP_VMSTATE}"),
+                    "mem_file_path":format!("/{SLEEP_MEMORY}"),
+                }),
+            ),
+            (CheckpointCall::AbortCapture(_), Phase::Capturing) => {
+                ("PATCH", "/vm", json!({"state":"Resumed"}))
+            }
+            (CheckpointCall::LoadPaused, Phase::Loading) => (
+                "PUT",
+                "/snapshot/load",
+                json!({
+                    "snapshot_path":format!("/{SLEEP_VMSTATE}"),
+                    "mem_backend":{"backend_type":"File","backend_path":format!("/{SLEEP_MEMORY}")},
+                    "resume_vm":false,
+                }),
+            ),
+            (CheckpointCall::ResumeConsumed, Phase::Waking) => {
+                for name in [SLEEP_MEMORY, SLEEP_VMSTATE] {
+                    match fs::symlink_metadata(self.root().join(name)) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => {
+                            return Err(io::Error::other("sleep checkpoint name still exists"));
+                        }
+                    }
+                }
+                ("PATCH", "/vm", json!({"state":"Resumed"}))
+            }
+            (CheckpointCall::BootDisk, Phase::Waking)
+                if journal.memory_bytes == 0 && journal.state_bytes == 0 =>
+            {
+                ("PUT", "/actions", json!({"action_type":"InstanceStart"}))
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid sleep checkpoint transition",
+                ));
+            }
+        };
+        self.raw_api_with_timeout(method, path, body, check, timeout)
+            .map(drop)
+    }
+
+    pub(super) fn sleep_capture_cancelled(&self) -> bool {
+        self.sleep_demand.load(Ordering::Acquire) == REQUESTED
+    }
+
+    pub(super) fn sleep_capture_committed(&self) -> io::Result<bool> {
+        Ok(self.sleep_demand.load(Ordering::Acquire) == COMMITTING
+            && read_journal(&self.directory)?.is_some_and(|journal| journal.phase == Phase::Asleep))
+    }
+
+    pub(super) fn sleep_state(&self) -> Option<SleepState> {
+        match self.sleep_phase.load(Ordering::Acquire) {
+            1 => Some(SleepState::Sleeping),
+            2 => Some(SleepState::Asleep),
+            3 => Some(SleepState::Waking),
+            4 => Some(SleepState::Failed),
+            _ => None,
+        }
+    }
+
+    fn set_sleep_state(&self, state: Option<SleepState>) {
+        let value = match state {
+            None | Some(SleepState::Awake) => 0,
+            Some(SleepState::Sleeping) => 1,
+            Some(SleepState::Asleep) => 2,
+            Some(SleepState::Waking) => 3,
+            Some(SleepState::Failed) => 4,
+        };
+        self.sleep_phase.store(value, Ordering::Release);
+    }
+
+    pub(super) fn signal_sleep_demand(&self) {
+        let _ = self.sleep_demand.compare_exchange(
+            CAPTURING,
+            REQUESTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    pub(super) fn releases_compute(&self) -> bool {
+        matches!(
+            self.sleep_state(),
+            Some(SleepState::Asleep | SleepState::Failed)
+        )
+    }
+
+    // The only sender of SleepActivity. A VM reaches Wake only after this
+    // succeeds, so a guest that does not advertise sleep receives neither.
+    fn sleep_probe(&self, sync_disks: bool) -> io::Result<SandboxActivity> {
+        let health: pp_guest::HealthReply = guest(
+            &self.root().join("run/guest.sock"),
+            self.uid(),
+            Request::Health,
+            Duration::from_secs(5),
+            None,
+        )?;
+        if !health.supports_sleep() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let reply = self.guest(
+            Request::SleepActivity { sync_disks },
+            Duration::from_secs(30),
+            None,
+        )?;
+        match reply {
+            Reply::SleepActivity {
+                background_processes,
+                network_may_be_active,
+                vmgenid,
+                cpu_busy_percent,
+            } => Ok(SandboxActivity {
+                guest_operations: 0,
+                background_processes,
+                network_may_be_active,
+                vmgenid,
+                cpu_busy_percent,
+                changing_state: false,
+            }),
+            _ => Err(io::Error::other("guest sleep activity is unavailable")),
+        }
+    }
+
+    fn save_sleep_files(&self, timeout: Duration) -> io::Result<(u64, u64)> {
+        let root = self.root();
+        let memory = snapshot_file(&root.join(SLEEP_MEMORY), self.uid())?;
+        let state = snapshot_file(&root.join(SLEEP_VMSTATE), self.uid())?;
+        #[cfg(test)]
+        let timeout = if FAIL_SLEEP_SAVE.with(std::cell::Cell::get) {
+            timeout.min(Duration::from_millis(1))
+        } else {
+            timeout
+        };
+        self.checkpoint_api(CheckpointCall::Save(timeout), CreateCheck::default())?;
+        #[cfg(test)]
+        if let Some(barrier) = PAUSE_SAVE_TEST.with(|slot| slot.borrow_mut().take()) {
+            barrier.entered.send(()).unwrap();
+            barrier
+                .release
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+        }
+        #[cfg(test)]
+        if FAIL_SLEEP_SAVE.with(std::cell::Cell::get) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Reopen after the API call so we verify the same files that restore will open.
+        let memory = seal_snapshot(&root.join(SLEEP_MEMORY), &memory, self.uid())?;
+        let state = seal_snapshot(&root.join(SLEEP_VMSTATE), &state, self.uid())?;
+        if memory != u64::from(self.record.config.resources.memory_mb.get()) * MIB
+            || state == 0
+            || state > STATE_BUDGET_MIB * MIB
+        {
+            return Err(io::Error::other("invalid sleep snapshot size"));
+        }
+        let disk = if self.record.config.image.rootfs_sha256.is_some() {
+            rootfs::UPPER
+        } else {
+            rootfs::LEGACY_ROOT
+        };
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join(disk))?
+            .sync_all()?;
+        File::open(root)?.sync_all()?;
+        Ok((memory, state))
+    }
+}
+
+fn snapshot_file(path: &Path, uid: u32) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    fchown(&file, Some(uid), Some(uid))?;
+    Ok(file)
+}
+
+fn seal_snapshot(path: &Path, created: &File, uid: u32) -> io::Result<u64> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let actual = file.metadata()?;
+    let original = created.metadata()?;
+    if !actual.is_file() || actual.dev() != original.dev() || actual.ino() != original.ino() {
+        return Err(io::Error::other(
+            "Firecracker replaced the sleep snapshot file",
+        ));
+    }
+    if actual.uid() != uid || actual.gid() != uid || actual.mode() & 0o777 != 0o600 {
+        return Err(io::Error::other("invalid sleep snapshot permissions"));
+    }
+    file.sync_all()?;
+    Ok(actual.len())
+}
+
+fn idle_for_sleep(activity: &SandboxActivity, policy: pp_profile::SleepPolicy) -> bool {
+    policy.enabled
+        && activity
+            .cpu_busy_percent
+            .is_some_and(|percent| percent <= 5)
+        && activity
+            .background_processes
+            .is_some_and(|count| count == 0 || policy.allow_background)
+        && activity
+            .network_may_be_active
+            .is_some_and(|active| !active || policy.allow_connections)
+}
+
+fn snapshot_digests(root: &Path) -> io::Result<[String; 2]> {
+    use sha2::{Digest, Sha256};
+    let hash = |name| -> io::Result<String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join(name))?;
+        let mut digest = Sha256::new();
+        io::copy(&mut file, &mut digest)?;
+        Ok(format!("{:x}", digest.finalize()))
+    };
+    Ok([hash(SLEEP_MEMORY)?, hash(SLEEP_VMSTATE)?])
+}
+
+#[derive(PartialEq, Eq)]
+struct ImageStamp {
+    metadata: FileStamp,
+    ctime: (i64, i64),
+}
+
+impl ImageStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let stat = fs::symlink_metadata(path)?;
+        Ok(Self {
+            metadata: FileStamp {
+                dev: stat.dev(),
+                inode: stat.ino(),
+                size: stat.len(),
+                changed: (stat.mtime(), stat.mtime_nsec()),
+            },
+            ctime: (stat.ctime(), stat.ctime_nsec()),
+        })
+    }
+}
+
+pub(super) struct VerifiedImage {
+    stamps: [ImageStamp; 2],
+    digests: [String; 2],
+    valid: bool,
+}
+
+fn verified_snapshot(
+    root: &Path,
+    cache: &Mutex<Option<VerifiedImage>>,
+    digests: Option<&[String; 2]>,
+) -> io::Result<bool> {
+    let Some(digests) = digests else {
+        return Ok(false);
+    };
+    let stamps = [
+        ImageStamp::read(&root.join(SLEEP_MEMORY))?,
+        ImageStamp::read(&root.join(SLEEP_VMSTATE))?,
+    ];
+    let mut cached = cache.lock().map_err(lock_io_error)?;
+    if let Some(cached) = cached.as_ref()
+        && cached.stamps == stamps
+        && &cached.digests == digests
+    {
+        return Ok(cached.valid);
+    }
+    let valid = &snapshot_digests(root)? == digests;
+    if stamps
+        != [
+            ImageStamp::read(&root.join(SLEEP_MEMORY))?,
+            ImageStamp::read(&root.join(SLEEP_VMSTATE))?,
+        ]
+    {
+        return Ok(false);
+    }
+    *cached = Some(VerifiedImage {
+        stamps,
+        digests: digests.clone(),
+        valid,
+    });
+    Ok(valid)
+}
+
+fn reset_cold_retry(
+    attempts: u8,
+    retry_at: u64,
+    now: u64,
+    management: bool,
+) -> Result<bool, VmmError> {
+    if attempts >= 3 {
+        return if management {
+            Ok(true)
+        } else {
+            Err(VmmError::ColdWakeExhausted)
+        };
+    }
+    if retry_at > now {
+        return Err(VmmError::SleepBusy);
+    }
+    Ok(false)
+}
+
+struct WakeSlot<'a>(&'a AtomicUsize);
+
+impl Drop for WakeSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn usable_snapshot(
+    vm: &Machine,
+    journal: &Journal,
+    compatibility: &Compatibility,
+) -> io::Result<bool> {
+    #[cfg(test)]
+    if FAIL_SLEEP_VERIFY.with(std::cell::Cell::get) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if journal.phase != Phase::Asleep || &journal.compatibility != compatibility {
+        return Ok(false);
+    }
+    for (name, bytes) in [
+        (SLEEP_MEMORY, journal.memory_bytes),
+        (SLEEP_VMSTATE, journal.state_bytes),
+    ] {
+        let stat = match fs::symlink_metadata(vm.root().join(name)) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if bytes == 0
+            || !stat.is_file()
+            || stat.uid() != vm.uid()
+            || stat.gid() != vm.uid()
+            || stat.mode() & 0o777 != 0o600
+            || stat.len() != bytes
+        {
+            return Ok(false);
+        }
+    }
+    verified_snapshot(
+        vm.root(),
+        &vm.verified_sleep_image,
+        journal.digests.as_ref(),
+    )
+}
+
+impl Firecracker {
+    pub(super) fn resume_interrupted_sleeps(&self) -> Result<(), VmmError> {
+        let machines = self
+            .machines()?
+            .iter()
+            .map(|(id, vm)| (*id, Arc::clone(vm)))
+            .collect::<Vec<_>>();
+        for (id, vm) in machines {
+            let mut journal = match read_journal(&vm.directory) {
+                Ok(Some(journal)) => journal,
+                Ok(None) => continue,
+                Err(error) => {
+                    vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
+                    vm.set_sleep_state(Some(SleepState::Sleeping));
+                    tracing::error!(sandbox = %id, %error, "could not read recovered sleep journal");
+                    if let Err(error) = self.release_sleep_compute(&vm) {
+                        tracing::error!(sandbox = %id, %error, "could not fence bad sleep jail");
+                    }
+                    continue;
+                }
+            };
+            if journal.phase != Phase::AbortingCapture {
+                continue;
+            }
+            let result = (|| {
+                if vm.reattached_paused.load(Ordering::Acquire) {
+                    self.resume(id)?;
+                }
+                journal.phase = Phase::Awake;
+                journal.save(&vm.directory).map_err(driver_error)
+            })();
+            if let Err(error) = result {
+                vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
+                vm.set_sleep_state(Some(SleepState::Sleeping));
+                tracing::error!(sandbox = %id, %error, "could not resume interrupted sleep");
+                if let Err(error) = self.fail_sleep(&vm, &mut journal) {
+                    tracing::error!(sandbox = %id, %error, "could not reclaim interrupted sleep");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_sleep_options(&mut self, enabled: bool, reserve_slots: u32) {
+        self.sleep_enabled = enabled;
+        self.wake_reserve_slots = reserve_slots.min(self.limits.max_sandboxes.get());
+    }
+
+    fn sleep_compatibility(&self, vm: &Machine) -> io::Result<Compatibility> {
+        Ok(Compatibility {
+            boot_id: self.boot_id,
+            host_kernel: fs::read_to_string("/proc/sys/kernel/osrelease")?
+                .trim()
+                .into(),
+            vmm: self.metadata.clone(),
+            executable: FileStamp::read(Path::new("/proc/self/exe"))?,
+            firecracker: FileStamp::read(&self.binary)?,
+            guest_kernel: FileStamp::read(&vm.root().join(KERNEL))?,
+        })
+    }
+
+    pub(super) fn power(&self, id: Uuid) -> Result<SandboxPower, VmmError> {
+        let vm = self.machine(id)?;
+        let journal = read_journal(&vm.directory).map_err(driver_error)?;
+        Ok(SandboxPower {
+            generation: 1,
+            boot: journal.as_ref().map_or(1, |journal| journal.boot),
+            power: vm.sleep_state().unwrap_or(SleepState::Awake),
+            wake_reason: journal.as_ref().and_then(|journal| {
+                (journal.cold_boot() == Some(journal.boot))
+                    .then(|| "memory_checkpoint_unavailable".into())
+            }),
+            pause_ms: journal.as_ref().map_or(0, |journal| journal.pause_ms),
+            snapshot_bytes: journal
+                .as_ref()
+                .filter(|_| vm.releases_compute())
+                .map_or(0, |journal| journal.memory_bytes + journal.state_bytes),
+            parked_at_ms: journal
+                .as_ref()
+                .filter(|journal| {
+                    vm.releases_compute() && matches!(journal.phase, Phase::Asleep | Phase::Failed)
+                })
+                .and_then(|journal| journal.parked_at_ms),
+            waiting_for_boot_confirmation: journal.is_some_and(|journal| {
+                vm.sleep_state().is_some() && journal.compatibility.boot_id != self.boot_id
+            }),
+        })
+    }
+
+    fn check_sleep_enabled(&self, vm: &Machine) -> Result<(), VmmError> {
+        if !self.sleep_enabled
+            || !cfg!(target_arch = "x86_64")
+            || vm.record.config.image.agent_protocol == 0
+        {
+            return Err(VmmError::SleepUnavailable);
+        }
+        Ok(())
+    }
+
+    fn check_sleep_upgrade(&self, id: Uuid) -> Result<(), VmmError> {
+        self.require_resource_admission(id)?;
+        if !self.refill_allowed() {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "sleep or wake during a runtime upgrade",
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn get_sleep_activity(&self, id: Uuid) -> Result<SandboxActivity, VmmError> {
+        let vm = self.machine(id)?;
+        self.check_sleep_enabled(&vm)?;
+        let count = vm.guest_operations.load(Ordering::Acquire);
+        let lifecycle = vm.lifecycle.try_lock();
+        let changing_state = lifecycle.is_err() || vm.sleep_state().is_some();
+        let mut result = if count == 0 && !changing_state {
+            match vm.sleep_probe(false) {
+                Ok(activity) => activity,
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                    return Err(VmmError::SleepUnavailable);
+                }
+                Err(_) => SandboxActivity {
+                    guest_operations: 0,
+                    background_processes: None,
+                    network_may_be_active: None,
+                    vmgenid: false,
+                    cpu_busy_percent: None,
+                    changing_state,
+                },
+            }
+        } else {
+            SandboxActivity {
+                guest_operations: 0,
+                background_processes: None,
+                network_may_be_active: None,
+                vmgenid: false,
+                cpu_busy_percent: None,
+                changing_state,
+            }
+        };
+        let count = vm.guest_operations.load(Ordering::Acquire).max(count);
+        result.guest_operations = if count == BLOCK_GUESTS { 0 } else { count };
+        Ok(result)
+    }
+
+    fn reserve_sleep_disk(&self, vm: &Machine) -> Result<SnapshotSpace, VmmError> {
+        let mib = u64::from(vm.record.config.resources.memory_mb.get()) + STATE_BUDGET_MIB;
+        let machines = self.machines()?;
+        self.check_disk(&machines, mib)?;
+        self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
+        Ok(SnapshotSpace {
+            reserved: Arc::clone(&self.snapshot_disk_mib),
+            mib,
+        })
+    }
+
+    pub(super) fn park(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
+        let vm = self.machine(id)?;
+        self.check_sleep_enabled(&vm)?;
+        self.check_sleep_upgrade(id)?;
+        let _lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        if vm.sleep_state() == Some(SleepState::Asleep) {
+            return Ok(());
+        }
+        if vm.sleep_state().is_some()
+            || vm.internal.load(Ordering::Acquire)
+            || vm.clone_pending.load(Ordering::Acquire)
+            || vm.removing.load(Ordering::Acquire)
+            || vm.lease_expired.load(Ordering::Acquire)
+            || !vm.alive().map_err(driver_error)?
+            || vm
+                .state(CreateCheck::default(), Duration::from_secs(3))
+                .map_err(driver_error)?
+                != "Running"
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "sleep",
+            });
+        }
+        vm.guest_operations
+            .compare_exchange(0, BLOCK_GUESTS, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| VmmError::SleepBusy)?;
+        vm.sleep_demand.store(CAPTURING, Ordering::Release);
+        vm.set_sleep_state(Some(SleepState::Sleeping));
+        let result = self.park_quiesced(id, &vm, policy);
+        let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
+        vm.sleep_demand.store(0, Ordering::Release);
+        if vm.sleep_state() == Some(SleepState::Sleeping)
+            && read_journal(&vm.directory)
+                .map_err(driver_error)?
+                .is_none_or(|journal| journal.phase == Phase::Awake)
+        {
+            vm.set_sleep_state(None);
+        }
+        if vm.sleep_state().is_none() {
+            vm.guest_operations.store(0, Ordering::Release);
+        }
+        result
+    }
+
+    fn park_quiesced(
+        &self,
+        id: Uuid,
+        vm: &Machine,
+        policy: pp_profile::SleepPolicy,
+    ) -> Result<(), VmmError> {
+        let activity = vm.sleep_probe(false).map_err(|error| match error.kind() {
+            io::ErrorKind::Unsupported => VmmError::SleepUnavailable,
+            _ => driver_error(error),
+        })?;
+        if !idle_for_sleep(&activity, policy) {
+            #[cfg(test)]
+            if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+                eprintln!("sleep admission refused before sync: {activity:?}");
+            }
+            return Err(VmmError::SleepBusy);
+        }
+        let budget = &self.limits.disk_budget;
+        let bandwidth = budget.bandwidth_mib_per_sec.get();
+        let pause_budget = capture_pause_budget(
+            u64::from(vm.record.config.resources.memory_mb.get()) + STATE_BUDGET_MIB,
+            budget
+                .write_mib_per_sec
+                .map_or(bandwidth, |limit| limit.get()),
+            budget
+                .read_mib_per_sec
+                .map_or(bandwidth, |limit| limit.get()),
+        );
+        if pause_budget > MAX_CAPTURE_PAUSE {
+            return Err(VmmError::SleepUnavailable);
+        }
+        let _writer = self
+            .sleep_writer
+            .try_lock()
+            .map_err(|_| VmmError::SleepBusy)?;
+        let _disk = self.reserve_sleep_disk(vm)?;
+        let compatibility = self.sleep_compatibility(vm).map_err(driver_error)?;
+        let lease =
+            self.leases
+                .sleep_window(id)
+                .map_err(driver_error)?
+                .map(|(lease, window, boot_ms)| SleepLease {
+                    lease,
+                    window,
+                    boot_ms,
+                });
+        if vm.hosted.load(Ordering::Acquire) != lease.is_some()
+            || lease.is_some_and(|lease| !lease.can_pause(pause_budget))
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "sleep without a current lease",
+            });
+        }
+        let previous = read_journal(&vm.directory).map_err(driver_error)?;
+        let boot = previous.as_ref().map_or(1, |journal| journal.boot);
+        let mapped_mib = previous
+            .as_ref()
+            .map_or(0, |journal| journal.mapped_mib.max(journal.storage_mib()));
+        let now = crate::unix_millis()?;
+        let mut journal = Journal {
+            id,
+            phase: Phase::Capturing,
+            compatibility,
+            memory_bytes: 0,
+            pause_ms: 0,
+            mapped_mib,
+            original_disk_mib: Some(vm.reserved_disk_mib.load(Ordering::Acquire)),
+            state_bytes: 0,
+            boot,
+            asleep_until_ms: now.saturating_add(u64::from(policy.max_sleep_seconds.get()) * 1000),
+            digests: None,
+            parked_at_ms: None,
+            lease,
+            cold_attempts: 0,
+            retry_cold_at_ms: 0,
+            cold_boot: previous.as_ref().and_then(Journal::cold_boot),
+        };
+        journal.save(&vm.directory).map_err(driver_error)?;
+        let mut paused_since = None;
+        let mut committed_lease = None;
+        let capture = (|| {
+            // Check again after guest sync, immediately before stopping vCPUs.
+            let flushed = vm.sleep_probe(true).map_err(driver_error)?;
+            if !idle_for_sleep(&flushed, policy) {
+                #[cfg(test)]
+                if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+                    eprintln!("sleep admission refused after sync: {flushed:?}");
+                }
+                return Err(VmmError::SleepBusy);
+            }
+            if vm.sleep_capture_cancelled()
+                || lease.is_some_and(|lease| !lease.can_pause(pause_budget))
+            {
+                return Err(VmmError::SleepBusy);
+            }
+            paused_since = Some(Instant::now());
+            vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
+                .map_err(driver_error)?;
+            #[cfg(test)]
+            checkpoint_test_fault("paused");
+            discard_files(vm.root()).map_err(driver_error)?;
+            (journal.memory_bytes, journal.state_bytes) =
+                vm.save_sleep_files(pause_budget).map_err(driver_error)?;
+            if vm.sleep_demand.load(Ordering::Acquire) == REQUESTED {
+                return Err(VmmError::SleepBusy);
+            }
+            journal.digests = Some(snapshot_digests(vm.root()).map_err(driver_error)?);
+            if paused_since.is_some_and(|start| start.elapsed() > MAX_CAPTURE_PAUSE) {
+                return Err(VmmError::SleepBusy);
+            }
+            self.check_sleep_upgrade(id)?;
+            if vm.lease_expired.load(Ordering::Acquire) {
+                return Err(VmmError::InvalidState {
+                    id,
+                    operation: "sleep after lease expiry",
+                });
+            }
+            journal.parked_at_ms = Some(crate::unix_millis()?);
+            let lease_guard = vm.sleep_lease_updates.lock().map_err(lock_error)?;
+            vm.sleep_demand
+                .compare_exchange(CAPTURING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| VmmError::SleepBusy)?;
+            committed_lease = Some(lease_guard);
+            Ok(())
+        })();
+        if let Err(error) = capture {
+            self.abort_sleep_capture(vm, &mut journal, paused_since.is_some())
+                .map_err(driver_error)?;
+            return Err(error);
+        }
+        // Commit the complete, synced checkpoint before terminating its source.
+        journal.phase = Phase::Asleep;
+        journal.pause_ms = paused_since
+            .expect("complete capture paused the VM")
+            .elapsed()
+            .as_millis() as u64;
+        let saved = journal.save(&vm.directory);
+        drop(committed_lease);
+        if let Err(error) = saved {
+            self.abort_sleep_capture(vm, &mut journal, true)
+                .map_err(driver_error)?;
+            return Err(driver_error(error));
+        }
+        #[cfg(test)]
+        checkpoint_test_fault("saved");
+        vm.sleep_image_mib
+            .store(journal.storage_mib(), Ordering::Release);
+        #[cfg(test)]
+        if HOLD_SAVED_SOURCE.with(std::cell::Cell::get) {
+            return Err(VmmError::Driver("injected sleep teardown failure".into()));
+        }
+        self.release_sleep_compute(vm).map_err(driver_error)?;
+        self.leases.remove(id);
+        vm.set_sleep_state(Some(SleepState::Asleep));
+        Ok(())
+    }
+
+    fn abort_sleep_capture(
+        &self,
+        vm: &Machine,
+        journal: &mut Journal,
+        pause_sent: bool,
+    ) -> io::Result<()> {
+        if journal.phase != Phase::Capturing {
+            journal.phase = Phase::Capturing;
+            journal.save(&vm.directory)?;
+        }
+        if pause_sent {
+            // Firecracker serializes VMM actions. The first resume waits behind
+            // an outstanding save, but cannot hold the lifecycle lock indefinitely.
+            #[cfg(test)]
+            if FAIL_SLEEP_ABORT.with(std::cell::Cell::get) {
+                self.fail_sleep(vm, journal)?;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // Giving up loses the guest's memory, so a slow disk gets a minute more.
+            let timeout = Duration::from_secs(60);
+            let deadline = Instant::now() + timeout;
+            let result = vm.checkpoint_api(
+                CheckpointCall::AbortCapture(timeout),
+                CreateCheck::default(),
+            );
+            if let Err(error) = result {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero()
+                    || !vm
+                        .state(
+                            CreateCheck::default(),
+                            remaining.min(Duration::from_secs(3)),
+                        )
+                        .as_deref()
+                        .is_ok_and(|state| state == "Running")
+                {
+                    self.fail_sleep(vm, journal)?;
+                    return Err(error);
+                }
+            }
+        }
+        discard_files(vm.root())?;
+        journal.phase = Phase::Awake;
+        journal.memory_bytes = 0;
+        journal.state_bytes = 0;
+        journal.digests = None;
+        journal.save(&vm.directory)?;
+        vm.set_sleep_state(None);
+        vm.guest_operations.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    fn release_sleep_compute(&self, vm: &Machine) -> io::Result<()> {
+        vm.terminate()?;
+        if vm.network_started.load(Ordering::Acquire) {
+            vm.record.network.remove(&self.host_network)?;
+            vm.network_started.store(false, Ordering::Release);
+        }
+        vm.network_prepared.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn fail_sleep(&self, vm: &Machine, journal: &mut Journal) -> io::Result<()> {
+        let _updates = vm.sleep_lease_updates.lock().map_err(lock_io_error)?;
+        self.release_sleep_compute(vm)?;
+        self.leases.remove(journal.id);
+        discard_files(vm.root())?;
+        if matches!(journal.phase, Phase::Waking | Phase::Awake) {
+            journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
+        }
+        journal.phase = Phase::Failed;
+        journal.memory_bytes = 0;
+        journal.state_bytes = 0;
+        journal.save(&vm.directory)?;
+        vm.sleep_image_mib.store(0, Ordering::Release);
+        vm.set_sleep_state(Some(SleepState::Failed));
+        Ok(())
+    }
+
+    pub(super) fn unpark(
+        &self,
+        id: Uuid,
+        allow_memory_loss: bool,
+        reset_cold_attempts: bool,
+    ) -> Result<bool, VmmError> {
+        let vm = self.machine(id)?;
+        self.check_sleep_upgrade(id)?;
+        vm.signal_sleep_demand();
+        let lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        if vm.sleep_state().is_none() && vm.alive().map_err(driver_error)? {
+            return Ok(read_journal(&vm.directory)
+                .map_err(driver_error)?
+                .is_some_and(|journal| {
+                    journal.phase == Phase::Awake && journal.memory_bytes != 0
+                }));
+        }
+        if !vm.releases_compute()
+            || vm.removing.load(Ordering::Acquire)
+            || vm.alive().map_err(driver_error)?
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "wake",
+            });
+        }
+        let mut journal = read_journal(&vm.directory)
+            .map_err(driver_error)?
+            .ok_or_else(|| VmmError::Driver("missing sleep journal".into()))?;
+        if journal.id != id {
+            return Err(VmmError::Driver(
+                "sleep journal belongs to a different sandbox".into(),
+            ));
+        }
+        journal.refresh_lease(&vm.directory).map_err(driver_error)?;
+        normalize_departed_journal(&vm.directory, vm.root(), &mut journal).map_err(driver_error)?;
+        if journal
+            .lease
+            .is_some_and(|lease| lease.due(self.boot_id, journal.compatibility.boot_id))
+        {
+            return Err(VmmError::NotFound(id));
+        }
+        if journal.compatibility.boot_id != self.boot_id {
+            return Err(VmmError::BootConfirmationRequired);
+        }
+        let compatibility = self.sleep_compatibility(&vm).map_err(driver_error)?;
+        let now = crate::unix_millis()?;
+        let hosted = journal.lease.is_some();
+        if hosted
+            && journal.phase == Phase::Failed
+            && reset_cold_retry(
+                journal.cold_attempts,
+                journal.retry_cold_at_ms,
+                now,
+                reset_cold_attempts,
+            )?
+        {
+            journal.cold_attempts = 0;
+            journal.retry_cold_at_ms = 0;
+        }
+        let _wake_slot = self.claim_wake_slot()?;
+        let prior = vm.sleep_state_before_wake(&journal);
+        loop {
+            match self.reserve_wake(&vm) {
+                Ok(()) => break,
+                Err(VmmError::HostCapacity { .. }) if self.warm.evict_idle(self)? => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let memory_restored = if now >= journal.asleep_until_ms {
+            false
+        } else {
+            match usable_snapshot(&vm, &journal, &compatibility) {
+                Ok(usable) => usable,
+                Err(error) => {
+                    vm.set_sleep_state(prior);
+                    tracing::debug!(sandbox = %id, %error, "checkpoint verification will retry");
+                    return Err(VmmError::SleepBusy);
+                }
+            }
+        };
+        if !memory_restored && !allow_memory_loss {
+            vm.set_sleep_state(prior);
+            return Err(VmmError::WakeMemoryLossRequired);
+        }
+        journal.phase = if memory_restored {
+            Phase::Loading
+        } else {
+            if hosted {
+                journal.cold_attempts += 1;
+            }
+            // A partially started disk boot may change the writable drive.
+            journal.invalidate_backup_epoch(now);
+            Phase::Waking
+        };
+        // A crash during load can return to Asleep after killing the paused loader.
+        // A cold start or resume requires the durable consumed marker first.
+        if let Err(error) = journal.save(&vm.directory) {
+            vm.set_sleep_state(prior);
+            return Err(driver_error(error));
+        }
+        let check = CreateCheck::default().for_sandbox(id);
+        let mut wake_unconfirmed = false;
+        let result = (|| -> io::Result<()> {
+            self.check_sleep_upgrade(id).map_err(io::Error::other)?;
+            vm.record_disk_rate_limit(self.launch_disk_rate_limit(id, &vm.record.config)?)?;
+            self.spawn_in_jail(&vm, check)?;
+            // Establish the production firewall and its capacity claim before
+            // loading memory. Keep external traffic blocked until guest Wake.
+            vm.record
+                .network
+                .set_host_link_up(&self.host_network, false)?;
+            if let Some(lease) = journal.lease {
+                retained::update_waking_lease(
+                    &vm.directory,
+                    self.boot_id,
+                    lease.lease,
+                    lease.boot_ms,
+                )?;
+                if !self.leases.install(id, &vm, lease.window, lease.lease)? {
+                    return Err(io::Error::other("lease expired while waking"));
+                }
+            }
+            if memory_restored {
+                if let Err(error) = vm.checkpoint_api(CheckpointCall::LoadPaused, check) {
+                    wake_unconfirmed = true;
+                    return Err(error);
+                }
+                #[cfg(test)]
+                checkpoint_test_fault("loaded");
+                vm.update_disk_rate_limit(vm.disk_rate_limit()?, true, check)?;
+                vm.update_internet_rate_limit(self.logical_cpus, check)?;
+                journal.phase = Phase::Waking;
+                journal.save(&vm.directory)?;
+                #[cfg(test)]
+                checkpoint_test_fault("consumed_names_present");
+                discard_files(vm.root())?;
+                #[cfg(test)]
+                checkpoint_test_fault("consumed");
+                wake_unconfirmed = true;
+                vm.checkpoint_api(CheckpointCall::ResumeConsumed, check)?;
+                #[cfg(test)]
+                checkpoint_test_fault("resumed");
+                vm.wait_guest(None, check)?;
+                let mut seed = [0; 32];
+                File::open("/dev/urandom")?.read_exact(&mut seed)?;
+                if !matches!(
+                    vm.guest(
+                        Request::Wake {
+                            unix_ns: unix_time_ns()?,
+                            seed
+                        },
+                        Duration::from_secs(3),
+                        None
+                    )?,
+                    Reply::WakeReady
+                ) {
+                    return Err(io::Error::other(
+                        "guest wake clock or entropy initialization failed",
+                    ));
+                }
+                #[cfg(test)]
+                if DROP_WAKE_ACK.with(std::cell::Cell::get) {
+                    return Err(io::Error::other("injected lost guest Wake confirmation"));
+                }
+                wake_unconfirmed = false;
+            } else {
+                discard_files(vm.root())?;
+                journal.memory_bytes = 0;
+                journal.state_bytes = 0;
+                journal.boot = journal
+                    .boot
+                    .checked_add(1)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                journal.cold_boot = Some(journal.boot);
+                journal.save(&vm.directory)?;
+                #[cfg(test)]
+                if FAIL_COLD_WAKE.with(std::cell::Cell::get) {
+                    return Err(io::Error::other("injected cold wake failure"));
+                }
+                vm.configure_cold_boot(false, self.logical_cpus, check)?;
+                vm.checkpoint_api(CheckpointCall::BootDisk, check)?;
+                vm.finish_boot(None, check)?;
+            }
+            if vm.lease_expired.load(Ordering::Acquire) || !vm.alive()? {
+                return Err(io::Error::other("VM exited during wake"));
+            }
+            vm.record
+                .network
+                .set_host_link_up(&self.host_network, true)?;
+            journal.mapped_mib = journal.storage_mib();
+            journal.phase = Phase::Awake;
+            journal.save(&vm.directory)
+        })();
+        if let Err(error) = result {
+            if journal.phase == Phase::Loading && !wake_unconfirmed {
+                self.release_sleep_compute(&vm).map_err(driver_error)?;
+                self.leases.remove(id);
+                journal.phase = Phase::Asleep;
+                journal.save(&vm.directory).map_err(driver_error)?;
+                vm.set_sleep_state(Some(SleepState::Asleep));
+            } else {
+                if hosted && !memory_restored {
+                    journal.retry_cold_at_ms = crate::unix_millis()?
+                        .saturating_add(1000 * (1 << journal.cold_attempts.saturating_sub(1)));
+                }
+                self.fail_sleep(&vm, &mut journal).map_err(driver_error)?;
+            }
+            if hosted && !memory_restored {
+                tracing::warn!(sandbox = %id, %error, attempts = journal.cold_attempts, "hosted disk start failed");
+                return Err(if journal.cold_attempts >= 3 {
+                    VmmError::ColdWakeExhausted
+                } else {
+                    VmmError::SleepBusy
+                });
+            }
+            if wake_unconfirmed {
+                if allow_memory_loss {
+                    drop(lifecycle);
+                    drop(_wake_slot);
+                    return self.unpark(id, true, false);
+                }
+                return Err(VmmError::WakeMemoryLossRequired);
+            }
+            return Err(driver_error(error));
+        }
+        vm.sleep_image_mib
+            .store(journal.storage_mib(), Ordering::Release);
+        vm.set_sleep_state(None);
+        vm.guest_operations.store(0, Ordering::Release);
+        Ok(memory_restored)
+    }
+
+    fn claim_wake_slot(&self) -> Result<WakeSlot<'_>, VmmError> {
+        const CONCURRENT_WAKES: usize = 2;
+        self.wake_slots
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < CONCURRENT_WAKES).then_some(active + 1)
+            })
+            .map_err(|_| VmmError::SleepBusy)?;
+        Ok(WakeSlot(&self.wake_slots))
+    }
+
+    fn reserve_wake(&self, vm: &Machine) -> Result<(), VmmError> {
+        self.host_network
+            .check_egress_capacity(&vm.record.config.egress)
+            .map_err(driver_error)?;
+        let mut memory = Memory::read(self.limits.oversubscription).map_err(driver_error)?;
+        let machines = self.machines()?;
+        let active = active_sandboxes(&machines);
+        check_capacity(
+            "sandbox slots",
+            u64::from(self.limits.max_sandboxes.get()).saturating_sub(active),
+            active,
+            1,
+        )?;
+        if self.limits.oversubscription.memory > 1 {
+            memory.refresh_swap().map_err(driver_error)?;
+        }
+        let config = &vm.record.config;
+        let (usage, numa_usage) =
+            commitments(&self.numa, machines.values().map(Arc::as_ref), config);
+        let policy = self.limits.oversubscription;
+        if vm.record.swap_mib > 0 {
+            check_capacity(
+                "disk swap",
+                memory.swap_mib(policy, config),
+                0,
+                vm.record.swap_mib,
+            )?;
+        }
+        memory.check_with_swap(
+            self.logical_cpus,
+            self.limits.memory_reserve_mib,
+            policy,
+            (&usage.total, &usage.profile),
+            config,
+            vm.record.swap_mib,
+        )?;
+        numa::check_wake_node(
+            &self.numa.sample(&memory).map_err(driver_error)?,
+            &numa_usage,
+            policy,
+            config,
+            vm.record.numa_node,
+            vm.record.swap_mib,
+        )?;
+        self.check_active_fds(&machines)?;
+        vm.set_sleep_state(Some(SleepState::Waking));
+        Ok(())
+    }
+
+    pub(super) fn load_sleepers(
+        &self,
+        sleepers: Vec<(MachineRecord, Journal)>,
+    ) -> Result<(), VmmError> {
+        for (record, journal) in sleepers {
+            let directory = self.instances().join(record.id.to_string());
+            let reserved = journal
+                .original_disk_mib
+                .unwrap_or(record.reserved_disk_mib);
+            let updated = record.disk_rate_limit;
+            let warm_profile = record.warm_profile.clone();
+            let vm = Arc::new(Machine {
+                directory,
+                record,
+                process: Mutex::new(None),
+                lifecycle: Mutex::new(()),
+                sleep_lease_updates: Mutex::new(()),
+                guest_operations: AtomicUsize::new(BLOCK_GUESTS),
+                sleep_phase: std::sync::atomic::AtomicU8::new(0),
+                sleep_demand: std::sync::atomic::AtomicU8::new(0),
+                reserved_disk_mib: AtomicU64::new(reserved),
+                sleep_image_mib: AtomicU64::new(journal.storage_mib()),
+                verified_sleep_image: Mutex::new(None),
+                retain_disk: AtomicBool::new(journal.lease.is_some()),
+                hosted: AtomicBool::new(journal.lease.is_some()),
+                lease_expired: AtomicBool::new(false),
+                network_started: AtomicBool::new(false),
+                network_prepared: AtomicBool::new(false),
+                internal: AtomicBool::new(false),
+                removing: AtomicBool::new(false),
+                exited: AtomicBool::new(false),
+                backup_resume_failed: AtomicBool::new(false),
+                reattached_paused: AtomicBool::new(false),
+                clone_pending: AtomicBool::new(false),
+                spawned: AtomicBool::new(true),
+                warm_profile,
+                recovered_internal: false,
+                recovered_internal_paused: false,
+                updated_disk_rate_limit: Mutex::new(updated),
+            });
+            vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
+            self.machines()?.insert(journal.id, vm);
+        }
+        Ok(())
+    }
+
+    pub(super) fn renew_sleeping_lease(
+        &self,
+        vm: &Machine,
+        lease: VmLease,
+    ) -> Result<bool, VmmError> {
+        let Some(mut journal) = read_journal(&vm.directory).map_err(driver_error)? else {
+            return Ok(false);
+        };
+        journal.refresh_lease(&vm.directory).map_err(driver_error)?;
+        let Some(current) = journal.lease else {
+            return Ok(false);
+        };
+        let captured_boot = journal.compatibility.boot_id;
+        if self.boot_id != captured_boot || current.due(self.boot_id, captured_boot) {
+            return Ok(false);
+        }
+        if lease == current.lease {
+            return Ok(true);
+        }
+        let Some(boot_ms) = current.window.deadline(lease) else {
+            return Ok(false);
+        };
+        let proposal = SleepLease {
+            lease,
+            boot_ms,
+            ..current
+        };
+        if lease.revision <= current.lease.revision || proposal.due(self.boot_id, captured_boot) {
+            return Ok(false);
+        }
+        retained::update_waking_lease(
+            &vm.directory,
+            captured_boot,
+            proposal.lease,
+            proposal.boot_ms,
+        )
+        .map_err(driver_error)?;
+        journal.lease = Some(proposal);
+        journal.save(&vm.directory).map_err(driver_error)?;
+        Ok(true)
+    }
+
+    pub(super) fn checks_sleep_expiry(&self) -> bool {
+        self.sleep_enabled
+            || self
+                .machines()
+                .is_ok_and(|machines| machines.values().any(|vm| vm.sleep_state().is_some()))
+    }
+
+    pub(super) fn expire_sleep(&self, vm: &Arc<Machine>) -> Result<bool, VmmError> {
+        let Ok(_guard) = vm.lifecycle.try_lock() else {
+            return Ok(true);
+        };
+        if vm.sleep_state().is_none() {
+            return Ok(false);
+        }
+        if vm.removing.load(Ordering::Acquire) && vm.retain_disk.load(Ordering::Acquire) {
+            let id = self
+                .machines()?
+                .iter()
+                .find_map(|(id, entry)| Arc::ptr_eq(vm, entry).then_some(*id));
+            if let Some(id) = id {
+                self.retire_locked(id, vm)?;
+            }
+            return Ok(false);
+        }
+        let mut journal = match read_journal(&vm.directory) {
+            Ok(Some(journal)) => journal,
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => {
+                return Err(driver_error(error));
+            }
+            _ => {
+                let id = retained::hosted_lease_sandbox(&vm.directory)
+                    .map_err(driver_error)?
+                    .ok_or_else(|| {
+                        VmmError::Driver("sleep journal is invalid or missing".into())
+                    })?;
+                self.release_sleep_compute(vm).map_err(driver_error)?;
+                discard_jailed_checkpoint(&vm.directory).map_err(driver_error)?;
+                self.retire_locked(id, vm)?;
+                return Ok(false);
+            }
+        };
+        journal.refresh_lease(&vm.directory).map_err(driver_error)?;
+        if vm.releases_compute() {
+            normalize_departed_journal(&vm.directory, vm.root(), &mut journal)
+                .map_err(driver_error)?;
+        }
+        if !vm.releases_compute() {
+            self.release_sleep_compute(vm).map_err(driver_error)?;
+            self.leases.remove(journal.id);
+            match journal.phase {
+                Phase::Asleep => vm.set_sleep_state(Some(SleepState::Asleep)),
+                Phase::Loading => {
+                    journal.phase = Phase::Asleep;
+                    journal.save(&vm.directory).map_err(driver_error)?;
+                    vm.set_sleep_state(Some(SleepState::Asleep));
+                }
+                _ => self.fail_sleep(vm, &mut journal).map_err(driver_error)?,
+            }
+        }
+        if let Some(lease) = journal.lease
+            && lease.due(self.boot_id, journal.compatibility.boot_id)
+        {
+            self.fail_sleep(vm, &mut journal).map_err(driver_error)?;
+            retained::expire_sleeping_lease(
+                &vm.directory,
+                journal.compatibility.boot_id,
+                lease.lease,
+                lease.boot_ms,
+            )
+            .map_err(driver_error)?;
+            vm.lease_expired.store(true, Ordering::Release);
+            self.retire_locked(journal.id, vm)?;
+        } else if journal.phase == Phase::Asleep && crate::unix_millis()? >= journal.asleep_until_ms
+        {
+            self.fail_sleep(vm, &mut journal).map_err(driver_error)?;
+        }
+        Ok(false)
+    }
+}
+
+impl Machine {
+    fn sleep_state_before_wake(&self, journal: &Journal) -> Option<SleepState> {
+        Some(if matches!(journal.phase, Phase::Asleep | Phase::Loading) {
+            SleepState::Asleep
+        } else {
+            SleepState::Failed
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_management_can_restart_an_exhausted_cold_wake() {
+        assert!(matches!(
+            reset_cold_retry(3, 100, 100, false),
+            Err(VmmError::ColdWakeExhausted)
+        ));
+        assert!(reset_cold_retry(3, 100, 100, true).unwrap());
+        assert!(matches!(
+            reset_cold_retry(2, 101, 100, false),
+            Err(VmmError::SleepBusy)
+        ));
+        assert!(!reset_cold_retry(2, 100, 100, false).unwrap());
+    }
+
+    #[test]
+    fn departed_awake_vm_is_handled_by_the_ordinary_inventory() {
+        assert_eq!(checkpoint_phase_after_departure(Phase::Awake), None);
+    }
+
+    #[test]
+    fn startup_never_offers_a_consumed_checkpoint_again() {
+        assert_eq!(
+            checkpoint_phase_after_departure(Phase::Waking),
+            Some(Phase::Failed)
+        );
+        assert_eq!(
+            checkpoint_phase_after_departure(Phase::Loading),
+            Some(Phase::Asleep)
+        );
+    }
+
+    #[test]
+    fn disabled_sleep_policy_rejects_an_idle_guest() {
+        let policy = pp_profile::SleepPolicy {
+            enabled: false,
+            idle_seconds: std::num::NonZeroU32::MIN,
+            max_sleep_seconds: std::num::NonZeroU32::MIN,
+            allow_background: false,
+            allow_connections: false,
+        };
+        assert!(!idle_for_sleep(
+            &SandboxActivity {
+                guest_operations: 0,
+                background_processes: Some(0),
+                network_may_be_active: Some(false),
+                vmgenid: false,
+                cpu_busy_percent: Some(0),
+                changing_state: false,
+            },
+            policy
+        ));
+    }
+
+    #[test]
+    fn sleep_capture_accounts_for_both_write_and_verification() {
+        let budget = capture_pause_budget(4 * 1024 + STATE_BUDGET_MIB, 125, 125);
+        assert_eq!(budget, Duration::from_secs(76));
+        assert!(capture_pause_budget(4 * 1024 + STATE_BUDGET_MIB, 125, 75) > budget);
+        assert!(capture_pause_budget(4 * 1024, 25, 125) > MAX_CAPTURE_PAUSE);
+    }
+
+    #[test]
+    fn replacing_a_checkpoint_invalidates_cached_integrity() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join(SLEEP_MEMORY), b"memory").unwrap();
+        fs::write(root.join(SLEEP_VMSTATE), b"state").unwrap();
+        let expected = snapshot_digests(root).unwrap();
+        let cache = Mutex::new(None);
+        assert!(verified_snapshot(root, &cache, Some(&expected)).unwrap());
+        let original = cache.lock().unwrap().as_ref().unwrap().stamps[0]
+            .metadata
+            .inode;
+        fs::write(root.join("replacement"), b"tamper").unwrap();
+        fs::rename(root.join("replacement"), root.join(SLEEP_MEMORY)).unwrap();
+        assert!(!verified_snapshot(root, &cache, Some(&expected)).unwrap());
+        assert_ne!(
+            cache.lock().unwrap().as_ref().unwrap().stamps[0]
+                .metadata
+                .inode,
+            original
+        );
+    }
+
+    // Run as root, or in a user namespace, to cover trusted jails as well.
+    #[test]
+    fn damaged_records_never_stop_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let instances = root.path().join("instances");
+        let cgroups = root.path().join("cgroups");
+        fs::create_dir(&instances).unwrap();
+        fs::create_dir(&cgroups).unwrap();
+        let broken = Uuid::new_v4();
+        let jail = instances.join(broken.to_string());
+        let upper = jail.join("root").join(rootfs::UPPER);
+        fs::create_dir_all(upper.parent().unwrap()).unwrap();
+        fs::set_permissions(&jail, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&upper, b"disk").unwrap();
+        for name in [JOURNAL, "vm.json", "retain.json"] {
+            fs::write(jail.join(name), b"{\"id\":").unwrap();
+            fs::set_permissions(jail.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for _ in 0..3 {
+            assert!(
+                recover(&instances, &cgroups, Uuid::nil())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(vm_entries(&instances).unwrap().is_empty());
+        }
+        let preserved = fs::read_dir(&instances).unwrap().flatten().next().unwrap();
+        assert_eq!(
+            fs::read(preserved.path().join("root").join(rootfs::UPPER)).unwrap(),
+            b"disk"
+        );
+
+        assert!(damaged_record(&io::Error::other("invalid VM record")));
+        assert!(damaged_record(&io::ErrorKind::UnexpectedEof.into()));
+        assert!(!damaged_record(&io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(!damaged_record(&io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    #[test]
+    fn malformed_sleep_jail_is_preserved_outside_startup_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let instances = root.path().join("instances");
+        let cgroups = root.path().join("cgroups");
+        fs::create_dir(&instances).unwrap();
+        fs::create_dir(&cgroups).unwrap();
+        let broken = Uuid::new_v4();
+        let good = Uuid::new_v4();
+        fs::create_dir(instances.join(broken.to_string())).unwrap();
+        fs::create_dir(instances.join(good.to_string())).unwrap();
+        fs::write(instances.join(broken.to_string()).join(JOURNAL), b"partial").unwrap();
+        assert!(
+            recover(&instances, &cgroups, Uuid::nil())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(vm_entries(&instances).unwrap()[0].0, good);
+        let preserved = fs::read_dir(&instances)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().contains("quarantined"))
+            .unwrap();
+        assert_eq!(
+            fs::read(preserved.path().join(JOURNAL)).unwrap(),
+            b"partial"
+        );
+    }
+}

@@ -41,6 +41,52 @@ pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
     Ok(Some(record.sandbox_id))
 }
 
+pub(super) fn saved_lease(directory: &Path, boot_id: Uuid) -> io::Result<Option<(VmLease, u64)>> {
+    let record: RetainedDisk = read_json(&directory.join(MARKER))?;
+    Ok(record
+        .lease
+        .zip(
+            record
+                .boot_deadline
+                .filter(|deadline| deadline.boot_id == boot_id),
+        )
+        .map(|(lease, deadline)| (lease, deadline.expires_at_ms)))
+}
+
+pub(super) fn update_waking_lease(
+    directory: &Path,
+    boot_id: Uuid,
+    lease: VmLease,
+    expires_at_ms: u64,
+) -> io::Result<()> {
+    let path = directory.join(MARKER);
+    let mut record: RetainedDisk = read_json(&path)?;
+    record.lease = Some(lease);
+    record.boot_deadline = Some(BootDeadline {
+        boot_id,
+        expires_at_ms,
+    });
+    write_json(&path, &record)
+}
+
+pub(super) fn expire_sleeping_lease(
+    directory: &Path,
+    boot_id: Uuid,
+    lease: VmLease,
+    expires_at_ms: u64,
+) -> io::Result<()> {
+    let path = directory.join(MARKER);
+    let mut record: RetainedDisk = read_json(&path)?;
+    record.lease = Some(lease);
+    record.boot_deadline = Some(BootDeadline {
+        boot_id,
+        expires_at_ms,
+    });
+    record.expired = true;
+    record.expiry_observed = true;
+    write_json(&path, &record)
+}
+
 impl Firecracker {
     pub(super) fn persist_initial_lease(
         &self,
@@ -57,6 +103,7 @@ impl Firecracker {
         }
         let machine = self.machine(id)?;
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        machine.require_unparked().map_err(driver_error)?;
         if machine.internal.load(Ordering::Acquire)
             || machine.removing.load(Ordering::Acquire)
             || !machine.alive().map_err(driver_error)?
@@ -103,7 +150,35 @@ impl Firecracker {
             Err(VmmError::NotFound(_)) => return self.acknowledge_expired_lease(id, lease),
             Err(error) => return Err(error),
         };
-        let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        loop {
+            match machine.lifecycle.try_lock() {
+                Ok(_lifecycle) => return self.persist_lease_locked(id, &machine, lease),
+                Err(std::sync::TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            machine.signal_sleep_demand();
+            {
+                let _updates = machine.sleep_lease_updates.lock().map_err(lock_error)?;
+                if machine.sleep_capture_cancelled() {
+                    return self.persist_lease_locked(id, &machine, lease);
+                }
+                if machine.sleep_capture_committed().map_err(driver_error)? {
+                    return self.renew_sleeping_lease(&machine, lease);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn persist_lease_locked(
+        &self,
+        id: Uuid,
+        machine: &Machine,
+        lease: VmLease,
+    ) -> Result<bool, VmmError> {
+        if machine.releases_compute() && !machine.removing.load(Ordering::Acquire) {
+            return self.renew_sleeping_lease(machine, lease);
+        }
         let Some((current, _)) = self.leases.current(id).map_err(driver_error)? else {
             return self.acknowledge_expired_lease(id, lease);
         };
@@ -209,6 +284,7 @@ impl Firecracker {
             Err(VmmError::NotFound(_)) => return Ok(()),
             Err(error) => return Err(error),
         };
+        machine.signal_sleep_demand();
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         self.retire_locked(id, &machine)
     }
@@ -347,6 +423,7 @@ fn verify_disk_missing(
             Err(error) => return Err(error),
         }
     }
+    verify_quarantined_disk_missing(id, instances, tracked.is_some())?;
     let Some(tracked) = tracked else {
         return Ok(());
     };
@@ -358,6 +435,49 @@ fn verify_disk_missing(
         }
         if physical == id || hosted_lease_sandbox(&jail)?.is_none_or(|sandbox| sandbox == id) {
             return Err(io::Error::other("untracked jail may contain hosted disk"));
+        }
+    }
+    Ok(())
+}
+
+// A quarantine is deliberately outside the live VM inventory. Absence from
+// that inventory is not proof that a hosted disk has been removed. The strict
+// check also refuses a set-aside disk whose sandbox cannot be identified.
+fn verify_quarantined_disk_missing(id: Uuid, instances: &Path, strict: bool) -> io::Result<()> {
+    for entry in fs::read_dir(instances)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((physical, suffix)) = name
+            .to_str()
+            .and_then(|name| name.split_once(".quarantined-"))
+        else {
+            continue;
+        };
+        let Ok(physical) = Uuid::parse_str(physical) else {
+            continue;
+        };
+        if Uuid::parse_str(suffix).is_err() || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let marker = hosted_lease_sandbox(&path);
+        let owner = read_json::<MachineRecord>(&path.join("vm.json"));
+        let logical = match (marker, owner) {
+            (Ok(Some(sandbox)), _) => Some(sandbox),
+            (_, Ok(record)) if record.id == physical => match record.owner {
+                Some(MachineOwner::Internal) => continue,
+                Some(MachineOwner::Sandbox(sandbox)) => Some(sandbox),
+                None => None,
+            },
+            _ => None,
+        };
+        if logical == Some(id) || logical.is_none() && (strict || physical == id) {
+            let root = path.join("root");
+            if root.join(rootfs::UPPER).try_exists()?
+                || root.join(rootfs::LEGACY_ROOT).try_exists()?
+            {
+                return Err(io::Error::other("quarantined sandbox disk needs recovery"));
+            }
         }
     }
     Ok(())
@@ -503,6 +623,57 @@ mod tests {
         fs::write(&receipt, b"receipt").unwrap();
         assert!(verify_disk_missing(id, &retained, &instances, None).is_err());
         fs::remove_file(receipt).unwrap();
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_ok());
+    }
+
+    #[test]
+    fn quarantined_disk_cannot_be_confirmed_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let retained = dir.path().join("retained");
+        let instances = dir.path().join("instances");
+        fs::create_dir(&retained).unwrap();
+        fs::create_dir(&instances).unwrap();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let tracked = HashSet::new();
+        let quarantine = instances.join(format!("{id}.quarantined-{}", Uuid::new_v4()));
+        let root = quarantine.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let disk = root.join(rootfs::UPPER);
+        fs::write(&disk, b"retained disk").unwrap();
+        assert!(verify_disk_missing(id, &retained, &instances, None).is_err());
+        assert!(verify_disk_missing(other, &retained, &instances, None).is_ok());
+        // With no owner recorded, the disk could belong to any sandbox.
+        assert!(verify_disk_missing(other, &retained, &instances, Some(&tracked)).is_err());
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let record = MachineRecord {
+            swap_mib: 0,
+            numa_node: None,
+            id,
+            slot: 0,
+            uid: UID_BASE,
+            root: root.clone(),
+            network: Network::new(id, 0),
+            config: MachineConfig {
+                placement: None,
+                image: crate::FakeVmm::default()
+                    .prepare_image(&profile.guest)
+                    .unwrap(),
+                resources: profile.resources.clone(),
+                max_per_node: None,
+                egress: profile.egress.clone(),
+                readiness: profile.readiness.clone(),
+            },
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+            owner: Some(MachineOwner::Sandbox(id)),
+            clone_initialized: None,
+            warm_profile: None,
+        };
+        write_json(&quarantine.join("vm.json"), &record).unwrap();
+        assert!(verify_disk_missing(other, &retained, &instances, Some(&tracked)).is_ok());
+        assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_err());
+        fs::remove_file(disk).unwrap();
         assert!(verify_disk_missing(id, &retained, &instances, Some(&tracked)).is_ok());
     }
 

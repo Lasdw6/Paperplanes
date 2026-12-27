@@ -1422,6 +1422,7 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                 let step = stage.load(Ordering::SeqCst);
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":during_export,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
@@ -1568,6 +1569,112 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
         attempts.load(Ordering::SeqCst),
         if during_export { 2 } else { 1 }
     );
+    server.abort();
+}
+
+// With on_stop off, a capture of the sleeping disk is the only record that a
+// final backup is owed for anything the sandbox writes after it wakes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_capture_while_asleep_leaves_the_final_backup_owed() {
+    use axum::{Json, routing::post};
+    use pp_store::HostedDisk;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let captures = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let node = {
+        let (stopped, captures) = (stopped.clone(), captures.clone());
+        Router::new().route("/node", post(move |Json(frame): Json<Value>| {
+            let (stopped, captures) = (stopped.clone(), captures.clone());
+            async move {
+                let input = &frame["message"];
+                let result = match input["operation"].as_str().unwrap() {
+                    "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "sleep_supported" => json!({"result":"sleep_supported","value":true}),
+                    "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
+                    "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "sleep" => json!({"result":"ok"}),
+                    "power" => json!({"result":"power","value":pp_api::power::SandboxPower {
+                        generation: 1, boot: 1, power: pp_api::power::SleepState::Asleep, wake_reason: None,
+                        snapshot_bytes: 1, pause_ms: 1, parked_at_ms: Some(1), waiting_for_boot_confirmation: false,
+                    }}),
+                    "hosted_lease_status" if stopped.load(Ordering::SeqCst) => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
+                    "hosted_lease_status" => json!({"result":"lease_status","value":"Live"}),
+                    "backup" if input["request"]["operation"] == "capture" => {
+                        let saved = json!({"id":uuid::Uuid::new_v4(),"status":"complete",
+                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                        captures.lock().unwrap().push(saved.clone());
+                        json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "backup" if input["request"]["operation"] == "get" => {
+                        let saved = captures.lock().unwrap().iter()
+                            .find(|saved| saved["id"] == input["request"]["id"]).cloned().unwrap();
+                        json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
+                    }
+                    "release_hosted_disk" => {
+                        assert_eq!(input["captured"], true, "released without the final backup");
+                        json!({"result":"lease_updated","value":true})
+                    }
+                    _ => panic!("unexpected node request {frame}"),
+                };
+                Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
+            }
+        }))
+    };
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let app = open_stop_capture_fixture(&path, uid, open_store(&db).await, false)
+        .await
+        .unwrap();
+    let policy = json!({"account_id":"acme","host_id":"host-1","profile_id":"agent",
+        "policy":{"enabled":true,"idle_seconds":60,"max_sleep_seconds":3600}});
+    let reply = request(&app, "PUT", "/hosted/v1/sleep-policy", MANAGEMENT, policy).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
+    let reply = request(
+        &app,
+        "POST",
+        "/hosted/v1/sandboxes/sleep",
+        MANAGEMENT,
+        json!({"target":ready.target}),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    drop(app);
+    let mut store = open_store(&db).await;
+    let asleep = captures.lock().unwrap()[0].clone();
+    assert_eq!(asleep["source"]["state"], "running");
+    assert_eq!(
+        store.hosted_disk(&ready.target).unwrap(),
+        HostedDisk::Capture(Some(asleep["id"].as_str().unwrap().parse().unwrap()))
+    );
+
+    store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    stopped.store(true, Ordering::SeqCst);
+    for released in [false, true] {
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        store = open_store(&db).await;
+        assert_eq!(
+            store.hosted_disk(&ready.target).unwrap().is_released(),
+            released
+        );
+    }
+    let captures = captures.lock().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[1]["source"]["state"], "dead");
     server.abort();
 }
 
@@ -1823,6 +1930,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                 }});
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":case != FailedRunningRelease,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),

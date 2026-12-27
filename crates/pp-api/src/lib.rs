@@ -3,6 +3,7 @@
 mod backup;
 mod contract;
 pub mod hosted;
+pub mod power;
 
 pub use backup::*;
 pub use contract::openapi;

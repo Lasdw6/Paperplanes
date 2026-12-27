@@ -221,6 +221,37 @@ impl Topology {
     }
 }
 
+pub(super) fn check_wake_node(
+    samples: &[Sample<'_>],
+    usage: &HashMap<u32, Usage>,
+    policy: Oversubscription,
+    config: &MachineConfig,
+    original: Option<u32>,
+    swap_mib: u64,
+) -> Result<(), VmmError> {
+    if original.is_none() && samples.is_empty() {
+        return Ok(());
+    }
+    let sample = samples
+        .iter()
+        .find(|sample| Some(sample.node.id) == original)
+        .ok_or(VmmError::HostCapacity {
+            resource: "original NUMA node",
+            limit: 0,
+            current: 0,
+        })?;
+    let idle = Usage::default();
+    let used = usage.get(&sample.node.id).unwrap_or(&idle);
+    sample.memory.check_with_swap(
+        sample.node.cpus.len() as u64,
+        sample.node.reserve_mib,
+        policy,
+        (&used.total, &used.profile),
+        config,
+        swap_mib,
+    )
+}
+
 pub(super) fn choose(
     samples: &[Sample<'_>],
     usage: &HashMap<u32, Usage>,
@@ -477,6 +508,41 @@ mod tests {
         topology.verify(3, fixtures.path()).unwrap();
         fs::write(fixtures.path().join("cpuset.mems.effective"), "0,3\n").unwrap();
         assert!(topology.verify(3, fixtures.path()).is_err());
+    }
+
+    #[test]
+    fn wake_uses_the_original_numa_node_even_if_another_node_scores_higher() {
+        let fixtures = tempfile::tempdir().unwrap();
+        let topology = topology(fixtures.path(), 8388608, 0);
+        let samples = topology.sample(&mem(16384, 8192)).unwrap();
+        let config = config(1);
+        let usage = HashMap::new();
+        assert_eq!(
+            choose(&samples, &usage, Oversubscription::default(), &config).unwrap(),
+            Some(0)
+        );
+        assert!(
+            check_wake_node(
+                &samples,
+                &usage,
+                Oversubscription::default(),
+                &config,
+                Some(3),
+                0
+            )
+            .is_ok()
+        );
+        assert!(
+            check_wake_node(
+                &samples,
+                &usage,
+                Oversubscription::default(),
+                &config,
+                Some(4),
+                0
+            )
+            .is_err()
+        );
     }
 
     #[test]

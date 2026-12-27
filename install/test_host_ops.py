@@ -109,9 +109,9 @@ AUTHORIZATION_TABLES = {
     "sandboxes", "hosted_enrollment", "hosted_attempts", "hosted_sandboxes",
     "hosted_mutations", "hosted_lease_changes", "hosted_data_pins", "hosted_signers",
     "hosted_signer_set_receipts", "hosted_proofs", "hosted_challenges",
-    "hosted_revocations", "hosted_revocation_receipts", "admission_control",
+    "hosted_revocations", "hosted_revocation_receipts", "admission_control", "backup_retirements",
 }
-CATALOG_TABLES = {"templates", "profiles", "nodes"}
+CATALOG_TABLES = {"templates", "profiles", "nodes", "profile_sleep_policies", "sandbox_sleep_policies"}
 
 
 class CutoverTest(unittest.TestCase):
@@ -128,6 +128,8 @@ class CutoverTest(unittest.TestCase):
         self.real_migration = ops.test_migration
         self.migration = Mock(side_effect=self.migrate)
         self.cordon = Mock(side_effect=self.set_drain)
+        self.sandbox_dir = directory / "sandboxes"
+        self.sandbox_dir.mkdir()
         self.host_config = directory / "hosted.json"
         self.host_config.write_text(json.dumps({"enrollment": {"account_id": "a", "host_id": "h"}}))
         self.enterContext(patch.multiple(
@@ -137,6 +139,7 @@ class CutoverTest(unittest.TestCase):
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
             run=self.systemctl, wait_healthy=self.healthy, test_migration=self.migration, cordon=self.cordon,
+            sandbox_path=Mock(return_value=self.sandbox_dir),
         ))
         self.enterContext(patch.object(ops.shutil, "chown"))
         for path in (directory / "paperplanes", directory / "pilot", directory / "release"):
@@ -244,6 +247,29 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(json.loads((self.state / ops.EXECUTOR_UPDATE).read_bytes()), OPERATION)
         self.assertTrue((self.state / "work" / OPERATION / "executor").is_dir())
 
+    def write_sleeper(self):
+        journal = self.sandbox_dir / "jails" / "firecracker" / OPERATION / "sleep.json"
+        journal.parent.mkdir(parents=True)
+        ops.save(journal, {"phase": "asleep"})
+
+    def test_sleeper_refuses_cutover_before_runtime_changes(self):
+        self.write_sleeper()
+        self.execute()
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(self.phase(), "failed")
+        self.migration.assert_not_called()
+
+    def test_rollback_with_sleeper_and_unreadable_mount(self):
+        def health(*_, rollback=False):
+            if not rollback:
+                self.write_sleeper()
+                ops.sandbox_path.side_effect = PermissionError("sandbox mount unavailable")
+                raise RuntimeError("injected health failure")
+        self.healthy.side_effect = health
+        self.execute()
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(self.phase(), "rolled_back")
+
     def test_rollback_discards_the_staged_executor(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
 
@@ -297,6 +323,8 @@ class CutoverTest(unittest.TestCase):
                 UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,
                     summary=json_set(summary,'$.target.generation',2) WHERE sandbox_id=CAST('sandbox' AS BLOB);
                 INSERT INTO hosted_lease_changes VALUES ('a','h',CAST('sandbox' AS BLOB),'a','{"expires_at_ms":10}');
+                INSERT INTO backup_retirements (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+                    VALUES ('a','a',CAST('sandbox' AS BLOB),2,10);
                 UPDATE admission_control SET teardown_fence_token=X'01', teardown_fence_operation_id='teardown',
                     teardown_fence_expires_at_ms=500, teardown_destroy_started=1;
                 COMMIT;
