@@ -52,12 +52,13 @@ after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
 for that boot. A request waiting for wake can hold for up to 30 seconds,
 with at most eight holds per sandbox and 64 per host. While sleep is
-enabled, upload bodies have the same limits, counted separately. After a host
+enabled, upload bodies are limited separately: 64 per host, and for each sandbox
+the running plus waiting operations its guest accepts. After a host
 reboot, a hosted sandbox stays asleep pending placement confirmation. A
 standalone sandbox starts from disk once its owner sends
 `"allow_memory_loss":true`. If the saved memory cannot be read for 20
-seconds, wake treats it as lost. Errors more than a minute apart count as
-separate outages. Lease renewals continue while wake verifies
+seconds, wake treats it as lost. A check that starts more than five minutes after
+the last error counts as a separate outage. Lease renewals continue while wake verifies
 the image. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or

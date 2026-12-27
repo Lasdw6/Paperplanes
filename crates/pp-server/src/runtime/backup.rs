@@ -20,6 +20,14 @@ pub(crate) struct SnapshotSource {
     pub snapshot_id: Uuid,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger {
+    Request,
+    Schedule,
+    // Without a schedule, only sleeping disks are backed up.
+    Parked,
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     policy: Policy,
@@ -52,6 +60,11 @@ impl Runtime {
         let scheduled = policy.schedule_seconds.is_some();
         self.storage.require_available()?;
         let now = Instant::now();
+        let trigger = if scheduled {
+            Trigger::Schedule
+        } else {
+            Trigger::Parked
+        };
         let mut candidates = self.read_store()?.backup_candidates(policy.hosted)?;
         if !scheduled {
             let parked = self.parked_ids()?;
@@ -80,7 +93,7 @@ impl Runtime {
                 self.store()?.finish_paused_backup(id, paused_at_ms)?;
                 return Ok(());
             }
-            let result = self.capture_with_policy(id, candidate.account, true);
+            let result = self.capture_with_policy(id, candidate.account, trigger);
             if let Err(error) = &result
                 && !matches!(error, RuntimeError::Backup(BackupError::Busy))
             {
@@ -124,14 +137,14 @@ impl Runtime {
         id: Uuid,
         account: Option<String>,
     ) -> Result<StateSnapshot, RuntimeError> {
-        self.capture_with_policy(id, account, false)
+        self.capture_with_policy(id, account, Trigger::Request)
     }
 
     fn capture_with_policy(
         &self,
         id: Uuid,
         account: Option<String>,
-        reuse_unchanged: bool,
+        trigger: Trigger,
     ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "capture_backup")?;
@@ -157,8 +170,13 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
+        let reuse_unchanged = trigger != Trigger::Request;
         if let Some(epoch) = self.parked_backup_epoch(id)? {
             return self.capture_parked(sandbox, account, epoch, reuse_unchanged);
+        }
+        if trigger == Trigger::Parked {
+            // It woke since it was selected, so nothing is due.
+            return Err(RuntimeError::Backup(BackupError::Busy));
         }
         self.track_hosted_capture(id, account.is_some(), || {
             self.submit_capture(sandbox, account, false, reuse_unchanged, None)

@@ -177,7 +177,7 @@ struct Machine {
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
-    // Boot-clock time of the first failed read of the saved memory, or zero.
+    // Boot-clock times of the current outage while reading the saved memory.
     sleep_unreadable: Mutex<Option<sleep::Unreadable>>,
     retain_disk: AtomicBool,
     hosted: AtomicBool,
@@ -4285,6 +4285,23 @@ mod tests {
             network_profile_limit(&profile, &memory, 0, policy, 96, 155),
             67
         );
+    }
+
+    #[test]
+    fn a_second_admit_keeps_a_request_that_already_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let process = Process::new(Command::new("sleep").arg("30").spawn().unwrap()).unwrap();
+        let machine = test_machine_with_process(directory.path(), process);
+        machine
+            .guest_operations
+            .store(sleep::BLOCK_GUESTS, Ordering::Release);
+        machine.admit_guests();
+        let request = machine.claim_guest(None).unwrap();
+        machine.admit_guests();
+        assert_eq!(machine.guest_operations.load(Ordering::Acquire), 1);
+        drop(request);
+        assert!(machine.claim_guest(None).is_ok());
+        machine.terminate_process().unwrap();
     }
 
     #[test]

@@ -16,9 +16,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
 // A checkpoint that stays unreadable for this long is treated as lost.
 const MAX_UNREADABLE_MS: u64 = 20_000;
-// Failures further apart than this are separate outages. Callers that retry a
-// wake do so well within it.
-const MAX_UNREADABLE_GAP_MS: u64 = 60_000;
+// A check that starts this long after the last failure belongs to a separate
+// outage. An owner may take minutes to come back and accept the loss.
+const MAX_UNREADABLE_GAP_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Unreadable {
@@ -29,10 +29,11 @@ pub(super) struct Unreadable {
 
 impl Unreadable {
     // A lost image stays lost, so a caller can come back later to accept that.
-    fn after_failure(previous: Option<Self>, now_ms: u64) -> Self {
+    fn after_failure(previous: Option<Self>, started_ms: u64, now_ms: u64) -> Self {
         match previous {
             Some(seen)
-                if seen.lost || now_ms.saturating_sub(seen.last_ms) <= MAX_UNREADABLE_GAP_MS =>
+                if seen.lost
+                    || started_ms.saturating_sub(seen.last_ms) <= MAX_UNREADABLE_GAP_MS =>
             {
                 Self {
                     last_ms: now_ms,
@@ -51,7 +52,7 @@ impl Unreadable {
 
 #[test]
 fn only_one_continuous_outage_discards_saved_memory() {
-    let fail = |seen, now| Some(Unreadable::after_failure(seen, now));
+    let fail = |seen, now| Some(Unreadable::after_failure(seen, now, now));
     let lost = |seen: Option<Unreadable>| seen.unwrap().lost;
     let first = fail(None, 1_000);
     assert!(!lost(first));
@@ -64,6 +65,10 @@ fn only_one_continuous_outage_discards_saved_memory() {
     assert!(!lost(later));
     assert!(!lost(fail(later, 3_610_000)));
     assert!(lost(fail(later, 3_620_000)));
+    // An owner who returns every two minutes, or a check that takes longer
+    // than the allowed gap, does not start the clock again.
+    assert!(lost(fail(first, 121_000)));
+    assert!(lost(Some(Unreadable::after_failure(first, 6_000, 900_000))));
 }
 
 fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec: u32) -> Duration {
@@ -639,12 +644,23 @@ impl Machine {
         );
     }
 
-    fn sleep_image_lost(&self, now_ms: u64) -> bool {
+    // Only lifts the sleep block. A request may already have been counted since
+    // an earlier call, and clearing it would leave the count negative.
+    pub(super) fn admit_guests(&self) {
+        let _ = self.guest_operations.compare_exchange(
+            BLOCK_GUESTS,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn sleep_image_lost(&self, started_ms: u64, now_ms: u64) -> bool {
         let mut unreadable = self
             .sleep_unreadable
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let current = Unreadable::after_failure(*unreadable, now_ms);
+        let current = Unreadable::after_failure(*unreadable, started_ms, now_ms);
         *unreadable = Some(current);
         current.lost
     }
@@ -1131,7 +1147,7 @@ impl Firecracker {
             vm.set_sleep_state(None);
         }
         if vm.sleep_state().is_none() {
-            vm.guest_operations.store(0, Ordering::Release);
+            vm.admit_guests();
         }
         result
     }
@@ -1219,7 +1235,7 @@ impl Firecracker {
             boot,
             asleep_until_ms: now.saturating_add(u64::from(policy.max_sleep_seconds.get()) * 1000),
             digests: None,
-            parked_at_ms: None,
+            parked_at_ms: previous.as_ref().and_then(|journal| journal.parked_at_ms),
             lease,
             cold_attempts: 0,
             retry_cold_at_ms: 0,
@@ -1268,7 +1284,7 @@ impl Firecracker {
                     operation: "sleep after lease expiry",
                 });
             }
-            journal.parked_at_ms = Some(crate::unix_millis()?);
+            journal.invalidate_backup_epoch(crate::unix_millis()?);
             let lease_guard = vm.sleep_lease_updates.lock().map_err(lock_error)?;
             vm.sleep_demand
                 .compare_exchange(CAPTURING, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
@@ -1357,7 +1373,7 @@ impl Firecracker {
         journal.digests = None;
         journal.save(&vm.directory)?;
         vm.set_sleep_state(None);
-        vm.guest_operations.store(0, Ordering::Release);
+        vm.admit_guests();
         Ok(())
     }
 
@@ -1465,6 +1481,7 @@ impl Firecracker {
             false
         } else {
             vm.sleep_demand.store(VERIFYING, Ordering::Release);
+            let started_ms = leases::boot_millis().map_err(driver_error)?;
             let usable = usable_snapshot(&vm, &journal, &compatibility);
             {
                 // Renewals run while the image is verified. Take the latest
@@ -1488,7 +1505,10 @@ impl Firecracker {
                     vm.sleep_image_readable();
                     usable
                 }
-                Err(error) if leases::boot_millis().is_ok_and(|now| vm.sleep_image_lost(now)) => {
+                Err(error)
+                    if leases::boot_millis()
+                        .is_ok_and(|now| vm.sleep_image_lost(started_ms, now)) =>
+                {
                     tracing::error!(sandbox = %id, %error, "saved memory stayed unreadable; using the disk");
                     false
                 }
@@ -1649,7 +1669,7 @@ impl Firecracker {
         vm.sleep_image_mib
             .store(journal.storage_mib(), Ordering::Release);
         vm.set_sleep_state(None);
-        vm.guest_operations.store(0, Ordering::Release);
+        vm.admit_guests();
         Ok(memory_restored)
     }
 

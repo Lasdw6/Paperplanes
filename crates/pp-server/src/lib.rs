@@ -528,6 +528,7 @@ fn runtime_state_with_gate(
                     let _ = tokio::task::spawn_blocking(move || {
                         runtime
                             .tick_backup()
+                            .inspect_err(|error| tracing::warn!(%error, "backup check failed"))
                             .map_err(|error| runtime.observe_store_error(error))
                     })
                     .await;
