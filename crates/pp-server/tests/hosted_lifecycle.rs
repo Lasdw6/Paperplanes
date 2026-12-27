@@ -1732,6 +1732,7 @@ enum StopDiskCase {
     TimedOut,
     OlderNode,
     OwnerlessJail,
+    ArchiveAcrossRestart,
 }
 
 #[cfg(target_os = "linux")]
@@ -1783,6 +1784,12 @@ async fn an_ownerless_jail_allows_stopping_but_holds_quota_until_it_is_removed()
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_retained_disk_finishes_its_owed_backup_after_the_runtime_reopens() {
+    check_stop_disk_case(StopDiskCase::ArchiveAcrossRestart).await;
+}
+
+#[cfg(target_os = "linux")]
 async fn check_stop_disk_case(case: StopDiskCase) {
     use StopDiskCase::*;
     use axum::{Json, routing::post};
@@ -1824,10 +1831,10 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":case != FailedRunningRelease,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":!matches!(case, FailedRunningRelease | ArchiveAcrossRestart),"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "hosted_lease_status" => match case {
-                        OwnerlessJail if first_create.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
+                        OwnerlessJail | ArchiveAcrossRestart if first_create.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
                         CompletedRunningCapture | NoCapture | OlderNode | OwnerlessJail | TimedOut | UncertainDisk => json!({"result":"lease_status","value":"Missing"}),
                         FailedRunningRelease if !retry.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
                         _ => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
@@ -1840,6 +1847,12 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         OlderNode => return Err(StatusCode::UNPROCESSABLE_ENTITY),
                         _ => panic!("unexpected disk absence check in {case:?}"),
                     },
+                    "release_hosted_disk" if case == ArchiveAcrossRestart => {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(input["captured"], true);
+                        assert_eq!(input["probe_only"], false);
+                        json!({"result":"lease_updated","value":true})
+                    }
                     "release_hosted_disk" if case == CompletedRunningCapture => {
                         // Accepting the stale completed capture would release the disk without a loss receipt.
                         assert_eq!(input["captured"], true);
@@ -1881,6 +1894,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
         first_create.store(false, Ordering::SeqCst);
     } else {
         store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+        first_create.store(false, Ordering::SeqCst);
     }
     let capture = uuid::Uuid::new_v4();
     let (disk, status) = match case {
@@ -1888,6 +1902,10 @@ async fn check_stop_disk_case(case: StopDiskCase) {
             // Background observation can already have marked the sandbox dead.
             source.state = pp_api::SandboxState::Running;
             (HostedDisk::Capture(Some(capture)), "complete")
+        }
+        ArchiveAcrossRestart => {
+            source.state = pp_api::SandboxState::Dead;
+            (HostedDisk::Capture(Some(capture)), "pending")
         }
         WrongSandboxCapture => {
             source.state = pp_api::SandboxState::Dead;
@@ -1909,6 +1927,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     let expected = match case {
         CompletedRunningCapture | NoCapture => HostedDisk::Lost,
         WrongSandboxCapture | FailedRunningRelease => HostedDisk::Capture(None),
+        ArchiveAcrossRestart => HostedDisk::Capture(Some(capture)),
         UncertainDisk | TimedOut | OlderNode | OwnerlessJail => HostedDisk::Retained,
     };
     assert_eq!(store.hosted_disk(&ready.target).unwrap(), expected);
@@ -1924,7 +1943,30 @@ async fn check_stop_disk_case(case: StopDiskCase) {
         }
     );
 
-    if case == FailedRunningRelease {
+    if case == ArchiveAcrossRestart {
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let retained = store.hosted_record(&ready.target).unwrap().unwrap();
+        assert_eq!(retained.sandbox.target, ready.target);
+        assert_eq!(retained.sandbox.state, wire::SandboxState::Expired);
+        old_snapshot.lock().unwrap()["status"] = json!("complete");
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        let store = open_store(&db).await;
+        assert_eq!(
+            store.hosted_disk(&ready.target).unwrap(),
+            HostedDisk::Released
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+                .unwrap()
+                .disk_mib,
+            0
+        );
+    } else if case == FailedRunningRelease {
         retry.store(true, Ordering::SeqCst);
         let app = open_stop_capture_fixture(&path, uid, store, true)
             .await

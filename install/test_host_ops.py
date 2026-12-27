@@ -8,7 +8,9 @@ import signal
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from upgrade_compat import NODE_PROTOCOL_REATTACH
 
@@ -111,13 +113,15 @@ AUTHORIZATION_TABLES = {
     "hosted_signer_set_receipts", "hosted_proofs", "hosted_challenges",
     "hosted_revocations", "hosted_revocation_receipts", "admission_control",
 }
-CATALOG_TABLES = {"templates", "profiles", "nodes"}
+CATALOG_TABLES = {"templates", "profiles", "nodes", "backup_retirements"}
 
 
 class CutoverTest(unittest.TestCase):
     def setUp(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = directory / "state"
+        self.sandboxes = directory / "sandbox-disks"
+        (self.sandboxes / "retained").mkdir(parents=True)
         for name in ("status", "inbox", "work"):
             (self.state / name).mkdir(parents=True)
         db_path = directory / "runtime.sqlite3"
@@ -133,6 +137,7 @@ class CutoverTest(unittest.TestCase):
         self.enterContext(patch.multiple(
             ops, STATE=self.state, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
             SYSTEMD=directory, SPOT=directory / "spot", SPOT_LOCK=directory / "spot.lock",
+            sandbox_path=Mock(return_value=self.sandboxes),
             check_pins=Mock(return_value=set()), stage=self.stage,
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
@@ -201,7 +206,7 @@ class CutoverTest(unittest.TestCase):
 
     def migrate(self, _, original):
         with ops.open_db(original) as db:
-            ops.check_database(db, 9)
+            ops.check_database(db, self.manifest["state_schema"])
             self.assertEqual(db.execute("SELECT draining FROM hosted_enrollment").fetchone(), (1,))
 
     def simulate_runtime_migration(self, sql=""):
@@ -225,6 +230,188 @@ class CutoverTest(unittest.TestCase):
 
     def phase(self):
         return json.loads(self.status.read_text()) if self.status.exists() else "queued"
+
+    def seed_retained_disk(self):
+        sandbox = uuid4()
+        capture = uuid4()
+        schema = max(int(path.name.split("_", 1)[0]) for path in MIGRATIONS.glob("*.sql"))
+        self.manifest["state_schema"] = schema
+        summary = {
+            "state": "stopped", "revision": 2,
+            "target": {"account_id": "a", "host_id": "h", "sandbox_id": str(sandbox), "generation": 1},
+        }
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute(f"PRAGMA user_version={schema}")
+            db.execute("INSERT OR IGNORE INTO nodes VALUES ('a',?,'v2')", (ops.HOSTED_NODE,))
+            db.execute("""
+                INSERT INTO sandboxes (account_id,id,profile_id,template_id,node_id,state,labels,created_at_ms,dead,ready)
+                VALUES ('a',?,'agent','agent',?,'running','{}',0,1,1)
+            """, (sandbox.bytes, ops.HOSTED_NODE))
+            db.execute("""
+                INSERT INTO hosted_sandboxes (account_id,host_id,sandbox_id,runtime_account_id,expires_at_ms,summary)
+                VALUES ('a','h',?,'a',1000,?)
+            """, (sandbox.bytes, json.dumps(summary)))
+            db.execute("INSERT INTO hosted_attempts VALUES ('a','h','attempt','launch',X'00','a',?,1,'{}')",
+                       (sandbox.bytes,))
+            db.execute("INSERT INTO hosted_mutations VALUES ('a','h','disk-release',?,'1',X'',?)",
+                       (str(sandbox), json.dumps({"Capture": str(capture)})))
+        archive = self.sandboxes / "retained" / str(sandbox)
+        root = archive / "root"
+        root.mkdir(parents=True)
+        ops.save(archive / "retain.json", {
+            "sandbox_id": str(sandbox), "disk_mib": 5, "lease": {"revision": 1, "expires_at_ms": 1000},
+        })
+        ops.save(archive / "vm.json", {
+            "id": str(uuid4()), "owner": {"sandbox": str(sandbox)},
+            "config": {"resources": {"disk_mb": 1}, "image": {"rootfs_sha256": "a" * 64}},
+        })
+        with (root / "rootfs-upper.ext4").open("wb") as disk:
+            disk.write(b"retained data")
+            disk.truncate(1024 * 1024)
+        return sandbox, archive
+
+    def retained_state(self, sandbox, archive):
+        with ops.open_db(ops.DATABASE) as db:
+            catalog = tuple(db.execute(
+                f"SELECT * FROM {table} WHERE sandbox_id=?", (sandbox.bytes,)
+            ).fetchone() for table in ("hosted_sandboxes", "hosted_attempts"))
+            charge = db.execute("SELECT disk_mib FROM hosted_attempts WHERE sandbox_id=?",
+                                (sandbox.bytes,)).fetchone()
+            receipt = db.execute("SELECT outcome FROM hosted_mutations WHERE purpose='disk-release' AND resource_id=?",
+                                 (str(sandbox),)).fetchone()
+        writable = archive / "root" / "rootfs-upper.ext4"
+        return (catalog, charge, receipt, (archive / "retain.json").read_bytes(),
+                (archive / "vm.json").read_bytes(), writable.stat().st_ino, writable.read_bytes())
+
+    def release_manifest(self, **changes):
+        manifest = self.state / "fixture-compat.json"
+        ops.save(manifest, {**self.manifest, **changes})
+        return ops.ReleaseCompat.load(manifest)
+
+    def test_old_to_new_upgrade_preserves_stopped_disk_quota_owner_and_owed_capture(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertFalse(ops.already_draining())
+
+    def test_new_to_old_rollback_preserves_live_retained_state(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        replacement = json.dumps({"Capture": str(uuid4())})
+
+        def verify(*_, rollback=False):
+            if not rollback:
+                self.assertEqual(self.runtime.read_bytes(), NEW)
+                self.assertEqual(self.retained_state(sandbox, archive), before)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute("UPDATE hosted_mutations SET outcome=? WHERE purpose='disk-release'",
+                               (replacement,))
+                raise RuntimeError("fixture rejects the new runtime")
+
+        self.healthy.side_effect = verify
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        expected = (*before[:2], (replacement,), *before[3:])
+        self.assertEqual(self.retained_state(sandbox, archive), expected)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
+    def test_killed_cutover_reopens_the_old_runtime_with_the_same_retained_disk(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        install = ops.install
+        child = os.fork()
+        if child == 0:
+            def install_then_kill(path, source, mode):
+                install(path, source, mode)
+                if path == self.runtime and path.read_bytes() == NEW:
+                    os.kill(os.getpid(), signal.SIGKILL)
+            try:
+                with patch.object(ops, "install", side_effect=install_then_kill):
+                    self.execute()
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertEqual(self.phase(), "applying")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertTrue((self.state / "work" / OPERATION / "db-ready").exists())
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+
+    def test_unidentified_archived_directory_blocks_cutover_and_names_the_path(self):
+        path = self.sandboxes / "retained" / str(uuid4())
+        path.mkdir()
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        result = json.loads(self.result.read_text())
+        self.assertEqual(result["blockers"], {"active": 0, "retained": 1, "untracked": 0})
+        self.assertIn(str(path), result["reason"])
+        self.assertTrue(path.is_dir())
+        self.systemctl.assert_not_called()
+
+    def test_an_unresolved_lease_blocks_even_with_a_stopped_archive(self):
+        sandbox, archive = self.seed_retained_disk()
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("INSERT INTO hosted_lease_changes VALUES ('a','h',?,'a','{}')", (sandbox.bytes,))
+        reasons = []
+        self.assertEqual(ops.blockers(release=self.release_manifest(), reasons=reasons)["active"], 1)
+        self.assertIn(str(sandbox), " ".join(reasons))
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.systemctl.assert_not_called()
+        self.assertTrue(archive.is_dir())
+
+    def test_retaining_disks_requires_matching_catalog_schema_and_node_protocol(self):
+        _, archive = self.seed_retained_disk()
+        current = self.release_manifest()
+        for release in (replace(current, state_schema=current.state_schema + 1),
+                        replace(current, node_protocol="v2")):
+            with self.subTest(release=release):
+                reasons = []
+                self.assertEqual(ops.blockers(release=release, reasons=reasons)["retained"], 1)
+                self.assertIn(str(archive), reasons[0])
+                self.assertIn("same SQLite schema and node protocol", reasons[0])
+
+    def test_retained_archive_must_match_its_vm_owner_and_disk_size(self):
+        sandbox, archive = self.seed_retained_disk()
+        release = self.release_manifest()
+        self.assertEqual(ops.blockers(release=release)["retained"], 0)
+        vm = json.loads((archive / "vm.json").read_text())
+        ops.save(archive / "vm.json", {**vm, "owner": {"sandbox": str(uuid4())}})
+        reasons = []
+        self.assertEqual(ops.blockers(release=release, reasons=reasons)["retained"], 1)
+        self.assertIn(str(sandbox), reasons[0])
+        self.assertIn("another sandbox", reasons[0])
+        ops.save(archive / "vm.json", vm)
+        (archive / "root" / "rootfs-upper.ext4").write_bytes(b"truncated")
+        reasons = []
+        self.assertEqual(ops.blockers(release=release, reasons=reasons)["retained"], 1)
+        self.assertIn("invalid retained writable disk", reasons[0])
+
+    def test_an_archive_deletion_receipt_after_node_stop_keeps_restart_fenced(self):
+        _, archive = self.seed_retained_disk()
+        tombstone = archive.with_suffix(".delete.json")
+
+        def changed_archive(*args, **kwargs):
+            if args == ("systemctl", "stop", ops.SOCKET, ops.NODE):
+                tombstone.write_bytes((archive / "retain.json").read_bytes())
+
+        self.systemctl.side_effect = changed_archive
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertIn(str(tombstone), json.loads(self.result.read_text())["reason"])
+        self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertTrue(tombstone.exists())
+        self.assertTrue(archive.is_dir())
+        self.assertFalse(any(call.args[:2] == ("systemctl", "start")
+                             for call in self.systemctl.call_args_list))
 
     def test_all_runtime_tables_have_a_rollback_classification(self):
         with ops.open_db(ops.DATABASE) as db:

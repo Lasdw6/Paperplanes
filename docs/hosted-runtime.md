@@ -114,10 +114,14 @@ runtime records the loss of the final state and releases the retained disk quota
 ## Drained upgrades
 
 The optional host operations executor upgrades an enrolled runtime after it
-has drained. New creates pause. Running sandboxes can finish, and retained or
-protected records can still block the upgrade. The executor never deletes
-sandboxes or retained records. A Pilot-only upgrade restarts Pilot and leaves
-admission open.
+has drained. New creates pause while running sandboxes finish. A stopped
+hosted sandbox can keep its retained disk through an upgrade when its lease,
+quota, ownership, and on-disk archive agree and the release uses the same
+runtime state schema and compatible node protocol. The recorded final backup
+can finish after the runtime restarts. Unresolved leases, protected records,
+unidentified archives, and incomplete archive deletion still block. The
+executor leaves retained archives in place. A Pilot-only upgrade restarts
+Pilot and leaves admission open.
 
 An operation can carry `not_before_ms` and `deadline_ms`, both Unix timestamps
 in milliseconds. The executor starts work on or after not-before and cancels
@@ -127,7 +131,10 @@ the executor's acceptance. The timer persists that deadline alongside the job
 and applies it to Pilot-only and runtime upgrades. An explicit deadline is
 used as submitted. Verification or rollback continues after cutover starts.
 A deadline cancellation reopens admission once Pilot has reconciled. Its
-result gives the active, retained, and untracked blocker counts when available.
+result gives the active, retained, and untracked blocker counts when available. Blocker
+details identify storage or lease records that need attention. A rollback
+with a compatible schema preserves the live catalog and its disk-release
+state.
 
 The executor requires the requested tag and digest in the host's root-owned
 pins or a release statement signed by a key the host already trusts.

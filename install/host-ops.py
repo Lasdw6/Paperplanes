@@ -22,12 +22,13 @@ import tomllib
 import urllib.request
 from contextlib import closing
 from pathlib import Path
+from uuid import UUID
 
 from release_statement import (
     ARCHIVE_FORMAT, EXECUTOR_BUNDLE, EXECUTOR_FILES, MAX_EXECUTOR_BUNDLE, MAX_KEYS_FILE,
     RUNTIME_ARCHIVE, RUNTIME_FILES, ReleaseError, unpack, validate_keys, verify,
 )
-from upgrade_compat import ReleaseCompat, firecracker_version, installed_guest_protocol
+from upgrade_compat import NODE_PROTOCOL_REATTACH, ReleaseCompat, firecracker_version, installed_guest_protocol
 from upgrade_node import node_call
 
 STATE = Path("/var/lib/paperplanes-host-ops")
@@ -45,6 +46,7 @@ ASSETS = RUNTIME / "assets"
 DATABASE = RUNTIME / "server/runtime.sqlite3"
 HOST_CONFIG = CONFIG / "hosted.json"
 LIFECYCLE = Path("/etc/pilot/hosted-lifecycle.token")
+HOSTED_NODE = "local-firecracker"
 SERVER = "paperplanes-server.service"
 NODE = "paperplanes-node.service"
 SOCKET = "paperplanes-node.socket"
@@ -70,6 +72,10 @@ MAX_FORWARD_PILOT_WAIT_SECONDS = 15 * 60
 DISK_RESERVE = 64 * 1024 * 1024
 OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Error,
              subprocess.SubprocessError, http.client.HTTPException, tarfile.TarError)
+
+
+class RetainedArchiveUncertain(RuntimeError):
+    """The node is offline and restarting it could change an unverified archive."""
 
 
 def run(*args, **kwargs):
@@ -304,9 +310,12 @@ def sandbox_path():
     managed = RUNTIME / "sandbox-dir"
     path = managed.read_text().strip() if managed.exists() else None
     node_config = CONFIG / "node.env"
-    if not path and node_config.exists():
-        path = next((line.removeprefix("SANDBOX_DIR=") for line in node_config.read_text().splitlines()
-                     if line.startswith("SANDBOX_DIR=")), None)
+    if node_config.exists():
+        configured = next((line.removeprefix("SANDBOX_DIR=") for line in node_config.read_text().splitlines()
+                           if line.startswith("SANDBOX_DIR=")), None)
+        if path and configured and Path(path) != Path(configured):
+            raise ValueError(f"Sandbox directory {path} differs from the node directory {configured}")
+        path = path or configured
     if not path:
         raise ValueError("The sandbox directory is missing from the runtime install metadata and node.env")
     directory = Path(path)
@@ -510,29 +519,169 @@ def open_db(path, mode="ro"):
     return closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=5))
 
 
-def blockers(*, include_node=True):
+def retained_archive_entries():
+    root = sandbox_path() / "retained"
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError(f"{root}: retained archive directory has unsafe ownership or permissions")
+    return {path.name: path for path in sorted(root.iterdir())}
+
+
+def read_archive_record(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(f"{path}: invalid archived ownership record")
+        return json.load(source)
+
+
+def check_retained_archive(path, sandbox, disk_mib, expires_at_ms):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError(f"{path}: invalid retained sandbox directory")
+    marker = read_archive_record(path / "retain.json")
+    lease = marker["lease"]
+    if (marker["sandbox_id"] != sandbox or type(marker["disk_mib"]) is not int
+            or not disk_mib <= marker["disk_mib"] < (1 << 64)
+            or type(lease["revision"]) is not int or lease["revision"] < 1
+            or type(lease["expires_at_ms"]) is not int or lease["expires_at_ms"] != expires_at_ms):
+        raise ValueError(f"{path}: retained disk or lease does not match the runtime catalog")
+    record = read_archive_record(path / "vm.json")
+    instance = UUID(record["id"])
+    if instance.int == 0 or str(instance) != record["id"]:
+        raise ValueError(f"{path}: invalid retained VM instance ID")
+    owner = record.get("owner")
+    if owner != {"sandbox": sandbox} and not (owner is None and str(instance) == sandbox):
+        raise ValueError(f"{path}: VM record belongs to another sandbox")
+    config = record["config"]
+    size = config["resources"]["disk_mb"]
+    if type(size) is not int or size != disk_mib:
+        raise ValueError(f"{path}: VM disk size does not match the retained charge")
+    root = path / "root"
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise ValueError(f"{root}: invalid retained VM root directory")
+    digest = config["image"].get("rootfs_sha256")
+    if digest is not None and (not isinstance(digest, str) or not DIGEST.fullmatch(digest)):
+        raise ValueError(f"{path}: invalid retained VM image identity")
+    writable = root / ("rootfs-upper.ext4" if digest is not None else "rootfs.ext4")
+    disk = writable.lstat()
+    if not stat.S_ISREG(disk.st_mode) or disk.st_size != disk_mib * 1024 * 1024:
+        raise ValueError(f"{writable}: missing or invalid retained writable disk")
+
+
+def blockers(*, include_node=True, release=None, reasons=None):
+    # Use one database snapshot for quota, lease intents and catalog ownership.
     with open_db(DATABASE) as db:
-        active, retained = db.execute("""
-            SELECT count(*) FILTER (WHERE active), count(*) FILTER (WHERE NOT active)
-            FROM (
-                SELECT dead = 0 OR COALESCE(json_extract(summary, '$.state') IN
-                    ('starting', 'running', 'paused', 'snapshotting', 'destroying', 'stopping'), 0)
-                    AS active
-                FROM sandboxes s LEFT JOIN hosted_sandboxes h
-                    ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
-                WHERE (s.deleted = 0 AND (s.dead = 0 OR json_type(s.labels, '$."ppr.ignore"') IS NOT NULL))
-                   OR (h.summary IS NOT NULL AND json_extract(h.summary, '$.state') IS NOT 'deleted'
-                       AND NOT (json_extract(h.summary, '$.state') IN ('stopped', 'expired') AND EXISTS (
-                           SELECT 1 FROM hosted_attempts a WHERE a.account_id=h.account_id AND a.host_id=h.host_id
-                               AND a.runtime_account_id=h.runtime_account_id AND a.sandbox_id=h.sandbox_id AND a.disk_mib=0
-                       )))
-            )
-        """).fetchone()
+        db.execute("BEGIN")
+        db.row_factory = sqlite3.Row
+        schema = db.execute("PRAGMA user_version").fetchone()[0]
+        allow_retained = (release is not None and release.node_protocol == NODE_PROTOCOL_REATTACH
+                          and release.state_schema == schema)
+        records = db.execute("""
+            SELECT s.id, s.node_id, s.dead, s.ready, s.deleted, s.reclaiming,
+                CASE WHEN json_valid(s.labels) THEN json_type(s.labels, '$."ppr.ignore"') IS NOT NULL
+                     ELSE 1 END AS protected,
+                h.account_id, h.host_id, h.summary, h.expires_at_ms, h.expiry_pending,
+                a.disk_mib, l.sandbox_id IS NOT NULL AS pending_lease,
+                e.account_id IS NOT NULL AS enrolled
+            FROM sandboxes s LEFT JOIN hosted_sandboxes h
+                ON h.runtime_account_id = s.account_id AND h.sandbox_id = s.id
+            LEFT JOIN hosted_attempts a ON a.runtime_account_id = h.runtime_account_id
+                AND a.account_id = h.account_id AND a.host_id = h.host_id AND a.sandbox_id = h.sandbox_id
+            LEFT JOIN hosted_lease_changes l ON l.runtime_account_id = h.runtime_account_id
+                AND l.account_id = h.account_id AND l.host_id = h.host_id AND l.sandbox_id = h.sandbox_id
+            LEFT JOIN hosted_enrollment e ON e.account_id = h.account_id AND e.host_id = h.host_id
+            WHERE (s.deleted = 0 AND (s.dead = 0 OR protected))
+                OR (h.summary IS NOT NULL AND CASE WHEN json_valid(h.summary)
+                    THEN json_extract(h.summary, '$.state') IS NOT 'deleted' ELSE 1 END)
+                OR l.sandbox_id IS NOT NULL OR h.expiry_pending != 0
+            ORDER BY s.id
+        """).fetchall()
+        archives = retained_archive_entries()
+        active = retained = 0
+        active_sandboxes = set()
+
+        def note(issue):
+            if reasons is not None:
+                reasons.append(issue)
+
+        for record in records:
+            raw_id = record["id"]
+            id = UUID(bytes=raw_id) if len(raw_id) == 16 else None
+            sandbox = str(id) if id is not None else raw_id.hex()
+            try:
+                summary = json.loads(record["summary"]) if record["summary"] is not None else {}
+                state = summary.get("state")
+            except (AttributeError, ValueError):
+                retained += 1
+                note(f"{sandbox}: unreadable hosted sandbox summary")
+                continue
+            if (not record["dead"] or record["pending_lease"] or record["expiry_pending"]
+                    or state in ("starting", "running", "paused", "snapshotting", "destroying", "stopping")):
+                active += 1
+                active_sandboxes.add(sandbox)
+                note(f"{sandbox}: sandbox or lease is still active or unresolved")
+                if archives.pop(sandbox, None) is not None:
+                    retained += 1
+                continue
+            if (not record["protected"] and state in ("stopped", "expired")
+                    and record["disk_mib"] == 0):
+                continue
+
+            path = archives.pop(sandbox, None)
+            try:
+                target = summary.get("target") or {}
+                generation = target.get("generation")
+                if (id is None or id.int == 0 or record["node_id"] != HOSTED_NODE
+                        or not record["ready"] or record["deleted"] or record["reclaiming"]
+                        or record["protected"] or not record["enrolled"]
+                        or state not in ("stopped", "expired") or not record["disk_mib"]
+                        or target.get("sandbox_id") != sandbox
+                        or target.get("account_id") != record["account_id"]
+                        or target.get("host_id") != record["host_id"]
+                        or type(generation) is not int or generation < 1):
+                    raise ValueError("retained disk has no verified stopped owner and quota")
+                if path is None:
+                    raise ValueError("stopped sandbox has a disk charge but no retained archive")
+                if not allow_retained:
+                    raise ValueError(f"{path}: retaining disks requires the same SQLite schema and node protocol")
+                receipt = db.execute("""
+                    SELECT outcome FROM hosted_mutations WHERE account_id = ? AND host_id = ?
+                    AND purpose = 'disk-release' AND resource_id = ? AND mutation_id = ?
+                """, (record["account_id"], record["host_id"], sandbox, str(generation))).fetchone()
+                if receipt is not None:
+                    outcome = json.loads(receipt["outcome"])
+                    if outcome != "Retained":
+                        if not isinstance(outcome, dict) or set(outcome) != {"Capture"}:
+                            raise ValueError("uncertain disk release receipt")
+                        capture = outcome["Capture"]
+                        if capture is not None and (not isinstance(capture, str)
+                                                    or str(UUID(capture)) != capture or UUID(capture).int == 0):
+                            raise ValueError("invalid final capture receipt")
+                check_retained_archive(path, sandbox, record["disk_mib"], record["expires_at_ms"])
+            except (OSError, TypeError, ValueError, AttributeError, KeyError) as error:
+                retained += 1
+                note(f"{sandbox}: {error}")
+    retained += len(archives)
+    for path in archives.values():
+        note(f"{path}: unidentified retained archive or unfinished archive removal")
     if not include_node:
         return {"active": active, "retained": retained, "untracked": None}
     inventory = node_call("inventory", CONFIG / "node.token")
-    return {"active": max(active, len(inventory["machines"])),
-            "retained": retained, "untracked": len(inventory["untracked_jails"])}
+    machines, untracked = inventory["machines"], inventory["untracked_jails"]
+    if not isinstance(machines, list) or not isinstance(untracked, list):
+        raise ValueError("Could not identify the node's sandbox and untracked jail inventory")
+    for machine in machines:
+        if not isinstance(machine, str) or machine not in active_sandboxes:
+            note(f"{machine}: node still tracks a sandbox")
+    for directory in untracked:
+        note(f"{directory}: untracked node jail")
+    return {"active": max(active, len(machines)),
+            "retained": retained, "untracked": len(untracked)}
 
 
 def already_draining():
@@ -820,6 +969,16 @@ def restore_database(original):
     atomic(DATABASE, prepare, 0o600)
 
 
+def check_offline_archives(release):
+    reasons = []
+    try:
+        counts = blockers(include_node=False, release=release, reasons=reasons)
+    except OP_ERRORS as error:
+        raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
+    if any(counts.values()):
+        raise RetainedArchiveUncertain("\n".join(reasons))
+
+
 def restore(work, releases, baseline):
     restore_files = {}
     if "runtime" in releases and (work / "db-ready").exists():
@@ -839,6 +998,10 @@ def restore(work, releases, baseline):
             path.unlink(missing_ok=True)
             sync_directory(path.parent)
     if "runtime" in releases:
+        if (STATE / "runtime-offline").exists():
+            # A schema-changing cutover never admits retained disks. A same-schema
+            # rollback can validate them against the live authorization catalog.
+            check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"))
         start_runtime()
     if "pilot" in restore_files:
         run("systemctl", "restart", PILOT)
@@ -852,12 +1015,19 @@ def apply(work, releases, baseline, progress, expired):
     if "runtime" in releases:
         prevent_runtime_start()
         run("systemctl", "stop", SERVER)
-        counts = blockers()
+        release = ReleaseCompat.load(work / "upgrade-compat.json")
+        reasons = []
+        counts = blockers(release=release, reasons=reasons)
         if any(counts.values()) or expired():
+            for reason in reasons:
+                print(f"Runtime cutover is waiting: {reason}", file=sys.stderr)
             start_runtime()
             progress("draining")
             return False
         run("systemctl", "stop", SOCKET, NODE)
+        # Startup would consume a parked deletion receipt. Inspect again once
+        # both services are stopped and leave restart fenced if storage changed.
+        check_offline_archives(release)
         preflight_space(work, releases)
         original = work / "old-runtime.sqlite3"
         backup_database(original)
@@ -1055,12 +1225,15 @@ def execute(request, *, accepted_deadline=None):
     def cancel():
         counts = None
         if "runtime" in releases:
+            release = None
             try:
-                counts = blockers()
+                manifest = work / "upgrade-compat.json"
+                release = ReleaseCompat.load(manifest) if manifest.exists() else None
+                counts = blockers(release=release)
             except OP_ERRORS as error:
                 print(f"Host operation {operation} could not count deadline blockers: {error}", file=sys.stderr)
                 try:
-                    counts = blockers(include_node=False)
+                    counts = blockers(include_node=False, release=release)
                 except OP_ERRORS:
                     pass
         finish("failed", "deadline_expired", counts)
@@ -1156,10 +1329,16 @@ def execute(request, *, accepted_deadline=None):
             if expired():
                 cancel()
                 return
-            counts = blockers()
+            reasons = []
+            release = ReleaseCompat.load(work / "upgrade-compat.json")
+            counts = blockers(release=release, reasons=reasons)
             if request.get("protocol") == PROTOCOL:
-                save(status.with_suffix(".result.json"),
-                     {"phase": "draining", "blockers": counts, "admission": "drained"}, 0o644)
+                result = {"phase": "draining", "blockers": counts, "admission": "drained"}
+                if reasons:
+                    result["reason"] = reasons[0]
+                save(status.with_suffix(".result.json"), result, 0o644)
+            for reason in reasons:
+                print(f"Host operation {operation} is waiting: {reason}", file=sys.stderr)
             if any(counts.values()):
                 return
         backup(work, releases)
@@ -1178,6 +1357,8 @@ def execute(request, *, accepted_deadline=None):
             finish("succeeded", "verified", await_pilot=True)
         elif expired():
             cancel()
+    except RetainedArchiveUncertain as error:
+        recovery_required(error)
     except OP_ERRORS as error:
         print(f"Host operation {operation} failed: {error}", file=sys.stderr)
         if final.exists():

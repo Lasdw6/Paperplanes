@@ -945,9 +945,10 @@ Route hosted admissions through the console and suspend any direct
 local admissions while upgrading. Pilot restarts leave the runtime and its
 sandboxes running.
 
-Fleet host operations pause new admissions and wait for active sandboxes
-to finish and retained records to clear. If blockers remain at the deadline,
-the upgrade fails. Protocol 2 defaults to a two-hour window from the scheduled
+Fleet host operations pause new admissions and wait for running sandboxes
+and unresolved leases. A stopped hosted sandbox can carry its verified retained
+disk through a compatible upgrade and rollback. Unidentified or uncertain disks
+still block. If blockers remain at the deadline, the upgrade fails. Protocol 2 defaults to a two-hour window from the scheduled
 start or acceptance. Runtime cutover causes a short service interruption.
 If verification fails, the host attempts rollback before reopening admission.
 Recovery can require a customer operator.
