@@ -37,6 +37,13 @@ pub enum HostedDisk {
     Retained,
     Capture(Option<Uuid>),
     Released,
+    Lost,
+}
+
+impl HostedDisk {
+    pub fn is_released(self) -> bool {
+        matches!(self, Self::Released | Self::Lost)
+    }
 }
 
 #[derive(Debug)]
@@ -695,10 +702,7 @@ impl Store {
             params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64],
             |row| row.get(0),
         )?;
-        if released {
-            return Ok(HostedDisk::Released);
-        }
-        Ok(self
+        let disk: HostedDisk = self
             .db
             .query_row(
                 "SELECT outcome FROM hosted_mutations WHERE account_id=?1 AND host_id=?2
@@ -712,11 +716,24 @@ impl Store {
                 |row| deserialize_column(row, 0),
             )
             .optional()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok(if released && disk != HostedDisk::Lost {
+            HostedDisk::Released
+        } else {
+            disk
+        })
     }
 
     pub fn set_hosted_disk(&self, target: &Target, disk: HostedDisk) -> Result<(), StoreError> {
-        if disk == HostedDisk::Released {
+        let mutation = HostedMutation {
+            account_id: &target.account_id,
+            host_id: &target.host_id,
+            purpose: "disk-release",
+            resource: &target.sandbox_id.to_string(),
+            id: &target.generation.to_string(),
+            fingerprint: b"",
+        };
+        if disk.is_released() {
             let tx = self.db.unchecked_transaction()?;
             let released = tx.execute(
                 "UPDATE hosted_attempts AS a SET disk_mib=0
@@ -744,26 +761,19 @@ impl Store {
                         target.generation as i64
                     ],
                 )?;
+                if disk == HostedDisk::Lost {
+                    save_receipt(&tx, mutation, Some(serde_json::to_string(&disk)?))?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3 AND mutation_id=?4",
+                        params![mutation.account_id, mutation.host_id, mutation.resource, mutation.id],
+                    )?;
+                }
             }
-            tx.execute(
-                "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3 AND mutation_id=?4",
-                params![target.account_id,target.host_id,target.sandbox_id.to_string(),target.generation.to_string()],
-            )?;
             tx.commit()?;
             return Ok(());
         }
-        save_receipt(
-            &self.db,
-            HostedMutation {
-                account_id: &target.account_id,
-                host_id: &target.host_id,
-                purpose: "disk-release",
-                resource: &target.sandbox_id.to_string(),
-                id: &target.generation.to_string(),
-                fingerprint: b"",
-            },
-            Some(serde_json::to_string(&disk)?),
-        )?;
+        save_receipt(&self.db, mutation, Some(serde_json::to_string(&disk)?))?;
         Ok(())
     }
 

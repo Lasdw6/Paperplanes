@@ -35,7 +35,7 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. The scheduler checks every five seconds and services one eligible sandbox per check. |
 | <code>PP_BACKUP_COORDINATION_STALE_SECONDS</code> | Positive age in seconds at which a transfer or GC registration degrades backup health. Defaults to 21600 (six hours), three times the two-hour export I/O deadline, allowing headroom for slow storage and maintenance. |
 | <code>PP_BACKUP_ON_PAUSE</code> | Defaults to true on sandboxes with a supported pause operation. |
-| <code>PP_BACKUP_ON_STOP</code> | Defaults to true. Captures before explicit deletion and after hosted lease expiry when the retained disk is available. |
+| <code>PP_BACKUP_ON_STOP</code> | Defaults to true. Attempts a best-effort capture before explicit deletion and captures after hosted lease expiry when the retained disk is available. Explicit customer deletion ends retention protection for the sandbox's snapshots. |
 
 The node uses the AWS SDK's default credential chain, including instance
 roles, shared profiles, and environment credentials. The API server and

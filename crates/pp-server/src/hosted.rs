@@ -522,8 +522,7 @@ async fn list(
                             let mut item =
                                 serde_json::to_value(item).map_err(pp_store::StoreError::from)?;
                             if include_release
-                                && runtime.read_store()?.hosted_disk(&target)?
-                                    == pp_store::HostedDisk::Released
+                                && runtime.read_store()?.hosted_disk(&target)?.is_released()
                             {
                                 item["disk_released"] = true.into();
                             }

@@ -41,6 +41,7 @@ struct TestVmm {
     artifacts: PathBuf,
     gate: Mutex<Option<Gate>>,
     delay_launch_once: AtomicBool,
+    allow_hosted_leases: bool,
     delay_after_launch_once: AtomicBool,
     starts: Arc<AtomicUsize>,
     execs: Option<Arc<AtomicUsize>>,
@@ -64,6 +65,7 @@ impl TestVmm {
             artifacts,
             gate: Mutex::new(None),
             delay_launch_once: AtomicBool::new(false),
+            allow_hosted_leases: false,
             delay_after_launch_once: AtomicBool::new(false),
             starts: Arc::new(AtomicUsize::new(0)),
             execs: None,
@@ -128,6 +130,30 @@ impl Vmm for TestVmm {
 
     fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
         self.driver.hosted_lease_status(id)
+    }
+
+    fn confirm_hosted_disk_missing(&self, id: Uuid) -> Result<bool, VmmError> {
+        Ok(!self
+            .artifacts
+            .join("ownerless-jail")
+            .try_exists()
+            .map_err(driver_error)?
+            && self.driver.hosted_lease_status(id)? == LeaseStatus::Missing)
+    }
+
+    fn install_hosted_lease(
+        &self,
+        id: Uuid,
+        seconds: u32,
+        maximum_seconds: u32,
+    ) -> Result<u64, VmmError> {
+        if !self.allow_hosted_leases {
+            return Err(VmmError::Driver(
+                "fixture cannot install hosted leases".into(),
+            ));
+        }
+        self.driver
+            .install_hosted_lease(id, seconds, maximum_seconds)
     }
 
     fn start_warm(
@@ -1743,4 +1769,58 @@ async fn a_hosted_create_that_runs_out_of_time_reports_its_deadline() {
         );
         server.abort();
     }
+}
+
+#[test]
+fn an_ownerless_jail_does_not_block_concurrent_hosted_creates() {
+    let artifacts = tempfile::tempdir().unwrap();
+    fs::create_dir(artifacts.path().join("ownerless-jail")).unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.allow_hosted_leases = true;
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    let concurrent = 24;
+    let barrier = std::sync::Barrier::new(concurrent);
+    let id = Uuid::new_v4();
+    assert!(matches!(
+        apply(
+            &fixture,
+            NodeRequest::HostedLeaseStatus { id },
+            CreateCheck::default()
+        )
+        .unwrap(),
+        NodeReply::LeaseStatus(LeaseStatus::Missing)
+    ));
+    assert!(matches!(
+        apply(
+            &fixture,
+            NodeRequest::ConfirmHostedDiskMissing { id },
+            CreateCheck::default()
+        )
+        .unwrap(),
+        NodeReply::HostedDiskMissing(false)
+    ));
+    thread::scope(|scope| {
+        let creates: Vec<_> = (0..concurrent)
+            .map(|_| {
+                scope.spawn(|| {
+                    let request = NodeRequest::HostedCreate {
+                        id: Uuid::new_v4(),
+                        profile: Box::new(profile.clone()),
+                        lease_seconds: 60,
+                        maximum_lease_seconds: 120,
+                        expires_at_us: 0,
+                    };
+                    barrier.wait();
+                    assert!(matches!(
+                        apply(&fixture, request, CreateCheck::default()).unwrap(),
+                        NodeReply::HostedReady { .. }
+                    ));
+                })
+            })
+            .collect();
+        for create in creates {
+            create.join().unwrap();
+        }
+    });
+    assert_eq!(fixture.starts.load(Ordering::Relaxed), concurrent);
 }

@@ -675,9 +675,15 @@ impl Runtime {
             }
             (sandbox, store.hosted_disk(target)?)
         };
-        if disk == HostedDisk::Released {
+        if disk.is_released() {
             return Ok(false);
         }
+        // The runtime only supplies Dead to a capture request after the
+        // node confirmed the sandbox stopped. A scheduled export can still
+        // be pending when that happens, then complete with a Running source.
+        let stopped_capture = |snapshot: &pp_api::StateSnapshot| {
+            snapshot.source.id == id && snapshot.source.state == SandboxState::Dead
+        };
         let policy = self.backup_policy();
         let owed = (policy.hosted && policy.on_stop) || disk != HostedDisk::Retained;
         let captured = if let HostedDisk::Capture(Some(capture)) = disk {
@@ -693,7 +699,11 @@ impl Runtime {
                 },
                 Some(deadline),
             ) {
-                Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Complete => true,
+                Ok(Reply::Snapshot(snapshot))
+                    if snapshot.status == BackupStatus::Complete && stopped_capture(&snapshot) =>
+                {
+                    true
+                }
                 Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Pending => {
                     return Ok(false);
                 }
@@ -704,6 +714,27 @@ impl Runtime {
             false
         };
         if !captured && owed {
+            match self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)? {
+                NodeReply::LeaseStatus(LeaseStatus::Missing) => {
+                    // Older nodes can report ordinary Missing. Only the distinct
+                    // confirmation response establishes that storage is absent.
+                    if !matches!(
+                        self.hosted_disk_node(
+                            NodeRequest::ConfirmHostedDiskMissing { id },
+                            deadline
+                        )?,
+                        NodeReply::HostedDiskMissing(true)
+                    ) {
+                        return Ok(false);
+                    }
+                    self.store()?.set_hosted_disk(target, HostedDisk::Lost)?;
+                    tracing::warn!(sandbox = %id, host = %target.host_id, "final hosted sandbox state lost");
+                    return Ok(true);
+                }
+                NodeReply::LeaseStatus(LeaseStatus::Live) => return Ok(false),
+                NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {}
+                _ => return Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
+            }
             if disk == HostedDisk::Capture(None)
                 && let NodeReply::Backup(Reply::Snapshot(snapshot)) = self.hosted_disk_node(
                     NodeRequest::ReleaseHostedDisk {
@@ -714,8 +745,10 @@ impl Runtime {
                     deadline,
                 )?
             {
-                self.store()?
-                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                if stopped_capture(&snapshot) {
+                    self.store()?
+                        .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                }
                 if snapshot.status == BackupStatus::Pending {
                     return Ok(false);
                 }
@@ -749,8 +782,13 @@ impl Runtime {
             }
             NodeReply::LeaseUpdated(false) => Ok(false),
             NodeReply::Backup(Reply::Snapshot(snapshot)) => {
-                self.store()?
-                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                if stopped_capture(&snapshot) {
+                    self.store()?
+                        .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                } else if !captured {
+                    self.store()?
+                        .set_hosted_disk(target, HostedDisk::Capture(None))?;
+                }
                 Ok(false)
             }
             _ => Err(VmmError::Driver("unexpected hosted disk release response".into()).into()),
@@ -1005,7 +1043,7 @@ impl Runtime {
                 }
             }
         }
-        let released = store.hosted_disk(&request.target)? == HostedDisk::Released;
+        let released = store.hosted_disk(&request.target)?.is_released();
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {
             if !released {

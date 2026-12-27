@@ -1580,6 +1580,10 @@ impl Vmm for Firecracker {
         self.retained_status(id)
     }
 
+    fn confirm_hosted_disk_missing(&self, id: Uuid) -> Result<bool, VmmError> {
+        Ok(self.retained_status_with_untracked_jails(id, true)? == LeaseStatus::Missing)
+    }
+
     fn retire(&self, id: Uuid) -> Result<(), VmmError> {
         self.retire_retained(id)
     }

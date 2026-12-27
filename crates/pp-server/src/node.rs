@@ -99,6 +99,9 @@ pub(crate) enum NodeRequest {
     HostedLeaseStatus {
         id: Uuid,
     },
+    ConfirmHostedDiskMissing {
+        id: Uuid,
+    },
     Retire {
         id: Uuid,
     },
@@ -147,6 +150,7 @@ pub(crate) enum NodeReply {
     },
     LeaseUpdated(bool),
     LeaseStatus(LeaseStatus),
+    HostedDiskMissing(bool),
     Capabilities(Capabilities),
     Inventory {
         machines: Vec<Uuid>,
@@ -918,6 +922,11 @@ pub(crate) fn apply(
         }
         NodeRequest::HostedLeaseStatus { id } => {
             return Ok(NodeReply::LeaseStatus(vmm.hosted_lease_status(id)?));
+        }
+        NodeRequest::ConfirmHostedDiskMissing { id } => {
+            return Ok(NodeReply::HostedDiskMissing(
+                vmm.confirm_hosted_disk_missing(id)?,
+            ));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
         NodeRequest::ReleaseHostedDisk { id, probe_only, .. } => {
