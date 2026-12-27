@@ -145,7 +145,43 @@ impl Runtime {
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
         }
-        self.submit_capture(sandbox, account, false, reuse_unchanged, None)
+        self.track_hosted_capture(id, account.is_some(), || {
+            self.submit_capture(sandbox, account, false, reuse_unchanged, None)
+        })
+    }
+
+    // A capture of a live sandbox makes its final backup owed, because the
+    // sandbox can write again after it. A failed capture leaves it owed too.
+    fn track_hosted_capture(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        capture: impl FnOnce() -> Result<StateSnapshot, RuntimeError>,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let target = if hosted {
+            self.read_store()?.hosted_target(id)?
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            return capture();
+        };
+        let previous = {
+            let store = self.store()?;
+            let previous = store.hosted_disk(&target)?;
+            store.set_hosted_disk(&target, pp_store::HostedDisk::Capture(None))?;
+            previous
+        };
+        let result = capture();
+        let state = match &result {
+            Ok(snapshot) => Some(pp_store::HostedDisk::Capture(Some(snapshot.id))),
+            Err(RuntimeError::Backup(BackupError::Busy | BackupError::Disabled)) => Some(previous),
+            _ => None,
+        };
+        if let Some(state) = state {
+            self.store()?.set_hosted_disk(&target, state)?;
+        }
+        result
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
