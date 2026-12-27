@@ -246,6 +246,7 @@ fn startup_recovers_empty_and_partial_host_firewalls() {
         host.verify_survivor_networks(&[], &[], true)
             .unwrap_or_else(|error| panic!("{stage}: {error}"));
     }
+    host.remove_orphans().unwrap();
 }
 
 #[test]
@@ -659,8 +660,16 @@ while True:
     )
     .unwrap();
     assert!(link_up(&second_device));
-    assert!(second_network.closed_policy_matches(&host, &super::CLOSED_WARM_EGRESS));
-    assert!(!second_network.closed_policy_matches(&host, &pending_off.config.egress));
+    assert!(second_network.closed_policy_matches(
+        &host,
+        &super::CLOSED_WARM_EGRESS,
+        &Default::default()
+    ));
+    assert!(!second_network.closed_policy_matches(
+        &host,
+        &pending_off.config.egress,
+        &Default::default()
+    ));
     super::write_json(&second_path, &off).unwrap();
 
     // Off repair also works when the base filter table is missing entirely.
@@ -805,7 +814,11 @@ while True:
     );
     recover_networks(&host, instances.path(), &attached(&idle), &[], false, 8).unwrap();
     assert!(link_up(&second_device));
-    assert!(second_network.closed_policy_matches(&host, &super::CLOSED_WARM_EGRESS));
+    assert!(second_network.closed_policy_matches(
+        &host,
+        &super::CLOSED_WARM_EGRESS,
+        &Default::default()
+    ));
     assert!(!second_network.internet_guard_matches(&host));
     second_network
         .apply_claimed_egress(&host, &idle.config.egress)
@@ -855,7 +868,7 @@ while True:
 }
 
 #[test]
-#[ignore = "requires root in an isolated mount and network namespace; measures 100 and 200 live Off links"]
+#[ignore = "requires root in an isolated mount and network namespace; measures 96 and 200 live Off links"]
 fn dense_startup_off_policy_verification() {
     use std::{
         collections::BTreeMap,
@@ -915,9 +928,9 @@ finally:
 "#;
     let mut candidates = BTreeMap::new();
     let mut controllers = Vec::new();
-    for count in [100u16, 200] {
+    for (start, count) in [(0, 96u16), (96, 200)] {
         let mut batch = Vec::new();
-        for slot in count - 100..count {
+        for slot in start..count {
             let id = Uuid::new_v4();
             let directory = instances.path().join(id.to_string());
             let root = directory.join("root");

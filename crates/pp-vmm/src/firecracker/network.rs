@@ -26,8 +26,9 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, PoisonError, mpsc},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -71,14 +72,9 @@ pub(super) fn fence_unverified_startup_links(
     let mut unverified: BTreeSet<_> = devices.keys().cloned().collect();
     let policies =
         Ruleset::read(&mut startup_command("nft"), &["list", "ruleset"]).and_then(|actual| {
-            let mut rules = shared_firewall_rules(&format!("{SLOT_NETWORK}/{SLOT_PREFIX}"));
-            if let Some(cap) = cap {
-                for device in devices.keys() {
-                    let address = namespace_ip(device_slot(device).expect("managed device slot"));
-                    rules.push_str(&internet_guard_rules(device, address, cap));
-                }
-            }
-            let expected = Ruleset::render(&rules)?;
+            let expected = Ruleset::render(&shared_firewall_rules(&format!(
+                "{SLOT_NETWORK}/{SLOT_PREFIX}"
+            )))?;
             Ok((actual, expected))
         });
     if let Err(error) = &policies {
@@ -87,14 +83,35 @@ pub(super) fn fence_unverified_startup_links(
     if let Ok((mut actual, mut expected)) = policies
         && let Some(shared) = verified_shared_members(&mut actual, &mut expected)
     {
+        let mut guards = Ruleset::default();
+        if let Some(cap) = cap {
+            let rules: Vec<_> = devices
+                .keys()
+                .filter(|device| shared.covers(device))
+                .filter(|device| actual.has_table("inet", &internet_guard_table(device)))
+                .map(|device| {
+                    let address = namespace_ip(device_slot(device).expect("managed device slot"));
+                    internet_guard_rules(device, address, cap)
+                })
+                .collect();
+            // Bound nft's work per invocation. A failed batch cannot authorize
+            // any guard in that batch or invalidate previously rendered guards.
+            for batch in rules.chunks(24) {
+                match Ruleset::render(&batch.concat()) {
+                    Ok(batch) => guards.extend(batch),
+                    Err(error) => {
+                        eprintln!("cannot verify a batch of startup Internet guards: {error}")
+                    }
+                }
+            }
+        }
         let candidates = devices
             .into_iter()
             .filter_map(|(device, index)| {
                 if !shared.covers(&device) {
                     return None;
                 }
-                let guarded =
-                    actual.table_matches(&expected, "inet", &internet_guard_table(&device));
+                let guarded = actual.table_matches(&guards, "inet", &internet_guard_table(&device));
                 Some((device, (index, guarded)))
             })
             .collect();
@@ -149,7 +166,7 @@ fn startup_links(mut ip: Command) -> io::Result<Vec<serde_json::Value>> {
     let links = parse_startup_links(&output)?;
     // Check the current network namespace independently of ip's type filter.
     // A private network namespace may still have a sysfs mount from the host.
-    verify_startup_link_names(&links, &startup_interface_names()?)?;
+    verify_startup_link_names(&links, &startup_interface_names(Duration::from_secs(2))?)?;
     Ok(links)
 }
 
@@ -589,25 +606,41 @@ impl HostNetwork {
             .env("LC_ALL", "C")
             .args(["-D", "-f", "ipv4", field, address])
             .output()?;
-        if reply.status.success() {
-            return Ok(());
-        }
-        // conntrack returns 1 for both an empty deletion and an error.
-        // Verify that the same selector is empty instead of matching its prose.
-        if reply.status.code() == Some(1) {
-            let remaining = output(
+        if conntrack_delete_cleared(&reply, || {
+            output(
                 self.command("conntrack")
                     .args(["-L", "-f", "ipv4", field, address]),
-            )?;
-            if remaining.iter().all(u8::is_ascii_whitespace) {
-                return Ok(());
-            }
+            )
+        })? {
+            return Ok(());
         }
         Err(io::Error::other(format!(
             "could not clear conntrack for {address}: {}",
             String::from_utf8_lossy(&reply.stderr).trim_end()
         )))
     }
+}
+
+fn conntrack_delete_cleared(
+    reply: &Output,
+    list: impl FnOnce() -> io::Result<Vec<u8>>,
+) -> io::Result<bool> {
+    if reply.status.success() {
+        return Ok(true);
+    }
+    if reply.status.code() != Some(1) {
+        return Ok(false);
+    }
+    let stderr = String::from_utf8_lossy(&reply.stderr);
+    if stderr.lines().count() == 1
+        && stderr
+            .trim_end()
+            .ends_with(": 0 flow entries have been deleted.")
+    {
+        return Ok(true);
+    }
+    // Other exit-1 responses need a successful, empty listing of the same selector.
+    Ok(list()?.iter().all(u8::is_ascii_whitespace))
 }
 
 fn remaining_transit_addresses(reader: impl BufRead) -> io::Result<BTreeSet<Ipv4Addr>> {
@@ -951,7 +984,12 @@ impl Network {
         self.ns(host, &["nft", "list", "table", "inet", "paperplanes"])
     }
 
-    pub(super) fn closed_policy_matches(&self, host: &HostNetwork, egress: &Egress) -> bool {
+    pub(super) fn closed_policy_matches(
+        &self,
+        host: &HostNetwork,
+        egress: &Egress,
+        cache: &OffPolicyCache,
+    ) -> bool {
         let Ok(Some(index)) = host_device_index(&self.host_dev) else {
             return false;
         };
@@ -962,6 +1000,7 @@ impl Network {
             host.command("ip").args(["netns", "exec", &self.namespace]),
             u64::from(index),
             &expected,
+            cache,
         )
     }
 
@@ -970,6 +1009,7 @@ impl Network {
         host: &HostNetwork,
         egress: &Egress,
         idle_clone: bool,
+        cache: &OffPolicyCache,
         fence: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<()> {
         let Some(index) = host_device_index(&self.host_dev)? else {
@@ -981,6 +1021,7 @@ impl Network {
                 host.command("ip").args(["netns", "exec", &self.namespace]),
                 u64::from(index),
                 expected,
+                cache,
             )
         };
         if !expected
@@ -1470,7 +1511,12 @@ fn closed_policy(egress: &Egress) -> io::Result<String> {
     namespace_policy(egress, 0)
 }
 
-pub(super) fn startup_off_rules_match(namespace: &File, host_index: u64, egress: &Egress) -> bool {
+pub(super) fn startup_off_rules_match(
+    namespace: &File,
+    host_index: u64,
+    egress: &Egress,
+    cache: &OffPolicyCache,
+) -> bool {
     let Ok(expected) = closed_policy(egress) else {
         return false;
     };
@@ -1485,10 +1531,36 @@ pub(super) fn startup_off_rules_match(namespace: &File, host_index: u64, egress:
         startup_command("nsenter").args([&path, "--"]),
         host_index,
         &expected,
+        cache,
     )
 }
 
-fn verify_off_rules(command: &mut Command, host_index: u64, expected: &str) -> bool {
+// A verification pass can share references across workers. Per-policy cells
+// avoid duplicate renders without serializing renders of different policies.
+#[derive(Default)]
+pub(super) struct OffPolicyCache {
+    policies: Mutex<BTreeMap<String, Arc<OnceLock<io::Result<Ruleset>>>>>,
+}
+
+impl OffPolicyCache {
+    fn matches(&self, actual: &Ruleset, policy: &str) -> bool {
+        let reference = {
+            let mut policies = self.policies.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(policies.entry(policy.to_owned()).or_default())
+        };
+        reference
+            .get_or_init(|| Ruleset::render(policy))
+            .as_ref()
+            .is_ok_and(|expected| actual.matches(expected))
+    }
+}
+
+fn verify_off_rules(
+    command: &mut Command,
+    host_index: u64,
+    expected: &str,
+    cache: &OffPolicyCache,
+) -> bool {
     let result = output(command.args([
         "sh",
         "-ec",
@@ -1508,9 +1580,7 @@ fn verify_off_rules(command: &mut Command, host_index: u64, expected: &str) -> b
             if link["ifname"] == UPLINK
                 && link["linkinfo"]["info_kind"] == "veth"
                 && link["link_index"].as_u64() == Some(host_index)
-        ) && Ruleset::parse(rules.as_bytes()).is_ok_and(|actual| {
-            Ruleset::render(expected).is_ok_and(|expected| actual.matches(&expected))
-        })
+        ) && Ruleset::parse(rules.as_bytes()).is_ok_and(|actual| cache.matches(&actual, expected))
     })
 }
 
@@ -1755,5 +1825,74 @@ mod tests {
 
         drop(NetworkSetup(&setups));
         second_ready.try_recv().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod startup_review_tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn shared_policy_checks_rules_and_set_member_shape() {
+        let expected = json!({"nftables": [
+            {"set": {"family": "inet", "table": HOST_TABLE, "name": "sandbox_devices", "type": "ifname"}},
+            {"set": {"family": "inet", "table": HOST_TABLE, "name": "sandbox_links", "type": ["ifname", "ipv4_addr"]}},
+            {"rule": {"family": "inet", "table": HOST_TABLE, "chain": "forward", "expr": [{"drop": null}]}}
+        ]});
+        let parse = |value: &serde_json::Value| {
+            Ruleset::parse(&serde_json::to_vec(value).unwrap()).unwrap()
+        };
+        let mut live = expected.clone();
+        let device = "ppv00012345678";
+        live["nftables"][0]["set"]["elem"] = json!([device]);
+        live["nftables"][1]["set"]["elem"] = json!([{"concat": [device, "198.18.0.2"]}]);
+        assert!(
+            verified_shared_members(&mut parse(&live), &mut parse(&expected))
+                .unwrap()
+                .covers(device)
+        );
+
+        for (pointer, tampering) in [
+            ("/nftables/2/rule/expr", json!([{"accept": null}])),
+            ("/nftables/0/set/elem", json!([device, device])),
+            (
+                "/nftables/0/set/elem",
+                json!([{"elem": {"val": device, "comment": "unexpected"}}]),
+            ),
+            (
+                "/nftables/1/set/elem",
+                json!([{"concat": [device, "198.18.0.3"]}]),
+            ),
+            (
+                "/nftables/1/set/elem",
+                json!([{"concat": [device, "198.18.0.2"], "comment": "unexpected"}]),
+            ),
+        ] {
+            let mut altered = live.clone();
+            *altered.pointer_mut(pointer).unwrap() = tampering;
+            assert!(
+                verified_shared_members(&mut parse(&altered), &mut parse(&expected)).is_none(),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn conntrack_verifies_unknown_exit_one_without_scanning_known_empty_deletes() {
+        let mut reply = Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n"
+                .to_vec(),
+        };
+        assert!(conntrack_delete_cleared(&reply, || panic!("unexpected table scan")).unwrap());
+        reply.stderr.extend_from_slice(b"unexpected error\n");
+        assert!(conntrack_delete_cleared(&reply, || Ok(b" \n".to_vec())).unwrap());
+        assert!(!conntrack_delete_cleared(&reply, || Ok(b"entry".to_vec())).unwrap());
+        assert!(conntrack_delete_cleared(&reply, || Err(io::Error::other("list failed"))).is_err());
+        reply.status = std::process::ExitStatus::from_raw(2 << 8);
+        assert!(!conntrack_delete_cleared(&reply, || panic!("unexpected table scan")).unwrap());
     }
 }

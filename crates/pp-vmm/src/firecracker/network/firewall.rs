@@ -10,6 +10,7 @@ use std::{
     thread,
 };
 
+#[derive(Default)]
 pub(super) struct Ruleset(BTreeMap<(String, String), Vec<Object>>);
 
 #[derive(PartialEq, Eq)]
@@ -102,6 +103,14 @@ impl Ruleset {
         Self::parse(&output.stdout)
     }
 
+    pub(super) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    pub(super) fn has_table(&self, family: &str, name: &str) -> bool {
+        self.0.contains_key(&(family.to_owned(), name.to_owned()))
+    }
+
     pub(super) fn table_names(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .keys()
@@ -122,5 +131,41 @@ impl Ruleset {
 
     pub(super) fn matches(&self, expected: &Self) -> bool {
         !expected.0.is_empty() && self.0 == expected.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ignores_handles_but_preserves_rule_order() {
+        let input = br#"{"nftables":[{"metainfo":{}},
+            {"rule":{"family":"inet","table":"t","handle":3,"expr":[{"drop":null}]}},
+            {"rule":{"family":"inet","table":"t","handle":4,"expr":[{"accept":null}]}}]}"#;
+        let actual = Ruleset::parse(input).unwrap();
+        let equivalent = Ruleset::parse(
+            String::from_utf8_lossy(input)
+                .replace("\"handle\":3", "\"handle\":22")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert!(actual.matches(&equivalent));
+        let mut reversed = equivalent;
+        reversed.0.values_mut().next().unwrap().reverse();
+        assert!(!actual.matches(&reversed));
+    }
+
+    #[test]
+    fn parse_rejects_malformed_inventory_entries() {
+        for input in [
+            r#"{"nftables":[{}]}"#,
+            r#"{"nftables":[{"table":{},"rule":{}}]}"#,
+            r#"{"nftables":[{"table":null}]}"#,
+            r#"{"nftables":[{"rule":{"family":"inet"}}]}"#,
+            r#"{"nftables":[{"table":{"name":"t"}}]}"#,
+        ] {
+            assert!(Ruleset::parse(input.as_bytes()).is_err(), "{input}");
+        }
     }
 }
