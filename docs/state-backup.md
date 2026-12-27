@@ -288,11 +288,40 @@ with a retiring manifest or recorded in the cleanup journal stay
 eligible when that manifest has been removed. The 24-hour orphan grace
 period still applies.
 
-Cleanup duration depends on listing latency, how many keys the prefix
-contains, and how many object versions the preview approves. The local
-fleet tests exercise the real preview and apply paths with concurrent
-publications and a storage fixture that returns 1,000 keys per page
-after a 50 ms delay. The largest fixture contains about one million keys.
+Cleanup duration depends on listing latency, the number of keys in the
+prefix, and the number of object versions the preview approves. In the
+local million-key test, two rounds cleared 700 snapshots and 20,793
+chunks in about 6 minutes and 21 seconds, including both previews.
+Both rounds fit within one 30-minute window when the manager generates
+a fresh preview after the first round. The fixture ages one snapshot and 18 distinct chunks per sandbox per
+day, so 50 sandboxes add 50 snapshots and 900 chunks per modeled day.
+Most keys in that fixture are recent chunks.
+
+For a busier planning example, assume each five-minute attempt publishes
+a snapshot that eventually releases four unique chunks. In steady
+state that means 1,440 expired objects per sandbox per day. One preview
+per day can cover at most 45 sandboxes at that churn because of the
+65,536-object cap. A manager that generates fresh previews can spend
+the rest of its window on additional rounds.
+
+The following estimates use a 30-minute window including previews,
+about 161 seconds for two inventory listings of one million keys,
+and 50 ms manifest-read and delete latency with the runtime's batch
+concurrency. The model includes the 150 ms transfer window between
+batches, keeps 294 manifests per sandbox after steady cleanup, and
+scales listing time for inventories above one million keys. The outage
+projection starts from 14 missed days of five-minute publications plus
+the first recovery day's arrivals.
+
+| Sandboxes | Objects expiring per day | Steady cleanup time | Objects cleared on the first recovery day |
+| --- | --- | --- | --- |
+| 50 | 72,000 | About 19 minutes | About 23,000 |
+| 100 | 144,000 | About 40 minutes | 0, because the scans exceed the window |
+
+With those inputs, the model keeps pace at up to 86 sandboxes in steady
+state and starts reducing a 14-day backlog at up to 41. The inventory
+scans are the main catch-up cost. Use measured publication churn,
+inventory size, and storage latency when sizing a production window.
 
 Both preview and apply report <code>more_remaining</code>. After a
 successful apply with <code>more_remaining: true</code>, generate and
