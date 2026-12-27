@@ -84,6 +84,13 @@ generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.
 
+### Runtime capabilities
+
+Call `GET /hosted/v1/features` on the private management listener with the
+lifecycle credential. It returns `{"capabilities":[]}` when the runtime has no
+optional hosted capabilities available. A 404 from an earlier runtime also
+indicates no optional capabilities.
+
 ### Finished sandbox disks
 
 New guided hosts set `PP_HOSTED_RECLAIM_FINISHED=1` in the runtime service.
@@ -129,7 +136,10 @@ The runtime bundle must include its compatibility
 manifest and support `paperplanes check-state`.
 The executor checks disk space for staging and rollback, makes and checks a
 SQLite backup with the runtime stopped, then runs the release's migration on
-a throwaway copy. Before reopening it checks the running versions, runtime
+a throwaway copy. This release migrates the live SQLite database. After a
+successful upgrade, the previous runtime cannot open the migrated database
+and manual downgrade is unsupported. The installer can still roll back a
+failed upgrade using its pre-upgrade backup. Before reopening it checks the running versions, runtime
 health, enrolled identity, sandbox ceiling, and Pilot readiness.
 
 Pilot's local admin socket must report `hosted-reconciled` as the fifth line of

@@ -21,6 +21,128 @@ const DELETE: &str = "test-customer-delete";
 const STANDALONE: &str = "test-standalone";
 
 #[tokio::test]
+async fn features_require_lifecycle_credentials_and_advertise_only_supported_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 2).await;
+    let path = "/hosted/v1/features";
+    let response = request(&app.management, "GET", path, MANAGEMENT, ()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"capabilities": []})
+    );
+    let denied = request(&app.management, "GET", path, DELETE, ()).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let hidden = request(&app.standalone, "GET", path, STANDALONE, ()).await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hosted_create_persists_generation_one_and_the_machine_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 2).await;
+    let ready = ready(
+        posted(
+            &app.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create(0, 60),
+        )
+        .await,
+    );
+    let mut future = ready.target.clone();
+    future.generation += 1;
+    let response = request(
+        &app.management,
+        "POST",
+        GET_PATH,
+        MANAGEMENT,
+        wire::Get { target: future },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    drop(app);
+    let store = open_store(&db).await;
+    let record = store.hosted_record(&ready.target).unwrap().unwrap();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    assert_eq!(record.boot_id, Some(boot.trim().parse().unwrap()));
+    assert_eq!(record.sandbox.target.generation, 1);
+}
+
+#[tokio::test]
+async fn retirement_events_persist_across_restart_and_back_off_after_failed_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 3).await;
+    let deleted = ready(
+        posted(
+            &app.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create(0, 60),
+        )
+        .await,
+    );
+    let expired = ready(
+        posted(
+            &app.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create(1, 60),
+        )
+        .await,
+    );
+    let delete = wire::Delete {
+        target: deleted.target.clone(),
+        operation_id: "retirement-delete".into(),
+        originating_key_id: "key-1".into(),
+        budget: budget(),
+    };
+    let outcome: DeleteOutcome = posted(&app.management, DELETE_PATH, DELETE, &delete).await;
+    assert!(matches!(outcome, DeleteOutcome::Absent { .. }));
+    let repeated: DeleteOutcome = posted(&app.management, DELETE_PATH, DELETE, &delete).await;
+    assert_eq!(outcome, repeated);
+    drop(app);
+
+    let mut store = open_store(&db).await;
+    let events = store.due_backup_retirements(0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].sandbox_id, deleted.target.sandbox_id);
+    assert_eq!(events[0].expired_at_ms, None);
+    let deletion = events[0].id;
+    store.defer_backup_retirement(deletion, 100).unwrap();
+    let expiry = store
+        .hosted_record(&expired.target)
+        .unwrap()
+        .unwrap()
+        .expires_at_ms;
+    store
+        .finish_hosted_expiry(expired.target.sandbox_id)
+        .unwrap();
+    assert!(store.due_backup_retirements(100).unwrap().is_empty());
+    store
+        .set_hosted_disk(&expired.target, pp_store::HostedDisk::Released)
+        .unwrap();
+    drop(store);
+
+    let store = open_store(&db).await;
+    let events = store.due_backup_retirements(5099).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].sandbox_id, expired.target.sandbox_id);
+    assert_eq!(events[0].expired_at_ms, Some(expiry));
+    store.acknowledge_backup_retirement(events[0].id).unwrap();
+    let ready = store.due_backup_retirements(5100).unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].id, deletion);
+    store.acknowledge_backup_retirement(deletion).unwrap();
+    assert!(store.due_backup_retirements(5100).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn hosted_drain_fences_standalone_creates_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");

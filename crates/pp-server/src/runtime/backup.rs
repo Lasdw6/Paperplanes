@@ -1,6 +1,6 @@
 use super::{Backend, Runtime, RuntimeError, ensure_unprotected};
 use crate::{
-    backup::{HostedSource, Policy, Reply, Request},
+    backup::{CapturePlacement, HostedSource, Policy, Reply, Request},
     node::{NodeReply, NodeRequest},
 };
 use pp_api::{BackupError, BackupStatus, CreateSandbox, Sandbox, StateSnapshot, StateSnapshots};
@@ -168,12 +168,29 @@ impl Runtime {
             .ok_or(RuntimeError::NotFound("profile not found"))?
             .guest
             .clone();
+        let placement = if let Some(account) = &account {
+            let target = self
+                .read_store()?
+                .hosted_target(sandbox.id)?
+                .filter(|target| &target.account_id == account)
+                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+            Some(CapturePlacement {
+                generation: target
+                    .generation
+                    .try_into()
+                    .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?,
+                host_id: target.host_id,
+            })
+        } else {
+            None
+        };
         match self.backup_call_until(
             Request::Capture {
                 sandbox,
                 guest,
                 report_busy,
                 account,
+                placement,
             },
             deadline,
         )? {
@@ -201,6 +218,41 @@ impl Runtime {
             NodeReply::Backup(reply) => Ok(reply),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }
+    }
+
+    pub(crate) fn flush_backup_retirements(&self) -> Result<(), RuntimeError> {
+        self.storage.require_available()?;
+        let due = self
+            .read_store()?
+            .due_backup_retirements(super::now_ms()?)?;
+        for event in due {
+            let generation = event
+                .generation
+                .try_into()
+                .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?;
+            let placement = crate::backup::Placement {
+                sandbox_id: event.sandbox_id,
+                generation,
+            };
+            let account = event.account_id;
+            let request = match event.expired_at_ms {
+                Some(expired_at_ms) => Request::MarkExpired {
+                    account,
+                    placement,
+                    expired_at_ms,
+                },
+                None => Request::MarkDeleted { account, placement },
+            };
+            let result = self.backup_call(request);
+            if matches!(result, Ok(Reply::Deleted)) {
+                self.store()?.acknowledge_backup_retirement(event.id)?;
+            } else {
+                self.store()?
+                    .defer_backup_retirement(event.id, super::now_ms()?)?;
+                tracing::warn!(sandbox = %event.sandbox_id, ?result, "backup retention marker will be retried");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn take_stop_retry(&self, id: Uuid) -> bool {

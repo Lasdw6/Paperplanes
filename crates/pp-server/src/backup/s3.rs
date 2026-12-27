@@ -1,20 +1,38 @@
-use super::{Config, MANIFEST_LIMIT, Manifest};
+use super::{
+    Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
+    fence::{Evidence, FenceError, local_process, require_local_exit},
+};
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_s3::{
     Client,
-    config::{RequestChecksumCalculation, ResponseChecksumValidation},
-    primitives::ByteStream,
+    config::{
+        ConfigBag, Intercept, RequestChecksumCalculation, ResponseChecksumValidation,
+        RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextRef,
+    },
+    primitives::{ByteStream, DateTime, DateTimeFormat},
     types::ServerSideEncryption,
 };
-use pp_api::{BackupError, BackupRegistration, StateSnapshots};
+use pp_api::{BackupError, BackupOwner, BackupProcess, BackupRegistration, StateSnapshots};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
+const GENERATION: &str = "generation";
+const PINS: &str = "retention/pins/";
+const DELETIONS: &str = "retention/deleted/";
+const EXPIRATIONS: &str = "retention/expired/";
 const COORDINATION: &str = "coordination.json";
 const COORDINATION_LIMIT: usize = 64 * 1024;
 const COORDINATION_ATTEMPTS: usize = 8;
@@ -25,6 +43,7 @@ pub(super) struct S3 {
     client: Client,
     bucket: String,
     account: Option<String>,
+    host_id: String,
     prefix: String,
     encryption: Encryption,
 }
@@ -35,26 +54,52 @@ struct Coordination {
     revision: Uuid,
     gc: Option<Registration>,
     transfers: Vec<Registration>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+impl Coordination {
+    fn entries(&self, cleanup: bool) -> &[Registration] {
+        if cleanup {
+            self.gc.as_slice()
+        } else {
+            &self.transfers
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 enum Registration {
-    Timed { holder: Uuid, started_at_ms: u64 },
+    Timed {
+        holder: Uuid,
+        started_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Owner>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    },
     // Preserve existing locks even when their age cannot be established.
     Legacy(Uuid),
 }
 
 impl Registration {
-    fn holder(self) -> Uuid {
+    fn holder(&self) -> Uuid {
         match self {
-            Self::Timed { holder, .. } | Self::Legacy(holder) => holder,
+            Self::Timed { holder, .. } | Self::Legacy(holder) => *holder,
         }
     }
 
-    fn started_at_ms(self) -> Option<u64> {
+    fn started_at_ms(&self) -> Option<u64> {
         match self {
-            Self::Timed { started_at_ms, .. } => Some(started_at_ms),
+            Self::Timed { started_at_ms, .. } => Some(*started_at_ms),
+            Self::Legacy(_) => None,
+        }
+    }
+
+    fn owner(&self) -> Option<&Owner> {
+        match self {
+            Self::Timed { owner, .. } => owner.as_ref(),
             Self::Legacy(_) => None,
         }
     }
@@ -65,7 +110,26 @@ impl Registration {
             age_seconds: self
                 .started_at_ms()
                 .map(|start| now_ms.saturating_sub(start) / 1_000),
+            owner: self.owner().map(|owner| BackupOwner {
+                host_id: owner.host_id.clone(),
+                boot_id: owner.boot_id,
+                process: owner.process(),
+            }),
         }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Owner {
+    pub(super) host_id: String,
+    pub(super) boot_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub(super) extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Owner {
+    pub(super) fn process(&self) -> Option<BackupProcess> {
+        serde_json::from_value(self.extra.get("process")?.clone()).ok()
     }
 }
 
@@ -118,6 +182,7 @@ impl S3 {
                 None => format!("{}/v1/", config.prefix),
             },
             account: config.account,
+            host_id: config.host_id,
             encryption: config.encryption,
         }
     }
@@ -151,7 +216,9 @@ impl S3 {
         data: Vec<u8>,
         content_type: &'static str,
     ) -> Result<bool, BackupError> {
-        self.conditional_put(key, data, content_type, None).await
+        self.conditional_put(key, data, content_type, None, None)
+            .await
+            .map_err(MutationError::backup_error)
     }
 
     async fn conditional_put(
@@ -160,7 +227,8 @@ impl S3 {
         data: Vec<u8>,
         content_type: &'static str,
         etag: Option<&str>,
-    ) -> Result<bool, BackupError> {
+        generation: Option<NonZeroU64>,
+    ) -> Result<bool, MutationError> {
         let put = self
             .client
             .put_object()
@@ -168,6 +236,11 @@ impl S3 {
             .key(key)
             .content_type(content_type)
             .body(ByteStream::from(data));
+        let put = if let Some(generation) = generation {
+            put.metadata(GENERATION, generation.to_string())
+        } else {
+            put
+        };
         let put = match etag {
             Some(etag) => put.if_match(etag),
             None => put.if_none_match("*"),
@@ -189,23 +262,24 @@ impl S3 {
             Err(error)
                 if error
                     .raw_response()
-                    .is_some_and(|r| matches!(r.status().as_u16(), 409 | 412)) =>
+                    .is_some_and(|r| r.status().as_u16() == 412) =>
             {
                 Ok(false)
             }
-            Err(_) => Err(BackupError::Unavailable),
+            Err(error) => Err(MutationError::from_response(
+                error
+                    .as_service_error()
+                    .and_then(|_| error.raw_response())
+                    .map(|r| r.status().as_u16()),
+            )),
         }
     }
 
     async fn get(&self, key: &str, limit: usize) -> Result<Vec<u8>, BackupError> {
-        self.get_with_etag(key, limit).await.map(|(data, _)| data)
+        self.get_object(key, limit).await.map(|object| object.data)
     }
 
-    async fn get_with_etag(
-        &self,
-        key: &str,
-        limit: usize,
-    ) -> Result<(Vec<u8>, Option<String>), BackupError> {
+    async fn get_object(&self, key: &str, limit: usize) -> Result<Object, BackupError> {
         tokio::time::timeout(OP_TIMEOUT, async {
             let object = self
                 .client
@@ -228,6 +302,11 @@ impl S3 {
                 return Err(BackupError::Corrupt);
             }
             let etag = object.e_tag().map(str::to_owned);
+            let generation = object.metadata().and_then(|m| m.get(GENERATION)).cloned();
+            let modified_ms = object
+                .last_modified()
+                .and_then(|date| date.to_millis().ok())
+                .and_then(|millis| u64::try_from(millis).ok());
             let mut data = Vec::new();
             object
                 .body
@@ -239,7 +318,12 @@ impl S3 {
             if data.len() > limit {
                 return Err(BackupError::Corrupt);
             }
-            Ok((data, etag))
+            Ok(Object {
+                data,
+                etag,
+                generation,
+                modified_ms,
+            })
         })
         .await
         .map_err(|_| BackupError::Unavailable)?
@@ -249,9 +333,13 @@ impl S3 {
         &self,
         key: &str,
     ) -> Result<(Coordination, Option<String>), BackupError> {
-        let (data, etag) = match self.get_with_etag(key, COORDINATION_LIMIT).await {
-            Ok((data, Some(etag))) => (data, etag),
-            Ok((_, None)) => return Err(BackupError::Corrupt),
+        let (data, etag) = match self.get_object(key, COORDINATION_LIMIT).await {
+            Ok(Object {
+                data,
+                etag: Some(etag),
+                ..
+            }) => (data, etag),
+            Ok(_) => return Err(BackupError::Corrupt),
             Err(BackupError::Missing) => return Ok((Coordination::default(), None)),
             Err(error) => return Err(error),
         };
@@ -280,10 +368,13 @@ impl S3 {
         })
     }
 
-    async fn update_coordination(
+    async fn update_coordination<E>(
         &self,
-        update: impl Fn(&mut Coordination) -> Result<(), BackupError>,
-    ) -> Result<(), BackupError> {
+        update: impl Fn(&mut Coordination) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<BackupError>,
+    {
         let key = format!("{}{COORDINATION}", self.prefix);
         for _ in 0..COORDINATION_ATTEMPTS {
             let (mut state, etag) = self.read_coordination(&key).await?;
@@ -291,27 +382,118 @@ impl S3 {
             state.revision = Uuid::new_v4();
             let body = serde_json::to_vec(&state).map_err(|_| BackupError::Corrupt)?;
             if body.len() > COORDINATION_LIMIT {
-                return Err(BackupError::Limit);
+                return Err(BackupError::Limit.into());
             }
-            if self
-                .conditional_put(&key, body, "application/json", etag.as_deref())
-                .await?
+            match self
+                .conditional_put(&key, body, "application/json", etag.as_deref(), None)
+                .await
             {
-                return Ok(());
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(MutationError::Conflict) => {}
+                Err(error) => return Err(error.backup_error().into()),
             }
         }
-        Err(BackupError::Busy)
+        Err(BackupError::Busy.into())
     }
 
+    pub(super) async fn clear_registration(&self, proof: &Evidence) -> Result<(), FenceError> {
+        if proof.bucket != self.bucket || proof.prefix != self.prefix {
+            return Err(FenceError::Mismatch);
+        }
+        self.clear_holder(proof.holder, proof.cleanup, |entry| {
+            proof.check_expiry()?;
+            if !entry.owner().is_some_and(|owner| proof.matches(owner))
+                || entry
+                    .started_at_ms()
+                    .is_none_or(|start| start > proof.observed_at_ms())
+            {
+                return Err(FenceError::Mismatch);
+            }
+            Ok(())
+        })
+        .await?;
+        tracing::warn!(host = %proof.owner.host_id, registration = %proof.holder, cleanup = proof.cleanup,
+            evidence = %proof.reference, "cleared fenced backup registration");
+        Ok(())
+    }
+
+    pub(super) async fn clear_local_holder(
+        &self,
+        holder: Uuid,
+        cleanup: bool,
+        wait: impl Future<Output = ()>,
+    ) -> Result<(), FenceError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        let (state, _) = self.read_coordination(&key).await?;
+        let owner = state
+            .entries(cleanup)
+            .iter()
+            .find(|entry| entry.holder() == holder)
+            .and_then(Registration::owner)
+            .ok_or(FenceError::Mismatch)?;
+        require_local_exit(owner)?;
+        wait.await;
+        self.clear_holder(holder, cleanup, |entry| {
+            if entry.owner() != Some(owner) {
+                return Err(FenceError::Mismatch);
+            }
+            require_local_exit(owner)
+        })
+        .await?;
+        tracing::warn!(host = %owner.host_id, registration = %holder, cleanup, "cleared registration of exited local process");
+        Ok(())
+    }
+
+    async fn clear_holder(
+        &self,
+        holder: Uuid,
+        cleanup: bool,
+        verify: impl Fn(&Registration) -> Result<(), FenceError>,
+    ) -> Result<(), FenceError> {
+        self.update_coordination::<FenceError>(|state| {
+            let entries = state.entries(cleanup);
+            let index = entries
+                .iter()
+                .position(|entry| entry.holder() == holder)
+                .ok_or(FenceError::Mismatch)?;
+            verify(&entries[index])?;
+            if cleanup {
+                state.gc = None;
+            } else {
+                state.transfers.swap_remove(index);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub(super) async fn transfer(&self) -> Result<Guard<'_>, BackupError> {
-        self.acquire(false).await
+        self.transfer_as(None).await
     }
 
-    async fn acquire(&self, gc: bool) -> Result<Guard<'_>, BackupError> {
+    pub(super) async fn transfer_as(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Guard<'_>, BackupError> {
+        self.acquire(false, host_id).await
+    }
+
+    async fn acquire(&self, gc: bool, host_id: Option<&str>) -> Result<Guard<'_>, BackupError> {
         let id = Uuid::new_v4();
         let entry = Registration::Timed {
             holder: id,
             started_at_ms: pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?,
+            owner: Some(Owner {
+                host_id: host_id.unwrap_or(&self.host_id).to_owned(),
+                boot_id: crate::machine_boot_id(),
+                extra: local_process()
+                    .map(|process| {
+                        BTreeMap::from([("process".to_owned(), serde_json::json!(process))])
+                    })
+                    .unwrap_or_default(),
+            }),
+            extra: BTreeMap::new(),
         };
         // All transfers register before accessing chunks. Apply GC takes the
         // same record exclusively before scanning and through its final delete.
@@ -321,9 +503,9 @@ impl S3 {
                     return Err(BackupError::Busy);
                 }
                 if gc {
-                    state.gc = Some(entry);
+                    state.gc = Some(entry.clone());
                 } else {
-                    state.transfers.push(entry);
+                    state.transfers.push(entry.clone());
                 }
                 Ok(())
             })
@@ -390,17 +572,26 @@ impl S3 {
         id: Uuid,
         source: Option<Uuid>,
     ) -> Result<Manifest, BackupError> {
-        let data = self
-            .get(&self.manifest_key(id, source), MANIFEST_LIMIT)
+        self.read_manifest(id, source).await.map(|(m, _)| m)
+    }
+
+    async fn read_manifest(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<(Manifest, Object), BackupError> {
+        let object = self
+            .get_object(&self.manifest_key(id, source), MANIFEST_LIMIT)
             .await?;
-        let manifest: Manifest = serde_json::from_slice(&data).map_err(|_| BackupError::Corrupt)?;
+        let manifest: Manifest =
+            serde_json::from_slice(&object.data).map_err(|_| BackupError::Corrupt)?;
         manifest.validate(id)?;
         if manifest.account_id != self.account
             || source.is_some_and(|source| manifest.source.id != source)
         {
             return Err(BackupError::Corrupt);
         }
-        Ok(manifest)
+        Ok((manifest, object))
     }
 
     pub(super) async fn list(
@@ -445,6 +636,22 @@ impl S3 {
         (self.manifest_key(id, source) == key).then_some((id, source))
     }
 
+    pub(super) async fn cleanup_now(&self) -> Result<i64, BackupError> {
+        let date = S3Date::default();
+        self.client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(self.manifest_prefix(None))
+            .max_keys(1)
+            .customize()
+            .interceptor(date.clone())
+            .send()
+            .await
+            .map_err(|_| BackupError::Unavailable)?;
+        let now = date.0.load(Ordering::Relaxed);
+        (now > 0).then_some(now).ok_or(BackupError::Unavailable)
+    }
+
     pub(super) async fn gc(
         &self,
         now_ms: i64,
@@ -452,7 +659,7 @@ impl S3 {
         apply: bool,
     ) -> Result<super::GarbageCollection, BackupError> {
         if apply {
-            let mut guard = self.acquire(true).await?;
+            let mut guard = self.acquire(true, None).await?;
             let result = self
                 .scan_garbage(now_ms, retention_days, Some(&mut guard))
                 .await;
@@ -472,32 +679,68 @@ impl S3 {
         retention_days: u16,
         mut guard: Option<&mut Guard<'_>>,
     ) -> Result<super::GarbageCollection, BackupError> {
-        // Read and validate every manifest before any deletions.
         let cutoff = now_ms.saturating_sub(i64::from(retention_days) * ORPHAN_GRACE_MS);
-        let mut reachable = HashSet::new();
-        let mut expired = Vec::new();
+        let mut retired = if self.account.is_some() {
+            self.retired_placements(cutoff).await?
+        } else {
+            Retired::default()
+        };
+        let mut snapshots = Vec::new();
         let mut pages = self
             .client
             .list_objects_v2()
             .bucket(&self.bucket)
-            .prefix(format!("{}{MANIFESTS}", self.prefix))
+            .prefix(self.manifest_prefix(None))
             .into_paginator()
             .send();
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
-            for object in page.contents() {
-                let key = object.key().ok_or(BackupError::Corrupt)?;
-                let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
-                let manifest = self.manifest(id, source).await?;
-                if object
-                    .last_modified()
-                    .and_then(|at| at.to_millis().ok())
-                    .is_some_and(|at| at < cutoff)
-                {
-                    expired.push(key.to_owned());
-                } else {
-                    reachable.extend(manifest.chunks.into_iter().map(|chunk| chunk.sha256));
+            for listed in page.contents() {
+                let (snapshot, _) = self.listed_snapshot(listed).await?;
+                retired.check_upload(&snapshot);
+                snapshots.push(snapshot);
+            }
+        }
+        let pins = if self.account.is_some() {
+            self.source_pins(&retired).await?
+        } else {
+            HashSet::new()
+        };
+        let mut latest = HashMap::new();
+        for (position, snapshot) in snapshots.iter().enumerate() {
+            if let Some(source) = snapshot.source
+                && !retired.contains(source, snapshot.generation)
+            {
+                let (published, captured) = latest
+                    .entry((source, snapshot.generation))
+                    .or_insert((position, position));
+                if snapshot.publish_order() > snapshots[*published].publish_order() {
+                    *published = position;
                 }
+                if snapshot.capture_order() > snapshots[*captured].capture_order() {
+                    *captured = position;
+                }
+            }
+        }
+        let latest: HashSet<_> = latest
+            .into_values()
+            .flat_map(|(published, captured)| [published, captured])
+            .collect();
+
+        // Only retain the compact union of hashes from surviving manifests.
+        // Check that each reread observes the exact version that won selection.
+        let mut reachable = HashSet::new();
+        let mut expired = Vec::new();
+        for (position, snapshot) in snapshots.iter().enumerate() {
+            let pinned = snapshot
+                .source
+                .is_some_and(|source| pins.contains(&(source, snapshot.id)));
+            if snapshot.published_at >= cutoff || pinned || latest.contains(&position) {
+                for chunk in self.read_same_snapshot(snapshot).await?.chunks {
+                    reachable.insert(compact_digest(&chunk.sha256).ok_or(BackupError::Corrupt)?);
+                }
+            } else {
+                expired.push(self.manifest_key(snapshot.id, snapshot.source));
             }
         }
         if let Some(guard) = guard.as_deref_mut() {
@@ -521,8 +764,7 @@ impl S3 {
                     .strip_prefix(&self.prefix)
                     .and_then(|key| key.strip_prefix(CHUNKS))
                     .ok_or(BackupError::Corrupt)?;
-                if super::valid_digest(digest)
-                    && !reachable.contains(digest)
+                if compact_digest(digest).is_some_and(|digest| !reachable.contains(&digest))
                     && object
                         .last_modified()
                         .and_then(|at| at.to_millis().ok())
@@ -543,7 +785,177 @@ impl S3 {
         })
     }
 
-    async fn delete(&self, key: &str) -> Result<(), BackupError> {
+    async fn listed_snapshot(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+    ) -> Result<(SnapshotHeader, Manifest), BackupError> {
+        let key = listed.key().ok_or(BackupError::Corrupt)?;
+        let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
+        let (manifest, stored) = self.read_manifest(id, source).await?;
+        let etag = listed
+            .e_tag()
+            .filter(|tag| !tag.is_empty())
+            .ok_or(BackupError::Corrupt)?;
+        let published_at = listed
+            .last_modified()
+            .and_then(|at| at.to_millis().ok())
+            .ok_or(BackupError::Corrupt)?;
+        if stored.etag.as_deref() != Some(etag) || !stored.was_published_at(published_at) {
+            return Err(BackupError::Busy);
+        }
+        Ok((
+            SnapshotHeader {
+                id,
+                source,
+                generation: stored.generation()?,
+                captured_at: manifest.captured_at_ms,
+                published_at,
+                etag: etag.to_owned(),
+            },
+            manifest,
+        ))
+    }
+
+    async fn read_same_snapshot(&self, snapshot: &SnapshotHeader) -> Result<Manifest, BackupError> {
+        let (manifest, stored) = self.read_manifest(snapshot.id, snapshot.source).await?;
+        if stored.etag.as_deref() != Some(&snapshot.etag)
+            || !stored.was_published_at(snapshot.published_at)
+            || stored.generation()? != snapshot.generation
+        {
+            return Err(BackupError::Busy);
+        }
+        Ok(manifest)
+    }
+
+    pub(super) async fn mark_retired(
+        &self,
+        placement: &Placement,
+        expired_at_ms: Option<u64>,
+    ) -> Result<(), BackupError> {
+        let key = match expired_at_ms {
+            None => self.placement_key(DELETIONS, placement),
+            Some(at) => format!("{}/{at}", self.placement_key(EXPIRATIONS, placement)),
+        };
+        // Expiry evidence is part of cleanup's inventory, so publish it
+        // as a transfer under the same coordination protocol.
+        let mut guard = self.transfer_as(None).await?;
+        let put = self
+            .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
+            .await;
+        let result = guard.finish_mutation(put.map(drop));
+        let release = guard.release().await;
+        result.and(release)
+    }
+
+    fn placement_key(&self, kind: &str, placement: &Placement) -> String {
+        format!(
+            "{}{kind}{}/{}",
+            self.prefix, placement.sandbox_id, placement.generation
+        )
+    }
+
+    fn parse_placement<'a>(
+        &self,
+        kind: &str,
+        key: &'a str,
+    ) -> Option<(Uuid, NonZeroU64, Option<&'a str>)> {
+        let (sandbox, rest) = key
+            .strip_prefix(&self.prefix)?
+            .strip_prefix(kind)?
+            .split_once('/')?;
+        let (generation, tail) = match rest.split_once('/') {
+            Some((generation, tail)) => (generation, Some(tail)),
+            None => (rest, None),
+        };
+        Some((canonical(sandbox)?, canonical(generation)?, tail))
+    }
+
+    async fn retired_placements(&self, cutoff: i64) -> Result<Retired, BackupError> {
+        let mut retired = Retired::default();
+        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64)>::new();
+        for kind in [DELETIONS, EXPIRATIONS] {
+            let mut pages = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(format!("{}{kind}", self.prefix))
+                .into_paginator()
+                .send();
+            while let Some(page) = pages.next().await {
+                let page = page.map_err(|_| BackupError::Unavailable)?;
+                for object in page.contents() {
+                    let (sandbox, generation, tail) = object
+                        .key()
+                        .and_then(|key| self.parse_placement(kind, key))
+                        .ok_or(BackupError::Corrupt)?;
+                    match (kind, tail) {
+                        (DELETIONS, None) => {
+                            retired
+                                .deleted
+                                .entry(sandbox)
+                                .and_modify(|floor| *floor = (*floor).max(generation))
+                                .or_insert(generation);
+                        }
+                        (EXPIRATIONS, Some(time)) => {
+                            let at: i64 = canonical(time)
+                                .filter(|time| *time > 0)
+                                .ok_or(BackupError::Corrupt)?;
+                            let published = object
+                                .last_modified()
+                                .and_then(|at| at.to_millis().ok())
+                                .ok_or(BackupError::Corrupt)?;
+                            let grace_start = at.max(published);
+                            expiry_times
+                                .entry((sandbox, generation))
+                                .and_modify(|(grace, upload)| {
+                                    *grace = (*grace).max(grace_start);
+                                    *upload = (*upload).max(published);
+                                })
+                                .or_insert((grace_start, published));
+                        }
+                        _ => return Err(BackupError::Corrupt),
+                    }
+                }
+            }
+        }
+        retired.expired = expiry_times
+            .into_iter()
+            .filter_map(|(placement, (grace, marker))| {
+                (grace <= cutoff).then_some((placement, marker))
+            })
+            .collect();
+        Ok(retired)
+    }
+
+    async fn source_pins(&self, retired: &Retired) -> Result<HashSet<(Uuid, Uuid)>, BackupError> {
+        let mut pins = HashSet::new();
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(format!("{}{PINS}", self.prefix))
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(|_| BackupError::Unavailable)?;
+            for object in page.contents() {
+                let (sandbox, generation, source) = object
+                    .key()
+                    .and_then(|key| self.parse_placement(PINS, key))
+                    .ok_or(BackupError::Corrupt)?;
+                let (source, snapshot) = source
+                    .and_then(|tail| tail.split_once('/'))
+                    .and_then(|(source, snapshot)| Some((canonical(source)?, canonical(snapshot)?)))
+                    .ok_or(BackupError::Corrupt)?;
+                if !retired.contains(sandbox, generation) {
+                    pins.insert((source, snapshot));
+                }
+            }
+        }
+        Ok(pins)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), MutationError> {
         self.client
             .delete_object()
             .bucket(&self.bucket)
@@ -553,7 +965,14 @@ impl S3 {
             .send()
             .await
             .map(drop)
-            .map_err(|_| BackupError::Unavailable)
+            .map_err(|error| {
+                MutationError::from_response(
+                    error
+                        .as_service_error()
+                        .and_then(|_| error.raw_response())
+                        .map(|r| r.status().as_u16()),
+                )
+            })
     }
 }
 
@@ -571,28 +990,68 @@ impl Guard<'_> {
         async move { store.get_chunk(&digest, len).await }
     }
 
-    pub(super) async fn commit(&mut self, manifest: &Manifest) -> Result<(), BackupError> {
+    pub(super) async fn pin_source(
+        &mut self,
+        placement: &Placement,
+        source: Uuid,
+        snapshot: Uuid,
+    ) -> Result<(), BackupError> {
+        let key = format!(
+            "{}/{source}/{snapshot}",
+            self.store.placement_key(PINS, placement)
+        );
+        // Repeating the same pin is harmless. Record the pin before releasing
+        // the transfer so GC cannot delete the source between restore and pin.
+        let result = self
+            .store
+            .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
+            .await;
+        self.finish_mutation(result.map(drop))
+    }
+
+    pub(super) async fn commit(
+        &mut self,
+        manifest: &Manifest,
+        generation: NonZeroU64,
+    ) -> Result<(), BackupError> {
         let source = self.store.account.as_ref().map(|_| manifest.source.id);
         let key = self.store.manifest_key(manifest.id, source);
         let json = serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?;
         if json.len() > MANIFEST_LIMIT {
             return Err(BackupError::Limit);
         }
-        let put = self.store.put(&key, json, "application/json").await;
+        let put = self
+            .store
+            .conditional_put(&key, json, "application/json", None, Some(generation))
+            .await;
         // A dropped response may follow a committed write.
         if put == Ok(true)
-            || self.store.manifest(manifest.id, source).await.as_ref() == Ok(manifest)
+            || (matches!(
+                put,
+                Ok(false) | Err(MutationError::Conflict | MutationError::Unconfirmed)
+            ) && self
+                .store
+                .read_manifest(manifest.id, source)
+                .await
+                .is_ok_and(|(stored, object)| {
+                    &stored == manifest && object.generation() == Ok(generation)
+                }))
         {
             return Ok(());
         }
-        self.unresolved_write = put.is_err();
-        Err(BackupError::Unavailable)
+        self.finish_mutation(put.and(Err(MutationError::Refused)))
     }
 
     async fn delete(&mut self, key: &str) -> Result<(), BackupError> {
         let result = self.store.delete(key).await;
-        self.unresolved_write = result.is_err();
-        result
+        self.finish_mutation(result)
+    }
+
+    fn finish_mutation<T>(&mut self, result: Result<T, MutationError>) -> Result<T, BackupError> {
+        result.map_err(|error| {
+            self.unresolved_write |= error == MutationError::Unconfirmed;
+            error.backup_error()
+        })
     }
 
     pub(super) async fn release(self) -> Result<(), BackupError> {
@@ -604,7 +1063,7 @@ impl Guard<'_> {
             .store
             .update_coordination(|state| {
                 if self.gc {
-                    if state.gc.map(Registration::holder) != Some(self.id) {
+                    if state.gc.as_ref().map(Registration::holder) != Some(self.id) {
                         return Err(BackupError::Corrupt);
                     }
                     state.gc = None;
@@ -626,10 +1085,152 @@ impl Guard<'_> {
     }
 }
 
+struct Object {
+    data: Vec<u8>,
+    etag: Option<String>,
+    generation: Option<String>,
+    modified_ms: Option<u64>,
+}
+
+impl Object {
+    fn was_published_at(&self, listed_millis: i64) -> bool {
+        // GET returns an HTTP date with second precision. LIST can retain
+        // fractional seconds, which still matter when selecting snapshots.
+        u64::try_from(listed_millis).is_ok_and(|listed| {
+            self.modified_ms
+                .is_some_and(|read| read / 1000 == listed / 1000)
+        })
+    }
+
+    fn generation(&self) -> Result<NonZeroU64, BackupError> {
+        self.generation
+            .as_deref()
+            .map_or(Ok(INITIAL_GENERATION), |generation| {
+                canonical(generation).ok_or(BackupError::Corrupt)
+            })
+    }
+}
+
+#[derive(Default)]
+struct Retired {
+    deleted: HashMap<Uuid, NonZeroU64>,
+    expired: HashMap<(Uuid, NonZeroU64), i64>,
+}
+
+impl Retired {
+    fn check_upload(&mut self, snapshot: &SnapshotHeader) {
+        let Some(sandbox) = snapshot.source else {
+            return;
+        };
+        let placement = (sandbox, snapshot.generation);
+        // LastModified is only precise to a second. A tie cannot prove that
+        // the upload preceded the expiry marker.
+        if self
+            .expired
+            .get(&placement)
+            .is_some_and(|marker| snapshot.published_at >= *marker)
+        {
+            self.expired.remove(&placement);
+        }
+    }
+
+    fn contains(&self, sandbox: Uuid, generation: NonZeroU64) -> bool {
+        self.deleted
+            .get(&sandbox)
+            .is_some_and(|through| generation <= *through)
+            || self.expired.contains_key(&(sandbox, generation))
+    }
+}
+
+struct SnapshotHeader {
+    id: Uuid,
+    source: Option<Uuid>,
+    generation: NonZeroU64,
+    captured_at: u64,
+    published_at: i64,
+    etag: String,
+}
+
+impl SnapshotHeader {
+    fn publish_order(&self) -> (i64, u64, Uuid) {
+        (self.published_at, self.captured_at, self.id)
+    }
+
+    fn capture_order(&self) -> (u64, Uuid) {
+        (self.captured_at, self.id)
+    }
+}
+
+fn compact_digest(digest: &str) -> Option<[u8; 32]> {
+    if !super::valid_digest(digest) {
+        return None;
+    }
+    let mut compact = [0; 32];
+    for (byte, encoded) in compact.iter_mut().zip(digest.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(encoded).ok()?, 16).ok()?;
+    }
+    Some(compact)
+}
+
+#[derive(Clone, Debug, Default)]
+struct S3Date(Arc<AtomicI64>);
+
+impl Intercept for S3Date {
+    fn name(&self) -> &'static str {
+        "CleanupS3Date"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        let millis = context
+            .response()
+            .headers()
+            .get("date")
+            .and_then(|date| DateTime::from_str(date, DateTimeFormat::HttpDate).ok())
+            .and_then(|date| date.to_millis().ok())
+            .unwrap_or_default();
+        self.0.store(millis, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MutationError {
+    Conflict,
+    Refused,
+    Unconfirmed,
+}
+
+impl MutationError {
+    fn from_response(status: Option<u16>) -> Self {
+        match status {
+            Some(409) => Self::Conflict,
+            Some(400..=407 | 410..=499) => Self::Refused,
+            _ => Self::Unconfirmed,
+        }
+    }
+
+    fn backup_error(self) -> BackupError {
+        BackupError::Unavailable
+    }
+}
+
+fn canonical<T: std::str::FromStr + ToString>(value: &str) -> Option<T> {
+    let parsed: T = value.parse().ok()?;
+    (parsed.to_string() == value).then_some(parsed)
+}
+
 fn single_attempt() -> aws_sdk_s3::config::Builder {
     // A successful retry could hide an earlier, still pending mutation.
     aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::standard().with_max_attempts(1))
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -651,6 +1252,94 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
+    #[test]
+    fn shared_coordination_preserves_future_fields_at_each_level() {
+        let wire = json!({
+            "revision": Uuid::new_v4(),
+            "gc": null,
+            "transfers": [{
+                "holder":Uuid::new_v4(), "started_at_ms":1,
+                "owner":{"host_id":"host", "boot_id":null, "future_owner":{"term":3}},
+                "future_transfer":true
+            }],
+            "future_coordination":"next"
+        });
+        let mut state: Coordination = serde_json::from_value(wire.clone()).unwrap();
+        state.revision = Uuid::new_v4();
+        let rewritten = serde_json::to_value(state).unwrap();
+        assert_eq!(rewritten["transfers"], wire["transfers"]);
+        assert_eq!(
+            rewritten["future_coordination"],
+            wire["future_coordination"]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_unconfirmed_s3_mutations_hold_coordination() {
+        use axum::routing::{delete, put};
+        let response = Arc::new(Mutex::new(StatusCode::FORBIDDEN));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store = test_store(listener.local_addr().unwrap());
+        let answer = {
+            let response = Arc::clone(&response);
+            move || {
+                let status = *response.lock().unwrap();
+                async move { (status, "<Error><Code>AccessDenied</Code></Error>") }
+            }
+        };
+        let app = Router::new().route("/backups/{*key}", put(answer.clone()).merge(delete(answer)));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let m = manifest();
+        for (status, ambiguous) in [
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::PRECONDITION_FAILED, false),
+            (StatusCode::CONFLICT, false),
+            (StatusCode::REQUEST_TIMEOUT, true),
+            (StatusCode::INTERNAL_SERVER_ERROR, true),
+        ] {
+            *response.lock().unwrap() = status;
+            let mut pin_guard = Guard {
+                store: &store,
+                id: Uuid::new_v4(),
+                gc: false,
+                unresolved_write: false,
+            };
+            let placement = Placement {
+                sandbox_id: Uuid::new_v4(),
+                generation: INITIAL_GENERATION,
+            };
+            let result = pin_guard.pin_source(&placement, m.source.id, m.id).await;
+            assert_eq!(
+                result,
+                if status == StatusCode::PRECONDITION_FAILED {
+                    Ok(())
+                } else {
+                    Err(BackupError::Unavailable)
+                }
+            );
+            assert_eq!(pin_guard.unresolved_write, ambiguous);
+            let mut guard = Guard {
+                store: &store,
+                id: Uuid::new_v4(),
+                gc: false,
+                unresolved_write: false,
+            };
+            assert_eq!(
+                guard.commit(&m, INITIAL_GENERATION).await,
+                Err(BackupError::Unavailable)
+            );
+            assert_eq!(guard.unresolved_write, ambiguous);
+            let mut guard = Guard {
+                store: &store,
+                id: Uuid::new_v4(),
+                gc: true,
+                unresolved_write: false,
+            };
+            assert_eq!(guard.delete("sample").await, Err(BackupError::Unavailable));
+            assert_eq!(guard.unresolved_write, ambiguous);
+        }
+    }
+
     fn test_store(address: std::net::SocketAddr) -> S3 {
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
@@ -665,6 +1354,7 @@ mod tests {
             client: Client::from_conf(config),
             bucket: "backups".into(),
             account: None,
+            host_id: "test-host".into(),
             prefix: "test/v1/".into(),
             encryption: Encryption::Bucket,
         }
@@ -775,7 +1465,7 @@ mod tests {
         let fresh = Uuid::new_v4();
         let stale = Uuid::new_v4();
         let revision = Uuid::new_v4();
-        let fresh_entry = json!({"holder": fresh, "started_at_ms": now});
+        let fresh_entry = json!({"holder": fresh, "started_at_ms": now, "owner":{"host_id":"source-host","future":1}});
         let stale_entry = json!({"holder": stale, "started_at_ms": now - 120_000});
         reply(
             StatusCode::OK,
@@ -784,6 +1474,20 @@ mod tests {
         service.poll_coordination().await;
         let (_, health) = service.status(false);
         assert!(!health.check.degraded);
+        assert_eq!(
+            health
+                .coordination
+                .as_ref()
+                .unwrap()
+                .oldest_registration
+                .as_ref()
+                .unwrap()
+                .owner
+                .as_ref()
+                .unwrap()
+                .host_id,
+            "source-host"
+        );
         assert_eq!(
             health
                 .coordination
@@ -830,6 +1534,7 @@ mod tests {
             health.coordination.unwrap().oldest_registration,
             Some(BackupRegistration {
                 holder: stale,
+                owner: None,
                 age_seconds: None
             })
         );
@@ -930,7 +1635,9 @@ mod tests {
             assert_eq!(registrations.transfers.len(), 1);
             assert_eq!(registrations.transfers[0].holder, export.id);
             assert!(registrations.transfers[0].age_seconds.is_some());
-            handle.block_on(export.commit(&first)).unwrap();
+            handle
+                .block_on(export.commit(&first, INITIAL_GENERATION))
+                .unwrap();
             // A replacement host can register a restore as soon as it sees a
             // committed manifest, even if the exporter exits before release.
             let restore = handle.block_on(maintenance.transfer()).unwrap();
@@ -940,7 +1647,7 @@ mod tests {
                 Err(BackupError::Busy)
             ));
             handle.block_on(restore.release()).unwrap();
-            let gc = handle.block_on(maintenance.acquire(true)).unwrap();
+            let gc = handle.block_on(maintenance.acquire(true, None)).unwrap();
             assert!(matches!(
                 handle.block_on(store.transfer()),
                 Err(BackupError::Busy)
@@ -963,7 +1670,7 @@ mod tests {
             assert_eq!(summary.source.labels["project"], "build-cache");
 
             let mut repeat = manifest();
-            service.upload(&mut disk, &mut repeat, None).unwrap();
+            service.upload(&mut disk, &mut repeat, None, None).unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
@@ -1081,7 +1788,9 @@ mod tests {
                 let mut snapshot = manifest();
                 snapshot.source.id = sandbox;
                 snapshot.disk.bytes = source.metadata().unwrap().len();
-                let verified_at = service.upload(&mut disk, &mut snapshot, base).unwrap();
+                let verified_at = service
+                    .upload(&mut disk, &mut snapshot, base, None)
+                    .unwrap();
 
                 let handle = tokio::runtime::Handle::current();
                 let transfer = handle
@@ -1215,7 +1924,7 @@ mod tests {
         let source = snapshot.source.id;
         let id = snapshot.id;
         let mut writer = alice.transfer().await.unwrap();
-        writer.commit(&snapshot).await.unwrap();
+        writer.commit(&snapshot, INITIAL_GENERATION).await.unwrap();
         writer.release().await.unwrap();
         assert_eq!(
             replacement.list(None, Some(source)).await.unwrap().items,
@@ -1250,7 +1959,7 @@ mod tests {
                 .await
                 .unwrap()
                 .expired_manifests,
-            1
+            0
         );
 
         let bob = BackupService::new(
@@ -1266,6 +1975,7 @@ mod tests {
         let alice_source = super::super::HostedSource {
             account_id: "alice".into(),
             sandbox_id: source,
+            host_id: None,
         };
         let bob = std::sync::Arc::new(bob);
         let vmm = pp_vmm::FakeVmm::default();

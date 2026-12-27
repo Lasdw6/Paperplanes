@@ -4,8 +4,8 @@ mod hosted;
 mod hosted_data;
 mod teardown_fence;
 pub use hosted::{
-    HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange, HostedLimits,
-    HostedMutation, HostedReceipt, HostedRecord,
+    BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
+    HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 pub use teardown_fence::{
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 11;
 const IDEMPOTENCY_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SANDBOX_COLUMNS: &str = "id, profile_id, template_id, node_id,     CASE WHEN dead = 1 THEN 'dead' ELSE state END, labels, created_at_ms";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -275,7 +275,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=8 => {
+            0..=10 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -318,6 +318,10 @@ impl Store {
                 if version < 9 {
                     tx.execute_batch(include_str!("../migrations/0009_teardown_fence.sql"))?;
                 }
+                if version < 10 {
+                    tx.execute_batch(include_str!("../migrations/0010_hosted_boot.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0011_backup_retirements.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -713,11 +717,24 @@ impl Store {
     }
 
     pub fn mark_sandbox_deleted(&self, id: Uuid) -> Result<(), StoreError> {
-        self.update_sandbox(
-            id,
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute(
             "UPDATE sandboxes SET deleted = 1 WHERE account_id = ?1 AND id = ?2 AND deleted = 0",
             params![self.account_id, id],
-        )
+        )? == 0
+        {
+            return Err(StoreError::SandboxMissing(id));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_retirements
+             (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+             SELECT runtime_account_id, account_id, sandbox_id,
+                    json_extract(summary, '$.target.generation'), 0
+             FROM hosted_sandboxes WHERE runtime_account_id=?1 AND sandbox_id=?2",
+            params![self.account_id, id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn update_sandbox(&self, id: Uuid, sql: &str, params: impl Params) -> Result<(), StoreError> {
@@ -1125,6 +1142,74 @@ mod tests {
             Ok(ReservationWriteResult::Reserve(Reservation::New)),
             Ok(ReservationWriteResult::Reserve(Reservation::Existing(ExistingReservation::Pending(id)))),
         ] if *id == new.id));
+    }
+
+    #[test]
+    fn local_hosted_delete_queues_the_same_generation_in_its_transaction() {
+        let mut store = Store::in_memory("local-delete").unwrap();
+        let profiles = pp_profile::built_in_profiles().unwrap();
+        let node = Node {
+            id: "node".into(),
+            protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+            state: NodeState::Ready,
+        };
+        store.register_catalog(&profiles, &node).unwrap();
+        let sandbox = Sandbox {
+            id: Uuid::new_v4(),
+            profile_id: "agent".into(),
+            template_id: "agent".into(),
+            node_id: node.id,
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        let prepared = PreparedReservation::new(&sandbox).unwrap();
+        store.reserve_sandbox(&prepared, None, 2, 2).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO hosted_enrollment (account_id, host_id, origin)
+             VALUES ('external-account', 'host', 'https://example.test')",
+                [],
+            )
+            .unwrap();
+        store.db.execute(
+            r#"INSERT INTO hosted_sandboxes (runtime_account_id, account_id, host_id, sandbox_id, expires_at_ms, summary)
+             VALUES (?1, 'external-account', 'host', ?2, 1, '{"target":{"generation":3}}')"#,
+            params![store.account_id, sandbox.id],
+        ).unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER reject_retirement BEFORE INSERT ON backup_retirements
+             BEGIN SELECT RAISE(ABORT, 'test outbox failure'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.mark_sandbox_deleted(sandbox.id),
+            Err(StoreError::Sqlite(_))
+        ));
+        let deleted: bool = store
+            .db
+            .query_row(
+                "SELECT deleted FROM sandboxes WHERE account_id=?1 AND id=?2",
+                params![store.account_id, sandbox.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!deleted);
+        store
+            .db
+            .execute_batch("DROP TRIGGER reject_retirement")
+            .unwrap();
+
+        store.mark_sandbox_deleted(sandbox.id).unwrap();
+        let pending = store.due_backup_retirements(1).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].account_id, "external-account");
+        assert_eq!(pending[0].sandbox_id, sandbox.id);
+        assert_eq!(pending[0].generation, 3);
+        assert_eq!(pending[0].expired_at_ms, None);
     }
 
     #[test]

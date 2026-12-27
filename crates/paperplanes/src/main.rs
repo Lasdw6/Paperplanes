@@ -73,6 +73,25 @@ enum Command {
         /// Apply deletions after stopping exports and restores on every node using the prefix.
         #[arg(long)]
         apply: bool,
+        /// Inventory ID of this host. Required when applying cleanup.
+        #[arg(long, env = "PP_BACKUP_HOST_ID")]
+        host_id: Option<String>,
+    },
+    /// Clear a single backup registration with a trusted fencing receipt.
+    BackupClearRegistration {
+        /// Exact JSON bytes signed by the authority.
+        #[arg(long)]
+        evidence: PathBuf,
+        /// Detached raw 64-byte Ed25519 signature.
+        #[arg(long)]
+        signature: PathBuf,
+    },
+    /// Clear a registration after proving its exact local process exited.
+    BackupClearLocalRegistration {
+        holder: String,
+        /// The holder registered exclusive cleanup.
+        #[arg(long)]
+        cleanup: bool,
     },
     /// Start the Linux Firecracker node with a systemd-activated Unix socket.
     #[cfg(target_os = "linux")]
@@ -402,11 +421,32 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             cleanup?;
             network_cleanup?;
         }
-        Command::BackupGc { retain_days, apply } => {
-            let result = pp_server::collect_backup_garbage(retain_days, apply)
+        Command::BackupGc {
+            retain_days,
+            apply,
+            host_id,
+        } => {
+            if apply && host_id.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "backup-gc --apply requires --host-id or PP_BACKUP_HOST_ID",
+                )
+                .into());
+            }
+            let result = pp_server::collect_backup_garbage(retain_days, apply, host_id.as_deref())
                 .await
                 .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::BackupClearRegistration {
+            evidence,
+            signature,
+        } => {
+            pp_server::clear_backup_registration(&fs::read(evidence)?, &fs::read(signature)?)
+                .await?;
+        }
+        Command::BackupClearLocalRegistration { holder, cleanup } => {
+            pp_server::clear_local_backup_registration(holder.parse()?, cleanup).await?;
         }
         Command::Version { upgrade_compat } => {
             #[cfg(target_os = "linux")]

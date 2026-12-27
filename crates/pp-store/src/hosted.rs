@@ -39,10 +39,20 @@ pub enum HostedDisk {
     Released,
 }
 
+#[derive(Debug)]
+pub struct BackupRetirement {
+    pub id: i64,
+    pub account_id: String,
+    pub sandbox_id: Uuid,
+    pub generation: u64,
+    pub expired_at_ms: Option<u64>,
+}
+
 pub struct HostedRecord {
     pub sandbox: HostedSandbox,
     pub grant: Option<ContinuationGrant>,
     pub expires_at_ms: u64,
+    pub boot_id: Option<Uuid>,
 }
 
 pub enum HostedReceipt<T> {
@@ -252,8 +262,8 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO hosted_sandboxes
-             (account_id, host_id, sandbox_id, runtime_account_id, expires_at_ms, summary, grant)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (account_id, host_id, sandbox_id, runtime_account_id, expires_at_ms, summary, grant, boot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 attempt.account_id,
                 attempt.host_id,
@@ -265,7 +275,8 @@ impl Store {
                     .grant
                     .as_ref()
                     .map(serde_json::to_string)
-                    .transpose()?
+                    .transpose()?,
+                record.boot_id,
             ],
         )?;
         let outcome = CreateOutcome::Ready {
@@ -374,7 +385,7 @@ impl Store {
                 "SELECT h.summary, h.grant, COALESCE(
                     MIN(h.expires_at_ms, json_extract(l.change, '$.expires_at_ms')),
                     h.expires_at_ms
-                 ) FROM hosted_sandboxes AS h
+                 ), h.boot_id FROM hosted_sandboxes AS h
              JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
              LEFT JOIN hosted_lease_changes AS l ON ?5
                AND l.account_id = h.account_id AND l.host_id = h.host_id
@@ -442,15 +453,14 @@ impl Store {
 
     pub fn due_hosted(&self, now: u64) -> Result<Vec<Target>, StoreError> {
         Ok(self.db.prepare_cached(
-            "SELECT h.account_id, h.host_id, h.sandbox_id, json_extract(h.summary, '$.target.generation')
+            r#"SELECT json_extract(h.summary, '$.target')
              FROM hosted_sandboxes AS h
              JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
-             WHERE h.runtime_account_id = ?1 AND s.deleted = 0 AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL
+             WHERE h.runtime_account_id = ?1 AND s.deleted = 0 AND json_type(s.labels, '$."ppr.ignore"') IS NULL
                AND (json_extract(h.summary, '$.state') = 'running' OR expiry_pending = 1)
-               AND h.expires_at_ms <= ?2",
-        )?.query_map(params![self.account_id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?], |row| Ok(Target {
-            account_id: row.get(0)?, host_id: row.get(1)?, sandbox_id: row.get(2)?, generation: u64::from(row.get::<_, u32>(3)?),
-        }))?.collect::<Result<_, _>>()?)
+               AND h.expires_at_ms <= ?2"#,
+        )?.query_map(params![self.account_id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?], |row| deserialize_column(row, 0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn finish_hosted_expiry(&mut self, id: Uuid) -> Result<(), StoreError> {
@@ -606,8 +616,59 @@ impl Store {
             "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3",
             params![mutation.account_id, mutation.host_id, id.to_string()],
         )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_retirements
+             (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+             SELECT runtime_account_id, account_id, sandbox_id,
+                    json_extract(summary, '$.target.generation'), 0
+             FROM hosted_sandboxes
+             WHERE runtime_account_id=?1 AND account_id=?2 AND host_id=?3 AND sandbox_id=?4
+               AND json_extract(summary, '$.state')='deleted'",
+            params![self.account_id, mutation.account_id, mutation.host_id, id],
+        )?;
         save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn due_backup_retirements(&self, now_ms: u64) -> Result<Vec<BackupRetirement>, StoreError> {
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT id, account_id, sandbox_id, generation, expiry_ms FROM backup_retirements
+             WHERE runtime_account_id=?1 AND next_attempt_ms<=?2
+             ORDER BY next_attempt_ms, id LIMIT 8",
+            )?
+            .query_map(params![self.account_id, now_ms], |row| {
+                let expiry = row.get::<_, i64>(4)? as u64;
+                Ok(BackupRetirement {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    sandbox_id: row.get(2)?,
+                    generation: row.get::<_, i64>(3)? as u64,
+                    expired_at_ms: (expiry != 0).then_some(expiry),
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn acknowledge_backup_retirement(&self, id: i64) -> Result<(), StoreError> {
+        self.db.execute(
+            "DELETE FROM backup_retirements WHERE runtime_account_id=?1 AND id=?2",
+            params![self.account_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn defer_backup_retirement(&self, id: i64, now_ms: u64) -> Result<(), StoreError> {
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        self.db.execute(
+            "UPDATE backup_retirements SET next_attempt_ms=?3 + MIN(300000, 5000 << MIN(attempts, 6)),
+                    attempts=MIN(attempts + 1, 6)
+             WHERE runtime_account_id=?1 AND id=?2",
+            params![self.account_id, id, now_ms],
+        )?;
         Ok(())
     }
 
@@ -657,15 +718,33 @@ impl Store {
     pub fn set_hosted_disk(&self, target: &Target, disk: HostedDisk) -> Result<(), StoreError> {
         if disk == HostedDisk::Released {
             let tx = self.db.unchecked_transaction()?;
-            tx.execute(
+            let released = tx.execute(
                 "UPDATE hosted_attempts AS a SET disk_mib=0
                  WHERE a.runtime_account_id=?1 AND a.account_id=?2 AND a.host_id=?3 AND a.sandbox_id=?4
+                   AND a.disk_mib>0
                    AND EXISTS (SELECT 1 FROM hosted_sandboxes h WHERE h.runtime_account_id=a.runtime_account_id
                      AND h.account_id=a.account_id AND h.host_id=a.host_id AND h.sandbox_id=a.sandbox_id
                      AND json_extract(h.summary,'$.target.generation')=?5
                      AND json_extract(h.summary,'$.state') IN ('expired','stopped'))",
                 params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64],
             )?;
+            if released != 0 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO backup_retirements
+                     (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+                     SELECT runtime_account_id, account_id, sandbox_id, ?5, expires_at_ms
+                     FROM hosted_sandboxes
+                     WHERE runtime_account_id=?1 AND account_id=?2 AND host_id=?3 AND sandbox_id=?4
+                       AND json_extract(summary, '$.state')='expired' AND expires_at_ms>0",
+                    params![
+                        self.account_id,
+                        target.account_id,
+                        target.host_id,
+                        target.sandbox_id,
+                        target.generation as i64
+                    ],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose='disk-release' AND resource_id=?3 AND mutation_id=?4",
                 params![target.account_id,target.host_id,target.sandbox_id.to_string(),target.generation.to_string()],
@@ -808,6 +887,7 @@ fn hosted_record_row(row: &Row<'_>) -> rusqlite::Result<HostedRecord> {
             })
             .transpose()?,
         expires_at_ms: row.get::<_, i64>(2)? as u64,
+        boot_id: row.get(3)?,
     })
 }
 
@@ -830,4 +910,69 @@ fn save_receipt(
             mutation.fingerprint, outcome],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_v9_hosted_records_with_their_generation_and_an_unknown_boot() {
+        let db = Connection::open_in_memory().unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_admission.sql"),
+            include_str!("../migrations/0003_sandbox_death.sql"),
+            include_str!("../migrations/0004_create_publication.sql"),
+            include_str!("../migrations/0005_create_reclaim.sql"),
+            include_str!("../migrations/0006_hosted.sql"),
+            include_str!("../migrations/0007_hosted_leases.sql"),
+            include_str!("../migrations/0008_hosted_data.sql"),
+            include_str!("../migrations/0009_teardown_fence.sql"),
+        ] {
+            db.execute_batch(migration).unwrap();
+        }
+        let id = Uuid::new_v4();
+        let summary = serde_json::json!({
+            "target": {"account_id": "account", "host_id": "host", "sandbox_id": id, "generation": 1},
+            "profile_id": "agent", "profile_revision": "rev-1", "revision": 1,
+            "state": "running", "metadata": {}, "data_origin": "https://host.example",
+            "observed_at": "2026-12-27T00:00:00Z",
+            "lease": {"ready_at": "2026-12-27T00:00:00Z", "expires_at": "2026-12-27T00:05:00Z",
+                      "maximum_expires_at": "2026-12-27T00:10:00Z"},
+        });
+        db.execute_batch(
+            "INSERT INTO hosted_enrollment (account_id, host_id, origin)
+             VALUES ('account', 'host', 'https://host.example');
+             INSERT INTO nodes VALUES ('local', 'node', '1');
+             INSERT INTO templates VALUES ('local', 'agent', 'image', 'kernel');
+             INSERT INTO profiles VALUES ('local', 'agent', 'agent', '{}');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sandboxes (account_id, id, profile_id, template_id, node_id, state, labels,
+                                   created_at_ms, ready)
+             VALUES ('local', ?1, 'agent', 'agent', 'node', 'running', '{}', 1, 1)",
+            [id],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO hosted_sandboxes (account_id, host_id, sandbox_id, runtime_account_id,
+                                          expires_at_ms, summary)
+             VALUES ('account', 'host', ?1, 'local', 1, ?2)",
+            params![id, summary.to_string()],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
+        let store = Store::initialize(db, "local", None).unwrap();
+        let version: u32 = store
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let target = store.hosted_target(id).unwrap().unwrap();
+        assert_eq!(target.generation, 1);
+        let record = store.hosted_record(&target).unwrap().unwrap();
+        assert_eq!(record.sandbox.target, target);
+        assert_eq!(record.boot_id, None);
+    }
 }

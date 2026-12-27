@@ -24,6 +24,7 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_BUCKET</code> | Existing S3 bucket. Setting this enables the feature. |
 | <code>PP_BACKUP_PREFIX</code> | Object prefix. Defaults to <code>paperplanes</code>. The runtime appends <code>/v1/</code> for standalone backup and <code>/hosted/&lt;account&gt;/v1/</code> for hosted backup. |
 | <code>PP_BACKUP_HOSTED_ACCOUNT</code> | Hosted enrollment account ID. Pilot sets it from the local host configuration. Leave unset for standalone backup. |
+| <code>PP_BACKUP_HOST_ID</code> | Host inventory ID for maintenance and standalone registrations. Required for applied cleanup unless supplied with <code>--host-id</code>. Hosted exports and restores use the enrollment host ID. |
 | <code>PP_BACKUP_REGION</code> | Signing region. Defaults to <code>AWS_REGION</code> or <code>us-east-1</code>. Use <code>auto</code> for R2. |
 | <code>PP_BACKUP_ENDPOINT</code> | Optional S3-compatible endpoint. Custom endpoints use path-style requests. Use HTTPS across networks. |
 | <code>PP_BACKUP_SSE</code> | Defaults to <code>aes256</code>, which requests SSE-S3 on every PUT. Use <code>bucket</code> if the provider implements encryption as a bucket property. Verify that bucket's encryption before using this mode. |
@@ -180,11 +181,38 @@ Run garbage collection from a maintenance machine with the same bucket
 configuration. The default command previews the work and uses a 7-day
 retention period. Set <code>PP_BACKUP_RETENTION_DAYS</code> or pass
 <code>--retain-days</code> to change it. For hosted storage, set the same
-<code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates all manifests, deletes expired
-manifests, and deletes unreferenced chunks older than 24 hours. The preview
-can run during transfers. It reports what its scan observed and includes
-the current GC and transfer registrations with each holder's operation ID
-and age in seconds.
+<code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates
+all manifests before deleting eligible expired manifests and unreferenced
+chunks older than 24 hours. Hosted cleanup protects the latest completed
+snapshot of each generation unless the shared prefix records retirement.
+A hosted delete durably queues a marker covering that generation and every
+earlier generation of the same sandbox. The marker never covers a later
+generation. Expiry is recorded only after the disk has been reclaimed. The
+last snapshot of that generation stays protected for a full retention
+period from the later of its lease expiry and the storage service's marker
+timestamp. A backup published at or after the marker invalidates that expiry
+evidence. Cleanup uses the storage service's clock to judge age and its
+publication timestamps to identify the newest snapshot. If publication
+and capture time identify different newest snapshots, it keeps both.
+The runtime retries retirement delivery after failures, including after a
+restart. Missing retirement evidence keeps the snapshot.
+
+A hosted restore pins its exact source snapshot before releasing its
+transfer registration. That snapshot stays eligible for restore even if
+its source sandbox is deleted. Deleting the restored sandbox's generation
+releases the pin. An interrupted restore can leave a conservative pin.
+Restores that predate pinning have no recorded source pin.
+
+The generation is S3 user metadata on the manifest object. Missing metadata
+means generation 1. The manifest body, chunk layout and coordination
+exclusion are compatible with earlier runtimes. Run cleanup only after
+upgrading all servers sharing the backup bucket and the maintenance binary.
+An earlier cleanup binary can delete protected snapshots. An earlier server
+can lose registration ownership or omit a restore source pin.
+
+The preview can run during transfers. It reports what its scan observed
+and includes each holder's operation ID, age in seconds, and owner when
+known.
 
 Exports and restores register in <code>coordination.json</code> at the root of
 the standalone or account-specific namespace.
@@ -199,7 +227,7 @@ GC, and leave object lifecycle rules for current backup keys disabled.
 
 ~~~sh
 paperplanes backup-gc --retain-days 7
-paperplanes backup-gc --retain-days 7 --apply
+paperplanes backup-gc --retain-days 7 --apply --host-id maintenance-1
 ~~~
 
 Registrations have no automatic expiry. A crashed transfer or an
@@ -209,7 +237,7 @@ acknowledgement or crashes, its registration blocks transfers as well.
 Each backup-enabled node reads the coordination record at startup and
 once a minute, even with scheduled exports disabled. In
 <code>/v0/healthz</code>, <code>recovery.backup.coordination</code> shows
-the oldest registration's holder and age at the last probe, and whether
+the oldest registration's holder, owner and age at the last probe, and whether
 GC is blocking transfers. A registration at or above the configured age
 threshold degrades backup health. Older records that contain only a
 holder ID display a null age and degrade health immediately. A failed
@@ -217,8 +245,63 @@ read reports <code>recovery.backup.coordination_error</code> and also
 degrades backup health. A successful probe clears this coordination
 failure once the record is healthy again.
 
-To recover, stop every node and maintenance process using that prefix,
-confirm that outstanding S3 requests have settled, then remove the current
+To clear an individual registration from the same machine and boot, use
+the local command with the holder UUID. Add <code>--cleanup</code> for
+exclusive GC. The command checks the PID namespace, PID and process start
+time, waits 15 minutes after observing the exit, then rechecks the process
+and the registration before clearing.
+
+~~~sh
+paperplanes backup-clear-local-registration b23c11de-8af5-4bf6-be64-93fad95e39c3 --cleanup
+~~~
+
+For a stopped or terminated host or an ended boot, use a trusted fencing
+authority's signed receipt and the maintenance credential. The authority
+verifies that the exact recorded host is stopped or terminated, or that
+the same host now has a different boot ID. Record that observation time,
+wait at least 15 minutes, then record the end of the wait and issue the
+signed receipt. Keep a stopped host stopped through clearance. S3 does
+not guarantee that an unacknowledged PUT or DELETE has settled within
+15 minutes. The wait is an operational precaution.
+
+Install the raw 32-byte Ed25519 public key in the root-owned regular file
+<code>/etc/paperplanes/backup-fence.pub</code> with no group or world write
+permission. Supply the original JSON and its raw 64-byte detached signature.
+
+~~~sh
+paperplanes backup-clear-registration --evidence evidence.json --signature evidence.sig
+~~~
+
+The receipt can be valid for at most five minutes after issue. Use
+<code>cleanup: true</code> for exclusive GC and <code>cleanup: false</code>
+for a transfer. Copy the owner host ID, recorded boot ID and holder from
+the preview. Include the exact bucket and full prefix with its trailing
+slash. A reboot proof uses <code>{"kind":"boot_ended","current_boot_id":"..."}</code>.
+For a terminated instance use <code>{"kind":"terminated"}</code>.
+
+~~~json
+{
+  "version": 2,
+  "bucket": "backup-example",
+  "prefix": "paperplanes/hosted/example-account/v1/",
+  "holder": "b23c11de-8af5-4bf6-be64-93fad95e39c3",
+  "cleanup": true,
+  "owner": {"host_id": "host-1", "boot_id": "fe0c87da-3c55-458e-a40a-e417a2610ee5"},
+  "reference": "backup-fence-record-42",
+  "proof": {"kind": "stopped"},
+  "observed_at_ms": 1798328700000,
+  "waited_until_ms": 1798329600000,
+  "issued_at_ms": 1798329600000,
+  "expires_at_ms": 1798329660000
+}
+~~~
+
+Clearing is conditional on the current registration and removes only the
+named holder. If the registration belongs to a node process that is
+still running, restart that node first. Then use the exact local exit
+proof for the previous process, or a signed receipt if its boot ended. For entries without trustworthy ownership, stop all nodes
+and maintenance processes using the prefix. After observing them stopped,
+wait at least 15 minutes before removing the current
 <code>coordination.json</code> object with the maintenance credential.
 Restart the nodes after clearing the record.
 

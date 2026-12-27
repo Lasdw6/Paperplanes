@@ -328,9 +328,9 @@ async fn require_data_proof(
     let method = request.method().clone();
     let (access, mut revoked, registration) = state
         .run(move |state| {
-            let target = state.host.enrollment.target(id);
             let mut active = state.active.lock().map_err(|_| DataFailure::UNAVAILABLE)?;
             let mut store = state.host.app.runtime.store()?;
+            let target = state.host.enrollment.stored_target(&store, id)?;
             let access = Arc::new(state.verifier.authorize(
                 &mut store,
                 &target,
@@ -402,8 +402,8 @@ async fn challenge(
     }
     let challenge = state
         .run(move |state| {
-            let target = state.host.enrollment.target(id);
             let store = state.host.app.runtime.store()?;
+            let target = state.host.enrollment.stored_target(&store, id)?;
             let now = now_ms()?;
             let (grant, expiry) = renewal_grant(&store, &target, &request.grant_id, now)?;
             let seconds = now / 1000;
@@ -451,8 +451,8 @@ async fn session(
     Ok(Json(
         state
             .run(move |state| {
-                let target = state.host.enrollment.target(id);
                 let mut store = state.host.app.runtime.store()?;
+                let target = state.host.enrollment.stored_target(&store, id)?;
                 state.verifier.session(
                     &mut store,
                     &target,
