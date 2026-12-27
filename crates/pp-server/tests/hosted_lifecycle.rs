@@ -1765,7 +1765,11 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     }
     let capture = uuid::Uuid::new_v4();
     let (disk, status) = match case {
-        CompletedRunningCapture => (HostedDisk::Capture(Some(capture)), "complete"),
+        CompletedRunningCapture => {
+            // Background observation can already have marked the sandbox dead.
+            source.state = pp_api::SandboxState::Running;
+            (HostedDisk::Capture(Some(capture)), "complete")
+        }
         WrongSandboxCapture => {
             source.state = pp_api::SandboxState::Dead;
             source.id = uuid::Uuid::new_v4();
