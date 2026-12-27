@@ -1382,8 +1382,9 @@ pub use s3::gc::{
 
 pub async fn preview_backup_garbage(policy: CleanupPolicy) -> Result<CleanupPreview, BackupError> {
     let config = Config::from_env()?.ok_or(BackupError::Disabled)?;
-    let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
-    S3::new(config).await.preview_gc(now as i64, policy).await
+    let store = S3::new(config).await;
+    let now = store.cleanup_now().await?;
+    store.preview_gc(now, policy).await
 }
 
 pub async fn apply_backup_garbage(
@@ -1394,11 +1395,9 @@ pub async fn apply_backup_garbage(
 ) -> Result<CleanupResult, BackupError> {
     let mut config = Config::from_env()?.ok_or(BackupError::Disabled)?;
     config.host_id = cleanup_host(host_id)?.to_owned();
-    let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
-    Ok(S3::new(config)
-        .await
-        .apply_gc_until(now as i64, preview, timing, cancelled)
-        .await)
+    let store = S3::new(config).await;
+    let now = store.cleanup_now().await?;
+    Ok(store.apply_gc_until(now, preview, timing, cancelled).await)
 }
 
 fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {

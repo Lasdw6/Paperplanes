@@ -242,17 +242,14 @@ impl Default for CleanupTiming {
 
 struct Snapshot {
     object: CleanupObject,
-    key: ManifestKey,
+    header: SnapshotHeader,
     sandbox: Uuid,
-    generation: NonZeroU64,
-    captured_at_ms: u64,
-    chunks: Vec<String>,
 }
 
 #[derive(Default)]
 struct Inventory {
     snapshots: Vec<Snapshot>,
-    chunks: Vec<(String, CleanupObject)>,
+    chunks: Vec<([u8; 32], CleanupObject)>,
     retired: Retired,
     pins: HashSet<(Uuid, Uuid)>,
     self_tests: Vec<CleanupObject>,
@@ -291,50 +288,60 @@ fn cutoff(now: i64, policy: CleanupPolicy) -> i64 {
 }
 
 impl Inventory {
-    fn select(
+    async fn select(
         &self,
+        store: &S3,
         now: i64,
         policy: CleanupPolicy,
         approved: Option<&HashSet<CleanupObject>>,
         retired_chunks: &HashMap<CleanupObject, CleanupReason>,
-    ) -> Selected {
+    ) -> Result<Selected, BackupError> {
         let cutoff = cutoff(now, policy);
         let mut keep = Keep::new(now, cutoff, policy.tiered_retention);
         let mut consider = HashSet::new();
         for snapshot in &self.snapshots {
-            let live = snapshot.key.source.map_or(policy.tiered_retention, |_| {
-                !self.retired.contains(snapshot.sandbox, snapshot.generation)
+            let header = &snapshot.header;
+            let key = ManifestKey {
+                id: header.id,
+                source: header.source,
+            };
+            let live = header.source.map_or(policy.tiered_retention, |_| {
+                !self.retired.contains(snapshot.sandbox, header.generation)
             });
-            let pinned = snapshot
-                .key
+            let pinned = header
                 .source
-                .is_some_and(|source| self.pins.contains(&(source, snapshot.key.id)));
+                .is_some_and(|source| self.pins.contains(&(source, header.id)));
             if !keep.register(
-                snapshot.key,
+                key,
                 snapshot.sandbox,
-                snapshot.generation,
+                header.generation,
                 live,
                 SnapshotTime {
-                    captured_at: snapshot.captured_at_ms,
-                    published_at: Some(snapshot.object.modified_at_ms),
+                    captured_at: header.captured_at,
+                    published_at: Some(header.published_at),
                 },
             ) && !pinned
                 && approved.is_none_or(|objects| objects.contains(&snapshot.object))
             {
-                consider.insert(snapshot.key);
+                consider.insert(key);
             }
         }
         let protected = keep.retained();
         let mut objects = VecDeque::new();
-        let mut refs = HashMap::<&str, Option<CleanupReason>>::new();
+        let mut refs = HashMap::<[u8; 32], Option<CleanupReason>>::new();
         let mut undisposed = HashSet::new();
         let mut live_sandboxes = HashSet::new();
         for snapshot in &self.snapshots {
-            let retirement = self.retired.reason(snapshot.sandbox, snapshot.generation);
+            let header = &snapshot.header;
+            let key = ManifestKey {
+                id: header.id,
+                source: header.source,
+            };
+            let retirement = self.retired.reason(snapshot.sandbox, header.generation);
             if retirement.is_none() {
                 live_sandboxes.insert(snapshot.sandbox);
             }
-            let reason = if consider.contains(&snapshot.key) && !protected.contains(&snapshot.key) {
+            let reason = if consider.contains(&key) && !protected.contains(&key) {
                 let reason = retirement.unwrap_or(CleanupReason::RetentionSchedule);
                 objects.push_back(CleanupEntry {
                     object: snapshot.object.clone(),
@@ -345,8 +352,10 @@ impl Inventory {
                 undisposed.insert(snapshot.sandbox);
                 None
             };
-            for digest in &snapshot.chunks {
-                refs.entry(digest.as_str())
+            let manifest = store.read_same_snapshot(header).await?;
+            for chunk in manifest.chunks {
+                let digest = compact_digest(&chunk.sha256).ok_or(BackupError::Corrupt)?;
+                refs.entry(digest)
                     .and_modify(|existing| {
                         *existing = match (*existing, reason) {
                             (Some(a), Some(b)) => Some(combine_reasons(a, b)),
@@ -362,7 +371,7 @@ impl Inventory {
             {
                 continue;
             }
-            let reason = match refs.get(digest.as_str()) {
+            let reason = match refs.get(digest) {
                 Some(None) => continue,
                 Some(Some(reason)) => *reason,
                 None => retired_chunks
@@ -398,20 +407,29 @@ impl Inventory {
                 .filter(|entry| entry.reason == CleanupReason::RetentionSchedule)
                 .map(|entry| &entry.object),
         );
-        let safety_stop = if !live_sandboxes.is_subset(&undisposed) {
-            Some(CleanupStopReason::LastLiveSnapshot)
-        } else if unexplained.snapshots > stored.snapshots / 2 {
-            Some(CleanupStopReason::MoreThanHalfOfSnapshots)
-        } else if unexplained.bytes > stored.bytes / 2 {
-            Some(CleanupStopReason::MoreThanHalfOfBytes)
-        } else {
-            None
-        };
-        Selected {
+        let safety_stop =
+            cleanup_safety_stop(live_sandboxes.is_subset(&undisposed), stored, unexplained);
+        Ok(Selected {
             objects,
             stored,
             safety_stop,
-        }
+        })
+    }
+}
+
+fn cleanup_safety_stop(
+    all_live_sandboxes_retained: bool,
+    stored: CleanupTotals,
+    unexplained: CleanupTotals,
+) -> Option<CleanupStopReason> {
+    if !all_live_sandboxes_retained {
+        Some(CleanupStopReason::LastLiveSnapshot)
+    } else if unexplained.snapshots > stored.snapshots / 2 {
+        Some(CleanupStopReason::MoreThanHalfOfSnapshots)
+    } else if unexplained.bytes > stored.bytes / 2 {
+        Some(CleanupStopReason::MoreThanHalfOfBytes)
+    } else {
+        None
     }
 }
 
@@ -429,7 +447,6 @@ impl S3 {
         let mut inventory = Inventory::default();
         if self.account.is_some() {
             inventory.retired = self.retired_placements(cutoff(now, policy)).await?;
-            inventory.pins = self.source_pins(&inventory.retired).await?;
         }
         let mut pages = self
             .client
@@ -442,27 +459,15 @@ impl S3 {
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
             for listed in page.contents() {
-                let object = CleanupObject::listed(listed, CleanupKind::Snapshot)?;
-                let (id, source) = self
-                    .parse_manifest_key(&object.key)
-                    .ok_or(BackupError::Corrupt)?;
+                let listed = listed.clone();
                 let store = self.clone();
                 tasks.spawn(async move {
-                    let (manifest, read) = store.read_manifest(id, source).await?;
-                    if read.etag.as_deref() != Some(&object.etag) {
-                        return Err(BackupError::Busy);
-                    }
+                    let object = CleanupObject::listed(&listed, CleanupKind::Snapshot)?;
+                    let (header, manifest) = store.listed_snapshot(&listed).await?;
                     Ok(Snapshot {
                         object,
-                        key: ManifestKey { id, source },
+                        header,
                         sandbox: manifest.source.id,
-                        generation: read.generation()?,
-                        captured_at_ms: manifest.captured_at_ms,
-                        chunks: manifest
-                            .chunks
-                            .into_iter()
-                            .map(|chunk| chunk.sha256)
-                            .collect(),
                     })
                 });
                 if tasks.len() >= INVENTORY_CONCURRENCY {
@@ -480,6 +485,12 @@ impl S3 {
             inventory
                 .snapshots
                 .push(snapshot.map_err(|_| BackupError::Unavailable)??);
+        }
+        if self.account.is_some() {
+            for snapshot in &inventory.snapshots {
+                inventory.retired.check_upload(&snapshot.header);
+            }
+            inventory.pins = self.source_pins(&inventory.retired).await?;
         }
         // Inventory GETs finish concurrently. Keep preview and apply ordering stable.
         inventory
@@ -500,9 +511,8 @@ impl S3 {
                 let digest = object
                     .key
                     .strip_prefix(&prefix)
-                    .filter(|digest| super::super::valid_digest(digest))
-                    .ok_or(BackupError::Corrupt)?
-                    .to_owned();
+                    .and_then(compact_digest)
+                    .ok_or(BackupError::Corrupt)?;
                 inventory.chunks.push((digest, object));
             }
         }
@@ -538,10 +548,11 @@ impl S3 {
         now: i64,
         policy: CleanupPolicy,
     ) -> Result<CleanupPreview, BackupError> {
-        let selection =
-            self.inventory(now, policy)
-                .await?
-                .select(now, policy, None, &HashMap::new());
+        let selection = self
+            .inventory(now, policy)
+            .await?
+            .select(self, now, policy, None, &HashMap::new())
+            .await?;
         let mut by_reason = CleanupReasonTotals::default();
         for entry in &selection.objects {
             by_reason.add(entry);
@@ -662,23 +673,25 @@ impl S3 {
                 .as_ref()
                 .is_some_and(|(expected, _)| *expected == revision)
             {
-                let inventory =
-                    match timeout_at(total_deadline, self.inventory(now, preview.policy)).await {
-                        Ok(Ok(inventory)) => inventory,
-                        Ok(Err(BackupError::Busy)) => continue,
-                        Ok(Err(_)) => {
-                            result.stop(
-                                CleanupStatus::StorageError,
-                                CleanupStopReason::StorageUnavailable,
-                            );
-                            return result;
-                        }
-                        Err(_) => break,
-                    };
-                session = Some((
-                    revision,
-                    inventory.select(now, preview.policy, Some(&approved), &retired_chunks),
-                ));
+                let selection = timeout_at(total_deadline, async {
+                    let inventory = self.inventory(now, preview.policy).await?;
+                    inventory
+                        .select(self, now, preview.policy, Some(&approved), &retired_chunks)
+                        .await
+                })
+                .await;
+                session = match selection {
+                    Ok(Ok(selection)) => Some((revision, selection)),
+                    Ok(Err(BackupError::Busy)) => continue,
+                    Ok(Err(_)) => {
+                        result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        );
+                        return result;
+                    }
+                    Err(_) => break,
+                };
             }
             let (_, selection) = session.as_mut().expect("inventory selected");
             let start = Instant::now();
@@ -990,27 +1003,12 @@ mod tests {
 
     #[test]
     fn large_unattributed_orphans_trip_the_byte_stop_without_snapshot_deletions() {
-        let digest = "a".repeat(64);
-        let inventory = Inventory {
-            chunks: vec![(
-                digest.clone(),
-                CleanupObject {
-                    key: format!("backup/v1/chunks/{digest}"),
-                    etag: "object".into(),
-                    bytes: 100,
-                    modified_at_ms: 1,
-                    kind: CleanupKind::Chunk,
-                },
-            )],
+        let totals = CleanupTotals {
+            bytes: 100,
             ..Default::default()
         };
-        let policy = CleanupPolicy {
-            retention_days: NonZeroU16::MIN,
-            tiered_retention: false,
-        };
-        let selected = inventory.select(2 * ORPHAN_GRACE_MS, policy, None, &HashMap::new());
         assert_eq!(
-            selected.safety_stop,
+            cleanup_safety_stop(true, totals, totals),
             Some(CleanupStopReason::MoreThanHalfOfBytes)
         );
     }

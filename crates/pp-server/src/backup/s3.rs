@@ -5,8 +5,11 @@ use super::{
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_s3::{
     Client,
-    config::{RequestChecksumCalculation, ResponseChecksumValidation},
-    primitives::ByteStream,
+    config::{
+        ConfigBag, Intercept, RequestChecksumCalculation, ResponseChecksumValidation,
+        RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextRef,
+    },
+    primitives::{ByteStream, DateTime, DateTimeFormat},
     types::ServerSideEncryption,
 };
 use pp_api::{BackupError, BackupOwner, BackupProcess, BackupRegistration, StateSnapshots};
@@ -14,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
@@ -665,6 +672,64 @@ impl S3 {
         (self.manifest_key(id, source) == key).then_some((id, source))
     }
 
+    pub(super) async fn cleanup_now(&self) -> Result<i64, BackupError> {
+        let date = S3Date::default();
+        self.client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(self.manifest_prefix(None))
+            .max_keys(1)
+            .customize()
+            .interceptor(date.clone())
+            .send()
+            .await
+            .map_err(|_| BackupError::Unavailable)?;
+        let now = date.0.load(Ordering::Relaxed);
+        (now > 0).then_some(now).ok_or(BackupError::Unavailable)
+    }
+
+    async fn listed_snapshot(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+    ) -> Result<(SnapshotHeader, Manifest), BackupError> {
+        let key = listed.key().ok_or(BackupError::Corrupt)?;
+        let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
+        let (manifest, stored) = self.read_manifest(id, source).await?;
+        let etag = listed
+            .e_tag()
+            .filter(|tag| !tag.is_empty())
+            .ok_or(BackupError::Corrupt)?;
+        let published_at = listed
+            .last_modified()
+            .and_then(|at| at.to_millis().ok())
+            .ok_or(BackupError::Corrupt)?;
+        if stored.etag.as_deref() != Some(etag) || !stored.was_published_at(published_at) {
+            return Err(BackupError::Busy);
+        }
+        Ok((
+            SnapshotHeader {
+                id,
+                source,
+                generation: stored.generation()?,
+                captured_at: manifest.captured_at_ms,
+                published_at,
+                etag: etag.to_owned(),
+            },
+            manifest,
+        ))
+    }
+
+    async fn read_same_snapshot(&self, snapshot: &SnapshotHeader) -> Result<Manifest, BackupError> {
+        let (manifest, stored) = self.read_manifest(snapshot.id, snapshot.source).await?;
+        if stored.etag.as_deref() != Some(&snapshot.etag)
+            || !stored.was_published_at(snapshot.published_at)
+            || stored.generation()? != snapshot.generation
+        {
+            return Err(BackupError::Busy);
+        }
+        Ok(manifest)
+    }
+
     pub(super) async fn mark_retired(
         &self,
         placement: &Placement,
@@ -709,7 +774,7 @@ impl S3 {
 
     async fn retired_placements(&self, cutoff: i64) -> Result<Retired, BackupError> {
         let mut retired = Retired::default();
-        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), i64>::new();
+        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64)>::new();
         for kind in [DELETIONS, EXPIRATIONS] {
             let mut pages = self
                 .client
@@ -737,11 +802,18 @@ impl S3 {
                             let at: i64 = canonical(time)
                                 .filter(|time| *time > 0)
                                 .ok_or(BackupError::Corrupt)?;
-                            // In the event of conflicting evidence, use the later expiry.
+                            let published = object
+                                .last_modified()
+                                .and_then(|at| at.to_millis().ok())
+                                .ok_or(BackupError::Corrupt)?;
+                            let grace_start = at.max(published);
                             expiry_times
                                 .entry((sandbox, generation))
-                                .and_modify(|expiry| *expiry = (*expiry).max(at))
-                                .or_insert(at);
+                                .and_modify(|(grace, upload)| {
+                                    *grace = (*grace).max(grace_start);
+                                    *upload = (*upload).max(published);
+                                })
+                                .or_insert((grace_start, published));
                         }
                         _ => return Err(BackupError::Corrupt),
                     }
@@ -750,7 +822,9 @@ impl S3 {
         }
         retired.expired = expiry_times
             .into_iter()
-            .filter_map(|(placement, at)| (at <= cutoff).then_some(placement))
+            .filter_map(|(placement, (grace, marker))| {
+                (grace <= cutoff).then_some((placement, marker))
+            })
             .collect();
         Ok(retired)
     }
@@ -949,6 +1023,15 @@ struct Object {
 }
 
 impl Object {
+    fn was_published_at(&self, listed_millis: i64) -> bool {
+        // GET returns an HTTP date with second precision. LIST can retain
+        // fractional seconds, which still matter when selecting snapshots.
+        u64::try_from(listed_millis).is_ok_and(|listed| {
+            self.modified_ms
+                .is_some_and(|read| read / 1000 == listed / 1000)
+        })
+    }
+
     fn generation(&self) -> Result<NonZeroU64, BackupError> {
         self.generation
             .as_deref()
@@ -961,10 +1044,26 @@ impl Object {
 #[derive(Default)]
 struct Retired {
     deleted: HashMap<Uuid, NonZeroU64>,
-    expired: HashSet<(Uuid, NonZeroU64)>,
+    expired: HashMap<(Uuid, NonZeroU64), i64>,
 }
 
 impl Retired {
+    fn check_upload(&mut self, snapshot: &SnapshotHeader) {
+        let Some(sandbox) = snapshot.source else {
+            return;
+        };
+        let placement = (sandbox, snapshot.generation);
+        // LastModified is only precise to a second. A tie cannot prove that
+        // the upload preceded the expiry marker.
+        if self
+            .expired
+            .get(&placement)
+            .is_some_and(|marker| snapshot.published_at >= *marker)
+        {
+            self.expired.remove(&placement);
+        }
+    }
+
     fn reason(&self, sandbox: Uuid, generation: NonZeroU64) -> Option<gc::CleanupReason> {
         if self
             .deleted
@@ -972,7 +1071,7 @@ impl Retired {
             .is_some_and(|through| generation <= *through)
         {
             Some(gc::CleanupReason::Deleted)
-        } else if self.expired.contains(&(sandbox, generation)) {
+        } else if self.expired.contains_key(&(sandbox, generation)) {
             Some(gc::CleanupReason::Expired)
         } else {
             None
@@ -981,6 +1080,52 @@ impl Retired {
 
     fn contains(&self, sandbox: Uuid, generation: NonZeroU64) -> bool {
         self.reason(sandbox, generation).is_some()
+    }
+}
+
+struct SnapshotHeader {
+    id: Uuid,
+    source: Option<Uuid>,
+    generation: NonZeroU64,
+    captured_at: u64,
+    published_at: i64,
+    etag: String,
+}
+
+fn compact_digest(digest: &str) -> Option<[u8; 32]> {
+    if !super::valid_digest(digest) {
+        return None;
+    }
+    let mut compact = [0; 32];
+    for (byte, encoded) in compact.iter_mut().zip(digest.as_bytes().as_chunks::<2>().0) {
+        *byte = u8::from_str_radix(std::str::from_utf8(encoded).ok()?, 16).ok()?;
+    }
+    Some(compact)
+}
+
+#[derive(Clone, Debug, Default)]
+struct S3Date(Arc<AtomicI64>);
+
+impl Intercept for S3Date {
+    fn name(&self) -> &'static str {
+        "CleanupS3Date"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        let millis = context
+            .response()
+            .headers()
+            .get("date")
+            .and_then(|date| DateTime::from_str(date, DateTimeFormat::HttpDate).ok())
+            .and_then(|date| date.to_millis().ok())
+            .unwrap_or_default();
+        self.0.store(millis, Ordering::Relaxed);
+        Ok(())
     }
 }
 

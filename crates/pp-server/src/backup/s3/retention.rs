@@ -18,7 +18,8 @@ enum Tier {
 
 #[derive(Clone, Copy)]
 struct Choice {
-    order: (u64, Uuid),
+    capture_order: (u64, Uuid),
+    publish_order: (i64, u64, Uuid),
     key: ManifestKey,
 }
 
@@ -32,7 +33,7 @@ pub(super) struct Keep {
     now_ms: i64,
     cutoff: i64,
     tiered: bool,
-    latest: HashMap<(Uuid, NonZeroU64), Choice>,
+    latest: HashMap<(Uuid, NonZeroU64), (Choice, Choice)>,
     sampled: HashMap<(Uuid, NonZeroU64, Tier), (i64, Choice)>,
 }
 
@@ -58,13 +59,24 @@ impl Keep {
         time: SnapshotTime,
     ) -> bool {
         let choice = Choice {
-            order: (time.captured_at, key.id),
+            capture_order: (time.captured_at, key.id),
+            publish_order: (
+                time.published_at.unwrap_or(i64::MIN),
+                time.captured_at,
+                key.id,
+            ),
             key,
         };
         if live {
-            let latest = self.latest.entry((sandbox, generation)).or_insert(choice);
-            if choice.order > latest.order {
-                *latest = choice;
+            let (published, captured) = self
+                .latest
+                .entry((sandbox, generation))
+                .or_insert((choice, choice));
+            if choice.publish_order > published.publish_order {
+                *published = choice;
+            }
+            if choice.capture_order > captured.capture_order {
+                *captured = choice;
             }
         }
         let Some(at) = time.published_at else {
@@ -89,7 +101,7 @@ impl Keep {
             .sampled
             .entry((sandbox, generation, tier))
             .or_insert((at, choice));
-        if (at, choice.order) > (winner.0, winner.1.order) {
+        if (at, choice.capture_order) > (winner.0, winner.1.capture_order) {
             *winner = (at, choice);
         }
         false
@@ -98,7 +110,7 @@ impl Keep {
     pub(super) fn retained(self) -> HashSet<ManifestKey> {
         self.latest
             .into_values()
-            .map(|choice| choice.key)
+            .flat_map(|(published, captured)| [published.key, captured.key])
             .chain(self.sampled.into_values().map(|(_, choice)| choice.key))
             .collect()
     }
