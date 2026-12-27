@@ -200,10 +200,11 @@ and restored contents. It uses no VM slot or customer usage records.
 One test can run per node. It overwrites a fixed manifest and chunk under
 <code>hosted/&lt;account&gt;/v1/self-test/&lt;host&gt;/</code> and checks
 that their contents came from the current run. The node needs only list,
-read and write permissions. Daily cleanup removes expired diagnostic
-objects, including abandoned tests from older runtimes, after the normal
-retention period. On versioned buckets, the bucket lifecycle policy
-expires noncurrent versions.
+read and write permissions. Daily cleanup removes diagnostic objects older
+than one day, including abandoned tests from older runtimes. It reports
+them separately from customer snapshots and chunks. Diagnostic objects are
+excluded from the cleanup safety thresholds. On versioned buckets, the
+bucket lifecycle policy expires noncurrent versions.
 
 ## Retention
 

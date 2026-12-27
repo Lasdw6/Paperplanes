@@ -16,6 +16,7 @@ use tokio::{
     time::{Instant, sleep, timeout_at},
 };
 
+const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;
 const BATCH_OBJECTS: usize = 128;
 const PROOF_FIELD: &str = "cleanup_retirement_proofs";
@@ -385,7 +386,7 @@ impl Inventory {
             });
         }
         for object in &self.self_tests {
-            if object.modified_at_ms < cutoff
+            if object.modified_at_ms < now.saturating_sub(SELF_TEST_RETENTION_MS)
                 && approved.is_none_or(|objects| objects.contains(object))
             {
                 objects.push_back(CleanupEntry {
@@ -394,21 +395,27 @@ impl Inventory {
                 });
             }
         }
-        let stored = CleanupTotals::from_objects(
+        let backup_totals = CleanupTotals::from_objects(
             self.snapshots
                 .iter()
                 .map(|s| &s.object)
-                .chain(self.chunks.iter().map(|(_, object)| object))
-                .chain(&self.self_tests),
+                .chain(self.chunks.iter().map(|(_, object)| object)),
         );
+        let mut stored = backup_totals;
+        for object in &self.self_tests {
+            stored.add(object);
+        }
         let unexplained = CleanupTotals::from_objects(
             objects
                 .iter()
                 .filter(|entry| entry.reason == CleanupReason::RetentionSchedule)
                 .map(|entry| &entry.object),
         );
-        let safety_stop =
-            cleanup_safety_stop(live_sandboxes.is_subset(&undisposed), stored, unexplained);
+        let safety_stop = cleanup_safety_stop(
+            live_sandboxes.is_subset(&undisposed),
+            backup_totals,
+            unexplained,
+        );
         Ok(Selected {
             objects,
             stored,

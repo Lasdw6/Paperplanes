@@ -524,13 +524,25 @@ async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_c
         ])
     );
 
-    let now = pp_vmm::unix_millis().unwrap() as i64;
+    let uploads: Vec<_> = entries
+        .contents()
+        .iter()
+        .filter(|object| object.key() != Some(unrelated.as_str()))
+        .map(|object| object.last_modified().unwrap().to_millis().unwrap())
+        .collect();
+    let oldest = uploads.iter().min().unwrap();
+    let newest = uploads.iter().max().unwrap();
     let fresh = store
-        .preview_gc(now, cleanup_policy(7, false))
+        .preview_gc(oldest + ORPHAN_GRACE_MS, cleanup_policy(7, false))
         .await
         .unwrap();
     assert_eq!(fresh.totals.self_test_objects, 0);
-    let later = now + 8 * ORPHAN_GRACE_MS;
+    let just_expired = store
+        .preview_gc(newest + ORPHAN_GRACE_MS + 1, cleanup_policy(7, false))
+        .await
+        .unwrap();
+    assert_eq!(just_expired.by_reason.expired.self_test_objects, 3);
+    let later = newest + 2 * ORPHAN_GRACE_MS;
     let stale = store
         .preview_gc(later, cleanup_policy(7, false))
         .await
@@ -562,6 +574,110 @@ async fn minio_state_backup_round_trip_self_test_reuses_two_objects_and_leaves_c
             .unwrap(),
         saved
     );
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_self_test_bytes_cannot_mask_cleanup_safety_stop() {
+    use super::gc::{CleanupStatus, CleanupStopReason, CleanupTiming};
+
+    let store = create_bucket().await;
+    assert_eq!(
+        store.test_backup().await,
+        crate::backup::BackupSelfTest::Passed
+    );
+    let orphan = b"unattributed customer chunk".to_vec();
+    let digest = checksum(&orphan);
+    store.put_chunk(&digest, orphan.clone()).await.unwrap();
+
+    let later = store.cleanup_now().await.unwrap() + 2 * ORPHAN_GRACE_MS;
+    let preview = store
+        .preview_gc(later, cleanup_policy(7, false))
+        .await
+        .unwrap();
+    assert_eq!(preview.totals.snapshots, 0);
+    assert_eq!(preview.by_reason.expired.self_test_objects, 2);
+    assert_eq!(preview.by_reason.retention_schedule.chunks, 1);
+    assert_eq!(
+        preview.safety_stop,
+        Some(CleanupStopReason::MoreThanHalfOfBytes)
+    );
+    let result = store
+        .apply_gc(later, preview, CleanupTiming::default())
+        .await;
+    assert_eq!(result.status, CleanupStatus::SafetyStop);
+    assert_eq!(result.deleted, Default::default());
+    assert_eq!(
+        store.get_chunk(&digest, orphan.len()).await.unwrap(),
+        orphan
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable MinIO bucket and restricted PP_BACKUP_TEST_PROBE_* credentials"]
+async fn minio_self_test_with_list_get_put_only() {
+    use aws_sdk_s3::config::Credentials;
+
+    let bucket = std::env::var("PP_BACKUP_TEST_PROBE_BUCKET").unwrap();
+    let maintenance = open_store(bucket, "replacement").await;
+    let credentials = Credentials::new(
+        std::env::var("PP_BACKUP_TEST_PROBE_ACCESS_KEY_ID").unwrap(),
+        std::env::var("PP_BACKUP_TEST_PROBE_SECRET_ACCESS_KEY").unwrap(),
+        None,
+        None,
+        "MinIO test fixture",
+    );
+    let mut probe = maintenance.clone();
+    probe.client = Client::from_conf(
+        maintenance
+            .client
+            .config()
+            .to_builder()
+            .credentials_provider(credentials)
+            .build(),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            probe.test_backup().await,
+            crate::backup::BackupSelfTest::Passed
+        );
+    }
+
+    let prefix = probe.self_test_prefix();
+    let manifest = format!("{prefix}{}", super::self_test::SELF_TEST_MANIFEST);
+    let refused = probe
+        .client
+        .delete_object()
+        .bucket(&probe.bucket)
+        .key(manifest)
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused
+            .raw_response()
+            .map(|response| response.status().as_u16()),
+        Some(403)
+    );
+    assert!(maintenance.registrations().await.unwrap().gc.is_none());
+    assert!(
+        maintenance
+            .registrations()
+            .await
+            .unwrap()
+            .transfers
+            .is_empty()
+    );
+    let observed = maintenance
+        .preview_gc(
+            maintenance.cleanup_now().await.unwrap(),
+            cleanup_policy(7, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed.stored.snapshots, 0);
+    assert_eq!(observed.stored.chunks, 0);
+    assert_eq!(observed.stored.self_test_objects, 2);
 }
 
 #[tokio::test]
