@@ -467,6 +467,79 @@ class CutoverTest(unittest.TestCase):
                 self.assertIsNone(ops.retained_hold_owner())
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
+    def test_sigkill_with_success_pending_but_before_commit_restores_the_old_runtime(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        save = ops.save
+
+        def kill_after_verification(path, value, mode=0o600):
+            save(path, value, mode)
+            if path.name == "finish.json" and value["phase"] == "succeeded":
+                self.assertEqual(ops.retained_hold_owner(), OPERATION)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        child = os.fork()
+        if child == 0:
+            try:
+                with patch.object(ops, "save", side_effect=kill_after_verification):
+                    self.execute()
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertFalse((self.state / "work" / OPERATION / "committed").exists())
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertIsNone(ops.retained_hold_owner())
+
+    def test_retained_cutover_keeps_its_hold_across_a_clean_wait_for_pilot(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        ops.probe_pilot.side_effect = [True, False, True]
+        self.execute()
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "waiting_for_pilot")
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertIsNone(ops.retained_hold_owner())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
+    def test_sigkill_during_resumed_retained_verification_restores_the_old_runtime(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        ops.probe_pilot.side_effect = [True, False]
+        self.execute()
+        self.assertEqual(json.loads(self.result.read_text())["admission"], "waiting_for_pilot")
+        ops.probe_pilot.side_effect = None
+
+        def kill_during_verification(*_, rollback=False):
+            self.assertFalse(rollback)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        child = os.fork()
+        if child == 0:
+            try:
+                self.healthy.side_effect = kill_during_verification
+                self.execute()
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertIsNone(ops.retained_hold_owner())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
     def test_sigkill_after_commit_finishes_forward_before_reopening(self):
         sandbox, archive = self.seed_retained_disk()
         before = self.retained_state(sandbox, archive)
@@ -1005,6 +1078,28 @@ class CutoverTest(unittest.TestCase):
                             for reason in result["blocker_reasons"]))
         self.assertEqual(ops.blockers(), expected)
         self.assertFalse(ops.already_draining())
+
+    def test_schema_upgrade_deadline_names_the_archive_and_recovery_options(self):
+        sandbox, archive = self.seed_retained_disk()
+        before = self.retained_state(sandbox, archive)
+        self.manifest["state_schema"] = 10
+        now = ops.time.time()
+        self.request.update(protocol=2, account_id="a", host_id="h",
+                            deadline_ms=int(now * 1000) + 10_000)
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        with patch.object(ops.time, "time", return_value=now + 11):
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        result = json.loads(self.result.read_text())
+        self.assertEqual(result["blockers"]["retained"], 1)
+        self.assertIn(str(archive), result["reason"])
+        self.assertIn(str(archive), result["blocker_reasons"][0])
+        self.assertIn("working backup bucket", result["reason"])
+        self.assertIn("enable finished-disk release", result["reason"])
+        self.assertIn("gives up its final state", result["reason"])
+        self.assertEqual(self.retained_state(sandbox, archive), before)
+        self.assertEqual(self.runtime.read_bytes(), OLD)
 
     def test_retained_record_blocks_cutover_and_persisted_request_survives_inbox_loss(self):
         with ops.open_db(ops.DATABASE, "rw") as db, db:

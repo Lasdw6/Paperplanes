@@ -1161,6 +1161,7 @@ def execute(request, *, accepted_deadline=None):
     final = work / "finish.json"
     prepared = work / "prepared.json"
     cutting_over = work / "cutover"
+    waiting_for_pilot = work / "waiting-for-pilot"
 
     def progress(phase):
         if (request.get("protocol") != PROTOCOL and phase in {"applying", "verifying"}
@@ -1208,7 +1209,7 @@ def execute(request, *, accepted_deadline=None):
         save(final, result)
         publish()
 
-    def publish():
+    def publish(*, resuming=False):
         if not check_target():
             return
         result = json.loads(final.read_text())
@@ -1216,6 +1217,16 @@ def execute(request, *, accepted_deadline=None):
             recover(result["reason"])
             return
         committed = (work / "committed").exists()
+        held_forward = ("runtime" in releases and result["phase"] == "succeeded"
+                        and not committed and retained_hold_owner() == operation)
+        if held_forward and resuming:
+            # A clean yield while Pilot reconnects can resume. An interruption
+            # during verification must restore the old runtime before releasing disks.
+            if not waiting_for_pilot.exists():
+                begin_rollback("interrupted_cutover")
+                return
+            waiting_for_pilot.unlink()
+            sync_directory(work)
         await_pilot = result.pop("await_pilot", False) and not committed
         reopened = work / "reopened.json"
 
@@ -1273,6 +1284,8 @@ def execute(request, *, accepted_deadline=None):
                 save(status.with_suffix(".result.json"),
                      {**result, "phase": "verifying", "pending_result": result["phase"],
                       "admission": "waiting_for_pilot"}, 0o644)
+                if held_forward:
+                    save(waiting_for_pilot, True)
                 return
             if not approved:
                 save(final, result)
@@ -1375,7 +1388,7 @@ def execute(request, *, accepted_deadline=None):
         if not check_target():
             return
         if final.exists():
-            publish()
+            publish(resuming=True)
             return
         if (work / "committed").exists():
             finish("succeeded", "verified_by_previous_executor")

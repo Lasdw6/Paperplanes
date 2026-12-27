@@ -947,17 +947,39 @@ sandboxes running.
 
 Fleet host operations pause new admissions and wait for running sandboxes
 and unresolved leases. A stopped hosted sandbox can carry its verified retained
-disk through a compatible upgrade and rollback. Unidentified or uncertain disks
-still block. If blockers remain at the deadline, the upgrade fails. Protocol 2 defaults to a two-hour window from the scheduled
-start or acceptance. Runtime cutover causes a short service interruption.
-If verification fails, the host attempts rollback before reopening admission.
-Recovery can require a customer operator.
+disk through an upgrade when the runtime state schema and node protocol stay
+compatible and both runtime builds support the durable retained-disk hold.
+The executor from the installed runtime runs the upgrade, so an upgrade
+starting from alpha.23 still uses alpha.23's drain requirements.
+
+A schema-changing upgrade waits until retained disks are released. A required
+final backup that cannot finish can hold the disk indefinitely. Let the final
+backup finish and enable disk release. If the old bucket is unavailable, point
+backups at a working bucket and restart the runtime and node. The retained
+disk can be captured again before it is released. Deleting the sandbox gives
+up its final state. Disabling backups leaves any outstanding final backup
+requirement in place. On a guided server provisioned through Pilot, disk
+release is enabled only when setup receives
+<code>PP_GUIDED_RELEASE_FINISHED_DISKS=1</code> or enrollment sets
+<code>release_finished_disks</code> to true. A finished disk still blocks a
+schema-changing upgrade when disk release is disabled.
+
+Unidentified or uncertain disks also block. The protocol 2 deadline defaults
+to two hours from the scheduled start or acceptance. Fleet reports the
+blockers and the archive path or lease reason when the deadline expires.
+Runtime cutover causes a short service interruption. If verification fails,
+the host attempts rollback before reopening admission. Recovery can require
+a customer operator.
 
 If Fleet reports **Needs operator recovery**, keep the host drained. The
 operation journal and any backups are under `/var/lib/paperplanes-host-ops`.
 Use the journal to recover the services and confirm admissions before
-starting another rollout. Keep an operator Session Manager or SSH path
-available during the rollout.
+starting another rollout. For an orphaned retained-disk hold, the journal
+prints the operation ID from <code>/etc/paperplanes/retained-cutover.json</code>.
+After verifying the retained archives and catalog, use
+<code>sudo paperplanes-host-ops --clear-retained-hold OPERATION</code> with
+that ID. The command checks that the operation has no unfinished work.
+Keep an operator Session Manager or SSH path available during the rollout.
 
 ## Enable Spot interruption handling
 

@@ -93,8 +93,10 @@ indicates no optional capabilities.
 
 ### Finished sandbox disks
 
-New guided hosts set `PP_HOSTED_RECLAIM_FINISHED=1` in the runtime service.
-Existing and manual installations may set it locally to enable disk release.
+Guided setup through Pilot enables disk release when
+<code>PP_GUIDED_RELEASE_FINISHED_DISKS=1</code> is supplied or enrollment sets
+<code>release_finished_disks</code> to true. Existing and manual installations
+can set <code>PP_HOSTED_RECLAIM_FINISHED=1</code> in the runtime service.
 The runtime releases an expired or stopped sandbox's disk after the node
 confirms the sandbox has stopped and any required backup has completed. A
 failed scheduled capture also keeps the disk until a retry completes. The
@@ -117,11 +119,23 @@ The optional host operations executor upgrades an enrolled runtime after it
 has drained. New creates pause while running sandboxes finish. A stopped
 hosted sandbox can keep its retained disk through an upgrade when its lease,
 quota, ownership, and on-disk archive agree and the release uses the same
-runtime state schema and compatible node protocol. The recorded final backup
-can finish after the runtime restarts. Unresolved leases, protected records,
-unidentified archives, and incomplete archive deletion still block. The
-executor leaves retained archives in place. A Pilot-only upgrade restarts
-Pilot and leaves admission open.
+runtime state schema and compatible node protocol. Both runtime builds must
+support the retained-disk cutover hold. The executor sets the hold while the
+services are stopped and clears it after it durably commits the upgrade or
+finishes rollback. The recorded final backup can finish after the services
+restart and the hold clears. Unresolved leases, protected records,
+unidentified archives, and incomplete archive deletion still block. A
+Pilot-only upgrade restarts Pilot and leaves admission open.
+
+A retained disk blocks a schema-changing upgrade for as long as it stays on
+the host. An unfinished required backup can keep that disk indefinitely, even
+if new backups are disabled. Let the final backup finish and enable disk
+release. If the old backup bucket is unavailable, configure a working bucket
+and restart the runtime and node. The node can capture the retained disk
+again and release it once the replacement backup completes. Deleting the
+sandbox gives up its final state. A completed backup still leaves the disk in
+place when disk release is disabled. An upgrade starting from alpha.23 uses alpha.23's executor, so the
+hold-aware retained-disk path is available only on a later upgrade.
 
 An operation can carry `not_before_ms` and `deadline_ms`, both Unix timestamps
 in milliseconds. The executor starts work on or after not-before and cancels
