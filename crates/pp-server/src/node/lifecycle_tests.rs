@@ -257,8 +257,15 @@ impl Vmm for TestVmm {
         drop(hold);
         if let Some(gate) = gate {
             fixture.preparing.lock().unwrap().insert(id);
-            gate.entered.send(()).unwrap();
-            gate.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            let released = gate
+                .entered
+                .send(())
+                .map_err(|_| driver_error("idle test exited before the probe"))
+                .and_then(|()| {
+                    gate.release
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(driver_error)
+                });
             fixture
                 .events
                 .lock()
@@ -266,6 +273,7 @@ impl Vmm for TestVmm {
                 .push((id, "attempt_finished"));
             fixture.preparing.lock().unwrap().remove(&id);
             fixture.completed.notify_all();
+            released?;
         }
         if fixture
             .cancelled
@@ -2547,9 +2555,10 @@ async fn idle_pause_wakes_the_vm_and_delete_waits_before_final_backup() {
     let delete = fixture.call("DELETE", id, "");
     fixture.cancellation().await;
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(fixture.control.events.lock().unwrap().is_empty());
+    let before_release = fixture.control.events.lock().unwrap().clone();
     release.send(()).unwrap();
     sleep.await.unwrap();
+    assert!(before_release.is_empty(), "{before_release:?}");
     assert_eq!(delete.await.unwrap(), StatusCode::NO_CONTENT);
     assert_eq!(
         *fixture.control.events.lock().unwrap(),
@@ -2578,9 +2587,10 @@ async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
     let capture = fixture.call("POST", id, "/snapshots");
     fixture.cancellation().await;
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(fixture.control.events.lock().unwrap().is_empty());
+    let before_release = fixture.control.events.lock().unwrap().clone();
     release.send(()).unwrap();
     sleep.await.unwrap();
+    assert!(before_release.is_empty(), "{before_release:?}");
     assert_eq!(capture.await.unwrap(), StatusCode::ACCEPTED);
     fixture.run(fixture.claim().await).await.unwrap();
     assert!(fixture.control.parked.lock().unwrap().contains(&id));
@@ -2818,9 +2828,10 @@ async fn idle_hosted_publish_drain_and_delete_keep_final_backup() {
     });
     fixture.cancellation().await;
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(fixture.control.events.lock().unwrap().is_empty());
+    let before_release = fixture.control.events.lock().unwrap().clone();
     release.send(()).unwrap();
     sleep.await.unwrap();
+    assert!(before_release.is_empty(), "{before_release:?}");
     assert!(matches!(
         delete.await.unwrap().unwrap(),
         hosted::DeleteOutcome::Absent { .. }
