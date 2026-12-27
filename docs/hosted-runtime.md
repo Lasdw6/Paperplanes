@@ -105,9 +105,11 @@ The record and metadata stay visible until customer deletion. Customers can
 restore completed snapshots after disk release. Guest data and lease updates
 require a running sandbox.
 
-If on-stop backup is disabled while the runtime is down, a newly observed
-stop without a recorded capture may release its disk. Recorded pending or
-failed stop captures keep their disk until verified completion or customer delete.
+With <code>PP_BACKUP_ON_STOP=false</code>, a sandbox with an earlier scheduled export
+still gets a stopped capture before its disk is released. A sandbox without an
+outstanding capture can release its disk without another backup. If the owning
+node confirms the disk is missing before a required capture can complete, the
+runtime records the loss of the final state and releases the retained disk quota.
 
 ## Drained upgrades
 

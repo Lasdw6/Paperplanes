@@ -675,7 +675,7 @@ impl Runtime {
             }
             (sandbox, store.hosted_disk(target)?)
         };
-        if disk == HostedDisk::Released {
+        if disk.is_released() {
             return Ok(false);
         }
         // The runtime only supplies Dead to a capture request after the
@@ -714,6 +714,16 @@ impl Runtime {
             false
         };
         if !captured && owed {
+            match self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)? {
+                NodeReply::LeaseStatus(LeaseStatus::Missing) => {
+                    self.store()?.set_hosted_disk(target, HostedDisk::Lost)?;
+                    tracing::warn!(sandbox = %id, host = %target.host_id, "final hosted sandbox state lost");
+                    return Ok(true);
+                }
+                NodeReply::LeaseStatus(LeaseStatus::Live) => return Ok(false),
+                NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {}
+                _ => return Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
+            }
             if disk == HostedDisk::Capture(None)
                 && let NodeReply::Backup(Reply::Snapshot(snapshot)) = self.hosted_disk_node(
                     NodeRequest::ReleaseHostedDisk {
@@ -764,6 +774,9 @@ impl Runtime {
                 if stopped_capture(&snapshot) {
                     self.store()?
                         .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
+                } else if !captured {
+                    self.store()?
+                        .set_hosted_disk(target, HostedDisk::Capture(None))?;
                 }
                 Ok(false)
             }
@@ -1019,7 +1032,7 @@ impl Runtime {
                 }
             }
         }
-        let released = store.hosted_disk(&request.target)? == HostedDisk::Released;
+        let released = store.hosted_disk(&request.target)?.is_released();
         drop(store);
         if record.sandbox.state != wire::SandboxState::Deleted {
             if !released {

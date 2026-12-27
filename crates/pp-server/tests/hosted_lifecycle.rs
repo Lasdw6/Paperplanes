@@ -1378,7 +1378,8 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
     let path = dir.path().join("node.sock");
     let socket = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
-    let stage = Arc::new(AtomicUsize::new(0));
+    // The first runtime still owns a live sandbox. Only later runtimes sweep.
+    let stage = Arc::new(AtomicUsize::new(usize::MAX));
     let attempts = Arc::new(AtomicUsize::new(0));
     let snapshot = Arc::new(Mutex::new(None::<Value>));
     let node = {
@@ -1393,6 +1394,8 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":during_export,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "hosted_lease_status" if step == usize::MAX => json!({"result":"lease_status","value":"Live"}),
+                    "hosted_lease_status" => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
                     "backup" if input["request"]["operation"] == "capture" => {
                         attempts.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(input["request"]["sandbox"]["state"], "dead");
@@ -1450,30 +1453,7 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
         }))
     };
     let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
-    let open = |store, release| {
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut enrollment: pp_server::HostedEnrollment = serde_json::from_value(json!({
-                "account_id":"acme","host_id":"host-1","data_origin":"https://host.example","trust_root_id":"root-1",
-                "profiles":{"agent":{"revision":"rev-1","lease":{"default_seconds":60,"maximum_seconds":120}}}
-            })).unwrap();
-            enrollment.release_finished_disks = release;
-            hosted_lifecycle(
-                store,
-                RuntimeToken::new(STANDALONE).unwrap(),
-                &pp_profile::built_in_profiles().unwrap(),
-                Some(pp_server::NodeClient::new(path, uid, "node-fixture".into()).unwrap()),
-                NonZeroU32::new(2).unwrap(),
-                enrollment,
-                HostedManagementCredentials {
-                    lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
-                    customer_delete: RuntimeToken::new(DELETE).unwrap(),
-                },
-            )
-            .unwrap()
-            .management
-        })
-    };
+    let open = |store, release| open_stop_capture_fixture(&path, uid, store, release);
     let app = open(open_store(&db).await, false).await.unwrap();
     let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
     drop(app);
@@ -1504,12 +1484,11 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
             .disk_mib,
         u64::from(hosted_disk_mib())
     );
-    drop(store);
     let final_step = if during_export { 3 } else { 4 };
     for step in 0..=final_step {
         stage.store(step, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        let app = open(open_store(&db).await, true).await.unwrap();
+        let app = open(store, true).await.unwrap();
         if !during_export && step == 3 {
             assert!(
                 started.elapsed() < Duration::from_secs(2),
@@ -1517,10 +1496,12 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                 started.elapsed()
             );
         }
-        let inventory = disk_inventory(&app, true).await;
-        assert_eq!(inventory["items"][0]["state"], "expired");
+        drop(app);
+        // Holding the store lock ensures both startup and background work
+        // from this runtime have finished before inspecting or advancing it.
+        store = open_store(&db).await;
         assert_eq!(
-            inventory["items"][0]["disk_released"] == true,
+            store.hosted_disk(&ready.target).unwrap().is_released(),
             step == final_step
         );
         if during_export {
@@ -1534,25 +1515,247 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                 if step < 2 { 0 } else { 1 }
             );
         }
-        if step == final_step {
-            let deleted: DeleteOutcome = posted(
-                &app,
-                DELETE_PATH,
-                DELETE,
-                wire::Delete {
-                    target: ready.target.clone(),
-                    budget: budget(),
-                    operation_id: "delete-released".into(),
-                    originating_key_id: "key-1".into(),
-                },
-            )
-            .await;
-            assert!(matches!(deleted, DeleteOutcome::Absent { .. }));
-            assert_eq!(
-                attempts.load(Ordering::SeqCst),
-                if during_export { 2 } else { 1 }
-            );
+    }
+    let app = open(store, false).await.unwrap();
+    let inventory = disk_inventory(&app, true).await;
+    assert_eq!(inventory["items"][0]["state"], "expired");
+    assert_eq!(inventory["items"][0]["disk_released"], true);
+    let deleted: DeleteOutcome = posted(
+        &app,
+        DELETE_PATH,
+        DELETE,
+        wire::Delete {
+            target: ready.target.clone(),
+            budget: budget(),
+            operation_id: "delete-released".into(),
+            originating_key_id: "key-1".into(),
+        },
+    )
+    .await;
+    assert!(matches!(deleted, DeleteOutcome::Absent { .. }));
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        if during_export { 2 } else { 1 }
+    );
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+fn open_stop_capture_fixture(
+    path: &Path,
+    uid: u32,
+    store: Store,
+    release: bool,
+) -> tokio::task::JoinHandle<Router> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut enrollment: pp_server::HostedEnrollment = serde_json::from_value(json!({
+                "account_id":"acme","host_id":"host-1","data_origin":"https://host.example","trust_root_id":"root-1",
+                "profiles":{"agent":{"revision":"rev-1","lease":{"default_seconds":60,"maximum_seconds":120}}}
+            })).unwrap();
+        enrollment.release_finished_disks = release;
+        hosted_lifecycle(
+            store,
+            RuntimeToken::new(STANDALONE).unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(pp_server::NodeClient::new(path, uid, "node-fixture".into()).unwrap()),
+            NonZeroU32::new(2).unwrap(),
+            enrollment,
+            HostedManagementCredentials {
+                lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
+                customer_delete: RuntimeToken::new(DELETE).unwrap(),
+            },
+        )
+        .unwrap()
+        .management
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopDiskCase {
+    CompletedRunningCapture,
+    WrongSandboxCapture,
+    FailedRunningRelease,
+    NoCapture,
+    UncertainDisk,
+    TimedOut,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_completed_running_capture_cannot_satisfy_a_required_final_backup() {
+    check_stop_disk_case(StopDiskCase::CompletedRunningCapture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_probe_cannot_record_another_sandboxes_capture() {
+    check_stop_disk_case(StopDiskCase::WrongSandboxCapture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_running_capture_on_release_leaves_a_stopped_capture_owed() {
+    check_stop_disk_case(StopDiskCase::FailedRunningRelease).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_missing_disk_without_a_capture_stops_charging_retained_quota() {
+    check_stop_disk_case(StopDiskCase::NoCapture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_node_error_cannot_confirm_the_final_disk_is_missing() {
+    check_stop_disk_case(StopDiskCase::UncertainDisk).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_lease_status_timeout_cannot_confirm_the_final_disk_is_missing() {
+    check_stop_disk_case(StopDiskCase::TimedOut).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_stop_disk_case(case: StopDiskCase) {
+    use StopDiskCase::*;
+    use axum::{Json, routing::post};
+    use pp_store::HostedDisk;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let old_snapshot = Arc::new(Mutex::new(Value::Null));
+    let retry = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let node = {
+        let (old_snapshot, retry, attempts) =
+            (old_snapshot.clone(), retry.clone(), attempts.clone());
+        Router::new().route("/node", post(move |Json(frame): Json<Value>| {
+            let (old_snapshot, retry, attempts) =
+                (old_snapshot.clone(), retry.clone(), attempts.clone());
+            async move {
+                let input = &frame["message"];
+                let snapshot = || json!({"result":"backup","value":{
+                    "kind":"snapshot","value":old_snapshot.lock().unwrap().clone()
+                }});
+                let result = match input["operation"].as_str().unwrap() {
+                    "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":case != FailedRunningRelease,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                    "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "hosted_lease_status" => match case {
+                        CompletedRunningCapture | NoCapture => json!({"result":"lease_status","value":"Missing"}),
+                        UncertainDisk => json!({"result":"error","value":"untracked jail may contain hosted disk"}),
+                        TimedOut => std::future::pending().await,
+                        FailedRunningRelease if !retry.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
+                        _ => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
+                    },
+                    "release_hosted_disk" if case == CompletedRunningCapture => {
+                        // Accepting the stale completed capture would release the disk without a loss receipt.
+                        assert_eq!(input["captured"], true);
+                        json!({"result":"lease_updated","value":true})
+                    }
+                    "release_hosted_disk" if retry.load(Ordering::SeqCst) => {
+                        assert_eq!(input["probe_only"], true);
+                        json!({"result":"lease_updated","value":false})
+                    }
+                    "release_hosted_disk" if matches!(case, WrongSandboxCapture | FailedRunningRelease) => {
+                        assert_eq!(input["probe_only"], case == WrongSandboxCapture);
+                        assert_eq!(input["captured"], false);
+                        snapshot()
+                    }
+                    "backup" if input["request"]["operation"] == "get" => snapshot(),
+                    "backup" if input["request"]["operation"] == "capture" && retry.load(Ordering::SeqCst) => {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(input["request"]["sandbox"]["state"], "dead");
+                        let saved = json!({"id":uuid::Uuid::new_v4(),"status":"pending",
+                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                        *old_snapshot.lock().unwrap() = saved;
+                        snapshot()
+                    }
+                    _ => panic!("unexpected node request in {case:?}: {frame}"),
+                };
+                Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
+            }
+        }))
+    };
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let app = open_stop_capture_fixture(&path, uid, open_store(&db).await, false)
+        .await
+        .unwrap();
+    let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
+    drop(app);
+    let mut store = open_store(&db).await;
+    let mut source = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
+    store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
+    let capture = uuid::Uuid::new_v4();
+    let (disk, status) = match case {
+        CompletedRunningCapture => (HostedDisk::Capture(Some(capture)), "complete"),
+        WrongSandboxCapture => {
+            source.state = pp_api::SandboxState::Dead;
+            source.id = uuid::Uuid::new_v4();
+            (HostedDisk::Capture(None), "pending")
         }
+        _ => (HostedDisk::Retained, "failed"),
+    };
+    *old_snapshot.lock().unwrap() = json!({
+        "id":capture,"status":status,"source":source,"captured_at_ms":1,
+    });
+    store.set_hosted_disk(&ready.target, disk).unwrap();
+    let app = open_stop_capture_fixture(&path, uid, store, true)
+        .await
+        .unwrap();
+    let lost = matches!(case, CompletedRunningCapture | NoCapture);
+    drop(app);
+    let store = open_store(&db).await;
+    let expected = match case {
+        CompletedRunningCapture | NoCapture => HostedDisk::Lost,
+        WrongSandboxCapture | FailedRunningRelease => HostedDisk::Capture(None),
+        UncertainDisk | TimedOut => HostedDisk::Retained,
+    };
+    assert_eq!(store.hosted_disk(&ready.target).unwrap(), expected);
+    assert_eq!(
+        store
+            .hosted_capacity_usage("acme", "host-1", "local-firecracker", "agent")
+            .unwrap()
+            .disk_mib,
+        if lost {
+            0
+        } else {
+            u64::from(hosted_disk_mib())
+        }
+    );
+
+    if case == FailedRunningRelease {
+        retry.store(true, Ordering::SeqCst);
+        let app = open_stop_capture_fixture(&path, uid, store, true)
+            .await
+            .unwrap();
+        drop(app);
+        let store = open_store(&db).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            store.hosted_disk(&ready.target).unwrap(),
+            HostedDisk::Capture(Some(_))
+        ));
+    } else if lost {
+        let app = open_stop_capture_fixture(&path, uid, store, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            disk_inventory(&app, true).await["items"][0]["disk_released"],
+            true
+        );
     }
     server.abort();
 }
