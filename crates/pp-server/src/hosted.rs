@@ -83,6 +83,7 @@ fn management_router(state: HostedState) -> Router {
         .route("/hosted/v1/sandboxes", post(create).patch(patch))
         .route("/hosted/v1/create-status", post(status))
         .route("/hosted/v1/capacity", get(capacity))
+        .route("/hosted/v1/features", get(features))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
         .route("/hosted/v1/snapshots/get", post(get_snapshot))
@@ -202,7 +203,9 @@ fn cap_budget(budget: &mut wire::Budget) -> Result<Instant, HostedFailure> {
 }
 
 fn valid_target(target: &wire::Target) -> bool {
-    identifier(&target.account_id) && identifier(&target.host_id) && target.generation != 0
+    identifier(&target.account_id)
+        && identifier(&target.host_id)
+        && target.generation == runtime::hosted::INITIAL_GENERATION
 }
 
 fn valid_attempt(attempt: &wire::Attempt) -> bool {
@@ -305,6 +308,7 @@ impl SnapshotQuery {
         Ok(crate::backup::HostedSource {
             account_id: state.enrollment.account_id.clone(),
             sandbox_id: self.sandbox_id,
+            host_id: None,
         })
     }
 }
@@ -432,6 +436,21 @@ async fn get_sandbox(
     ))
 }
 
+#[derive(serde::Serialize)]
+struct Features {
+    capabilities: &'static [&'static str],
+}
+
+async fn features(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+) -> HostedResponse<Features> {
+    if !state.lifecycle.permits_admin(&headers) {
+        return Err(HostedFailure::denied());
+    }
+    Ok(Json(Features { capabilities: &[] }))
+}
+
 async fn capacity(
     State(state): State<HostedState>,
     headers: HeaderMap,
@@ -496,7 +515,10 @@ async fn list(
                         has_more = true;
                         break;
                     }
-                    let target = state.enrollment.target(*id);
+                    let target = {
+                        let store = runtime.read_store()?;
+                        state.enrollment.stored_target(&store, *id)?
+                    };
                     match runtime.hosted_get(&target) {
                         Ok(item) => {
                             let mut item =

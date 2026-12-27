@@ -1,6 +1,6 @@
 use super::{Backend, Runtime, RuntimeError, ensure_unprotected};
 use crate::{
-    backup::{HostedSource, Policy, Reply, Request},
+    backup::{CapturePlacement, HostedSource, Policy, Reply, Request},
     node::{NodeReply, NodeRequest},
 };
 use pp_api::{BackupError, BackupStatus, CreateSandbox, Sandbox, StateSnapshot, StateSnapshots};
@@ -168,12 +168,29 @@ impl Runtime {
             .ok_or(RuntimeError::NotFound("profile not found"))?
             .guest
             .clone();
+        let placement = if let Some(account) = &account {
+            let target = self
+                .read_store()?
+                .hosted_target(sandbox.id)?
+                .filter(|target| &target.account_id == account)
+                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+            Some(CapturePlacement {
+                generation: target
+                    .generation
+                    .try_into()
+                    .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?,
+                host_id: target.host_id,
+            })
+        } else {
+            None
+        };
         match self.backup_call_until(
             Request::Capture {
                 sandbox,
                 guest,
                 report_busy,
                 account,
+                placement,
             },
             deadline,
         )? {
@@ -200,6 +217,32 @@ impl Runtime {
             NodeReply::Backup(Reply::Error(error)) => Err(RuntimeError::Backup(error)),
             NodeReply::Backup(reply) => Ok(reply),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
+        }
+    }
+
+    pub(super) fn record_backup_deletion(
+        &self,
+        target: &pp_api::hosted::Target,
+        deadline: Instant,
+    ) {
+        if !self.backup_policy().hosted {
+            return;
+        }
+        let Ok(generation) = target.generation.try_into() else {
+            return;
+        };
+        let result = self.backup_call_until(
+            Request::MarkDeleted {
+                account: target.account_id.clone(),
+                placement: crate::backup::Placement {
+                    sandbox_id: target.sandbox_id,
+                    generation,
+                },
+            },
+            Some(deadline),
+        );
+        if let Err(error) = result {
+            tracing::warn!(sandbox = %target.sandbox_id, %error, "backup retention could not record deletion");
         }
     }
 

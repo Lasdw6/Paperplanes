@@ -1,9 +1,11 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
 mod extents;
+mod fence;
 mod incremental;
 mod s3;
 
+pub use fence::clear_backup_registration;
 use incremental::{Base, Bases};
 use pp_api::{
     BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, RecoveryCheck,
@@ -19,7 +21,7 @@ use std::{
     env,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -56,6 +58,7 @@ pub(crate) struct Policy {
 struct Config {
     bucket: String,
     account: Option<String>,
+    host_id: String,
     prefix: String,
     region: String,
     endpoint: Option<String>,
@@ -85,6 +88,11 @@ impl Config {
         let account = match env::var("PP_BACKUP_HOSTED_ACCOUNT") {
             Ok(account) if crate::runtime::hosted::identifier(&account) => Some(account),
             Err(env::VarError::NotPresent) => None,
+            _ => return Err(invalid),
+        };
+        let host_id = match env::var("PP_BACKUP_HOST_ID") {
+            Ok(host) if crate::runtime::hosted::identifier(&host) => host,
+            Err(env::VarError::NotPresent) => default_backup_host(),
             _ => return Err(invalid),
         };
         let prefix = env::var("PP_BACKUP_PREFIX").unwrap_or_else(|_| "paperplanes".into());
@@ -147,6 +155,7 @@ impl Config {
         Ok(Some(Self {
             bucket,
             account: account.clone(),
+            host_id,
             prefix: prefix.into(),
             region,
             endpoint,
@@ -181,6 +190,23 @@ impl Config {
     }
 }
 
+fn default_backup_host() -> String {
+    // A new process ID remains distinguishable on systems without a machine ID.
+    std::fs::read_to_string("/etc/machine-id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| crate::runtime::hosted::identifier(id))
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
+
+const INITIAL_GENERATION: NonZeroU64 = NonZeroU64::MIN;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Placement {
+    pub sandbox_id: Uuid,
+    pub generation: NonZeroU64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum Request {
@@ -190,6 +216,12 @@ pub(crate) enum Request {
         report_busy: bool,
         #[serde(default)]
         account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<CapturePlacement>,
+    },
+    MarkDeleted {
+        account: String,
+        placement: Placement,
     },
     Get {
         id: Uuid,
@@ -203,10 +235,18 @@ pub(crate) enum Request {
     },
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct CapturePlacement {
+    pub generation: NonZeroU64,
+    pub host_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct HostedSource {
     pub account_id: String,
     pub sandbox_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -214,6 +254,7 @@ pub(crate) struct HostedSource {
 pub(crate) enum Reply {
     Snapshot(StateSnapshot),
     List(StateSnapshots),
+    Deleted,
     Error(BackupError),
 }
 
@@ -416,7 +457,8 @@ impl BackupService {
                 gc_blocks_transfers: registrations.gc.is_some(),
                 oldest_registration: registrations
                     .gc
-                    .or_else(|| registrations.transfers.into_iter().next()),
+                    .or_else(|| registrations.transfers.into_iter().next())
+                    .map(|entry| entry.registration),
             })
         }
         .await;
@@ -511,9 +553,10 @@ impl BackupService {
                 guest,
                 report_busy,
                 account,
+                placement,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
-                    self.capture(vmm, sandbox, guest, account)
+                    self.capture(vmm, sandbox, guest, account, placement)
                         .map(Reply::Snapshot)
                 });
                 if report_busy && matches!(result, Err(BackupError::Busy)) {
@@ -521,6 +564,10 @@ impl BackupService {
                 }
                 result
             }
+            Request::MarkDeleted { account, placement } => self
+                .check_account(Some(&account))
+                .and_then(|()| Handle::current().block_on(self.store()?.mark_deleted(&placement)))
+                .map(|()| Reply::Deleted),
             Request::Get { id, hosted } => self
                 .check_source(hosted.as_ref())
                 .and_then(|source| self.lookup(id, source).map(Reply::Snapshot)),
@@ -546,6 +593,7 @@ impl BackupService {
         source: Sandbox,
         guest: Guest,
         account: Option<String>,
+        placement: Option<CapturePlacement>,
     ) -> Result<StateSnapshot, BackupError> {
         self.store()?;
         let permit = Arc::clone(&self.transfer)
@@ -589,7 +637,12 @@ impl BackupService {
             let _permit = permit;
             let source_id = manifest.source.id;
             let base = service.bases().take(source_id);
-            let result = service.upload(disk.file.as_file_mut(), &mut manifest, base.as_ref());
+            let result = service.upload(
+                disk.file.as_file_mut(),
+                &mut manifest,
+                base.as_ref(),
+                placement.as_ref(),
+            );
             drop(base);
             if let Ok(verified_at) = result
                 && !service.full_verify.is_zero()
@@ -677,18 +730,20 @@ impl BackupService {
         file: &mut File,
         manifest: &mut Manifest,
         base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
     ) -> Result<Instant, BackupError> {
         let started = Instant::now();
         let handle = Handle::current();
         let store = self.store()?;
-        let mut guard = match handle.block_on(store.transfer()) {
-            Ok(guard) => guard,
-            Err(BackupError::Busy) => return Err(BackupError::Busy),
-            Err(error) => {
-                self.record(Err(error), RecoveryErrorClass::Backup);
-                return Err(error);
-            }
-        };
+        let mut guard =
+            match handle.block_on(store.transfer_as(placement.map(|p| p.host_id.as_str()))) {
+                Ok(guard) => guard,
+                Err(BackupError::Busy) => return Err(BackupError::Busy),
+                Err(error) => {
+                    self.record(Err(error), RecoveryErrorClass::Backup);
+                    return Err(error);
+                }
+            };
         let changes = base
             .filter(|base| base.manifest.disk == manifest.disk)
             .and_then(|base| {
@@ -723,7 +778,7 @@ impl BackupService {
                     tracing::error!(sandbox = %manifest.source.id, "full backup scan disagreed with extent comparison; disabled reuse until restart");
                 }
             }
-            handle.block_on(guard.commit(manifest))?;
+            handle.block_on(guard.commit(manifest, placement.map_or(INITIAL_GENERATION, |p| p.generation)))?;
             tracing::info!(
                 snapshot = %manifest.id,
                 scanned_bytes,
@@ -813,9 +868,9 @@ impl BackupService {
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
     ) -> Result<(), RestoreError> {
-        let source = self.check_source(hosted)?;
+        self.check_source(hosted)?;
         let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
-        let result = self.restore_inner(vmm, id, snapshot, source, profile, check);
+        let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
             Err(RestoreError::Backup(
@@ -833,13 +888,15 @@ impl BackupService {
         vmm: &dyn Vmm,
         id: Uuid,
         snapshot: Uuid,
-        source: Option<Uuid>,
+        hosted: Option<&HostedSource>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
-        let guard = handle.block_on(store.transfer())?;
+        let mut guard =
+            handle.block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))?;
+        let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = handle.block_on(store.manifest(snapshot, source))?;
             if manifest.source.profile_id != profile.id
@@ -852,6 +909,16 @@ impl BackupService {
             check.check()?;
             let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
             self.download(&guard, disk.file.as_file_mut(), &manifest, check)?;
+            if let Some(source) = source {
+                handle.block_on(guard.pin_source(
+                    &Placement {
+                        sandbox_id: id,
+                        generation: INITIAL_GENERATION,
+                    },
+                    source,
+                    snapshot,
+                ))?;
+            }
             Ok((config, disk, manifest.disk))
         })();
         let release = handle.block_on(guard.release());

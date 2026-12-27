@@ -16,7 +16,7 @@ mod reservation_writer;
 mod runtime;
 
 pub use auth::{InvalidToken, RuntimeToken};
-pub use backup::{BackupService, collect_backup_garbage};
+pub use backup::{BackupService, clear_backup_registration, collect_backup_garbage};
 pub use http_timing::serve_api;
 pub use node::{
     NodeClient, degraded_upgrade_node_router, node_router, node_router_shared,
@@ -1099,4 +1099,17 @@ async fn get_node(
         .await?
         .map(Json)
         .ok_or_else(|| HttpError::not_found("node not found"))
+}
+
+fn machine_boot_id() -> Option<uuid::Uuid> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .and_then(|id| id.trim().parse().ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-const GENERATION: u64 = 1;
+pub(crate) const INITIAL_GENERATION: u64 = 1;
 const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
 const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
 const DISK_SWEEP_BATCH: u32 = 32;
@@ -73,12 +73,24 @@ impl HostedEnrollment {
         self.account_id == account && self.host_id == host
     }
 
-    pub(crate) fn target(&self, id: Uuid) -> wire::Target {
+    // Missing records keep the same target for authentication and not-found handling.
+    pub(crate) fn stored_target(
+        &self,
+        store: &Store,
+        id: Uuid,
+    ) -> Result<wire::Target, StoreError> {
+        Ok(store
+            .hosted_target(id)?
+            .filter(|target| self.owns(&target.account_id, &target.host_id))
+            .unwrap_or_else(|| self.initial_target(id)))
+    }
+
+    pub(crate) fn initial_target(&self, id: Uuid) -> wire::Target {
         wire::Target {
             account_id: self.account_id.clone(),
             host_id: self.host_id.clone(),
             sandbox_id: id,
-            generation: GENERATION,
+            generation: INITIAL_GENERATION,
         }
     }
 }
@@ -261,6 +273,15 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<wire::CreateOutcome, RuntimeError> {
         self.storage.require_available()?;
+        // Sample before starting the VM. A failed read cannot leave an untracked VM.
+        let boot_id = if cfg!(target_os = "linux") && matches!(&self.backend, Backend::Node(_)) {
+            Some(
+                crate::machine_boot_id()
+                    .ok_or(RuntimeError::Conflict("machine boot ID unavailable"))?,
+            )
+        } else {
+            crate::machine_boot_id()
+        };
         let attempt = &request.attempt;
         let now = now_ms()?;
         request.budget = EMPTY_BUDGET;
@@ -350,6 +371,7 @@ impl Runtime {
                     hosted: Some(crate::backup::HostedSource {
                         account_id: enrollment.account_id.clone(),
                         sandbox_id: snapshot.sandbox_id,
+                        host_id: Some(enrollment.host_id.clone()),
                     }),
                     lease: Some((lease_seconds, max)),
                     profile: Box::new(profile.clone()),
@@ -398,7 +420,7 @@ impl Runtime {
         };
         let expires_at_ms = ready_ms + u64::from(lease_seconds) * 1000;
         let sandbox = wire::Sandbox {
-            target: enrollment.target(id),
+            target: enrollment.initial_target(id),
             profile_id: request.profile_id,
             profile_revision: request.profile_revision,
             revision: 1,
@@ -434,6 +456,7 @@ impl Runtime {
                 sandbox,
                 grant,
                 expires_at_ms,
+                boot_id,
             },
         )?)
     }
@@ -661,6 +684,7 @@ impl Runtime {
             let hosted = Some(crate::backup::HostedSource {
                 account_id: target.account_id.clone(),
                 sandbox_id: id,
+                host_id: None,
             });
             match self.backup_call_until(
                 Request::Get {
@@ -965,7 +989,11 @@ impl Runtime {
             &digest,
         );
         match store.hosted_receipt(receipt)? {
-            HostedReceipt::Complete(outcome) => return Ok(outcome),
+            HostedReceipt::Complete(outcome) => {
+                drop(store);
+                self.record_backup_deletion(&request.target, deadline);
+                return Ok(outcome);
+            }
             HostedReceipt::Conflict => return Ok(reject("operation_conflict")),
             HostedReceipt::Missing => {
                 if Instant::now() >= deadline {
@@ -995,6 +1023,7 @@ impl Runtime {
             observed_at: from_ms(now_ms()?)?,
         };
         self.store()?.finish_hosted_delete(id, receipt, &outcome)?;
+        self.record_backup_deletion(&request.target, deadline);
         Ok(outcome)
     }
 
@@ -1060,7 +1089,7 @@ fn continuation(
     lease_expires_at: String,
 ) -> wire::ContinuationGrant {
     wire::ContinuationGrant {
-        target: enrollment.target(id),
+        target: enrollment.initial_target(id),
         grant_id: binding.grant_id,
         originating_key_id: binding.originating_key_id,
         client_key_thumbprint: binding.client_key_thumbprint,

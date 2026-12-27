@@ -165,6 +165,7 @@ fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<S
         .publish_hosted(
             &attempt,
             &HostedRecord {
+                boot_id: None,
                 sandbox,
                 grant: Some(grant),
                 expires_at_ms,

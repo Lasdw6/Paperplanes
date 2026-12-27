@@ -21,6 +21,59 @@ const DELETE: &str = "test-customer-delete";
 const STANDALONE: &str = "test-standalone";
 
 #[tokio::test]
+async fn features_require_lifecycle_credentials_and_advertise_only_supported_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 2).await;
+    let path = "/hosted/v1/features";
+    let response = request(&app.management, "GET", path, MANAGEMENT, ()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"capabilities": []})
+    );
+    let denied = request(&app.management, "GET", path, DELETE, ()).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let hidden = request(&app.standalone, "GET", path, STANDALONE, ()).await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hosted_create_persists_generation_one_and_the_machine_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let app = open(&db, 2).await;
+    let ready = ready(
+        posted(
+            &app.management,
+            CREATE_PATH,
+            MANAGEMENT,
+            unique_create(0, 60),
+        )
+        .await,
+    );
+    let mut future = ready.target.clone();
+    future.generation += 1;
+    let response = request(
+        &app.management,
+        "POST",
+        GET_PATH,
+        MANAGEMENT,
+        wire::Get { target: future },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    drop(app);
+    let store = open_store(&db).await;
+    let record = store.hosted_record(&ready.target).unwrap().unwrap();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    assert_eq!(record.boot_id, Some(boot.trim().parse().unwrap()));
+    assert_eq!(record.sandbox.target.generation, 1);
+}
+
+#[tokio::test]
 async fn hosted_drain_fences_standalone_creates_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");

@@ -1,0 +1,376 @@
+use super::*;
+use crate::backup::{
+    BackupService, CHUNK, Chunk, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, Policy,
+    checksum, fence::Evidence, tests::manifest,
+};
+use pp_vmm::CreateCheck;
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
+use serde_json::{Value, json};
+use std::{
+    io::{Read, Seek},
+    process::{Child, Command},
+};
+
+const ACCOUNT: &str = "test-account";
+const DEAD_HOST: &str = "source-host";
+
+async fn open_store(bucket: String, host_id: &str) -> S3 {
+    let mut config = Config::from_env().unwrap().unwrap();
+    config.account = Some(ACCOUNT.into());
+    config.bucket = bucket;
+    config.host_id = host_id.into();
+    S3::new(config).await
+}
+
+async fn create_bucket() -> S3 {
+    let store = open_store(
+        format!("generations-{}", Uuid::new_v4().simple()),
+        "replacement",
+    )
+    .await;
+    store
+        .client
+        .create_bucket()
+        .bucket(&store.bucket)
+        .send()
+        .await
+        .unwrap();
+    store
+}
+
+fn placement(sandbox_id: Uuid, generation: u64) -> Placement {
+    Placement {
+        sandbox_id,
+        generation: generation.try_into().unwrap(),
+    }
+}
+
+async fn snapshot(store: &S3, placement: &Placement, captured_at_ms: u64, tag: bool) -> Manifest {
+    let mut manifest = manifest();
+    manifest.account_id = Some(ACCOUNT.into());
+    manifest.source.id = placement.sandbox_id;
+    manifest.captured_at_ms = captured_at_ms;
+    let chunk = vec![captured_at_ms as u8; CHUNK as usize];
+    let digest = checksum(&chunk);
+    manifest.chunks = vec![Chunk {
+        index: 0,
+        sha256: digest.clone(),
+    }];
+    let mut guard = store.transfer().await.unwrap();
+    guard.put_chunk(&digest, chunk).await.unwrap();
+    if tag {
+        guard.commit(&manifest, placement.generation).await.unwrap();
+    } else {
+        assert!(
+            store
+                .put(
+                    &store.manifest_key(manifest.id, Some(placement.sandbox_id)),
+                    serde_json::to_vec(&manifest).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap()
+        );
+    }
+    guard.release().await.unwrap();
+    manifest
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_preserves_restore_sources() {
+    let store = create_bucket().await;
+    let sandbox = Uuid::new_v4();
+    let gen1 = placement(sandbox, 1);
+    let gen2 = placement(sandbox, 2);
+    let unknown = placement(Uuid::new_v4(), 2);
+
+    let base = snapshot(&store, &gen1, 1, false).await;
+    let old_branch = snapshot(&store, &gen1, 5, true).await;
+    let expired = snapshot(&store, &gen2, 2, true).await;
+    let newest = snapshot(&store, &gen2, 3, true).await;
+    let other_host = snapshot(&store, &unknown, 4, true).await;
+    let mut transfer = store.transfer().await.unwrap();
+    transfer.pin_source(&gen2, sandbox, base.id).await.unwrap();
+    transfer.release().await.unwrap();
+
+    let (_, object) = store.read_manifest(base.id, Some(sandbox)).await.unwrap();
+    assert_eq!(object.generation, None);
+    assert_eq!(object.generation().unwrap(), INITIAL_GENERATION);
+    let (_, object) = store.read_manifest(newest.id, Some(sandbox)).await.unwrap();
+    assert_eq!(object.generation.as_deref(), Some("2"));
+    assert!(
+        serde_json::from_slice::<Value>(&object.data)
+            .unwrap()
+            .get("generation")
+            .is_none()
+    );
+
+    let later = pp_vmm::unix_millis().unwrap() as i64 + 8 * ORPHAN_GRACE_MS;
+    let maintenance = open_store(store.bucket.clone(), "maintenance").await;
+    assert_eq!(
+        maintenance
+            .gc(later, 7, false)
+            .await
+            .unwrap()
+            .expired_manifests,
+        1
+    );
+    let applied = maintenance.gc(later, 7, true).await.unwrap();
+    assert_eq!(applied.expired_manifests, 1);
+    assert_eq!(applied.unreferenced_chunks, 1);
+    assert_eq!(
+        store.manifest(expired.id, Some(sandbox)).await,
+        Err(BackupError::Missing)
+    );
+    for m in [&base, &old_branch, &newest, &other_host] {
+        assert_eq!(
+            store.manifest(m.id, Some(m.source.id)).await.as_ref(),
+            Ok(m)
+        );
+        assert!(
+            store
+                .get_chunk(&m.chunks[0].sha256, CHUNK as usize)
+                .await
+                .is_ok()
+        );
+    }
+
+    // Deleting a source generation cannot remove a different live generation's pin.
+    store.mark_deleted(&gen1).await.unwrap();
+    assert_eq!(
+        maintenance
+            .gc(later, 7, true)
+            .await
+            .unwrap()
+            .expired_manifests,
+        1
+    );
+    assert!(store.manifest(base.id, Some(sandbox)).await.is_ok());
+    store.mark_deleted(&gen2).await.unwrap();
+    assert_eq!(
+        maintenance
+            .gc(later, 7, true)
+            .await
+            .unwrap()
+            .expired_manifests,
+        2
+    );
+    assert!(
+        store
+            .list(None, Some(sandbox))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .list(None, Some(unknown.sandbox_id))
+            .await
+            .unwrap()
+            .items,
+        [other_host.id]
+    );
+}
+
+struct Worker(Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+#[ignore = "spawned by minio_state_backup_round_trip_recovers_killed_workers"]
+async fn backup_crash_worker() {
+    let bucket = std::env::var("PP_TEST_CRASH_BUCKET").unwrap();
+    let marker = std::env::var_os("PP_TEST_CRASH_MARKER").unwrap();
+    let cleanup = std::env::var("PP_TEST_CRASH_CLEANUP").unwrap() == "true";
+    let store = open_store(bucket, DEAD_HOST).await;
+    let mut guard = store.acquire(cleanup, None).await.unwrap();
+    // Pause at an acknowledged S3 boundary to isolate process failure from
+    // the separate risk of a request still executing on the storage service.
+    let data = b"incomplete export".to_vec();
+    let digest = checksum(&data);
+    if cleanup {
+        guard.delete(&store.chunk_key(&digest)).await.unwrap();
+    } else {
+        assert!(guard.put_chunk(&digest, data).await.unwrap());
+    }
+    std::fs::write(marker, guard.id.to_string()).unwrap();
+    std::future::pending::<()>().await;
+}
+
+fn signed_evidence(
+    store: &S3,
+    entry: &ObservedRegistration,
+    cleanup: bool,
+    state: &str,
+    key: &Ed25519KeyPair,
+) -> Result<Evidence, FenceError> {
+    let now = pp_vmm::unix_millis().unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "version": 1,
+        "bucket": store.bucket,
+        "prefix": store.prefix,
+        "holder": entry.registration.holder,
+        "cleanup": cleanup,
+        "owner": entry.owner,
+        "reference": "local child process observation",
+        "host_state": state,
+        "storage_quiesced": true,
+        "issued_at_ms": now,
+        "expires_at_ms": now + 60_000,
+    }))
+    .unwrap();
+    Evidence::verify(key.public_key().as_ref(), &bytes, key.sign(&bytes).as_ref())
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_recovers_killed_workers() {
+    let store = create_bucket().await;
+    let sandbox = placement(Uuid::new_v4(), 1);
+    let saved = snapshot(&store, &sandbox, 27, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+    for cleanup in [false, true] {
+        let marker = dir.path().join(cleanup.to_string());
+        let mut worker = Worker(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backup::s3::recovery_tests::backup_crash_worker",
+                    "--ignored",
+                ])
+                .env("PP_TEST_CRASH_BUCKET", &store.bucket)
+                .env("PP_TEST_CRASH_MARKER", &marker)
+                .env("PP_TEST_CRASH_CLEANUP", cleanup.to_string())
+                .spawn()
+                .unwrap(),
+        );
+        let holder: Uuid = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                assert!(worker.0.try_wait().unwrap().is_none());
+                if let Ok(marker) = std::fs::read_to_string(&marker)
+                    && let Ok(id) = marker.parse()
+                {
+                    break id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = store.registrations().await.unwrap();
+        let entry = if cleanup {
+            observed.gc.unwrap()
+        } else {
+            observed.transfers.into_iter().next().unwrap()
+        };
+        assert_eq!(entry.registration.holder, holder);
+        assert_eq!(entry.owner.as_ref().unwrap().host_id, DEAD_HOST);
+        assert!(matches!(
+            signed_evidence(&store, &entry, cleanup, "running", &key),
+            Err(FenceError::Unfenced)
+        ));
+        if cleanup {
+            assert!(matches!(store.transfer().await, Err(BackupError::Busy)));
+        } else {
+            assert!(matches!(
+                store.acquire(true, None).await,
+                Err(BackupError::Busy)
+            ));
+            store.transfer().await.unwrap().release().await.unwrap();
+        }
+
+        worker.0.kill().unwrap();
+        assert!(!worker.0.wait().unwrap().success());
+        let proof = signed_evidence(&store, &entry, cleanup, "stopped", &key).unwrap();
+        store.clear_registration(&proof).await.unwrap();
+        assert!(matches!(
+            store.clear_registration(&proof).await,
+            Err(FenceError::Mismatch)
+        ));
+        let guard = store.transfer().await.unwrap();
+        guard.release().await.unwrap();
+    }
+    let source = sandbox.sandbox_id;
+    assert_eq!(
+        store.list(None, Some(source)).await.unwrap().items,
+        [saved.id]
+    );
+    let restored = store.manifest(saved.id, Some(source)).await.unwrap();
+    let digest = restored.chunks[0].sha256.clone();
+    let mut registrations = store.registrations().await.unwrap();
+    assert!(registrations.gc.is_none());
+    assert!(registrations.transfers.is_empty());
+
+    // A trusted receipt cannot give an unattributed old registration an owner.
+    let legacy_json = [
+        json!(Uuid::new_v4()),
+        json!({"holder": Uuid::new_v4(), "started_at_ms": 1}),
+    ];
+    for entry in legacy_json {
+        let legacy: Registration = serde_json::from_value(entry).unwrap();
+        store
+            .update_coordination::<BackupError>(|state| {
+                state.gc = Some(legacy.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        registrations = store.registrations().await.unwrap();
+        let mut entry = registrations.gc.unwrap();
+        assert!(entry.owner.is_none());
+        entry.owner = Some(Owner {
+            host_id: DEAD_HOST.into(),
+            boot_id: None,
+        });
+        let proof = signed_evidence(&store, &entry, true, "stopped", &key).unwrap();
+        assert!(matches!(
+            store.clear_registration(&proof).await,
+            Err(FenceError::Mismatch)
+        ));
+        store
+            .update_coordination::<BackupError>(|state| {
+                state.gc = None;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let service = BackupService::new(
+            Some(store),
+            Policy::default(),
+            1024 * CHUNK,
+            1024 * CHUNK,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        let handle = tokio::runtime::Handle::current();
+        let guard = handle
+            .block_on(service.store().unwrap().transfer())
+            .unwrap();
+        let mut disk = tempfile::tempfile().unwrap();
+        service
+            .download(&guard, &mut disk, &restored, CreateCheck::default())
+            .unwrap();
+        disk.rewind().unwrap();
+        let mut bytes = vec![0; CHUNK as usize];
+        disk.read_exact(&mut bytes).unwrap();
+        assert_eq!(checksum(&bytes), digest);
+        handle.block_on(guard.release()).unwrap();
+    })
+    .await
+    .unwrap();
+}

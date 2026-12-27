@@ -43,6 +43,7 @@ pub struct HostedRecord {
     pub sandbox: HostedSandbox,
     pub grant: Option<ContinuationGrant>,
     pub expires_at_ms: u64,
+    pub boot_id: Option<Uuid>,
 }
 
 pub enum HostedReceipt<T> {
@@ -252,8 +253,8 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO hosted_sandboxes
-             (account_id, host_id, sandbox_id, runtime_account_id, expires_at_ms, summary, grant)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (account_id, host_id, sandbox_id, runtime_account_id, expires_at_ms, summary, grant, boot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 attempt.account_id,
                 attempt.host_id,
@@ -265,7 +266,8 @@ impl Store {
                     .grant
                     .as_ref()
                     .map(serde_json::to_string)
-                    .transpose()?
+                    .transpose()?,
+                record.boot_id,
             ],
         )?;
         let outcome = CreateOutcome::Ready {
@@ -374,7 +376,7 @@ impl Store {
                 "SELECT h.summary, h.grant, COALESCE(
                     MIN(h.expires_at_ms, json_extract(l.change, '$.expires_at_ms')),
                     h.expires_at_ms
-                 ) FROM hosted_sandboxes AS h
+                 ), h.boot_id FROM hosted_sandboxes AS h
              JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
              LEFT JOIN hosted_lease_changes AS l ON ?5
                AND l.account_id = h.account_id AND l.host_id = h.host_id
@@ -442,15 +444,14 @@ impl Store {
 
     pub fn due_hosted(&self, now: u64) -> Result<Vec<Target>, StoreError> {
         Ok(self.db.prepare_cached(
-            "SELECT h.account_id, h.host_id, h.sandbox_id, json_extract(h.summary, '$.target.generation')
+            r#"SELECT json_extract(h.summary, '$.target')
              FROM hosted_sandboxes AS h
              JOIN sandboxes AS s ON s.account_id = h.runtime_account_id AND s.id = h.sandbox_id
-             WHERE h.runtime_account_id = ?1 AND s.deleted = 0 AND json_type(s.labels, '$.\"ppr.ignore\"') IS NULL
+             WHERE h.runtime_account_id = ?1 AND s.deleted = 0 AND json_type(s.labels, '$."ppr.ignore"') IS NULL
                AND (json_extract(h.summary, '$.state') = 'running' OR expiry_pending = 1)
-               AND h.expires_at_ms <= ?2",
-        )?.query_map(params![self.account_id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?], |row| Ok(Target {
-            account_id: row.get(0)?, host_id: row.get(1)?, sandbox_id: row.get(2)?, generation: u64::from(row.get::<_, u32>(3)?),
-        }))?.collect::<Result<_, _>>()?)
+               AND h.expires_at_ms <= ?2"#,
+        )?.query_map(params![self.account_id, i64::try_from(now).map_err(|_| StoreError::Timestamp)?], |row| deserialize_column(row, 0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn finish_hosted_expiry(&mut self, id: Uuid) -> Result<(), StoreError> {
@@ -808,6 +809,7 @@ fn hosted_record_row(row: &Row<'_>) -> rusqlite::Result<HostedRecord> {
             })
             .transpose()?,
         expires_at_ms: row.get::<_, i64>(2)? as u64,
+        boot_id: row.get(3)?,
     })
 }
 
@@ -830,4 +832,69 @@ fn save_receipt(
             mutation.fingerprint, outcome],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_v9_hosted_records_with_their_generation_and_an_unknown_boot() {
+        let db = Connection::open_in_memory().unwrap();
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_admission.sql"),
+            include_str!("../migrations/0003_sandbox_death.sql"),
+            include_str!("../migrations/0004_create_publication.sql"),
+            include_str!("../migrations/0005_create_reclaim.sql"),
+            include_str!("../migrations/0006_hosted.sql"),
+            include_str!("../migrations/0007_hosted_leases.sql"),
+            include_str!("../migrations/0008_hosted_data.sql"),
+            include_str!("../migrations/0009_teardown_fence.sql"),
+        ] {
+            db.execute_batch(migration).unwrap();
+        }
+        let id = Uuid::new_v4();
+        let summary = serde_json::json!({
+            "target": {"account_id": "account", "host_id": "host", "sandbox_id": id, "generation": 1},
+            "profile_id": "agent", "profile_revision": "rev-1", "revision": 1,
+            "state": "running", "metadata": {}, "data_origin": "https://host.example",
+            "observed_at": "2026-12-27T00:00:00Z",
+            "lease": {"ready_at": "2026-12-27T00:00:00Z", "expires_at": "2026-12-27T00:05:00Z",
+                      "maximum_expires_at": "2026-12-27T00:10:00Z"},
+        });
+        db.execute_batch(
+            "INSERT INTO hosted_enrollment (account_id, host_id, origin)
+             VALUES ('account', 'host', 'https://host.example');
+             INSERT INTO nodes VALUES ('local', 'node', '1');
+             INSERT INTO templates VALUES ('local', 'agent', 'image', 'kernel');
+             INSERT INTO profiles VALUES ('local', 'agent', 'agent', '{}');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sandboxes (account_id, id, profile_id, template_id, node_id, state, labels,
+                                   created_at_ms, ready)
+             VALUES ('local', ?1, 'agent', 'agent', 'node', 'running', '{}', 1, 1)",
+            [id],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO hosted_sandboxes (account_id, host_id, sandbox_id, runtime_account_id,
+                                          expires_at_ms, summary)
+             VALUES ('account', 'host', ?1, 'local', 1, ?2)",
+            params![id, summary.to_string()],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
+        let store = Store::initialize(db, "local", None).unwrap();
+        let version: u32 = store
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let target = store.hosted_target(id).unwrap().unwrap();
+        assert_eq!(target.generation, 1);
+        let record = store.hosted_record(&target).unwrap().unwrap();
+        assert_eq!(record.sandbox.target, target);
+        assert_eq!(record.boot_id, None);
+    }
 }

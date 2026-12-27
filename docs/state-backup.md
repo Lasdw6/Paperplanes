@@ -24,6 +24,7 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_BUCKET</code> | Existing S3 bucket. Setting this enables the feature. |
 | <code>PP_BACKUP_PREFIX</code> | Object prefix. Defaults to <code>paperplanes</code>. The runtime appends <code>/v1/</code> for standalone backup and <code>/hosted/&lt;account&gt;/v1/</code> for hosted backup. |
 | <code>PP_BACKUP_HOSTED_ACCOUNT</code> | Hosted enrollment account ID. Pilot sets it from the local host configuration. Leave unset for standalone backup. |
+| <code>PP_BACKUP_HOST_ID</code> | Host identity for maintenance and standalone registrations. Defaults to the machine ID when available. Hosted exports and restores from an enrolled runtime use the enrollment host ID. |
 | <code>PP_BACKUP_REGION</code> | Signing region. Defaults to <code>AWS_REGION</code> or <code>us-east-1</code>. Use <code>auto</code> for R2. |
 | <code>PP_BACKUP_ENDPOINT</code> | Optional S3-compatible endpoint. Custom endpoints use path-style requests. Use HTTPS across networks. |
 | <code>PP_BACKUP_SSE</code> | Defaults to <code>aes256</code>, which requests SSE-S3 on every PUT. Use <code>bucket</code> if the provider implements encryption as a bucket property. Verify that bucket's encryption before using this mode. |
@@ -180,11 +181,29 @@ Run garbage collection from a maintenance machine with the same bucket
 configuration. The default command previews the work and uses a 7-day
 retention period. Set <code>PP_BACKUP_RETENTION_DAYS</code> or pass
 <code>--retain-days</code> to change it. For hosted storage, set the same
-<code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates all manifests, deletes expired
-manifests, and deletes unreferenced chunks older than 24 hours. The preview
-can run during transfers. It reports what its scan observed and includes
-the current GC and transfer registrations with each holder's operation ID
-and age in seconds.
+<code>PP_BACKUP_HOSTED_ACCOUNT</code> on the maintenance machine. Retention validates
+all manifests before deleting eligible expired manifests and unreferenced
+chunks older than 24 hours. Hosted cleanup keeps the most recent completed
+snapshot of each generation without a deletion marker. A confirmed hosted
+delete writes a generation-specific marker to the shared prefix when backup
+storage is available. Cleanup treats missing markers as unknown and keeps
+the snapshot, including for sandboxes from other hosts or older runtimes.
+
+A hosted restore pins its exact source snapshot before releasing its
+transfer registration. That snapshot stays eligible for restore even if
+its source sandbox is deleted. Deleting the restored sandbox's generation
+releases the pin. An interrupted restore can leave a conservative pin.
+Restores that predate pinning have no recorded source pin.
+
+The generation is S3 user metadata on the manifest object. Missing metadata
+means generation 1. The manifest body, chunk layout and coordination
+exclusion are compatible with earlier runtimes. Use an updated maintenance
+binary for retention on a shared hosted prefix. Earlier maintenance
+binaries apply the previous age-only retention rule.
+
+The preview can run during transfers. It reports what its scan observed
+and includes each holder's operation ID, age in seconds, and owner when
+known.
 
 Exports and restores register in <code>coordination.json</code> at the root of
 the standalone or account-specific namespace.
@@ -217,10 +236,51 @@ read reports <code>recovery.backup.coordination_error</code> and also
 degrades backup health. A successful probe clears this coordination
 failure once the record is healthy again.
 
-To recover, stop every node and maintenance process using that prefix,
-confirm that outstanding S3 requests have settled, then remove the current
-<code>coordination.json</code> object with the maintenance credential.
-Restart the nodes after clearing the record.
+To clear an individual registration, use a trusted fencing authority's
+signed receipt and the maintenance credential. The authority must verify
+that the exact owner reported by the preview is stopped or terminated
+and confirm its outstanding storage requests have settled before
+issuing the receipt. Storage may still apply an unacknowledged PUT or
+DELETE after its caller stops. Keep the owner fenced until clearing
+finishes. Obtain the authority's public key through trusted local
+configuration.
+
+~~~sh
+paperplanes backup-clear-registration \
+  --authority-key fence-public.raw --evidence evidence.json --signature evidence.sig
+~~~
+
+The command accepts a raw 32-byte Ed25519 public key and a raw 64-byte
+detached signature over the original JSON bytes. The receipt's validity
+window can be at most five minutes. Use <code>cleanup: true</code> for
+exclusive GC and <code>cleanup: false</code> for a transfer. Copy the
+owner and holder from the GC preview. Include the bucket and complete
+account or standalone prefix with its trailing slash.
+
+~~~json
+{
+  "version": 1,
+  "bucket": "backup-example",
+  "prefix": "paperplanes/hosted/example-account/v1/",
+  "holder": "b23c11de-8af5-4bf6-be64-93fad95e39c3",
+  "cleanup": true,
+  "owner": {"host_id": "host-1", "boot_id": "fe0c87da-3c55-458e-a40a-e417a2610ee5"},
+  "reference": "backup-fence-record-42",
+  "host_state": "stopped",
+  "storage_quiesced": true,
+  "issued_at_ms": 1798329600000,
+  "expires_at_ms": 1798329660000
+}
+~~~
+
+Clearing is conditional on the current registration and removes only the
+named holder. Older registrations can lack an owner. An earlier binary can
+also drop owner information when rewriting the coordination record.
+For unattributed entries, use the offline recovery procedure. Stop every node
+and maintenance process using that prefix, confirm that outstanding storage
+requests have settled, then remove the current <code>coordination.json</code>
+object with the maintenance credential. Restart the nodes after clearing the
+record.
 
 GC removes current objects. If bucket versioning is enabled, use the
 provider's noncurrent-version retention policy to reclaim historical

@@ -74,6 +74,18 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Clear a single backup registration with a trusted fencing receipt.
+    BackupClearRegistration {
+        /// Trusted fencing authority's raw 32-byte Ed25519 public key.
+        #[arg(long)]
+        authority_key: PathBuf,
+        /// Exact JSON bytes signed by the authority.
+        #[arg(long)]
+        evidence: PathBuf,
+        /// Detached raw 64-byte Ed25519 signature.
+        #[arg(long)]
+        signature: PathBuf,
+    },
     /// Start the Linux Firecracker node with a systemd-activated Unix socket.
     #[cfg(target_os = "linux")]
     Node {
@@ -407,6 +419,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 .await
                 .map_err(|error| io::Error::other(format!("backup GC failed: {error:?}")))?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::BackupClearRegistration {
+            authority_key,
+            evidence,
+            signature,
+        } => {
+            pp_server::clear_backup_registration(
+                &fs::read(authority_key)?,
+                &fs::read(evidence)?,
+                &fs::read(signature)?,
+            )
+            .await?;
         }
         Command::Version { upgrade_compat } => {
             #[cfg(target_os = "linux")]
