@@ -85,6 +85,10 @@ class RetainedMountUnavailable(RetainedArchiveUncertain):
     """The archive inventory could not be read and can be retried."""
 
 
+class SandboxMountUnavailable(ValueError):
+    """The configured sandbox filesystem is absent."""
+
+
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, timeout=kwargs.pop("timeout", 90), **kwargs)
 
@@ -327,9 +331,10 @@ def sandbox_path():
         raise ValueError("The sandbox directory is missing from the runtime install metadata and node.env")
     directory = Path(path)
     info = directory.stat()
+    if info.st_dev == DATABASE.parent.stat().st_dev:
+        raise SandboxMountUnavailable(f"{directory}: the runtime needs a separately mounted sandbox filesystem")
     if (not directory.is_absolute() or directory != directory.resolve() or info.st_uid != 0
-            or info.st_mode & 0o022 or info.st_dev == DATABASE.parent.stat().st_dev
-            or (directory / "base-images").is_symlink()):
+            or info.st_mode & 0o022 or (directory / "base-images").is_symlink()):
         raise ValueError("The runtime needs a root-owned, separately mounted sandbox filesystem")
     return directory
 
@@ -1057,7 +1062,7 @@ def check_offline_archives(release, *, hold_supported):
     reasons = []
     try:
         counts = blockers(include_node=False, release=release, hold_supported=hold_supported, reasons=reasons)
-    except OSError as error:
+    except (OSError, SandboxMountUnavailable) as error:
         raise RetainedMountUnavailable(f"Could not read retained archives before restart: {error}") from error
     except OP_ERRORS as error:
         raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
@@ -1494,8 +1499,9 @@ def execute(request, *, accepted_deadline=None):
                 print(f"Host operation {operation} is waiting: {reason}", file=sys.stderr)
             if any(counts.values()):
                 return
+            checkpoint_root = sandbox_path()
             try:
-                require_no_sleep_checkpoints(sandbox_path())
+                require_no_sleep_checkpoints(checkpoint_root)
             except ValueError:
                 finish("failed", "sleep_checkpoints_present")
                 return

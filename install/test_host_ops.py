@@ -56,6 +56,16 @@ class HostOperationsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sandbox directory is missing"):
                     ops.sandbox_path()
 
+    def test_unmounted_sandbox_directory_reports_the_mount_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            mount = directory / "sandbox"
+            mount.mkdir()
+            (directory / "sandbox-dir").write_text(str(mount))
+            with patch.multiple(ops, RUNTIME=directory, CONFIG=directory, DATABASE=directory / "catalog"):
+                with self.assertRaisesRegex(ops.SandboxMountUnavailable, "separately mounted"):
+                    ops.sandbox_path()
+
     def test_uninstall_recognizes_only_the_legacy_base_image_in_the_configured_mount(self):
         with tempfile.TemporaryDirectory() as folder:
             sandbox_dir = Path(folder) / "sandboxes"
@@ -828,8 +838,14 @@ class CutoverTest(unittest.TestCase):
 
     def test_unreadable_sleep_checkpoints_reopen_without_stopping_runtime(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
-        with patch.object(ops, "require_no_sleep_checkpoints",
-                          side_effect=PermissionError("sandbox mount unavailable")):
+        iterdir = Path.iterdir
+
+        def read_directory(path):
+            if path == self.sandboxes / "jails":
+                raise PermissionError("sandbox mount unavailable")
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", read_directory):
             self.execute()
         self.assertEqual(self.phase(), "failed")
         self.assertEqual(self.runtime.read_bytes(), OLD)
@@ -885,6 +901,7 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(any(call.args[:2] == ("systemctl", "stop") and ops.PILOT in call.args
                              for call in self.systemctl.call_args_list))
 
+        ops.sandbox_path.side_effect = ops.SandboxMountUnavailable("sandbox filesystem is not mounted")
         with patch.object(ops, "restore", side_effect=AssertionError("rewrote files while the mount was unreadable")):
             ops.poll_inbox()
         self.assertEqual(self.phase(), "recovery_required")
