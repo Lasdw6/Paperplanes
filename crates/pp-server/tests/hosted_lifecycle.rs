@@ -1674,6 +1674,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                 }});
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":case != FailedRunningRelease,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
@@ -1735,7 +1736,11 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     }
     let capture = uuid::Uuid::new_v4();
     let (disk, status) = match case {
-        CompletedRunningCapture => (HostedDisk::Capture(Some(capture)), "complete"),
+        CompletedRunningCapture => {
+            // Background observation can already have marked the sandbox dead.
+            source.state = pp_api::SandboxState::Running;
+            (HostedDisk::Capture(Some(capture)), "complete")
+        }
         WrongSandboxCapture => {
             source.state = pp_api::SandboxState::Dead;
             source.id = uuid::Uuid::new_v4();
