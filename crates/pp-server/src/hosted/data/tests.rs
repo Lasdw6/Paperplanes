@@ -625,7 +625,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         verifier: Arc::clone(&verifier),
         active: Arc::new(Mutex::new(Vec::new())),
         wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
-        upload_bodies: Arc::new(tokio::sync::Semaphore::new(64)),
+        upload_bodies: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(HostedDataCredentials {
             trust_admin: RuntimeToken::new("signers").unwrap(),
             local_operator: RuntimeToken::new("operator").unwrap(),
@@ -1027,9 +1027,27 @@ fn awake_requests_do_not_consume_a_wake_hold() {
 }
 
 #[test]
-fn stalled_uploads_are_only_limited_when_sleep_is_enabled() {
-    let bodies = tokio::sync::Semaphore::new(1);
-    let _stalled = upload_permit(&bodies, true).unwrap();
-    assert!(upload_permit(&bodies, true).is_err());
-    assert!(upload_permit(&bodies, false).unwrap().is_none());
+fn stalled_uploads_are_limited_for_each_sandbox_and_only_with_sleep() {
+    let holds = Arc::new(Mutex::new(WakeHolds::default()));
+    let id = Uuid::new_v4();
+    let _stalled = (0..8)
+        .map(|_| upload_hold(&holds, id, true).unwrap())
+        .collect::<Vec<_>>();
+    assert!(upload_hold(&holds, id, true).is_err());
+    assert!(upload_hold(&holds, Uuid::new_v4(), true).unwrap().is_some());
+    assert!(upload_hold(&holds, id, false).unwrap().is_none());
+}
+
+#[test]
+fn a_disk_start_is_reported_to_data_clients() {
+    let mut headers = HeaderMap::new();
+    report_boot(&mut headers, 1, false);
+    assert_eq!(headers["paperplanes-boot"], "1");
+    assert!(!headers.contains_key("paperplanes-wake-reason"));
+    report_boot(&mut headers, 2, true);
+    assert_eq!(headers["paperplanes-boot"], "2");
+    assert_eq!(
+        headers["paperplanes-wake-reason"],
+        "memory_checkpoint_unavailable"
+    );
 }

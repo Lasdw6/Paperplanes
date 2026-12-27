@@ -51,9 +51,13 @@ with growing delays. An explicit management wake can start a new attempt
 after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
 for that boot. A request waiting for wake can hold for up to 30 seconds,
-with at most eight holds per sandbox and 64 per host. Upload bodies have a
-separate concurrency limit. After a host reboot, wake remains blocked pending
-placement confirmation. While asleep, the sandbox consumes disk capacity
+with at most eight holds per sandbox and 64 per host. While sleep is
+enabled, upload bodies have the same limits, counted separately. After a host
+reboot, a hosted sandbox stays asleep pending placement confirmation. A
+standalone sandbox starts from disk once its owner sends
+`"allow_memory_loss":true`. If the saved memory cannot be read for 20
+seconds, wake treats it as lost. Lease renewals continue while wake verifies
+the image. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or
 `PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
@@ -66,6 +70,18 @@ Sleeping images are local only. Configured backups clone the quiescent
 writable disk and upload it in the background. Sleeping lease expiry
 discards the memory image and retains the disk for final backup and release.
 Wake or delete sleeping sandboxes before replacing the runtime.
+
+At startup, a jail with damaged records is renamed to
+`<id>.quarantined-<id>` in the instances directory instead of being deleted.
+It keeps its disk. If its sandbox cannot be identified from any record, no
+hosted disk on that node can be confirmed missing, so quota stays held and a
+drained upgrade is refused. The error names the directory. Copy the disk you
+need from its `root` directory, move the quarantined directory out of the
+instances directory, then retry. The next check runs without a restart.
+
+Changing the `sleep` section in a profile file after the profile was first
+registered does not change the stored policy, including turning sleep off.
+Use `PUT /hosted/v1/sleep-policy`.
 
 ## Measuring on a real host
 

@@ -1733,6 +1733,7 @@ mod tests {
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
+            sleep_unreadable_ms: 0.into(),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
             lease_expired: AtomicBool::new(false),

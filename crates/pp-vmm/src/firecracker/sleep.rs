@@ -10,8 +10,12 @@ pub(super) const BLOCK_GUESTS: usize = usize::MAX;
 const CAPTURING: u8 = 1;
 const REQUESTED: u8 = 2;
 const COMMITTING: u8 = 3;
+const VERIFYING: u8 = 4;
 const STATE_BUDGET_MIB: u64 = 16;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
+// A checkpoint that stays unreadable for this long is treated as lost.
+const MAX_UNREADABLE_MS: u64 = 20_000;
 
 fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec: u32) -> Duration {
     // Snapshot write and sync, then one full verification read, with fixed RPC headroom.
@@ -126,6 +130,15 @@ impl FileStamp {
     }
 }
 
+// Identifies a set-aside jail whose other records are damaged.
+pub(super) fn journal_sandbox(directory: &Path) -> Option<Uuid> {
+    read_journal(directory)
+        .ok()
+        .flatten()
+        .map(|journal| journal.id)
+        .filter(|id| !id.is_nil())
+}
+
 fn read_journal(directory: &Path) -> io::Result<Option<Journal>> {
     let path = directory.join(JOURNAL);
     match fs::symlink_metadata(&path) {
@@ -182,6 +195,7 @@ thread_local! {
     pub(super) static FAIL_RECOVERY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_SLEEP_ABORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_SLEEP_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SLOW_SLEEP_VERIFY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_COLD_WAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static HOLD_SAVED_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -523,6 +537,10 @@ impl Machine {
             && read_journal(&self.directory)?.is_some_and(|journal| journal.phase == Phase::Asleep))
     }
 
+    pub(super) fn sleep_verifying(&self) -> bool {
+        self.sleep_demand.load(Ordering::Acquire) == VERIFYING
+    }
+
     pub(super) fn sleep_state(&self) -> Option<SleepState> {
         match self.sleep_phase.load(Ordering::Acquire) {
             1 => Some(SleepState::Sleeping),
@@ -553,6 +571,22 @@ impl Machine {
         );
     }
 
+    // Data and management wakes retry read errors. The first failure starts
+    // the clock, and a successful check resets it.
+    fn sleep_image_lost(&self, now_ms: u64) -> bool {
+        let now_ms = now_ms.max(1);
+        let since = match self.sleep_unreadable_ms.compare_exchange(
+            0,
+            now_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => now_ms,
+            Err(since) => since,
+        };
+        now_ms.saturating_sub(since) >= MAX_UNREADABLE_MS
+    }
+
     pub(super) fn releases_compute(&self) -> bool {
         matches!(
             self.sleep_state(),
@@ -562,7 +596,7 @@ impl Machine {
 
     // The only sender of SleepActivity. A VM reaches Wake only after this
     // succeeds, so a guest that does not advertise sleep receives neither.
-    fn sleep_probe(&self, sync_disks: bool) -> io::Result<SandboxActivity> {
+    fn sleep_probe(&self, sync_disks: bool, timeout: Duration) -> io::Result<SandboxActivity> {
         let health: pp_guest::HealthReply = guest(
             &self.root().join("run/guest.sock"),
             self.uid(),
@@ -573,11 +607,7 @@ impl Machine {
         if !health.supports_sleep() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let reply = self.guest(
-            Request::SleepActivity { sync_disks },
-            Duration::from_secs(30),
-            None,
-        )?;
+        let reply = self.guest(Request::SleepActivity { sync_disks }, timeout, None)?;
         match reply {
             Reply::SleepActivity {
                 background_processes,
@@ -795,6 +825,8 @@ fn usable_snapshot(
     compatibility: &Compatibility,
 ) -> io::Result<bool> {
     #[cfg(test)]
+    std::thread::sleep(SLOW_SLEEP_VERIFY.with(std::cell::Cell::get));
+    #[cfg(test)]
     if FAIL_SLEEP_VERIFY.with(std::cell::Cell::get) {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -944,7 +976,7 @@ impl Firecracker {
         let lifecycle = vm.lifecycle.try_lock();
         let changing_state = lifecycle.is_err() || vm.sleep_state().is_some();
         let mut result = if count == 0 && !changing_state {
-            match vm.sleep_probe(false) {
+            match vm.sleep_probe(false, PROBE_TIMEOUT) {
                 Ok(activity) => activity,
                 Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                     return Err(VmmError::SleepUnavailable);
@@ -1035,10 +1067,12 @@ impl Firecracker {
         vm: &Machine,
         policy: pp_profile::SleepPolicy,
     ) -> Result<(), VmmError> {
-        let activity = vm.sleep_probe(false).map_err(|error| match error.kind() {
-            io::ErrorKind::Unsupported => VmmError::SleepUnavailable,
-            _ => driver_error(error),
-        })?;
+        let activity =
+            vm.sleep_probe(false, PROBE_TIMEOUT)
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::Unsupported => VmmError::SleepUnavailable,
+                    _ => driver_error(error),
+                })?;
         if !idle_for_sleep(&activity, policy) {
             #[cfg(test)]
             if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
@@ -1060,6 +1094,9 @@ impl Firecracker {
         if pause_budget > MAX_CAPTURE_PAUSE {
             return Err(VmmError::SleepUnavailable);
         }
+        // Flush before taking the host-wide writer, so an unresponsive guest
+        // cannot stop other sandboxes from sleeping while it times out.
+        vm.sleep_probe(true, PROBE_TIMEOUT).map_err(driver_error)?;
         let _writer = self
             .sleep_writer
             .try_lock()
@@ -1111,8 +1148,11 @@ impl Firecracker {
         let mut paused_since = None;
         let mut committed_lease = None;
         let capture = (|| {
-            // Check again after guest sync, immediately before stopping vCPUs.
-            let flushed = vm.sleep_probe(true).map_err(driver_error)?;
+            // Check again immediately before stopping vCPUs. Little is left to
+            // flush, so a guest that needs longer stays awake.
+            let flushed = vm
+                .sleep_probe(true, Duration::from_secs(5))
+                .map_err(driver_error)?;
             if !idle_for_sleep(&flushed, policy) {
                 #[cfg(test)]
                 if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
@@ -1308,7 +1348,11 @@ impl Firecracker {
         {
             return Err(VmmError::NotFound(id));
         }
-        if journal.compatibility.boot_id != self.boot_id {
+        // Only a hosted sandbox can have moved to another server while this one
+        // was down. A standalone owner confirms by accepting the memory loss.
+        if journal.compatibility.boot_id != self.boot_id
+            && (journal.lease.is_some() || !allow_memory_loss)
+        {
             return Err(VmmError::BootConfirmationRequired);
         }
         let compatibility = self.sleep_compatibility(&vm).map_err(driver_error)?;
@@ -1338,8 +1382,34 @@ impl Firecracker {
         let memory_restored = if now >= journal.asleep_until_ms {
             false
         } else {
-            match usable_snapshot(&vm, &journal, &compatibility) {
-                Ok(usable) => usable,
+            vm.sleep_demand.store(VERIFYING, Ordering::Release);
+            let usable = usable_snapshot(&vm, &journal, &compatibility);
+            {
+                // Renewals run while the image is verified. Take the latest
+                // lease before anything else is written or started.
+                let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
+                vm.sleep_demand.store(0, Ordering::Release);
+                if let Err(error) = journal.refresh_lease(&vm.directory) {
+                    vm.set_sleep_state(prior);
+                    return Err(driver_error(error));
+                }
+            }
+            if journal
+                .lease
+                .is_some_and(|lease| lease.due(self.boot_id, journal.compatibility.boot_id))
+            {
+                vm.set_sleep_state(prior);
+                return Err(VmmError::NotFound(id));
+            }
+            match usable {
+                Ok(usable) => {
+                    vm.sleep_unreadable_ms.store(0, Ordering::Release);
+                    usable
+                }
+                Err(error) if leases::boot_millis().is_ok_and(|now| vm.sleep_image_lost(now)) => {
+                    tracing::error!(sandbox = %id, %error, "saved memory stayed unreadable; using the disk");
+                    false
+                }
                 Err(error) => {
                     vm.set_sleep_state(prior);
                     tracing::debug!(sandbox = %id, %error, "checkpoint verification will retry");
@@ -1359,6 +1429,8 @@ impl Firecracker {
             }
             // A partially started disk boot may change the writable drive.
             journal.invalidate_backup_epoch(now);
+            // The cold VM belongs to this boot, not to the one that saved it.
+            journal.compatibility = compatibility;
             Phase::Waking
         };
         // A crash during load can return to Asleep after killing the paused loader.
@@ -1581,6 +1653,7 @@ impl Firecracker {
                 reserved_disk_mib: AtomicU64::new(reserved),
                 sleep_image_mib: AtomicU64::new(journal.storage_mib()),
                 verified_sleep_image: Mutex::new(None),
+                sleep_unreadable_ms: 0.into(),
                 retain_disk: AtomicBool::new(journal.lease.is_some()),
                 hosted: AtomicBool::new(journal.lease.is_some()),
                 lease_expired: AtomicBool::new(false),
