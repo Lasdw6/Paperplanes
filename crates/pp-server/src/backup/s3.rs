@@ -561,8 +561,9 @@ impl S3 {
             extra: BTreeMap::new(),
         };
         // The cleanup CAS binds a read-only inventory to this exclusive batch.
-        let result = self
-            .update_coordination(|state| {
+        tokio::time::timeout(
+            OP_TIMEOUT,
+            self.claim_registration(id, gc, |state| {
                 if expected.is_some_and(|revision| revision != state.revision)
                     || state.gc.is_some()
                     || (gc && !state.transfers.is_empty())
@@ -594,20 +595,13 @@ impl S3 {
                     state.transfers.push(entry.clone());
                 }
                 Ok(())
-            })
-            .await;
-        if result == Err(BackupError::Unavailable) {
-            let key = format!("{}{COORDINATION}", self.prefix);
-            let observed = self.read_coordination(&key).await;
-            if !observed
-                .is_ok_and(|(state, _)| state.entries(gc).iter().any(|entry| entry.holder() == id))
-            {
-                tracing::error!(operation = %id, gc, "could not confirm state backup coordination");
-                result?;
-            }
-        } else {
-            result?;
-        }
+            }),
+        )
+        .await
+        .map_err(|_| {
+            tracing::error!(operation = %id, gc, "could not confirm state backup coordination");
+            BackupError::Unavailable
+        })??;
         Ok(Guard {
             store: self,
             id,
@@ -616,6 +610,87 @@ impl S3 {
             change: None,
             needs_inventory_rescan: false,
         })
+    }
+
+    async fn claim_registration(
+        &self,
+        id: Uuid,
+        gc: bool,
+        update: impl Fn(&mut Coordination) -> Result<(), BackupError>,
+    ) -> Result<(), BackupError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        for _ in 0..COORDINATION_ATTEMPTS {
+            let (mut state, etag) = self.read_coordination(&key).await?;
+            update(&mut state)?;
+            let body = state.encode_next_revision()?;
+            match self
+                .conditional_put(
+                    &key,
+                    body.clone(),
+                    "application/json",
+                    etag.as_deref(),
+                    None,
+                )
+                .await
+            {
+                Ok(true) => return Ok(()),
+                Ok(false) | Err(MutationError::Conflict) => {}
+                Err(MutationError::Unconfirmed) => {
+                    if self
+                        .confirm_registration(&key, etag.as_deref(), &body, id, gc)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error.backup_error()),
+            }
+        }
+        Err(BackupError::Busy)
+    }
+
+    async fn confirm_registration(
+        &self,
+        key: &str,
+        previous_etag: Option<&str>,
+        body: &[u8],
+        id: Uuid,
+        gc: bool,
+    ) -> Result<bool, BackupError> {
+        let mut delay = Duration::from_millis(25);
+        loop {
+            match self.read_coordination(key).await {
+                Ok((state, etag)) => {
+                    if state.entries(gc).iter().any(|entry| entry.holder() == id) {
+                        return Ok(true);
+                    }
+                    if etag.as_deref() != previous_etag {
+                        // Once the CAS version advances, the delayed PUT
+                        // cannot add this holder to a later version.
+                        return Ok(false);
+                    }
+                    // Replay only the identical conditional request. The two
+                    // PUTs compete for the same version and at most one wins.
+                    if let Ok(true) = self
+                        .conditional_put(
+                            key,
+                            body.to_vec(),
+                            "application/json",
+                            previous_etag,
+                            None,
+                        )
+                        .await
+                    {
+                        return Ok(true);
+                    }
+                }
+                Err(BackupError::Unavailable | BackupError::Busy) => {}
+                Err(error) => return Err(error),
+            }
+            let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
+            tokio::time::sleep(delay + Duration::from_millis(jitter as u64)).await;
+            delay = (delay * 2).min(Duration::from_millis(500));
+        }
     }
 
     async fn chunk_exists(&self, digest: &str, len: usize) -> Result<bool, BackupError> {

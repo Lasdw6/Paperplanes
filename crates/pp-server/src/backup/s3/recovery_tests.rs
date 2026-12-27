@@ -1550,9 +1550,17 @@ async fn minio_state_backup_round_trip_cleanup_yields_to_exports_at_2400_snapsho
             }
         });
     }
-    while writes_completed.load(Ordering::Relaxed) < 8 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while writes_completed.load(Ordering::Relaxed) < 8 {
+            if let Some(exporter) = exporters.try_join_next() {
+                exporter.unwrap();
+                panic!("exporter stopped before cleanup started");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("exporters did not warm up before cleanup");
     let exports_before = writes_completed.load(Ordering::Acquire);
     let started = Instant::now();
     let lock_limit = Duration::from_secs(15);

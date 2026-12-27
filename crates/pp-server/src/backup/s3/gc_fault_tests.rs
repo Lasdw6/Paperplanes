@@ -24,6 +24,7 @@ const ACCOUNT: &str = "fault-fixture";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Write {
     Lock,
+    Transfer,
     Started,
     Policy,
     Journal,
@@ -102,6 +103,10 @@ impl MemoryBucket {
                     Write::Lock
                 } else if !old["gc"].is_null() {
                     Write::Release
+                } else if next["transfers"].as_array().map_or(0, Vec::len)
+                    > old["transfers"].as_array().map_or(0, Vec::len)
+                {
+                    Write::Transfer
                 } else {
                     Write::Other
                 }
@@ -1386,6 +1391,44 @@ async fn cleanup_drains_1500_chunks_with_random_hosted_deletion_intervals() {
 #[tokio::test]
 async fn cleanup_drains_1500_chunks_with_frequent_restore_pins() {
     cleanup_during_marker_traffic(MarkerTraffic::Pins).await;
+}
+
+#[tokio::test]
+async fn registration_recovers_a_lost_conditional_write_without_creating_a_second_holder() {
+    for (gc, target) in [(false, Write::Transfer), (true, Write::Lock)] {
+        for fault in [Fault::LoseReply, Fault::LoseBeforeCommit] {
+            let (store, fixture, server) = bucket(target, fault).await;
+            let key = format!("{}{COORDINATION}", store.prefix);
+            let mut initial = Coordination::default();
+            fixture
+                .lock()
+                .unwrap()
+                .put(key.clone(), initial.encode_next_revision().unwrap());
+
+            let guard = store.acquire(gc, None).await.unwrap();
+            let (state, _) = store.read_coordination(&key).await.unwrap();
+            let entries = state.entries(gc);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].holder(), guard.id);
+            assert!(state.entries(!gc).is_empty());
+            {
+                let fixture = fixture.lock().unwrap();
+                assert_eq!(fixture.hits, 1);
+                assert_eq!(
+                    fixture
+                        .writes
+                        .iter()
+                        .filter(|&&write| write == target)
+                        .count(),
+                    if fault == Fault::LoseReply { 1 } else { 2 }
+                );
+            }
+            guard.release().await.unwrap();
+            let (state, _) = store.read_coordination(&key).await.unwrap();
+            assert!(state.entries(gc).is_empty());
+            server.abort();
+        }
+    }
 }
 
 async fn publish_during_cleanup(store: &S3, mut snapshot: Manifest) -> (bool, usize) {

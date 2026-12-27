@@ -260,9 +260,11 @@ replayed preview can still explain an orphan chunk after an earlier batch
 removed its retired manifest.
 
 Exports and restores register in <code>coordination.json</code> at the
-root of the prefix. Cleanup reads the inventory without the lock, then
-uses the coordination revision to verify that the inventory is still
-current when it acquires the lock. A transfer records its confirmed
+root of the prefix. If the registration write loses its reply, the
+runtime checks for the same holder and retries only the same conditional
+write while that version is current. Cleanup reads the inventory without
+the lock, then uses the coordination revision to verify that the
+inventory is still current when it acquires the lock. A transfer records its confirmed
 publications or marker changes in a bounded history in the same
 conditional write that removes its registration. A publication protects its
 referenced chunks. A restore pin protects its source manifest and chunks.
