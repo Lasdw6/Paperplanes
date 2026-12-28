@@ -299,17 +299,17 @@ impl Runtime {
                 return Ok(None);
             }
             if restoring
-                && !current.baseline
                 && current.internet_closed_version != 0
                 && self
                     .profile(type_id)?
                     .is_some_and(|profile| profile.egress.mode == EgressMode::Internet)
             {
-                let approved = store
-                    .hosted_type_version(&enrollment.account_id, type_id, &current.revision)?
-                    .is_some_and(|version| {
-                        version.internet_authorized_version > current.internet_closed_version
-                    });
+                let approved = !current.baseline
+                    && store
+                        .hosted_type_version(&enrollment.account_id, type_id, &current.revision)?
+                        .is_some_and(|version| {
+                            version.internet_authorized_version > current.internet_closed_version
+                        });
                 if !approved {
                     return Ok(None);
                 }
@@ -365,16 +365,22 @@ impl Runtime {
         let current = self
             .read_store()?
             .hosted_type(&enrollment.account_id, &request.type_id)?;
-        if let Some(current) = &current
-            && ((!request.retain_only
-                && (request.version < current.version
-                    || (request.version == current.version
-                        && (request.revision != current.revision
-                            || request.active != current.active
-                            || request.baseline.unwrap_or(false) != current.baseline))))
-                || (request.baseline == Some(true) && !current.baseline))
-        {
-            return Err(TypeError::Stale.into());
+        let stopping = !request.active && !request.retain_only;
+        if let Some(current) = &current {
+            // A stop acknowledged at capacity may still have the prior revision.
+            // Replaying that version cannot install a spec or reopen the type.
+            let stopped_replay = stopping && !current.active && request.version == current.version;
+            if !stopped_replay
+                && ((!request.retain_only
+                    && (request.version < current.version
+                        || (request.version == current.version
+                            && (request.revision != current.revision
+                                || request.active != current.active
+                                || request.baseline.unwrap_or(false) != current.baseline))))
+                    || (request.baseline == Some(true) && !current.baseline))
+            {
+                return Err(TypeError::Stale.into());
+            }
         }
         if !request.retain_only
             && current
@@ -394,6 +400,15 @@ impl Runtime {
             .profile("agent")?
             .filter(|_| self.installed_profiles.contains("agent"))
             .ok_or(TypeError::ImageMissing)?;
+        if request.baseline == Some(true)
+            && request.active
+            && base.egress.mode == EgressMode::Internet
+            && current
+                .as_ref()
+                .is_some_and(|row| row.internet_closed_version != 0)
+        {
+            return Err(TypeError::ApprovalRequired.into());
+        }
         let compiled = match &request.spec {
             Some(spec) => Some(spec.compile(
                 &request.type_id,
@@ -403,7 +418,6 @@ impl Runtime {
             )?),
             None => None,
         };
-        let stopping = !request.active && !request.retain_only;
         // A server must be able to stop offering a type even after its limits
         // change. Only a put that can enable creation or restore needs a probe.
         if let (Some(spec), Some(profile)) = (&request.spec, &compiled) {
@@ -480,6 +494,7 @@ impl Runtime {
                     .map_or(0, |saved| saved.internet_authorized_version);
                 let previous = prior.map_or(0, |prior| prior.internet_authorized_version);
                 let installed_open = request.type_id == "agent"
+                    && closed == 0
                     && current.as_ref().is_none_or(|row| row.baseline)
                     && base.egress.mode == EgressMode::Internet
                     && enrollment.profiles.contains_key("agent");
@@ -517,12 +532,23 @@ impl Runtime {
             internet_closed_version: closed,
         };
         let profile = compiled.filter(|compiled| compiled.id != base.id);
+        let stop_fallback = if !stopping {
+            None
+        } else if let Some(current) = &current {
+            Some((current.revision.as_str(), current.baseline))
+        } else {
+            enrollment
+                .profiles
+                .get(request.type_id.as_str())
+                .map(|enrolled| (enrolled.revision.as_str(), true))
+        };
         let mut store = self.store()?;
         let result = store
             .update_hosted_type(HostedTypeUpdate {
                 account: &enrollment.account_id,
                 current: (!request.retain_only).then_some(&activation),
                 retained: retained.as_ref(),
+                stop_fallback,
                 profile: profile.as_ref(),
                 now_ms: super::now_ms()?,
                 enrolled_agent: enrollment.profiles.contains_key("agent"),
@@ -538,7 +564,9 @@ impl Runtime {
             for id in result.removed_profiles {
                 profiles.remove(&id);
             }
-            if let Some(profile) = profile {
+            if !result.retained_skipped
+                && let Some(profile) = profile
+            {
                 profiles.insert(profile.id.clone(), Arc::new(profile));
             }
         }

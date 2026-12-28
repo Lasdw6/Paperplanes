@@ -292,6 +292,7 @@ fn restart_recovers_a_commit_before_the_api_updates_its_profiles() {
                 spec: canonical,
                 internet_authorized_version: 0,
             }),
+            stop_fallback: None,
             profile: Some(&profile),
             now_ms: 1,
             enrolled_agent: true,
@@ -623,6 +624,172 @@ fn a_stop_ignores_smaller_host_ceilings_and_does_not_approve_an_unknown_open_typ
     stop["version"] = json!(5);
     assert!(matches!(
         put(&runtime, &enrolled, stop),
+        Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+    ));
+}
+
+#[test]
+fn full_catalog_stops_an_existing_type_without_claiming_the_unseen_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("state.sqlite3");
+    let enrolled = enrollment();
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    profiles[0].egress.mode = EgressMode::Internet;
+    let open = || {
+        let runtime = Runtime::new(
+            Store::open(&database, "local").unwrap(),
+            &profiles,
+            None,
+            MAX,
+        )
+        .unwrap();
+        runtime.pin_hosted(&enrolled).unwrap();
+        runtime
+    };
+    let runtime = open();
+    let spec = fixtures()["presets"]["browser"]["spec"].clone();
+    let mut open_spec = spec.clone();
+    open_spec["internet"] = json!("open");
+    let offer = type_request(open_spec, "browser", 1);
+    let old_revision = offer["revision"].as_str().unwrap();
+    runtime
+        .put_hosted_type(
+            &enrolled,
+            serde_json::from_value(offer.clone()).unwrap(),
+            |_, _| Ok(1),
+        )
+        .unwrap();
+    assert!(matches!(
+        create(&runtime, &enrolled, "browser", old_revision, 1),
+        CreateOutcome::Ready { .. }
+    ));
+    for index in 0..199 {
+        let mut stopped = type_request(spec.clone(), &format!("reserved-{index:03}"), 1);
+        stopped["active"] = json!(false);
+        put(&runtime, &enrolled, stopped).unwrap();
+    }
+
+    let mut stop = type_request(spec.clone(), "browser", 2);
+    stop["active"] = json!(false);
+    let unseen_revision = stop["revision"].as_str().unwrap();
+    let result = put(&runtime, &enrolled, stop.clone()).unwrap();
+    assert_eq!(result.result, "applied");
+    assert_eq!(result.revision, unseen_revision);
+    let mut agent_stop = type_request(spec, "agent", 2);
+    agent_stop["active"] = json!(false);
+    put(&runtime, &enrolled, agent_stop).unwrap();
+
+    let assert_stopped = |runtime: &Runtime| {
+        let catalog = runtime.list_hosted_types(&enrolled.account_id).unwrap();
+        let rows = catalog["types"].as_array().unwrap();
+        let browser = rows.iter().find(|row| row["type_id"] == "browser").unwrap();
+        let agent = rows.iter().find(|row| row["type_id"] == "agent").unwrap();
+        assert_eq!(browser["revision"], old_revision);
+        assert_eq!(browser["version"], 2);
+        assert_eq!(browser["active"], false);
+        assert_eq!(agent["baseline"], true);
+        assert_eq!(agent["active"], false);
+        assert_eq!(agent["revision"], "enrolled-agent-r1");
+        assert_eq!(catalog["versions"].as_array().unwrap().len(), 200);
+        assert!(
+            !catalog["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["revision"] == unseen_revision && row["type_id"] == "browser")
+        );
+        assert!(matches!(
+            create(runtime, &enrolled, "browser", unseen_revision, 2),
+            CreateOutcome::Rejected {
+                reason: RejectionReason::ProfileUnavailable,
+                ..
+            }
+        ));
+        let store = runtime.read_store().unwrap();
+        assert!(
+            runtime
+                .select_hosted_type(&store, &enrolled, "browser", unseen_revision, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .select_hosted_type(&store, &enrolled, "browser", old_revision, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .hosted_baseline(&store, &enrolled, "agent", "enrolled-agent-r1", true)
+                .unwrap()
+                .is_none()
+        );
+    };
+    assert_stopped(&runtime);
+    drop(runtime);
+
+    let runtime = open();
+    assert_stopped(&runtime);
+    assert_eq!(put(&runtime, &enrolled, stop).unwrap().result, "unchanged");
+    assert!(matches!(
+        put(&runtime, &enrolled, offer),
+        Err(RuntimeError::SandboxType(TypeError::Stale))
+    ));
+    let mut baseline_offer = fixtures()["baseline"]["offer"].clone();
+    baseline_offer["account_id"] = json!(enrolled.account_id);
+    baseline_offer["host_id"] = json!(enrolled.host_id);
+    baseline_offer["version"] = json!(3);
+    assert!(matches!(
+        put(&runtime, &enrolled, baseline_offer),
+        Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+    ));
+}
+
+#[test]
+fn an_inactive_retain_only_put_still_checks_host_limits() {
+    let mut enrolled = enrollment();
+    enrolled.retained_disk_limit_mib = NonZeroU32::new(4096).unwrap();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let mut retain = fixtures()["runtime_put"].clone();
+    retain["active"] = json!(false);
+    retain["retain_only"] = json!(true);
+    assert!(matches!(
+        put(&runtime, &enrolled, retain),
+        Err(RuntimeError::SandboxType(TypeError::TooLarge {
+            resource: "disk_mb",
+            ..
+        }))
+    ));
+    let catalog = runtime.list_hosted_types(&enrolled.account_id).unwrap();
+    assert_eq!(catalog, json!({"types": [], "versions": []}));
+}
+
+#[test]
+fn an_old_approval_on_a_stopped_revision_cannot_carry_forward_after_a_close() {
+    let enrolled = enrollment();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let blocked = fixtures()["presets"]["browser"]["spec"].clone();
+    let mut open = blocked.clone();
+    open["internet"] = json!("open");
+    let initial = type_request(open.clone(), "browser", 1);
+    runtime
+        .put_hosted_type(
+            &enrolled,
+            serde_json::from_value(initial).unwrap(),
+            |_, _| Ok(1),
+        )
+        .unwrap();
+    put(&runtime, &enrolled, type_request(blocked, "browser", 2)).unwrap();
+    let mut stop = type_request(open.clone(), "browser", 3);
+    stop["active"] = json!(false);
+    put(&runtime, &enrolled, stop.clone()).unwrap();
+    let catalog = runtime.list_hosted_types(&enrolled.account_id).unwrap();
+    assert_eq!(catalog["types"][0]["revision"], stop["revision"]);
+    assert_eq!(catalog["types"][0]["internet_closed_version"], 2);
+    open["lease"]["default_seconds"] = json!(900);
+    let edit = type_request(open, "browser", 4);
+    assert!(matches!(
+        put(&runtime, &enrolled, edit),
         Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
     ));
 }

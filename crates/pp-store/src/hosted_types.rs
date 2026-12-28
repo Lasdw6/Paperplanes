@@ -31,6 +31,9 @@ pub struct HostedTypeUpdate<'a> {
     pub account: &'a str,
     pub current: Option<&'a HostedTypeState>,
     pub retained: Option<&'a HostedTypeVersion>,
+    // The last stored revision (or enrolled Agent) can still be stopped
+    // if none of the retained revisions can be evicted.
+    pub stop_fallback: Option<(&'a str, bool)>,
     pub profile: Option<&'a Profile>,
     pub now_ms: u64,
     pub enrolled_agent: bool,
@@ -38,6 +41,7 @@ pub struct HostedTypeUpdate<'a> {
 
 pub struct HostedTypeUpdateResult {
     pub applied: bool,
+    pub retained_skipped: bool,
     pub removed_profiles: Vec<String>,
 }
 
@@ -191,7 +195,23 @@ impl Store {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     ).optional()?;
                     let Some((type_id, revision, catalog_id)) = old else {
-                        return Err(StoreError::TooManyHostedTypes);
+                        let (Some(current), Some((revision, baseline))) = (
+                            update.current.filter(|current| !current.active),
+                            update.stop_fallback,
+                        ) else {
+                            return Err(StoreError::TooManyHostedTypes);
+                        };
+                        tx.execute(
+                            "UPDATE hosted_types SET revision = ?3, baseline = ?4
+                             WHERE account_id = ?1 AND type_id = ?2",
+                            params![update.account, current.type_id, revision, baseline],
+                        )?;
+                        tx.commit()?;
+                        return Ok(HostedTypeUpdateResult {
+                            applied,
+                            retained_skipped: true,
+                            removed_profiles,
+                        });
                     };
                     tx.execute(
                         "DELETE FROM hosted_type_versions WHERE account_id = ?1 AND type_id = ?2 AND revision = ?3",
@@ -240,6 +260,7 @@ impl Store {
         tx.commit()?;
         Ok(HostedTypeUpdateResult {
             applied,
+            retained_skipped: false,
             removed_profiles,
         })
     }
