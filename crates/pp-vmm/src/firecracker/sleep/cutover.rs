@@ -152,12 +152,12 @@ impl CheckpointCheck {
         if record.owner != Some(MachineOwner::Sandbox(journal.id)) {
             return Err(io::Error::other("checkpoint and VM owners differ"));
         }
-        let disk_mib = disk_mib(&record.config.resources);
+        let reserved_mib = disk_mib(&record.config.resources);
         let lease = journal
             .lease
             .ok_or_else(|| io::Error::other("missing hosted lease"))?;
         if retained::held_sleep_lease(path, self.boot)?
-            != Some((journal.id, lease.lease, lease.boot_ms, disk_mib))
+            != Some((journal.id, lease.lease, lease.boot_ms, reserved_mib))
             || lease.window.deadline(lease.lease) != Some(lease.boot_ms)
         {
             return Err(io::Error::other("checkpoint and lease marker disagree"));
@@ -178,24 +178,15 @@ impl CheckpointCheck {
         if !fs::symlink_metadata(&record.root)?.is_dir() {
             return Err(io::Error::other("invalid checkpoint root directory"));
         }
-        let disk = record.root.join(rootfs::writable_drive(
-            record.config.image.rootfs_sha256.is_some(),
-        ));
-        let disk_stat = fs::symlink_metadata(&disk)?;
-        if !disk_stat.is_file()
-            || disk_stat.uid() != record.uid
-            || disk_stat.len() != disk_mib * 1024 * 1024
-        {
-            return Err(io::Error::other("invalid checkpoint writable disk"));
-        }
+        let disk = rootfs::verify_writable_disk(&record.root, &record.config, record.uid)?;
         let mut directory_paths = vec![
-            path.join(JOURNAL),
-            path.join("vm.json"),
-            path.join("retain.json"),
-            disk,
-            record.root.join(KERNEL),
-            record.root.join(SLEEP_MEMORY),
-            record.root.join(SLEEP_VMSTATE),
+            (path.join(JOURNAL), true),
+            (path.join("vm.json"), true),
+            (path.join("retain.json"), true),
+            (disk, true),
+            (record.root.join(KERNEL), false),
+            (record.root.join(SLEEP_MEMORY), true),
+            (record.root.join(SLEEP_VMSTATE), true),
         ];
         if let Some(digest) = &record.config.image.rootfs_sha256 {
             let lower = record.root.join(rootfs::base_name(digest)?);
@@ -207,21 +198,12 @@ impl CheckpointCheck {
                 self.verified_bases
                     .open(&lower, digest, CreateCheck::default())?;
             }
-            directory_paths.push(lower);
+            directory_paths.push((lower, false));
         }
         let observe_files = || -> io::Result<Vec<_>> {
             directory_paths
                 .iter()
-                .map(|file| {
-                    let meta = fs::symlink_metadata(file)?;
-                    if !meta.is_file() {
-                        return Err(io::Error::other(format!(
-                            "invalid checkpoint file {}",
-                            file.display()
-                        )));
-                    }
-                    Ok((FileStamp::read(file)?, meta.ctime(), meta.ctime_nsec()))
-                })
+                .map(|(file, private)| file_evidence(file, *private))
                 .collect()
         };
         let files = observe_files()?;
@@ -234,10 +216,44 @@ impl CheckpointCheck {
         let sleeper = Sleeper {
             sandbox_id: journal.id,
             lease: lease.lease,
-            disk_mib,
+            disk_mib: rootfs::writable_bytes(&record.config) / host::MIB,
             checkpoint_expires_at_ms: journal.asleep_until_ms,
             evidence: serde_json::json!({"journal": journal, "files": files}),
         };
         Ok((record, sleeper))
+    }
+}
+
+// Kernel and base-image hardlinks are shared with other jails. Adding or
+// removing a link changes ctime without modifying the checkpoint's asset.
+fn file_evidence(file: &Path, private: bool) -> io::Result<(FileStamp, Option<(i64, i64)>)> {
+    let meta = fs::symlink_metadata(file)?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "invalid checkpoint file {}",
+            file.display()
+        )));
+    }
+    Ok((
+        FileStamp::read(file)?,
+        private.then_some((meta.ctime(), meta.ctime_nsec())),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_checkpoint_assets_tolerate_new_hardlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let kernel = temp.path().join("kernel");
+        fs::write(&kernel, b"kernel").unwrap();
+        let before = file_evidence(&kernel, false).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        fs::hard_link(&kernel, temp.path().join("other-jail-kernel")).unwrap();
+        assert_eq!(file_evidence(&kernel, false).unwrap(), before);
+        fs::write(&kernel, b"new kernel contents").unwrap();
+        assert_ne!(file_evidence(&kernel, false).unwrap(), before);
     }
 }

@@ -4470,7 +4470,7 @@ mod tests {
         }
     }
 
-    fn agent_config() -> MachineConfig {
+    pub(super) fn agent_config() -> MachineConfig {
         let profile = pp_profile::built_in_profiles()
             .unwrap()
             .into_iter()
