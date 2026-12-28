@@ -219,31 +219,52 @@ recovery because Pilot uses them as receipts for spent operation IDs.
 
 ### Clear a recovery-required operation
 
-If the retained disk mount or an individual archive file cannot be read
-during cutover or rollback, Pilot reports recovery required while the runtime
-stays fenced. Restore access to the affected storage and let the host
-operations timer retry the rollback. The executor verifies
-the retained archives before restarting the old runtime. Use the steps below
-if recovery still needs operator intervention.
+Read the operation's `<id>.result.json` for the archive and error. If a
+mount or archive read fails, the host stays fenced and the timer retries
+rollback when storage is readable. Permanent problems such as a missing,
+symlinked, or damaged archive record need operator repair.
 
-1. Stop `paperplanes-host-ops.timer` and `paperplanes-host-ops.service`. Read
-   the operation ID from the request inside
+After repairing the archive and verifying that its contents match the
+drained catalog, resume the original operation with:
+
+```sh
+sudo paperplanes-host-ops --resume-retained-recovery OPERATION
+```
+
+Use the operation ID from the active record. The command rechecks the
+archives and resumes rollback under the existing hold. It keeps the
+operation journal and checks Pilot readiness before reopening admission.
+Check the result file if verification still fails.
+
+If an archive cannot be repaired and the sandbox owner accepts losing its
+final local state, use the manual procedure below.
+
+1. Stop `paperplanes-host-ops.timer`, `paperplanes-host-ops.service`,
+   `paperplanes-server.service`, `paperplanes-node.socket`, and
+   `paperplanes-node.service`. Read the operation ID from the request inside
    `/var/lib/paperplanes-host-ops/active-v2.json` (or `active.json` for a legacy
-   operation) and confirm its status is `recovery_required`. Keep the matching `work/<id>/` directory,
-   status files, live SQLite database and any WAL for investigation.
+   operation) and confirm its status is `recovery_required`. Keep
+   `work/<id>/`, the status files, the live SQLite database, and any WAL.
 2. Repair the files and database as a compatible pair while the runtime is
    stopped. Preserve or reconcile every authorization change in the live
-   database before starting an older runtime. If that cannot be verified, keep
-   the host fenced. Verify that the database still records the drain and that
-   the retained archives match the catalog.
-3. Resolve the failed operation in the control plane and stop
+   database before starting an older runtime. If that cannot be verified,
+   keep the host fenced. Verify that the database still records the drain
+   and that each archive you are keeping matches the catalog.
+3. Find `SANDBOX_DIR` in `/etc/paperplanes/node.env` and confirm its filesystem
+   is mounted. Move `$SANDBOX_DIR/retained/<sandbox-id>` into a root-owned
+   directory such as `$SANDBOX_DIR/retained-recovery/<operation-id>/` on the
+   same filesystem. Move any corresponding `<sandbox-id>.deleting` and
+   `<sandbox-id>.delete.json` entries there as well. Keep the quarantined
+   files and the catalog record. The runtime can no longer use that archive
+   for the sandbox's final state. Previously completed backups remain
+   available.
+4. Resolve the failed operation in the control plane and stop
    `pilot.service` before clearing the inbox. If `inbox/request.json`
    exists, confirm its ID matches the active record, then move it into
    `work/<id>/`. Move the active record into that directory and keep the
-   terminal status. If this operation left a retained-disk hold, run
-   `sudo paperplanes-host-ops --clear-retained-hold OPERATION` with its
-   operation ID while the runtime is still stopped.
-4. Remove `/var/lib/paperplanes-host-ops/runtime-offline` if present and
+   terminal status. With the runtime still stopped, run
+   `sudo paperplanes-host-ops --clear-retained-hold OPERATION`.
+5. Remove `/var/lib/paperplanes-host-ops/runtime-offline` if present and
    start the runtime socket, node, and server. Start Pilot and the host
    operations timer. Verify runtime health, enrollment, sandbox limits, and
    Pilot reconciliation. Reopen with a fresh `PUT /hosted/v1/drain` mutation

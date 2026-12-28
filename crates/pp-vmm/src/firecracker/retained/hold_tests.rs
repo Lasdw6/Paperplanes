@@ -32,28 +32,32 @@ fn with_held_archive(test: &str, check: impl FnOnce(&Firecracker, Uuid)) {
         let driver = fixture_driver(root);
         let id = Uuid::new_v4();
         let archive = driver.retained_dir.join(id.to_string());
-        fs::create_dir_all(&archive).unwrap();
-        write_json(
-            &archive.join(MARKER),
-            &RetainedDisk {
-                sandbox_id: id,
-                disk_mib: 1,
-                lease: Some(VmLease {
-                    revision: 1,
-                    expires_at_ms: 1,
-                }),
-                expired: true,
-                expiry_observed: true,
-                boot_deadline: None,
-            },
-        )
-        .unwrap();
-        fs::write(archive.join("disk"), DISK).unwrap();
+        seed_archive(&archive, id);
         check(&driver, id);
         assert_eq!(fs::read(archive.join("disk")).unwrap(), DISK);
         assert!(!archive.with_extension("delete.json").exists());
         assert_eq!(driver.retained_disk_mib.load(Ordering::Acquire), 1);
     });
+}
+
+fn seed_archive(archive: &Path, id: Uuid) {
+    fs::create_dir_all(archive).unwrap();
+    write_json(
+        &archive.join(MARKER),
+        &RetainedDisk {
+            sandbox_id: id,
+            disk_mib: 1,
+            lease: Some(VmLease {
+                revision: 1,
+                expires_at_ms: 1,
+            }),
+            expired: true,
+            expiry_observed: true,
+            boot_deadline: None,
+        },
+    )
+    .unwrap();
+    fs::write(archive.join("disk"), DISK).unwrap();
 }
 
 fn fixture_driver(path: &Path) -> Firecracker {
@@ -264,7 +268,7 @@ fn retry_of_a_partly_removed_sleeper_skips_disk_capture() {
     fs::write(&blocked, b"").unwrap();
     let id = fixture_sleeper(&driver, &blocked, 2);
 
-    assert!(driver.remove_vm(id, true).is_err());
+    assert!(driver.remove_vm(id, true, false).is_err());
     assert!(driver.machine(id).unwrap().removing.load(Ordering::Acquire));
     assert!(matches!(
         driver.capture_backup_disk(id),
@@ -272,7 +276,7 @@ fn retry_of_a_partly_removed_sleeper_skips_disk_capture() {
     ));
     assert!(driver.wait_idle_sleep(id, 1, true).is_ok());
     fs::remove_file(blocked.with_extension("deleting")).unwrap();
-    driver.remove_vm(id, true).unwrap();
+    driver.remove_vm(id, true, false).unwrap();
     assert!(matches!(driver.machine(id), Err(VmmError::NotFound(_))));
 }
 
@@ -295,6 +299,142 @@ fn missing_sleep_journal_blocks_automatic_cleanup_but_not_explicit_delete() {
         driver.capture_backup_disk(id),
         Err(VmmError::InvalidState { .. })
     ));
-    driver.remove_vm(id, true).unwrap();
+    driver.remove_vm(id, true, false).unwrap();
     assert!(matches!(driver.machine(id), Err(VmmError::NotFound(_))));
+}
+
+#[test]
+fn both_internal_owner_and_runtime_flag_are_required_to_bypass_the_hold() {
+    with_hold(
+        "both_internal_owner_and_runtime_flag_are_required_to_bypass_the_hold",
+        |path| {
+            let node = fixture_driver(path);
+            fs::remove_dir(&node.retained_dir).unwrap();
+            for (owner, internal) in [(Some(MachineOwner::Internal), false), (None, true)] {
+                let (id, directory) = insert_vm(&node, false, false);
+                {
+                    let mut machines = node.machines().unwrap();
+                    let machine = Arc::get_mut(machines.get_mut(&id).unwrap()).unwrap();
+                    machine.record.owner = owner;
+                    machine.internal.store(internal, Ordering::Release);
+                }
+                assert!(node.delete(id).is_err());
+                assert!(directory.exists());
+            }
+        },
+    );
+}
+
+#[test]
+fn missing_archive_directory_refuses_customer_delete_under_hold() {
+    with_hold(
+        "missing_archive_directory_refuses_customer_delete_under_hold",
+        |path| {
+            let node = fixture_driver(path);
+            let (id, directory) = insert_vm(&node, false, false);
+            fs::remove_dir(&node.retained_dir).unwrap();
+            assert!(node.delete(id).is_err());
+            assert!(directory.exists());
+        },
+    );
+}
+
+#[test]
+fn unreadable_archive_entry_refuses_customer_delete_under_hold() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return; // The root process can read through these permissions.
+    }
+    with_hold(
+        "unreadable_archive_entry_refuses_customer_delete_under_hold",
+        |path| {
+            let node = fixture_driver(path);
+            let (id, directory) = insert_vm(&node, false, false);
+            fs::set_permissions(&node.retained_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let inaccessible = fs::symlink_metadata(node.retained_dir.join(id.to_string()));
+            let delete = node.delete(id);
+            fs::set_permissions(&node.retained_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                inaccessible.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(delete.is_err());
+            assert!(directory.exists());
+        },
+    );
+}
+
+#[test]
+fn leftover_retained_deleting_directory_blocks_delete_under_hold() {
+    with_hold(
+        "leftover_retained_deleting_directory_blocks_delete_under_hold",
+        |path| {
+            let node = fixture_driver(path);
+            let (id, directory) = insert_vm(&node, false, false);
+            let deleting = node
+                .retained_dir
+                .join(id.to_string())
+                .with_extension("deleting");
+            seed_archive(&deleting, id);
+            assert!(node.delete(id).is_err());
+            assert!(directory.exists());
+            assert_eq!(fs::read(deleting.join("disk")).unwrap(), DISK);
+        },
+    );
+}
+
+#[test]
+fn customer_lease_marker_without_archive_blocks_node_delete_under_hold() {
+    with_hold(
+        "customer_lease_marker_without_archive_blocks_node_delete_under_hold",
+        |path| {
+            let node = fixture_driver(path);
+            let (id, directory) = insert_vm(&node, false, false);
+            seed_archive(&directory, id);
+            assert!(node.delete(id).is_err());
+            assert!(!node.retained_dir.join(id.to_string()).exists());
+            assert_eq!(fs::read(directory.join("disk")).unwrap(), DISK);
+        },
+    );
+}
+
+#[test]
+fn held_template_delete_never_falls_through_to_archive_removal() {
+    with_hold(
+        "held_template_delete_never_falls_through_to_archive_removal",
+        |path| {
+            let node = fixture_driver(path);
+            let (id, directory) = insert_vm(&node, true, false);
+            let archive = node.retained_dir.join(id.to_string());
+            // Account for conflicting on-disk metadata without removing it.
+            seed_archive(&archive, id);
+            node.delete(id).unwrap();
+            assert!(!directory.exists());
+            assert_eq!(fs::read(archive.join("disk")).unwrap(), DISK);
+        },
+    );
+}
+
+#[test]
+fn node_startup_recovers_after_the_damaged_archive_is_moved_aside() {
+    let root = tempfile::tempdir().unwrap();
+    let retained = root.path().join("retained");
+    let quarantine = root.path().join("retained-recovery");
+    fs::create_dir(&quarantine).unwrap();
+    let damaged = retained.join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&damaged).unwrap();
+    fs::write(damaged.join(MARKER), b"corrupt").unwrap();
+    let good = Uuid::new_v4();
+    let good_archive = retained.join(good.to_string());
+    seed_archive(&good_archive, good);
+    assert!(recover_retained(root.path(), &retained, Uuid::nil(), &[]).is_err());
+    let moved = quarantine.join(damaged.file_name().unwrap());
+    fs::rename(&damaged, &moved).unwrap();
+    assert_eq!(
+        recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
+        1
+    );
+    assert_eq!(fs::read(moved.join(MARKER)).unwrap(), b"corrupt");
+    assert_eq!(fs::read(good_archive.join("disk")).unwrap(), DISK);
 }

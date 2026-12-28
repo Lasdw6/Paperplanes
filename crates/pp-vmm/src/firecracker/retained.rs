@@ -355,7 +355,11 @@ impl Firecracker {
         Ok(true)
     }
 
-    pub(super) fn check_retained_delete_during_cutover(&self, id: Uuid) -> Result<(), VmmError> {
+    pub(super) fn check_retained_delete_during_cutover(
+        &self,
+        id: Uuid,
+        jail: &Path,
+    ) -> Result<(), VmmError> {
         let _disks = self.retained.lock().map_err(lock_error)?;
         let parent = fs::symlink_metadata(&self.retained_dir).map_err(driver_error)?;
         if !parent.is_dir() {
@@ -366,6 +370,7 @@ impl Firecracker {
             &dir,
             &dir.with_extension("deleting"),
             &dir.with_extension("delete.json"),
+            &jail.join(MARKER),
         ] {
             match fs::symlink_metadata(path) {
                 Ok(_) => {

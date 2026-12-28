@@ -1075,7 +1075,7 @@ impl Firecracker {
         }
     }
 
-    fn remove_vm(&self, id: Uuid, stop: bool) -> Result<(), VmmError> {
+    fn remove_vm(&self, id: Uuid, stop: bool, protect_retained: bool) -> Result<(), VmmError> {
         let machine = match self.machine(id) {
             Err(VmmError::NotFound(_)) if stop => {
                 let machines = self.machines()?;
@@ -1083,7 +1083,11 @@ impl Firecracker {
                 if machines.values().any(|machine| machine.record.id == id) {
                     return Ok(());
                 }
+                drop(machines);
                 let dir = self.instances().join(id.to_string());
+                if protect_retained {
+                    self.check_retained_delete_during_cutover(id, &dir)?;
+                }
                 host::remove_cgroup(id).map_err(driver_error)?;
                 return remove_jail(&dir, id, Some(&self.host_network)).map_err(driver_error);
             }
@@ -1091,6 +1095,12 @@ impl Firecracker {
         };
         machine.signal_sleep_demand();
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+        if protect_retained
+            && !(machine.record.owner == Some(MachineOwner::Internal)
+                && machine.internal.load(Ordering::Acquire))
+        {
+            self.check_retained_delete_during_cutover(id, &machine.directory)?;
+        }
         self.remove_locked(id, &machine, stop)
     }
 
@@ -1755,7 +1765,7 @@ impl Vmm for Firecracker {
     }
 
     fn destroy(&self, id: Uuid) -> Result<(), VmmError> {
-        self.remove_vm(id, false)
+        self.remove_vm(id, false, false)
     }
 
     fn install_hosted_lease(
@@ -1790,18 +1800,11 @@ impl Vmm for Firecracker {
 
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
         if crate::retained_cutover_held() {
-            let internal = self.machines()?.get(&id).is_some_and(|vm| {
-                vm.record.owner == Some(MachineOwner::Internal)
-                    && vm.internal.load(Ordering::Acquire)
-            });
-            if !internal {
-                self.check_retained_delete_during_cutover(id)?;
-            }
             // Under the hold, even a concurrent retirement must leave its
             // archive for a later delete after cutover.
-            return self.remove_vm(id, true);
+            return self.remove_vm(id, true, true);
         }
-        self.remove_vm(id, true)?;
+        self.remove_vm(id, true, false)?;
         let retained = self.retained_dir.join(id.to_string());
         if retained.exists() || retained.with_extension("delete.json").exists() {
             self.delete_retained(id)?;
