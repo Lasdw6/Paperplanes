@@ -840,6 +840,7 @@ fn normalize_departed_journal(
             // A loader cannot run with either checkpoint name present.
             journal.phase = Phase::Asleep;
             journal.resume_checkpoint = false;
+            journal.guest_wake_attempts = 0;
         }
         Some(Phase::Failed) if journal.phase != Phase::Failed => {
             discard_files(root, RemoveCheckpoint::Incomplete)?;
@@ -3329,6 +3330,17 @@ mod tests {
                 }
             }
         }
+        // A checkpoint offered again gets a full set of guest tries.
+        journal.phase = Phase::Waking;
+        journal.resume_checkpoint = true;
+        journal.guest_wake_attempts = 2;
+        for name in &names {
+            fs::write(name, b"memory").unwrap();
+        }
+        normalize_departed_journal(directory.path(), &root, &mut journal).unwrap();
+        let saved = read_journal(directory.path()).unwrap().unwrap();
+        assert_eq!(saved.phase, Phase::Asleep);
+        assert_eq!(saved.guest_wake_attempts, 0);
         // A damaged or missing record cannot prove that the image is unwanted.
         for damaged in [true, false] {
             if damaged {

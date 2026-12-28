@@ -87,9 +87,10 @@ alive until a hosted lease ends or an owner deletes it. A standalone
 checkpoint loader can finish waking after a node restart on the same host.
 A hosted VM still stops if its node loses lease ownership. If the guest
 does not acknowledge wake, the runtime keeps the restored VM and retries.
-After three tries, a caller that accepts memory loss gets a disk boot. Without
-that consent, the VM stays and later wakes keep trying. Hosted disk boots retry up to three times
-with growing delays. An explicit management wake can start a new attempt
+Once three tries have failed, a wake that accepts memory loss stops the VM and
+returns a retryable error, and the next one starts from disk. Without that
+consent, the VM stays and later wakes keep trying. Hosted disk boots retry up
+to three times with growing delays. An explicit management wake can start a new attempt
 after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
 for that boot. A request waiting for wake can hold for up to 30 seconds,
@@ -137,7 +138,7 @@ The table covers a standalone node restart. Other events behave as follows:
 | --- | --- | --- |
 | Hosted node restart | The VM stops. Wake loads the checkpoint again | The VM stops. The memory is lost and wake starts from disk |
 | Firecracker exits | Wake loads the checkpoint again | The memory is lost. Wake starts from disk under the memory-loss rules |
-| Guest never acknowledges wake | Not applicable | After three tries, a wake that allows memory loss makes one last try and then starts from disk. Without that consent the VM stays and wake asks for it |
+| Guest never acknowledges wake | Not applicable | Once three tries have failed, a wake that allows memory loss stops the VM and the next one starts from disk. Without that consent the VM stays and wake asks for it |
 | Host reboot | Hosted sandboxes wait for placement confirmation. Standalone sandboxes start from disk with consent | Same |
 | Upgrade hold | New wakes wait for the upgrade to finish | The upgrade waits for the wake to finish |
 | Lease renewal | The wake continues with the new lease | Same |
