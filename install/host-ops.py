@@ -31,7 +31,7 @@ from release_statement import (
 )
 from upgrade_compat import (
     NODE_PROTOCOL_REATTACH, ReleaseCompat, firecracker_version, installed_guest_protocol,
-    require_no_sleep_checkpoints,
+    sleep_checkpoint_ids,
 )
 from upgrade_node import node_call
 
@@ -80,6 +80,10 @@ OP_ERRORS = (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Err
 
 class RetainedArchiveUncertain(RuntimeError):
     """The node is offline and restarting it could change an unverified archive."""
+
+
+class SleepCutoverBlocked(RetainedArchiveUncertain):
+    pass
 
 
 class RetainedStorageUnavailable(RetainedArchiveUncertain):
@@ -562,15 +566,24 @@ def retained_hold_path():
     return CONFIG / "retained-cutover.json"
 
 
-def retained_hold_owner():
+def retained_hold_record():
     path = retained_hold_path()
     try:
-        operation = read_archive_record(path)
+        record = read_archive_record(path)
     except FileNotFoundError:
         return None
-    if not isinstance(operation, str) or not OP_ID.fullmatch(operation):
-        raise RetainedArchiveUncertain(f"{path}: invalid retained cutover operation ID")
-    return operation
+    if isinstance(record, str):
+        record = {"operation": record, "sleepers": {}}
+    if (not isinstance(record, dict) or set(record) != {"operation", "sleepers"}
+            or not isinstance(record["operation"], str) or not OP_ID.fullmatch(record["operation"])
+            or not isinstance(record["sleepers"], dict)):
+        raise RetainedArchiveUncertain(f"{path}: invalid retained cutover hold")
+    return record
+
+
+def retained_hold_owner():
+    record = retained_hold_record()
+    return record["operation"] if record else None
 
 
 def clear_retained_hold(operation):
@@ -611,6 +624,56 @@ def retained_hold_supported(work):
         return False
     return (supports_retained_hold(BIN / "paperplanes")
             and supports_retained_hold(work / "paperplanes"))
+
+
+def sleep_blocker(ids, reason):
+    details = ", ".join(bounded_reason(value, 64) for value in sorted(ids)[:4])
+    remaining = max(0, len(ids) - 4)
+    suffix = f" and {remaining} more" if remaining else ""
+    return f"{len(ids)} sleeping sandboxes ({details}{suffix}): {reason}. Wake or delete them before upgrading."
+
+
+def supports_sleep_cutover(binary):
+    output = run(binary, "version", "--sleep-cutover", capture_output=True, text=True, timeout=15)
+    return output.stdout.strip() == "1"
+
+
+def check_sleep_cohort(*, verify_data):
+    args = () if verify_data else ("--metadata-only",)
+    output = run(BIN / "paperplanes", "check-sleep-cutover", sandbox_path(), *args,
+                 capture_output=True, text=True, timeout=240)
+    return json.loads(output.stdout)
+
+
+def require_usable_checkpoint_deadlines(sleepers):
+    now = int(time.time() * 1000)
+    expired = {entry["sandbox_id"] for entry in sleepers.values()
+               if entry["checkpoint_expires_at_ms"] <= now < entry["lease"]["expires_at_ms"]}
+    if expired:
+        raise SleepCutoverBlocked(sleep_blocker(expired, "the saved memory expired before cutover could finish"))
+
+
+def plan_sleep_cutover(work, release, hold_supported, ids, reported_sleep):
+    if not ids:
+        return {}
+    try:
+        if ids != reported_sleep.keys() or any(state != "asleep" for state in reported_sleep.values()):
+            raise ValueError("sleep journals and the node disagree on which sandboxes are asleep")
+        if release != ReleaseCompat.load(ASSETS / "upgrade-compat.json"):
+            raise ValueError("the release changes the catalog, node protocol, Firecracker or guest assets")
+        if not hold_supported or not all(supports_sleep_cutover(binary)
+                                         for binary in (BIN / "paperplanes", work / "paperplanes")):
+            raise ValueError("both binaries must support the same sleep checkpoint hold")
+        sleepers = check_sleep_cohort(verify_data=False)
+        if ids != {entry["sandbox_id"] for entry in sleepers.values()}:
+            raise ValueError("sleep journals and validated jail inventory differ")
+        require_usable_checkpoint_deadlines(sleepers)
+        return sleepers
+    except SleepCutoverBlocked:
+        raise
+    except OP_ERRORS as error:
+        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+        raise SleepCutoverBlocked(sleep_blocker(ids, bounded_reason(detail, 512))) from error
 
 
 RETAINED_SCHEMA_GUIDANCE = (
@@ -661,7 +724,8 @@ def check_retained_archive(path, sandbox, disk_mib):
         raise ValueError(f"{writable}: missing or invalid retained writable disk")
 
 
-def blockers(*, include_node=True, release=None, hold_supported=False, reasons=None, read_errors=None):
+def blockers(*, include_node=True, release=None, hold_supported=False, reasons=None, read_errors=None,
+             sleepers=None, inventory=None):
     # Use one database snapshot for quota, lease intents and catalog ownership.
     with open_db(DATABASE) as db:
         db.execute("BEGIN")
@@ -673,7 +737,7 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
             SELECT s.id, s.node_id, s.dead, s.ready, s.deleted, s.reclaiming,
                 CASE WHEN json_valid(s.labels) THEN json_type(s.labels, '$."ppr.ignore"') IS NOT NULL
                      ELSE 1 END AS protected,
-                h.account_id, h.host_id, h.summary, h.expiry_pending,
+                h.account_id, h.host_id, h.summary, h.expiry_pending, h.expires_at_ms,
                 a.disk_mib, l.sandbox_id IS NOT NULL AS pending_lease,
                 e.account_id IS NOT NULL AS enrolled
             FROM sandboxes s LEFT JOIN hosted_sandboxes h
@@ -692,6 +756,8 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
         archives = retained_archive_entries()
         active = retained = 0
         active_sandboxes = set()
+        planned_sleep = {entry["sandbox_id"]: entry for entry in (sleepers or {}).values()}
+        confirmed_sleep = set()
 
         def note(issue):
             if reasons is not None:
@@ -707,6 +773,25 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
             except (AttributeError, ValueError):
                 retained += 1
                 note(f"{sandbox}: unreadable hosted sandbox summary")
+                continue
+            if sandbox in planned_sleep:
+                proof = planned_sleep[sandbox]
+                target = summary.get("target")
+                lease = proof["lease"]
+                if (not isinstance(target, dict) or target.get("sandbox_id") != sandbox
+                        or target.get("account_id") != record["account_id"]
+                        or target.get("host_id") != record["host_id"]
+                        or type(target.get("generation")) is not int or target["generation"] < 1
+                        or type(summary.get("revision")) is not int or summary["revision"] < lease["revision"]
+                        or record["expires_at_ms"] != lease["expires_at_ms"]
+                        or record["disk_mib"] != proof["disk_mib"] or record["node_id"] != HOSTED_NODE
+                        or not record["ready"] or record["dead"] or record["deleted"] or record["reclaiming"]
+                        or record["pending_lease"] or record["expiry_pending"] or record["protected"]
+                        or not record["enrolled"] or sandbox in archives or state != "running"
+                        or not allow_retained or not hold_supported):
+                    raise SleepCutoverBlocked(sleep_blocker(
+                        set(planned_sleep), f"sandbox {sandbox} does not match the live hosted catalog"))
+                confirmed_sleep.add(sandbox)
                 continue
             if (not record["dead"] or record["pending_lease"] or record["expiry_pending"]
                     or state in ("starting", "running", "paused", "snapshotting", "destroying", "stopping")):
@@ -760,12 +845,16 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
                     read_errors.append(f"{sandbox}: could not read retained archive: {error}")
                 else:
                     note(f"{sandbox}: {error}")
+    missing_sleep = planned_sleep.keys() - confirmed_sleep
     retained += len(archives)
+    if missing_sleep:
+        raise SleepCutoverBlocked(sleep_blocker(set(planned_sleep), "sleeping sandbox is missing from the hosted catalog"))
     for path in archives.values():
         note(f"{path}: unidentified retained archive or unfinished archive removal")
     if not include_node:
         return {"active": active, "retained": retained, "untracked": None}
-    inventory = node_call("inventory", CONFIG / "node.token")
+    if inventory is None:
+        inventory = node_call("inventory", CONFIG / "node.token")
     machines, untracked = inventory["machines"], inventory["untracked_jails"]
     sleeping = inventory.get("sleeping", {})
     if not isinstance(machines, list) or not isinstance(untracked, list) or not isinstance(sleeping, dict):
@@ -773,11 +862,19 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
     for machine in machines:
         if not isinstance(machine, str) or machine not in active_sandboxes:
             note(f"{machine}: node still tracks a sandbox")
-    for sandbox in sleeping:
-        note(f"{sandbox}: node still tracks a sleeping sandbox")
+    unexpected_sleep = sleeping.keys() - planned_sleep.keys()
+    missing_sleep = planned_sleep.keys() - sleeping.keys()
+    for sandbox in sorted(unexpected_sleep):
+        note(f"{sandbox}: node still tracks an unverified sleeping sandbox")
+    for sandbox in sorted(missing_sleep):
+        note(f"{sandbox}: checkpoint does not match the live node inventory")
+    for sandbox in planned_sleep.keys() & sleeping.keys():
+        if sleeping[sandbox] != "asleep":
+            unexpected_sleep.add(sandbox)
+            note(f"{sandbox}: node has an unresolved sleep transition")
     for directory in untracked:
         note(f"{directory}: untracked node jail")
-    return {"active": max(active, len(machines) + len(sleeping)),
+    return {"active": max(active, len(machines) + len(unexpected_sleep)) + len(missing_sleep),
             "retained": retained, "untracked": len(untracked)}
 
 
@@ -1078,12 +1175,12 @@ def summarize_archive_blockers(reasons):
     return "\n".join(summary)
 
 
-def check_offline_archives(release, *, hold_supported):
+def check_offline_archives(release, *, hold_supported, sleepers=None):
     reasons = []
     read_errors = []
     try:
         counts = blockers(include_node=False, release=release, hold_supported=hold_supported,
-                          reasons=reasons, read_errors=read_errors)
+                          reasons=reasons, read_errors=read_errors, sleepers=sleepers)
     except (OSError, SandboxMountUnavailable) as error:
         raise RetainedStorageUnavailable(f"Could not read retained archives before restart: {error}") from error
     except OP_ERRORS as error:
@@ -1094,6 +1191,27 @@ def check_offline_archives(release, *, hold_supported):
         raise RetainedStorageUnavailable(summarize_archive_blockers(details))
     if any(counts.values()):
         raise RetainedArchiveUncertain(summarize_archive_blockers(reasons))
+
+
+def check_held_storage(work, release, *, committing=False):
+    record = retained_hold_record()
+    sleepers = record["sleepers"] if record else {}
+    enrolled = work / "sleep-cutover.json"
+    if enrolled.exists() and (not record or record["operation"] != work.name
+                              or json.loads(enrolled.read_text()) != sleepers):
+        raise RetainedArchiveUncertain("held sleeper cohort is missing or changed")
+    if sleepers:
+        ids = {entry["sandbox_id"] for entry in sleepers.values()}
+        try:
+            current = check_sleep_cohort(verify_data=True)
+        except OP_ERRORS as error:
+            detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+            raise RetainedArchiveUncertain(sleep_blocker(ids, bounded_reason(detail, 512))) from error
+        if current != sleepers:
+            raise RetainedArchiveUncertain(sleep_blocker(ids, "held checkpoint or lease evidence changed"))
+        if committing:
+            require_usable_checkpoint_deadlines(current)
+    check_offline_archives(release, hold_supported=True, sleepers=sleepers)
 
 
 def restore(work, releases, baseline):
@@ -1118,16 +1236,16 @@ def restore(work, releases, baseline):
         owner = retained_hold_owner()
         if owner is not None and owner != work.name:
             raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
-        if owner == work.name:
+        if owner == work.name or (work / "sleep-cutover.json").exists():
             # The hold can already exist when a cutover stops before db-ready.
-            check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
+            check_held_storage(work, ReleaseCompat.load(work / "upgrade-compat.json"))
         start_runtime()
     if "pilot" in restore_files:
         run("systemctl", "restart", PILOT)
     wait_healthy(releases, baseline, rollback=True)
 
 
-def apply(work, releases, baseline, progress, expired):
+def apply(work, releases, baseline, progress, expired, planned_sleepers):
     if "runtime" not in releases and expired():
         progress("staging")
         return False
@@ -1137,7 +1255,8 @@ def apply(work, releases, baseline, progress, expired):
         run("systemctl", "stop", SERVER)
         release = ReleaseCompat.load(work / "upgrade-compat.json")
         reasons = []
-        counts = blockers(release=release, hold_supported=hold_supported, reasons=reasons)
+        counts = blockers(release=release, hold_supported=hold_supported,
+                          reasons=reasons, sleepers=planned_sleepers)
         if any(counts.values()) or expired():
             for reason in reasons:
                 print(f"Runtime cutover is waiting: {reason}", file=sys.stderr)
@@ -1146,7 +1265,10 @@ def apply(work, releases, baseline, progress, expired):
             return False
         run("systemctl", "stop", SOCKET, NODE)
         # Inspect again after the old processes can no longer mutate storage.
-        check_offline_archives(release, hold_supported=hold_supported)
+        sleepers = check_sleep_cohort(verify_data=False) if planned_sleepers else {}
+        if sleepers != planned_sleepers:
+            raise RetainedArchiveUncertain("Sleeping sandbox evidence changed before cutover")
+        check_offline_archives(release, hold_supported=hold_supported, sleepers=sleepers)
         preflight_space(work, releases)
         original = work / "old-runtime.sqlite3"
         backup_database(original)
@@ -1155,12 +1277,15 @@ def apply(work, releases, baseline, progress, expired):
             start_runtime()
             progress("draining")
             return False
-        holding_retained = bool(retained_archive_entries())
+        holding_retained = bool(retained_archive_entries() or sleepers)
         if holding_retained:
             protected_directory(CONFIG)
             if retained_hold_owner() is not None:
                 raise RetainedArchiveUncertain(f"{retained_hold_path()}: another retained cutover hold exists")
-            save(retained_hold_path(), work.name, 0o644)
+            hold = {"operation": work.name, "sleepers": sleepers} if sleepers else work.name
+            save(retained_hold_path(), hold, 0o644)
+            if sleepers:
+                save(work / "sleep-cutover.json", sleepers)
         save(work / "db-ready", True)
         install(BIN / "paperplanes", work / "paperplanes", 0o755)
         install(ASSETS / "linux-x86_64.vmlinux", work / "vmlinux", 0o644)
@@ -1171,7 +1296,7 @@ def apply(work, releases, baseline, progress, expired):
         if (work / "release-keys.json").is_file():
             install(RELEASE_KEYS, work / "release-keys.json", 0o600)
         if holding_retained:
-            check_offline_archives(release, hold_supported=True)
+            check_held_storage(work, release)
         start_runtime()
     if "pilot" in releases:
         save(work / "pilot-ready", True)
@@ -1344,10 +1469,10 @@ def execute(request, *, accepted_deadline=None):
                 owner = retained_hold_owner()
                 if owner is not None and owner != operation:
                     raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
-                if owner == operation and result["phase"] == "succeeded" and not committed:
+                if (result["phase"] == "succeeded" and not committed
+                        and (owner == operation or (work / "sleep-cutover.json").exists())):
                     try:
-                        check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"),
-                                               hold_supported=True)
+                        check_held_storage(work, ReleaseCompat.load(work / "upgrade-compat.json"), committing=True)
                     except RetainedArchiveUncertain as error:
                         begin_rollback(str(error))
                         return
@@ -1410,7 +1535,7 @@ def execute(request, *, accepted_deadline=None):
                 if retained_hold_owner() != operation:
                     raise RetainedArchiveUncertain("The retained hold for the pending rollback is missing or changed")
                 # Leave the restored files alone while the mount is still unreadable.
-                check_offline_archives(ReleaseCompat.load(work / "upgrade-compat.json"), hold_supported=True)
+                check_held_storage(work, ReleaseCompat.load(work / "upgrade-compat.json"))
             baseline = json.loads(prepared.read_text())
             restore(work, releases, baseline)
         except RetainedStorageUnavailable as error:
@@ -1480,16 +1605,32 @@ def execute(request, *, accepted_deadline=None):
             finish("failed", "spot_interruption")
             return
         signed = check_pins(releases, request.get("release_statements"))
+        sleep_ids = set()
+        reported_sleep = {}
+        inventory = None
+        if "runtime" in releases:
+            sleep_ids = sleep_checkpoint_ids(sandbox_path(), include_isolated=True)
+            inventory = node_call("inventory", CONFIG / "node.token")
+            reported_sleep = inventory.get("sleeping", {})
+            if not isinstance(reported_sleep, dict):
+                raise ValueError("Could not identify the node's sleeping sandbox inventory")
+            sleep_ids |= reported_sleep.keys()
         if not prepared.exists():
             if not approved and previous != "draining":
                 progress("staging")
             versions = installed_versions()
             if approved:
                 check_no_downgrades(releases, versions)
-            if signed:
-                stage(work, releases, signed)
-            else:
-                stage(work, releases)
+            try:
+                if signed:
+                    stage(work, releases, signed)
+                else:
+                    stage(work, releases)
+            except OP_ERRORS as error:
+                if not sleep_ids:
+                    raise
+                finish("failed", sleep_blocker(sleep_ids, bounded_reason(str(error), 512)))
+                return
             preflight_space(work, releases)
             enrollment = enrollment_state()
             reconciled = probe_pilot(enrollment["identity"], reconciled=True)
@@ -1501,7 +1642,27 @@ def execute(request, *, accepted_deadline=None):
             return
         if not check_target():
             return
+        planned_sleepers = {}
         if "runtime" in releases:
+            release = ReleaseCompat.load(work / "upgrade-compat.json")
+            hold_supported = retained_hold_supported(work)
+            try:
+                planned_sleepers = plan_sleep_cutover(work, release, hold_supported, sleep_ids, reported_sleep)
+                reasons = []
+                counts = blockers(release=release, hold_supported=hold_supported,
+                                  reasons=reasons, sleepers=planned_sleepers, inventory=inventory)
+            except SleepCutoverBlocked as error:
+                finish("failed", str(error))
+                return
+            if planned_sleepers and (not marker.exists() or not any(counts.values())):
+                try:
+                    verified_sleepers = check_sleep_cohort(verify_data=True)
+                    if verified_sleepers != planned_sleepers:
+                        raise ValueError("sleep checkpoint changed during verification")
+                except OP_ERRORS as error:
+                    detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
+                    finish("failed", sleep_blocker(sleep_ids, bounded_reason(detail, 512)))
+                    return
             progress("draining")
             if not marker.exists():
                 if already_draining():
@@ -1513,9 +1674,6 @@ def execute(request, *, accepted_deadline=None):
             if expired():
                 cancel()
                 return
-            reasons = []
-            release = ReleaseCompat.load(work / "upgrade-compat.json")
-            counts = blockers(release=release, hold_supported=retained_hold_supported(work), reasons=reasons)
             if request.get("protocol") == PROTOCOL:
                 result = {"phase": "draining", "blockers": counts, "admission": "drained"}
                 if reasons:
@@ -1524,12 +1682,6 @@ def execute(request, *, accepted_deadline=None):
             for reason in reasons:
                 print(f"Host operation {operation} is waiting: {reason}", file=sys.stderr)
             if any(counts.values()):
-                return
-            checkpoint_root = sandbox_path()
-            try:
-                require_no_sleep_checkpoints(checkpoint_root)
-            except ValueError:
-                finish("failed", "sleep_checkpoints_present")
                 return
         backup(work, releases)
         if expired():
@@ -1543,7 +1695,7 @@ def execute(request, *, accepted_deadline=None):
             finish("failed", "spot_interruption")
             return
         progress("applying")
-        if apply(work, releases, json.loads(prepared.read_text()), progress, expired):
+        if apply(work, releases, json.loads(prepared.read_text()), progress, expired, planned_sleepers):
             finish("succeeded", "verified", await_pilot=True)
         elif expired():
             cancel()

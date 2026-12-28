@@ -140,25 +140,35 @@ def installed_kernel_digest(assets: Path) -> str:
     return digest_file(path)
 
 
-def require_no_sleep_checkpoints(sandbox_dir: Path) -> None:
-    # Path.glob can suppress an unreadable directory and report no checkpoints.
+def sleep_checkpoint_ids(sandbox_dir: Path, *, include_isolated=False) -> set[str]:
+    # Path.glob can suppress unreadable directories and falsely report no checkpoints.
     try:
         vmm_dirs = list((sandbox_dir / "jails").iterdir())
     except FileNotFoundError:
         sandbox_dir.stat()
-        return
+        return set()
+    sleepers = set()
     for vmm_dir in vmm_dirs:
         if not vmm_dir.is_dir():
             continue
         for jail in vmm_dir.iterdir():
-            if jail.name.endswith(".deleting") or ".quarantined-" in jail.name:
+            if not include_isolated and (jail.name.endswith(".deleting") or ".quarantined-" in jail.name):
                 continue
             try:
                 journal = json.loads((jail / "sleep.json").read_text(encoding="utf-8"))
             except (FileNotFoundError, NotADirectoryError):
                 continue
+            except ValueError:
+                sleepers.add(jail.name)
+                continue
             if not isinstance(journal, dict) or journal.get("phase") != "awake":
-                raise ValueError("Wake or delete sleeping sandboxes before replacing the runtime")
+                sleepers.add(str(journal.get("id", jail.name)) if isinstance(journal, dict) else jail.name)
+    return sleepers
+
+
+def require_no_sleep_checkpoints(sandbox_dir: Path) -> None:
+    if sleep_checkpoint_ids(sandbox_dir):
+        raise ValueError("Wake or delete sleeping sandboxes before replacing the runtime")
 
 
 def verify_survivor_assets(sandbox_dir: Path, survivors: dict[str, str], release: ReleaseCompat) -> None:

@@ -1101,6 +1101,176 @@ fn setup_sleep_guest(vmm: &Firecracker, id: Uuid) {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn hosted_sleep_cutover_preserves_memory_across_runtime_binaries() {
+    sleep_cutover_fixture(
+        "firecracker::warm::metal_tests::hosted_sleep_cutover_preserves_memory_across_runtime_binaries",
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn hosted_sleep_cutover_rolls_back_after_candidate_exits() {
+    sleep_cutover_fixture(
+        "firecracker::warm::metal_tests::hosted_sleep_cutover_rolls_back_after_candidate_exits",
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleeping_lease_expiry_waits_for_held_cutover_to_finish() {
+    sleep_cutover_fixture(
+        "firecracker::warm::metal_tests::sleeping_lease_expiry_waits_for_held_cutover_to_finish",
+        false,
+    );
+}
+
+fn sleep_cutover_fixture(test: &str, rollback: bool) {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = Fixture::from_env();
+    let expiring = test.ends_with("sleeping_lease_expiry_waits_for_held_cutover_to_finish");
+    if let Ok(step) = env::var("PP_SLEEP_CUTOVER_TEST_STEP") {
+        let id: Uuid = env::var("PP_SLEEP_CUTOVER_TEST_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let vmm = sleep_enabled_fixture(&fixture);
+        match step.as_str() {
+            "park" => {
+                setup_sleep_guest(&vmm, id);
+                vmm.install_hosted_lease(id, if expiring { 60 } else { 240 }, 300)
+                    .unwrap();
+                vmm.sleep(id, sleep_policy()).unwrap();
+            }
+            "held" | "held-rollback" => {
+                assert!(crate::retained_cutover_held());
+                assert_eq!(
+                    vmm.sandbox_power(id).unwrap().power,
+                    pp_api::power::SleepState::Asleep
+                );
+                assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+                let vm = vmm.machine(id).unwrap();
+                assert!(!vm.alive().unwrap());
+                assert!(matches!(
+                    vmm.set_hosted_lease(
+                        id,
+                        VmLease {
+                            revision: 2,
+                            expires_at_ms: 1
+                        }
+                    ),
+                    Err(VmmError::SleepBusy)
+                ));
+                assert!(vmm.delete(id).is_err());
+                if expiring {
+                    let (_lease, boot_deadline) = crate::firecracker::retained::saved_lease(
+                        &vm.directory,
+                        crate::machine_boot_id().unwrap(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    while crate::firecracker::leases::boot_millis().unwrap() < boot_deadline {
+                        thread::sleep(Duration::from_millis(100));
+                        assert!(vmm.expire_sleep(&vm).unwrap());
+                    }
+                    assert!(vmm.expire_sleep(&vm).unwrap());
+                    assert!(!vm.alive().unwrap());
+                }
+                if step == "held" && rollback {
+                    std::process::exit(72);
+                }
+            }
+            "unhold" if expiring => {
+                assert!(vmm.wake(id, true).is_err());
+                let vm = vmm.machine(id).unwrap();
+                assert!(!vm.alive().unwrap());
+                assert!(!vmm.expire_sleep(&vm).unwrap());
+                assert!(matches!(
+                    vmm.hosted_lease_status(id).unwrap(),
+                    LeaseStatus::Retired { expired: true, .. }
+                ));
+                vmm.delete(id).unwrap();
+            }
+            "unhold" => {
+                assert!(vmm.wake(id, false).unwrap());
+                assert_eq!(vmm.sandbox_power(id).unwrap().boot, 1);
+                exec(
+                    &vmm,
+                    id,
+                    "cmp /etc/machine-id /root/before-sleep && grep -qx present /dev/shm/sleep-marker",
+                );
+                vmm.delete(id).unwrap();
+            }
+            _ => panic!("unknown sleep cutover fixture step"),
+        }
+        return;
+    }
+
+    let dir = tempfile::tempdir_in(&fixture.directory).unwrap();
+    let previous = env::current_exe().unwrap();
+    let candidate = env::var_os("PP_SLEEP_CUTOVER_PEER_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let candidate = dir.path().join("candidate-test-binary");
+            fs::copy(&previous, &candidate).unwrap();
+            candidate
+        });
+    let previous_inode = fs::metadata(&previous).unwrap();
+    let candidate_inode = fs::metadata(&candidate).unwrap();
+    assert_ne!(
+        (previous_inode.dev(), previous_inode.ino()),
+        (candidate_inode.dev(), candidate_inode.ino())
+    );
+
+    let marker = dir.path().join("retained-cutover.json");
+    let id = Uuid::new_v4();
+    let run = |program: &Path, step: &str| {
+        Command::new(program)
+            .args(["--ignored", "--exact", test, "--nocapture"])
+            .env("PP_SLEEP_CUTOVER_TEST_STEP", step)
+            .env("PP_SLEEP_CUTOVER_TEST_ID", id.to_string())
+            .env("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD", &marker)
+            .status()
+            .unwrap()
+    };
+    assert!(run(&previous, "park").success());
+    let verify = || {
+        crate::firecracker::verify_sleep_cutover(&fixture.sandbox, &fixture.firecracker, true)
+            .unwrap()
+    };
+    let before = verify();
+    let sleepers: serde_json::Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(sleepers.as_object().unwrap().len(), 1);
+    fs::write(
+        &marker,
+        serde_json::to_vec(&serde_json::json!({
+            "operation": Uuid::new_v4(),
+            "sleepers": sleepers,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let held = run(&candidate, "held");
+    if rollback {
+        assert_eq!(held.code(), Some(72));
+        // The original runtime can recover the same held checkpoint before
+        // the executor publishes rollback or admits a guest wake.
+        assert!(run(&previous, "held-rollback").success());
+        fs::rename(&marker, dir.path().join("held-proven")).unwrap();
+        assert_eq!(verify(), before);
+    } else {
+        assert!(held.success());
+        fs::remove_file(&marker).unwrap();
+    }
+    assert_eq!(verify(), before);
+    assert!(run(if rollback { &previous } else { &candidate }, "unhold").success());
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_preserves_memory_identity_and_disk() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);

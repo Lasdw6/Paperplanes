@@ -217,6 +217,17 @@ are updated during the drain. A queued job can be cancelled until the
 executor persists `staging`. Keep terminal status files across upgrades and
 recovery because Pilot uses them as receipts for spent operation IDs.
 
+An owner-approved same-host upgrade can carry a committed sleeping sandbox
+with its saved memory and writable disk when both installed and candidate
+runtimes support the sleep checkpoint hold and the schema, Firecracker
+build, CPU, and guest assets remain compatible. Requests that would wake a
+held sandbox receive a retryable response. Lease time continues during
+cutover, and expired leases are retired once the hold is released. If saved
+memory for a still-leased sandbox expires during verification, the upgrade
+rolls back and reports the affected sandbox. Incompatible upgrades list
+the affected sleepers. Wake or delete them
+before retrying. A hosted cutover can interrupt host API service.
+
 ### Clear a recovery-required operation
 
 Read the operation's `<id>.result.json` for the archive and error. If a

@@ -2022,6 +2022,17 @@ async fn hosted_delete_rejects_customer_mutations_during_retained_cutover() {
     let routers = open(&db, 2).await;
     let app = &routers.management;
     let ready = ready(posted(app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
+    let waking = pp_api::power::HostedWake {
+        target: ready.target.clone(),
+        allow_memory_loss: true,
+    };
+    let response = request(app, "POST", "/hosted/v1/sandboxes/wake", MANAGEMENT, waking).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key("retry-after"));
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let error: wire::HostedError = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error.code, "lifecycle_busy");
+    assert_eq!(error.message, "runtime upgrade in progress");
     let delete = wire::Delete {
         target: ready.target,
         operation_id: "cutover-delete".into(),

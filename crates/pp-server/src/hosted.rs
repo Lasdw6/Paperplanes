@@ -532,6 +532,13 @@ async fn wake(
 ) -> HostedResponse<pp_api::power::WakeResult> {
     let request = payload(&state.lifecycle, &headers, input)?;
     check_power_target(&state, &request.target)?;
+    if pp_vmm::retained_cutover_held() {
+        return Err(HostedFailure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lifecycle_busy",
+            "runtime upgrade in progress",
+        ));
+    }
     let _activity = state
         .app
         .runtime

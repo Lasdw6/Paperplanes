@@ -315,6 +315,9 @@ impl DataState {
                 if !waiting.hold_for_power(power.power, &state.wake_holds, id)? {
                     return Ok(Ok((power.boot, power.wake_reason.is_some())));
                 }
+                if pp_vmm::retained_cutover_held() {
+                    return Err(DataFailure::wake_queue("runtime_upgrade"));
+                }
                 match runtime.wake_for_request(id) {
                     Ok(ready) => Ok(Ok(ready)),
                     Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(Err("waking")),

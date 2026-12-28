@@ -34,6 +34,21 @@ class HostOperationsTest(unittest.TestCase):
         binary = Path(os.environ["PP_TEST_RUNTIME_BINARY"]).resolve(strict=True)
         self.assertTrue(ops.supports_retained_hold(binary))
 
+    @unittest.skipUnless(os.environ.get("PP_TEST_RUNTIME_BINARY"), "set PP_TEST_RUNTIME_BINARY to the built runtime")
+    def test_sleep_cutover_probe_and_empty_read_only_inventory(self):
+        binary = Path(os.environ["PP_TEST_RUNTIME_BINARY"]).resolve(strict=True)
+        self.assertTrue(ops.supports_sleep_cutover(binary))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            firecracker = root / "firecracker"
+            firecracker.touch()
+            jails = root / "jails" / "firecracker"
+            jails.mkdir(parents=True)
+            outcome = subprocess.run([binary, "check-sleep-cutover", root, "--firecracker", firecracker],
+                                     capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(outcome.stdout), {})
+            self.assertEqual(list(jails.iterdir()), [])
+
     def test_retained_hold_probe_refuses_protocol_with_blanket_delete_guard(self):
         with patch.object(ops.subprocess, "run") as run:
             for output, supported in (("0\n", False), ("1\n", False), ("2\n", True)):
@@ -823,15 +838,190 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse((self.state / "runtime-offline").exists())
         self.assertFalse(ops.already_draining())
 
-    def test_sleeping_node_inventory_blocks_drain(self):
+    def test_unverified_sleeping_node_inventory_refuses_cutover_before_drain(self):
         sandbox = str(uuid4())
         ops.node_call.return_value = {**EMPTY_NODE, "sleeping": {sandbox: "asleep"}}
         self.request.update(protocol=2, account_id="a", host_id="h")
         self.execute()
-        self.assertEqual(self.phase(), "draining")
+        self.assertEqual(self.phase(), "failed")
         result = json.loads(self.result.read_bytes())
-        self.assertEqual(result["blockers"]["active"], 1)
+        self.assertIn("1 sleeping sandboxes", result["reason"])
         self.assertIn(sandbox, result["reason"])
+        self.assertFalse(ops.already_draining())
+        self.systemctl.assert_not_called()
+
+    def seed_sleeping_sandbox(self):
+        sandbox, archive = self.seed_retained_disk()
+        instance = uuid4()
+        jail = self.sandboxes / "jails" / "firecracker" / str(instance)
+        jail.parent.mkdir(parents=True, exist_ok=True)
+        archive.rename(jail)
+        ops.save(jail / "sleep.json", {"phase": "asleep", "id": str(sandbox)})
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("UPDATE sandboxes SET dead=0 WHERE id=?", (sandbox.bytes,))
+            db.execute("UPDATE hosted_sandboxes SET summary=json_set(summary, '$.state', 'running') WHERE sandbox_id=?",
+                       (sandbox.bytes,))
+            db.execute("DELETE FROM hosted_mutations WHERE purpose='disk-release' AND resource_id=?", (str(sandbox),))
+        ops.save(ops.ASSETS / "upgrade-compat.json", self.manifest)
+        ops.node_call.return_value = {**EMPTY_NODE, "sleeping": {str(sandbox): "asleep"}}
+        proof = {str(instance): {"sandbox_id": str(sandbox), "lease": {"revision": 1, "expires_at_ms": 1000},
+                                 "disk_mib": 1, "checkpoint_expires_at_ms": 1000,
+                                 "evidence": "same checkpoint"}}
+        self.enterContext(patch.object(ops, "supports_sleep_cutover", return_value=True))
+        self.enterContext(patch.object(ops, "check_sleep_cohort", return_value=proof))
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        return sandbox, jail, proof
+
+    def test_sleeping_cutover_preserves_the_checkpoint_and_lease(self):
+        sandbox, jail, proof = self.seed_sleeping_sandbox()
+        before = self.retained_state(sandbox, jail)
+        journal = (jail / "sleep.json").read_bytes()
+
+        def health(*_, **__):
+            self.assertEqual(ops.retained_hold_record(), {"operation": OPERATION, "sleepers": proof})
+            self.assertEqual(self.retained_state(sandbox, jail), before)
+
+        self.healthy.side_effect = health
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertFalse(ops.already_draining())
+        self.assertEqual(self.retained_state(sandbox, jail), before)
+        self.assertEqual((jail / "sleep.json").read_bytes(), journal)
+
+    def test_sleeping_cutover_rolls_back_without_replacing_the_checkpoint(self):
+        sandbox, jail, proof = self.seed_sleeping_sandbox()
+        before = self.retained_state(sandbox, jail)
+        journal = (jail / "sleep.json").read_bytes()
+
+        def health(*_, rollback=False):
+            self.assertEqual(ops.retained_hold_record(), {"operation": OPERATION, "sleepers": proof})
+            if not rollback:
+                raise RuntimeError("candidate failed")
+
+        self.healthy.side_effect = health
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertEqual(self.retained_state(sandbox, jail), before)
+        self.assertEqual((jail / "sleep.json").read_bytes(), journal)
+
+    def test_sleep_cutover_refuses_either_unsupported_binary_before_drain(self):
+        sandbox, _, _ = self.seed_sleeping_sandbox()
+        for unsupported in (OLD, NEW):
+            with self.subTest(unsupported=unsupported):
+                ops.supports_sleep_cutover.side_effect = lambda binary: binary.read_bytes() != unsupported
+                self.execute()
+                result = json.loads(self.result.read_bytes())
+                self.assertEqual(result["phase"], "failed")
+                self.assertIn(str(sandbox), result["reason"])
+                self.assertIn("both binaries", result["reason"])
+                self.assertFalse(ops.already_draining())
+                self.systemctl.assert_not_called()
+                self.status.unlink()
+                self.result.unlink()
+
+    def test_sleeping_cutover_reverifies_after_the_candidate_reports_healthy(self):
+        sandbox, jail, proof = self.seed_sleeping_sandbox()
+
+        def probe(*_, **__):
+            if self.runtime.read_bytes() == NEW:
+                altered = {instance: {**record, "evidence": "changed checkpoint"}
+                           for instance, record in proof.items()}
+                ops.check_sleep_cohort.return_value = altered
+            return True
+
+        ops.probe_pilot.side_effect = probe
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+        self.assertIn(str(sandbox), json.loads(self.result.read_bytes())["reason"])
+        self.assertTrue((jail / "sleep.json").exists())
+        self.assertTrue((self.state / "runtime-offline").exists())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
+    def test_sleep_cutover_interruption_rolls_back_with_the_same_sleeper(self):
+        self.run_sleep_cutover_interruption(committed=False)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires an isolated executor process")
+    def test_sleep_cutover_interruption_after_commit_keeps_the_candidate_and_the_sleeper(self):
+        self.run_sleep_cutover_interruption(committed=True)
+
+    def run_sleep_cutover_interruption(self, *, committed):
+        sandbox, jail, proof = self.seed_sleeping_sandbox()
+        before = self.retained_state(sandbox, jail)
+        journal = (jail / "sleep.json").read_bytes()
+        saved = ops.save
+        installed = ops.install
+        child = os.fork()
+        if child == 0:
+            def save(path, value, mode=0o600):
+                saved(path, value, mode)
+                if committed and path.name == "committed":
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            def install(path, source, mode):
+                installed(path, source, mode)
+                if not committed and path == self.runtime and path.read_bytes() == NEW:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            try:
+                with (patch.object(ops, "save", side_effect=save),
+                      patch.object(ops, "install", side_effect=install)):
+                    self.execute()
+            finally:
+                os._exit(1)
+
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+        self.assertEqual(ops.retained_hold_record(), {"operation": OPERATION, "sleepers": proof})
+        self.assertEqual(self.runtime.read_bytes(), NEW)
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded" if committed else "rolled_back")
+        self.assertEqual(self.runtime.read_bytes(), NEW if committed else OLD)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertFalse(ops.already_draining())
+        self.assertEqual(self.retained_state(sandbox, jail), before)
+        self.assertEqual((jail / "sleep.json").read_bytes(), journal)
+
+    def test_sleep_blocker_lists_the_count_and_only_four_ids(self):
+        ids = [str(uuid4()) for _ in range(9)]
+        ops.node_call.return_value = {**EMPTY_NODE, "sleeping": {sandbox: "asleep" for sandbox in ids}}
+        self.execute()
+        reason = json.loads(self.result.read_bytes())["reason"]
+        self.assertIn("9 sleeping sandboxes", reason)
+        self.assertIn("and 5 more", reason)
+        self.assertEqual(sum(sandbox in reason for sandbox in ids), 4)
+        self.systemctl.assert_not_called()
+
+    def test_sleeping_cutover_refuses_to_commit_with_a_missing_hold(self):
+        sandbox, jail, _ = self.seed_sleeping_sandbox()
+
+        def probe(*_, **__):
+            if self.runtime.read_bytes() == NEW:
+                ops.retained_hold_path().unlink(missing_ok=True)
+            return True
+
+        ops.probe_pilot.side_effect = probe
+        self.execute()
+        self.assertEqual(self.phase(), "recovery_required")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertIn("held sleeper cohort is missing", json.loads(self.result.read_bytes())["reason"])
+        self.assertTrue((self.state / "runtime-offline").exists())
+        self.assertEqual(json.loads((jail / "sleep.json").read_bytes())["id"], str(sandbox))
+        self.assertFalse((self.state / "work" / OPERATION / "committed").exists())
+
+    def test_sleep_cutover_rejects_catalog_lease_mismatch_before_drain(self):
+        sandbox, _, _ = self.seed_sleeping_sandbox()
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("UPDATE hosted_sandboxes SET expires_at_ms=2000 WHERE sandbox_id=?", (sandbox.bytes,))
+        self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertIn(str(sandbox), json.loads(self.result.read_bytes())["reason"])
+        self.assertFalse(ops.already_draining())
         self.systemctl.assert_not_called()
 
     def test_unreadable_mount_during_preflight_reopens_without_stopping_runtime(self):
