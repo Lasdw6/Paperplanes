@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.25
+
+- A sandbox restored from a backup can keep its ID. The runtime tracks sandbox
+  generations and stops and fences the old copy before a replacement starts.
+
 - Restore the gateway address on wake for sandboxes with internet access or an
   egress allowlist. A missing network probe reply logs a warning and preserves
   restored memory.

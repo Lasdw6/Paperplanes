@@ -1763,10 +1763,21 @@ fn sleep_wake_controls_cannot_resume_committed_source() {
     crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(false));
     assert!(vm.alive().unwrap());
     vm.terminate().unwrap();
-    assert!(matches!(
-        vmm.wake(id, false),
-        Err(VmmError::WakeMemoryLossRequired)
-    ));
+    // The reaper may be retiring the same VM, so a wake can be asked to retry.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wake = loop {
+        match vmm.wake(id, false) {
+            Err(VmmError::SleepBusy) if Instant::now() < deadline => {
+                eprintln!("wake raced the reaper");
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => break result,
+        }
+    };
+    assert!(
+        matches!(wake, Err(VmmError::WakeMemoryLossRequired)),
+        "{wake:?}"
+    );
     assert!(vmm.sandbox_power(id).unwrap().parked_at_ms.unwrap() > old_epoch);
     assert!(!vm.alive().unwrap());
     assert!(!vm.root().join("sleep-memory").exists());
