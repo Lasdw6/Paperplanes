@@ -517,8 +517,19 @@ fn runtime_state_with_gate(
     max_sandboxes: NonZeroU32,
     gate: Option<Arc<PathBuf>>,
 ) -> Result<AppState, RuntimeError> {
+    let state = new_runtime_state(store, profiles, node, max_sandboxes)?;
+    start_runtime_maintenance(&state, gate);
+    Ok(state)
+}
+
+fn new_runtime_state(
+    store: Store,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+) -> Result<AppState, RuntimeError> {
     let create_queue_limit = max_sandboxes.get().min(MAX_QUEUED_CREATES) as usize;
-    let state = AppState {
+    Ok(AppState {
         runtime: Arc::new(Runtime::new(store, profiles, node, max_sandboxes)?),
         guests: Arc::new(GuestSlots::new("api")),
         mutations: Arc::new(Semaphore::new(CREATE_WORKERS as usize)),
@@ -527,7 +538,10 @@ fn runtime_state_with_gate(
         restore_worker: Arc::new(Semaphore::new(1)),
         create_queue: Arc::new(Semaphore::new(create_queue_limit)),
         create_queue_limit,
-    };
+    })
+}
+
+fn start_runtime_maintenance(state: &AppState, gate: Option<Arc<PathBuf>>) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         state.runtime.idle_sleep_scheduler(gate.clone());
         let backup_runtime = Arc::downgrade(&state.runtime);
@@ -602,7 +616,10 @@ fn runtime_state_with_gate(
         let disk_runtime = Arc::downgrade(&state.runtime);
         let disk_gate = gate.clone();
         handle.spawn(async move {
-            let mut ticks = tokio::time::interval(Duration::from_secs(5));
+            let period = Duration::from_secs(5);
+            // Hosted construction has already run its startup sweep. Give
+            // pending captures one maintenance interval before retrying them.
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticks.tick().await;
@@ -652,7 +669,6 @@ fn runtime_state_with_gate(
             }
         });
     }
-    Ok(state)
 }
 
 fn v0_router(state: AppState, token: RuntimeToken) -> Router {
