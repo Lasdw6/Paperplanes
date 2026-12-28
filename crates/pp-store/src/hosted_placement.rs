@@ -334,6 +334,47 @@ impl Store {
         Ok(())
     }
 
+    pub fn placement_retirement_confirmed(
+        &self,
+        target: &Target,
+        successor: &Target,
+    ) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
+               WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
+                 AND account_id=?4 AND host_id=?5 AND successor_host_id=?6
+                 AND disposition='superseded' AND retirement_confirmed=1)",
+            params![
+                self.account_id,
+                target.sandbox_id,
+                target.generation as i64,
+                target.account_id,
+                target.host_id,
+                successor.host_id,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn confirm_placement_retirement(
+        &self,
+        target: &Target,
+        successor: &Target,
+    ) -> Result<(), StoreError> {
+        if self.db.execute(
+            "UPDATE hosted_placement_orders SET retirement_confirmed=1
+              WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
+                AND account_id=?4 AND host_id=?5 AND successor_host_id=?6 AND disposition='superseded'",
+            params![
+                self.account_id, target.sandbox_id, target.generation as i64,
+                target.account_id, target.host_id, successor.host_id,
+            ],
+        )? != 1 {
+            return Err(StoreError::PlacementConflict);
+        }
+        Ok(())
+    }
+
     pub fn confirm_placement(&self, target: &Target, boot: Uuid) -> Result<bool, StoreError> {
         Ok(self.db.execute(
             "UPDATE hosted_sandboxes SET boot_id=?4 WHERE runtime_account_id=?1 AND sandbox_id=?2
@@ -407,6 +448,63 @@ mod tests {
         };
         store.supersede_placement(&earlier, &actual, None).unwrap();
         store.supersede_placement(&earlier, &actual, None).unwrap();
+    }
+
+    #[test]
+    fn snapshot_fallback_checks_the_host_of_an_intervening_placement() {
+        use pp_api::placement::{Fence, SnapshotRelease, SupersededSource};
+
+        let mut store = Store::in_memory("local").unwrap();
+        store
+            .pin_hosted_enrollment("account", "host", "https://host.example")
+            .unwrap();
+        let intervening = Target {
+            account_id: "account".into(),
+            host_id: "host".into(),
+            sandbox_id: Uuid::new_v4(),
+            generation: 2,
+        };
+        let predecessor = Target {
+            host_id: "predecessor".into(),
+            generation: 3,
+            ..intervening.clone()
+        };
+        store
+            .supersede_placement(&intervening, &predecessor, None)
+            .unwrap();
+        let snapshot_id = Uuid::new_v4();
+        let fence = Fence::RuntimeReleased {
+            evidence_id: "released".into(),
+        };
+        let mut proof = SnapshotFallback {
+            latest_confirmed_snapshot_id: snapshot_id,
+            snapshot_release: SnapshotRelease {
+                target: Target {
+                    host_id: "snapshot-source".into(),
+                    generation: 1,
+                    ..intervening.clone()
+                },
+                fence: fence.clone(),
+            },
+            superseded: vec![
+                SupersededSource {
+                    target: intervening,
+                    started_from: Origin::Snapshot { snapshot_id },
+                    fence: fence.clone(),
+                },
+                SupersededSource {
+                    target: predecessor,
+                    started_from: Origin::RetainedDisk,
+                    fence,
+                },
+            ],
+        };
+        store.verify_placement_provenance(&proof).unwrap();
+        proof.superseded[0].target.host_id = "wrong-host".into();
+        assert!(matches!(
+            store.verify_placement_provenance(&proof),
+            Err(StoreError::PlacementConflict)
+        ));
     }
 
     fn placement_attempt(target: &Target, operation: &str) -> Attempt {

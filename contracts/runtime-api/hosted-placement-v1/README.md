@@ -42,6 +42,16 @@ A node interruption can leave the attempt pending and the disk retained. An exac
 
 `supersede` uses `order: {"successor": …}` with the full successor target. It durably fences the prior placement before the node retires compute and discards memory. An order arriving before placement still writes a fence. Success requires the node to confirm that every local copy at or below the requested generation has stopped. If the node cannot confirm retirement, the endpoint returns a retryable 503 and keeps the fence in place. A purged, superseded local copy allows a higher generation to return to that host. A customer deletion of the current identity remains final. The old disk stays charged for owner recovery. Dispose of these archives through the existing scoped delete flow. A valid, unexpired token with a valid, unconsumed key proof can receive `410 sandbox_moved` on the old host. The response carries no destination address. An invalid proof receives `404 not_found`.
 
-Confirm returns `{"target": …, "boot_id": "…"}` after the runtime and node have accepted the action. Supersede returns the same fields plus `final_snapshot_id`, the newest committed snapshot through that generation, or null. Retry while an upload is active and use the snapshot in the acknowledged response. Deleting an older copy preserves any newer pending placement. Pilot should finish every required confirmation or supersede before marking a reconnected host ready. An invalid or unauthorized signed order returns 403 with code `policy_denied`. A wrong boot or placement conflict returns 409. A valid data request waiting for boot confirmation receives retryable 503 with reason `waiting_for_boot_confirmation`.
+Confirm returns the target and boot ID after the runtime and node accept the action. Confirm requires local storage and node readiness. Supersede returns the target and boot ID after the runtime has durably fenced the requested placement and the node confirms it stopped. Console can count the old copy as released when it receives this acknowledgment, regardless of the snapshot state.
+
+The supersede response carries a separate `final_snapshot`.
+
+- `{"state":"known","snapshot_id":"…"}` identifies the latest committed snapshot through the acknowledged generation.
+- `{"state":"none"}` confirms that no committed snapshot was found through that generation.
+- `{"state":"unknown","reason":"…"}` reports a lookup still outstanding. Reasons are `upload_pending`, `deadline`, `storage_unavailable`, and `unreadable_snapshot:<snapshot-id>`. Repeat the same supersede order to refresh this field.
+
+The runtime waits only for uploads of the superseded copy, within the request budget. It prefers the node's durable publication record. New snapshots carry a monotonic sequence within their generation. Legacy snapshots fall back to capture time. Placement independently checks committed inventory before boot, including when the supersede acknowledged a stop with an unknown snapshot.
+
+Deleting an older copy preserves any newer pending placement. Pilot should finish every required confirmation or supersede before marking a reconnected host ready. An invalid or unauthorized signed order returns 403 with code `policy_denied`. A wrong boot or placement conflict returns 409. A valid data request waiting for boot confirmation receives retryable 503 with reason `waiting_for_boot_confirmation`.
 
 Release, Pilot forwarding, placement policy and proof collection belong to later steps. Use `POST /hosted/v1/snapshots/restore` for the existing restore-as-copy workflow.

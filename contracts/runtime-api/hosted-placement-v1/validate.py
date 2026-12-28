@@ -59,9 +59,25 @@ validate("PlaceClaims", claims)
 validate("ConfirmClaims", {**claims, "order": {}})
 validate("SupersedeClaims", {**claims, "target": predecessor, "order": {"successor": target}})
 validate("Acknowledged", {"target": target, "boot_id": boot})
-for final in (snapshot, None):
-    validate("Superseded", {"target": predecessor, "boot_id": boot, "final_snapshot_id": final})
-validate("Superseded", {"target": predecessor, "boot_id": boot}, expected=False)
+retired = {"target": predecessor, "boot_id": boot}
+for final in (
+    {"state": "known", "snapshot_id": snapshot},
+    {"state": "none"},
+    *({"state": "unknown", "reason": reason} for reason in (
+        "upload_pending", "deadline", "storage_unavailable", f"unreadable_snapshot:{snapshot}",
+    )),
+):
+    validate("Superseded", {**retired, "final_snapshot": final})
+validate("Superseded", retired, expected=False)
+for invalid in (
+    None,
+    {"state": "known"},
+    {"state": "none", "snapshot_id": snapshot},
+    {"state": "unknown"},
+    {"state": "unknown", "reason": "storage_unavailable", "snapshot_id": snapshot},
+    {"state": "unknown", "reason": "unreadable_snapshot:note.txt"},
+):
+    validate("Superseded", {**retired, "final_snapshot": invalid}, expected=False)
 for invalid in (
     {k: v for k, v in proof.items() if k != "snapshot_release"},
     {**proof, "superseded": []},

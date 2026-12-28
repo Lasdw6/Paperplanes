@@ -545,20 +545,47 @@
           "type": "string",
           "format": "uuid"
         },
-        "final_snapshot_id": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "format": "uuid"
+        "final_snapshot": {
+          "$ref": "#/$defs/FinalSnapshot"
         }
       },
       "required": [
         "target",
         "boot_id",
-        "final_snapshot_id"
+        "final_snapshot"
       ],
       "additionalProperties": false
+    },
+    "FinalSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "known"},
+            "snapshot_id": {"type": "string", "format": "uuid"}
+          },
+          "required": ["state", "snapshot_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {"state": {"const": "none"}},
+          "required": ["state"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {"const": "unknown"},
+            "reason": {
+              "type": "string",
+              "pattern": "^(upload_pending|deadline|storage_unavailable|unreadable_snapshot:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+            }
+          },
+          "required": ["state", "reason"],
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

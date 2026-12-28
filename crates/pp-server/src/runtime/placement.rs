@@ -413,13 +413,13 @@ impl Runtime {
         target: &wire::Target,
         successor: &wire::Target,
         deadline: Instant,
-    ) -> Result<Option<Uuid>, RuntimeError> {
+    ) -> Result<wire_placement::FinalSnapshot, RuntimeError> {
         let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.require_storage()?;
         let id = target.sandbox_id;
-        {
-            let mut store = self.store()?;
+        let mut store = self.store()?;
+        if !store.placement_retirement_confirmed(target, successor)? {
             let local = store.hosted_target(id)?.or(store.pending_placement(id)?);
             if local.as_ref().is_some_and(|current| {
                 current.account_id != target.account_id
@@ -444,20 +444,61 @@ impl Runtime {
             store
                 .supersede_placement(target, successor, earlier)
                 .map_err(placement_conflict)?;
+            drop(store);
+
+            // Only the node can rule out a local VM, including one whose
+            // placement receipt was lost or whose registration was delayed.
+            self.stop_placement(target, deadline).map_err(|error| {
+                tracing::warn!(sandbox=%id, ?error, "placement retirement was not confirmed");
+                RuntimeError::Backup(pp_api::BackupError::Busy)
+            })?;
+            self.store()?
+                .confirm_placement_retirement(target, successor)
+                .map_err(placement_conflict)?;
+        } else {
+            drop(store);
         }
-        // Only the node can rule out a local VM, including one whose placement
-        // receipt was lost or whose registration was delayed.
-        self.stop_placement(target, deadline).map_err(|error| {
-            tracing::warn!(sandbox=%id, ?error, "placement retirement was not confirmed");
-            RuntimeError::Backup(pp_api::BackupError::Busy)
-        })
+        drop(_guard);
+        Ok(self.placement_final_snapshot(target, deadline))
     }
 
-    fn stop_placement(
+    fn placement_final_snapshot(
         &self,
         target: &wire::Target,
         deadline: Instant,
-    ) -> Result<Option<Uuid>, RuntimeError> {
+    ) -> wire_placement::FinalSnapshot {
+        use wire_placement::FinalSnapshot;
+
+        let unknown = |reason: &str| FinalSnapshot::Unknown {
+            reason: reason.into(),
+        };
+        let Backend::Node(node) = &self.backend else {
+            return unknown("storage_unavailable");
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        // Leave time to return the confirmed stop even if the lookup runs out of budget.
+        let Some(work) = timeout.checked_sub(Duration::from_millis(100)) else {
+            return unknown("deadline");
+        };
+        let result = node.call_with_timeout(
+            NodeRequest::PlacementFinalSnapshot {
+                id: target.sandbox_id,
+                generation: target.generation,
+                deadline_us: pp_vmm::create_clock_us().saturating_add(work.as_micros() as u64),
+            },
+            Some(timeout),
+        );
+        match result {
+            Ok(NodeReply::PlacementFinalSnapshot(snapshot)) => snapshot,
+            _ if Instant::now() >= deadline => unknown("deadline"),
+            other => {
+                tracing::warn!(sandbox=%target.sandbox_id, error=?other.err(), "placement snapshot lookup did not reply");
+                unknown("storage_unavailable")
+            }
+        }
+    }
+
+    fn stop_placement(&self, target: &wire::Target, deadline: Instant) -> Result<(), RuntimeError> {
         let id = target.sandbox_id;
         if pp_vmm::retained_cutover_held() {
             return Err(RuntimeError::Driver(VmmError::SleepBusy));
@@ -476,14 +517,11 @@ impl Runtime {
             },
             Some(timeout),
         )? {
-            NodeReply::PlacementRetired {
-                stopped_current,
-                final_snapshot_id,
-            } => {
+            NodeReply::PlacementRetired { stopped_current } => {
                 if stopped_current {
                     self.mark_sandbox_dead(id)?;
                 }
-                Ok(final_snapshot_id)
+                Ok(())
             }
             _ => Err(RuntimeError::Conflict(
                 "node did not confirm placement retirement",

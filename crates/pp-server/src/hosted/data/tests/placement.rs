@@ -76,9 +76,12 @@ async fn placement_fixture() -> (
                             if node.stop_busy.load(Ordering::SeqCst) {
                                 NodeReply::SleepBusy
                             } else {
-                                NodeReply::PlacementRetired { stopped_current: true, final_snapshot_id: None }
+                                NodeReply::PlacementRetired { stopped_current: true }
                             }
                         }
+                        "placement_final_snapshot" => NodeReply::PlacementFinalSnapshot(
+                            pp_api::placement::FinalSnapshot::None,
+                        ),
                         "delete_placement" | "delete" => {
                             node.deletes.fetch_add(1, Ordering::SeqCst);
                             NodeReply::Ok
@@ -719,6 +722,18 @@ async fn superseding_an_unseen_generation_requires_the_node_to_stop_the_older_co
     .await;
     assert_eq!(reply.0, StatusCode::OK, "{reply:?}");
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
+    // A retry can refresh the snapshot result without repeating the stop.
+    node.stop_busy.store(true, Ordering::SeqCst);
+    let replay = signed(
+        app,
+        &signer,
+        SUPERSEDE,
+        &header(wire_placement::SUPERSEDE),
+        &command,
+    )
+    .await;
+    assert_eq!(replay.0, StatusCode::OK, "{replay:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -779,10 +794,7 @@ async fn placement_http_local_transition_matrix() {
         (FallingAsleep, [conflict, ok, ok, ok]),
         (Waking, [conflict, ok, ok, ok]),
         (CreatePending, [conflict, missing, ok, ok]),
-        (
-            BackupRunning,
-            [conflict, ok, StatusCode::SERVICE_UNAVAILABLE, ok],
-        ),
+        (BackupRunning, [conflict, ok, ok, ok]),
         (
             CommandRunning,
             [conflict, ok, StatusCode::SERVICE_UNAVAILABLE, ok],
@@ -845,7 +857,7 @@ async fn placement_http_local_transition_matrix() {
                 _ => None,
             };
             *node.power.lock().unwrap() = power.map(|state| (original.sandbox_id, state));
-            if matches!(initial, BackupRunning | CommandRunning) {
+            if initial == CommandRunning {
                 node.stop_busy.store(true, Ordering::SeqCst);
             }
             let successor = if initial == Superseded {

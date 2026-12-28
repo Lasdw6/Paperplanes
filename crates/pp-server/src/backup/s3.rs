@@ -28,6 +28,7 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub(super) mod gc;
+mod placement;
 mod publication_history;
 mod retention;
 use publication_history::InventoryChange;
@@ -38,6 +39,7 @@ const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
 const GENERATION: &str = "generation";
 const CAPTURED_AT: &str = "captured-at-ms";
+const SEQUENCE: &str = "placement-sequence";
 const PLACEMENT_READS: usize = 16;
 const PINS: &str = "retention/pins/";
 const DELETIONS: &str = "retention/deleted/";
@@ -54,6 +56,7 @@ pub(super) struct S3 {
     account: Option<String>,
     host_id: String,
     prefix: String,
+    publication_scope: String,
     encryption: Encryption,
     #[cfg(test)]
     put_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -187,6 +190,16 @@ pub(super) enum Encryption {
 
 impl S3 {
     pub(super) async fn new(config: Config) -> Self {
+        let publication_scope = super::checksum(
+            &serde_json::to_vec(&(
+                &config.bucket,
+                &config.prefix,
+                &config.account,
+                &config.region,
+                &config.endpoint,
+            ))
+            .expect("serializable backup destination"),
+        );
         let aws = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(config.region))
             .retry_config(RetryConfig::standard().with_max_attempts(2))
@@ -214,6 +227,7 @@ impl S3 {
             },
             account: config.account,
             host_id: config.host_id,
+            publication_scope,
             encryption: config.encryption,
             #[cfg(test)]
             put_requests: Default::default(),
@@ -273,7 +287,7 @@ impl S3 {
         content_type: &'static str,
         etag: Option<&str>,
         generation: Option<NonZeroU64>,
-        captured_at_ms: Option<u64>,
+        publication: Option<PublicationMetadata>,
     ) -> Result<bool, MutationError> {
         let data = SdkBody::from(data);
         let mut backoff = MutationBackoff::default();
@@ -285,8 +299,12 @@ impl S3 {
             } else {
                 put
             };
-            let put = if let Some(at) = captured_at_ms {
-                put.metadata(CAPTURED_AT, at.to_string())
+            let put = if let Some(publication) = &publication {
+                let put = put.metadata(CAPTURED_AT, publication.captured_at.to_string());
+                match publication.sequence {
+                    Some(sequence) => put.metadata(SEQUENCE, sequence.to_string()),
+                    None => put,
+                }
             } else {
                 put
             };
@@ -336,7 +354,10 @@ impl S3 {
             "application/json",
             None,
             Some(INITIAL_GENERATION),
-            Some(manifest.captured_at_ms),
+            Some(PublicationMetadata {
+                captured_at: manifest.captured_at_ms,
+                sequence: None,
+            }),
         )
         .await
         .map_err(|error| error.backup_error())
@@ -373,6 +394,7 @@ impl S3 {
                 .and_then(|time| time.to_millis().ok())
                 .and_then(|millis| u64::try_from(millis).ok());
             let generation = object.metadata().and_then(|m| m.get(GENERATION)).cloned();
+            let sequence = object.metadata().and_then(|m| m.get(SEQUENCE)).cloned();
             let mut data = Vec::new();
             object
                 .body
@@ -388,6 +410,7 @@ impl S3 {
                 data,
                 etag,
                 generation,
+                sequence,
                 modified_ms,
                 storage_now_ms: u64::try_from(date.0.load(Ordering::Relaxed))
                     .ok()
@@ -892,6 +915,7 @@ impl S3 {
                 id,
                 source,
                 generation: stored.generation()?,
+                sequence: stored.sequence()?,
                 captured_at: manifest.captured_at_ms,
                 published_at,
             },
@@ -1132,189 +1156,7 @@ impl S3 {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum PlacementInventory {
-    Newer {
-        generation: NonZeroU64,
-        captured_at: u64,
-        exclude: Uuid,
-    },
-    Through(NonZeroU64),
-}
-
-impl PlacementInventory {
-    fn includes_generation(self, generation: NonZeroU64) -> bool {
-        match self {
-            Self::Newer {
-                generation: selected,
-                ..
-            } => generation >= selected,
-            Self::Through(through) => generation <= through,
-        }
-    }
-
-    fn includes(self, generation: NonZeroU64, captured_at: u64) -> bool {
-        match self {
-            Self::Newer {
-                generation: selected,
-                captured_at: selected_at,
-                ..
-            } => generation > selected || (generation == selected && captured_at > selected_at),
-            Self::Through(through) => generation <= through,
-        }
-    }
-}
-
-impl S3 {
-    async fn placement_header(
-        &self,
-        listed: &aws_sdk_s3::types::Object,
-        select: PlacementInventory,
-    ) -> Result<Option<SnapshotHeader>, super::RestoreError> {
-        let key = listed.key().ok_or(BackupError::Corrupt)?;
-        let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
-        if matches!(select, PlacementInventory::Newer { exclude, .. } if exclude == id) {
-            return Ok(None);
-        }
-        let result = async {
-            let etag = listed
-                .e_tag()
-                .filter(|tag| !tag.is_empty())
-                .ok_or(BackupError::Corrupt)?;
-            let published_at = listed
-                .last_modified()
-                .and_then(|at| at.to_millis().ok())
-                .ok_or(BackupError::Corrupt)?;
-            let head = self
-                .client
-                .head_object()
-                .bucket(&self.bucket)
-                .key(key)
-                .if_match(etag)
-                .send()
-                .await
-                .map_err(|_| BackupError::Unavailable)?;
-            if head.e_tag() != Some(etag)
-                || head
-                    .last_modified()
-                    .and_then(|at| at.to_millis().ok())
-                    .map(|ms| ms / 1000)
-                    != Some(published_at / 1000)
-            {
-                return Err(BackupError::Busy);
-            }
-            let generation = match head.metadata().and_then(|m| m.get(GENERATION)) {
-                Some(value) => canonical(value).ok_or(BackupError::Corrupt)?,
-                None => INITIAL_GENERATION,
-            };
-            if !select.includes_generation(generation) {
-                return Ok(None);
-            }
-            let header = match head.metadata().and_then(|m| m.get(CAPTURED_AT)) {
-                Some(value) => SnapshotHeader {
-                    id,
-                    source,
-                    generation,
-                    published_at,
-                    captured_at: value.parse().map_err(|_| BackupError::Corrupt)?,
-                },
-                None => self.listed_snapshot(listed).await?.0,
-            };
-            Ok(select
-                .includes(header.generation, header.captured_at)
-                .then_some(header))
-        }
-        .await;
-        result.map_err(|error| {
-            tracing::warn!(object=%key, ?error, "could not verify placement snapshot");
-            if error == BackupError::Corrupt {
-                super::RestoreError::UnreadablePlacementSnapshot(id)
-            } else {
-                error.into()
-            }
-        })
-    }
-}
-
 impl Guard<'_> {
-    pub(super) async fn newer_placement_snapshot(
-        &self,
-        chosen: &Manifest,
-        generation: NonZeroU64,
-        check: pp_vmm::CreateCheck<'_>,
-    ) -> Result<Option<Uuid>, super::RestoreError> {
-        self.placement_inventory(
-            chosen.source.id,
-            PlacementInventory::Newer {
-                generation,
-                captured_at: chosen.captured_at_ms,
-                exclude: chosen.id,
-            },
-            check,
-        )
-        .await
-    }
-
-    pub(super) async fn placement_inventory(
-        &self,
-        sandbox: Uuid,
-        select: PlacementInventory,
-        check: pp_vmm::CreateCheck<'_>,
-    ) -> Result<Option<Uuid>, super::RestoreError> {
-        let mut newest = None;
-        let mut pages = self
-            .store
-            .client
-            .list_objects_v2()
-            .bucket(&self.store.bucket)
-            .prefix(self.store.manifest_prefix(Some(sandbox)))
-            .into_paginator()
-            .send();
-        loop {
-            let timeout = check
-                .limit(OP_TIMEOUT)
-                .map_err(|_| BackupError::Unavailable)?;
-            let Some(page) = tokio::time::timeout(timeout, pages.next())
-                .await
-                .map_err(|_| BackupError::Unavailable)?
-            else {
-                break;
-            };
-            let page = page.map_err(|error| {
-                tracing::warn!(%sandbox, %error, "could not list placement snapshots");
-                BackupError::Unavailable
-            })?;
-            // A timeout drops this batch and cancels its outstanding reads.
-            for entries in page.contents().chunks(PLACEMENT_READS) {
-                let mut reads = tokio::task::JoinSet::new();
-                for entry in entries {
-                    let store = self.store.clone();
-                    let entry = entry.clone();
-                    reads.spawn(async move { store.placement_header(&entry, select).await });
-                }
-                while !reads.is_empty() {
-                    let timeout = check
-                        .limit(OP_TIMEOUT)
-                        .map_err(|_| BackupError::Unavailable)?;
-                    let header = tokio::time::timeout(timeout, reads.join_next())
-                        .await
-                        .map_err(|_| BackupError::Unavailable)?
-                        .expect("nonempty read batch")
-                        .map_err(|_| BackupError::Unavailable)??;
-                    if let Some(header) = header {
-                        newest = newest.max(Some((
-                            header.generation,
-                            header.captured_at,
-                            header.published_at,
-                            header.id,
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(newest.map(|(_, _, _, id)| id))
-    }
-
     pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
         self.store.put_chunk(digest, data).await
     }
@@ -1406,10 +1248,20 @@ impl Guard<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn commit(
         &mut self,
         manifest: &Manifest,
         generation: NonZeroU64,
+    ) -> Result<(), BackupError> {
+        self.commit_sequenced(manifest, generation, None).await
+    }
+
+    pub(super) async fn commit_sequenced(
+        &mut self,
+        manifest: &Manifest,
+        generation: NonZeroU64,
+        sequence: Option<NonZeroU64>,
     ) -> Result<(), BackupError> {
         let source = self.store.account.as_ref().map(|_| manifest.source.id);
         let key = self.store.manifest_key(manifest.id, source);
@@ -1425,7 +1277,10 @@ impl Guard<'_> {
                 "application/json",
                 None,
                 Some(generation),
-                Some(manifest.captured_at_ms),
+                Some(PublicationMetadata {
+                    captured_at: manifest.captured_at_ms,
+                    sequence,
+                }),
             )
             .await;
         // A dropped response may follow a committed write.
@@ -1438,7 +1293,9 @@ impl Guard<'_> {
                 .read_manifest(manifest.id, source)
                 .await
                 .is_ok_and(|(stored, object)| {
-                    &stored == manifest && object.generation() == Ok(generation)
+                    &stored == manifest
+                        && object.generation() == Ok(generation)
+                        && object.sequence() == Ok(sequence)
                 }))
         {
             self.record_change(InventoryChange::Published {
@@ -1467,6 +1324,10 @@ impl Guard<'_> {
             self.unresolved_write |= error == MutationError::Unconfirmed;
             error.backup_error()
         })
+    }
+
+    pub(super) fn has_unconfirmed_write(&self) -> bool {
+        self.unresolved_write
     }
 
     pub(super) async fn release(self) -> Result<(), BackupError> {
@@ -1568,11 +1429,19 @@ struct Object {
     data: Vec<u8>,
     etag: Option<String>,
     generation: Option<String>,
+    sequence: Option<String>,
     modified_ms: Option<u64>,
     storage_now_ms: Option<u64>,
 }
 
 impl Object {
+    fn sequence(&self) -> Result<Option<NonZeroU64>, BackupError> {
+        self.sequence
+            .as_deref()
+            .map(|value| canonical(value).ok_or(BackupError::Corrupt))
+            .transpose()
+    }
+
     fn was_published_at(&self, listed_millis: i64) -> bool {
         // GET returns an HTTP date with second precision. LIST can retain
         // fractional seconds, which still matter when selecting snapshots.
@@ -1643,10 +1512,16 @@ impl Retired {
     }
 }
 
+struct PublicationMetadata {
+    captured_at: u64,
+    sequence: Option<NonZeroU64>,
+}
+
 struct SnapshotHeader {
     id: Uuid,
     source: Option<Uuid>,
     generation: NonZeroU64,
+    sequence: Option<NonZeroU64>,
     captured_at: u64,
     published_at: i64,
 }
@@ -1917,6 +1792,7 @@ pub(super) mod tests {
             account: None,
             host_id: "test-host".into(),
             prefix: "test/v1/".into(),
+            publication_scope: "test".into(),
             encryption: Encryption::Bucket,
             put_requests: Default::default(),
         }

@@ -2237,6 +2237,7 @@ pub(super) fn fixture_s3(endpoint: String) -> S3 {
         account: None,
         host_id: "local-host".into(),
         prefix: "test/".into(),
+        publication_scope: "local".into(),
         encryption: Encryption::Bucket,
         put_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
@@ -2751,7 +2752,7 @@ async fn minio_placement_fallback_rejects_a_newer_committed_manifest() {
     let guard = store.transfer().await.unwrap();
     assert_eq!(
         guard
-            .newer_placement_snapshot(&original, generation, CreateCheck::default())
+            .newer_placement_snapshot(&original, generation, None, CreateCheck::default())
             .await
             .unwrap(),
         None
@@ -2769,7 +2770,7 @@ async fn minio_placement_fallback_rejects_a_newer_committed_manifest() {
         let guard = store.transfer().await.unwrap();
         assert_eq!(
             guard
-                .newer_placement_snapshot(&original, generation, CreateCheck::default())
+                .newer_placement_snapshot(&original, generation, None, CreateCheck::default())
                 .await
                 .unwrap(),
             Some(newer.id)

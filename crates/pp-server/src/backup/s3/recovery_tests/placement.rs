@@ -303,7 +303,12 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
-        assert_eq!(final_snapshot, Some(snapshot));
+        assert_eq!(
+            final_snapshot,
+            order::FinalSnapshot::Known {
+                snapshot_id: snapshot
+            }
+        );
         assert!(matches!(
             vmm.hosted_lease_status(id).unwrap(),
             pp_vmm::LeaseStatus::Retired { .. }
@@ -330,7 +335,9 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                         Instant::now() + Duration::from_secs(30),
                     )
                     .unwrap(),
-                Some(snapshot)
+                order::FinalSnapshot::Known {
+                    snapshot_id: snapshot
+                }
             );
         }
 

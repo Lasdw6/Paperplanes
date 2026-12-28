@@ -9,6 +9,7 @@ CREATE TABLE hosted_placement_orders (
     attempt_key TEXT,
     started_from TEXT,
     successor_host_id TEXT,
+    retirement_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (retirement_confirmed IN (0, 1)),
     copy_deleted INTEGER NOT NULL DEFAULT 0 CHECK (copy_deleted IN (0, 1)),
     disposition TEXT NOT NULL CHECK (disposition IN ('placed', 'superseded', 'deleted')),
     PRIMARY KEY (runtime_account_id, sandbox_id, generation),

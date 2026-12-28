@@ -103,6 +103,11 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         generation: u64,
     },
+    PlacementFinalSnapshot {
+        id: Uuid,
+        generation: u64,
+        deadline_us: u64,
+    },
     DeletePlacement {
         id: Uuid,
         generation: u64,
@@ -265,8 +270,8 @@ pub(crate) enum NodeReply {
     },
     PlacementRetired {
         stopped_current: bool,
-        final_snapshot_id: Option<Uuid>,
     },
+    PlacementFinalSnapshot(pp_api::placement::FinalSnapshot),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
@@ -1073,15 +1078,22 @@ async fn handle_node(
                     })
                 }
             }
-            NodeRequest::SupersedePlacement { id, generation } => {
-                let retire = || vmm.retire_placement_through(id, generation);
-                reply_for(match &state.backup {
-                    Some(backup) => backup.with_placement_retirement(id, generation, retire),
-                    None => retire().map(|stopped_current| NodeReply::PlacementRetired {
-                        stopped_current,
-                        final_snapshot_id: None,
-                    }),
-                })
+            NodeRequest::SupersedePlacement { id, generation } => reply_for(
+                vmm.retire_placement_through(id, generation)
+                    .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
+            ),
+            NodeRequest::PlacementFinalSnapshot {
+                id,
+                generation,
+                deadline_us,
+            } => {
+                let snapshot = state
+                    .backup
+                    .as_ref()
+                    .map_or(pp_api::placement::FinalSnapshot::None, |backup| {
+                        backup.placement_final_snapshot(id, generation, deadline_us)
+                    });
+                NodeReply::PlacementFinalSnapshot(snapshot)
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
@@ -1477,8 +1489,8 @@ pub(crate) fn apply(
             ));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
-        NodeRequest::SupersedePlacement { .. } => {
-            unreachable!("placement retirement drains uploads first")
+        NodeRequest::SupersedePlacement { .. } | NodeRequest::PlacementFinalSnapshot { .. } => {
+            unreachable!("placement retirement has its own node handler")
         }
         NodeRequest::DeletePlacement { .. } => {
             unreachable!("placement delete joins the create worker")

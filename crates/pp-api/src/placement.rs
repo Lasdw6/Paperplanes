@@ -140,7 +140,15 @@ pub struct Acknowledged {
 pub struct Superseded {
     pub target: Target,
     pub boot_id: Uuid,
-    pub final_snapshot_id: Option<Uuid>,
+    pub final_snapshot: FinalSnapshot,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FinalSnapshot {
+    Known { snapshot_id: Uuid },
+    None,
+    Unknown { reason: String },
 }
 
 impl Fence {

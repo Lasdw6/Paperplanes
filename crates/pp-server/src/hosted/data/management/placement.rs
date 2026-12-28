@@ -146,10 +146,10 @@ async fn supersede(
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                let final_snapshot_id =
+                let final_snapshot =
                     runtime.supersede_placement(&claims.target, &successor, deadline)?;
                 Ok(placement::Superseded {
-                    final_snapshot_id,
+                    final_snapshot,
                     target: claims.target,
                     boot_id: claims.boot_id,
                 })

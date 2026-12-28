@@ -18,6 +18,9 @@ struct RvVmm {
     vm: FakeVmm,
     live: AtomicBool,
     boots: AtomicUsize,
+    fenced: AtomicU64,
+    capture_time: AtomicU64,
+    captures: AtomicUsize,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -60,8 +63,27 @@ impl Vmm for RvVmm {
             LeaseStatus::Missing
         })
     }
-    fn fence_placement(&self, _: Uuid, _: u64) -> Result<(), VmmError> {
+    fn fence_placement(&self, _: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.fenced.fetch_max(generation, Ordering::SeqCst);
         Ok(())
+    }
+    fn check_placement_capture(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        if generation <= self.fenced.load(Ordering::SeqCst) {
+            return Err(VmmError::NotFound(id));
+        }
+        Ok(())
+    }
+    fn capture_disk(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout, u64), VmmError> {
+        self.captures.fetch_add(1, Ordering::SeqCst);
+        let layout = manifest().disk;
+        Ok((
+            self.stage_backup_disk(layout.bytes)?,
+            layout,
+            self.capture_time.load(Ordering::SeqCst),
+        ))
     }
     fn supersede_placement(&self, _: Uuid) -> Result<(), VmmError> {
         self.live.store(false, Ordering::SeqCst);
@@ -118,17 +140,24 @@ struct Host {
 }
 
 async fn host(store: &S3) -> Host {
+    host_named(store, "replacement").await
+}
+
+async fn host_named(store: &S3, host_id: &str) -> Host {
     use std::os::unix::fs::MetadataExt;
+    let host_id = host_id.to_owned();
     let dir = tempfile::tempdir().unwrap();
     let vmm = Arc::new(RvVmm::default());
-    let service = Arc::new(BackupService::new(
+    let mut service = BackupService::new(
         Some(store.clone()),
         Policy::default(),
         500 * crate::backup::MIB,
         500 * crate::backup::MIB,
         DEFAULT_FULL_VERIFY,
         DEFAULT_COORDINATION_STALE_SECONDS,
-    ));
+    );
+    service.checks_dir = Some(dir.path().join("backup-checks"));
+    let service = Arc::new(service);
     let path = dir.path().join("node.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
@@ -154,7 +183,7 @@ async fn host(store: &S3) -> Host {
         .unwrap();
         let enrollment = HostedEnrollment {
             account_id: ACCOUNT.into(),
-            host_id: "replacement".into(),
+            host_id,
             data_origin: "https://host.example".into(),
             trust_root_id: "root".into(),
             profiles: BTreeMap::from([(
@@ -228,7 +257,7 @@ async fn place_with_budget(
         aud: order::AUDIENCE.into(),
         iat: now / 1000,
         exp: now / 1000 + 100,
-        target: target(id, generation, "replacement"),
+        target: target(id, generation, &h.enrollment.host_id),
         boot_id: crate::machine_boot_id().unwrap(),
         order: order::Place {
             operation_id: format!("op-{generation}"),
@@ -398,6 +427,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Default)]
 struct Rules {
     head_delay_ms: AtomicU64,
+    get_delay_ms: AtomicU64,
+    deny_list: AtomicBool,
     gets: AtomicUsize,
     heads: AtomicUsize,
     concurrent_heads: AtomicUsize,
@@ -435,8 +466,10 @@ async fn proxy(rules: Arc<Rules>) -> String {
                             rules.concurrent_heads.fetch_sub(1, Ordering::SeqCst);
                                 } else if line.contains("manifests") && !list {
                                     rules.gets.fetch_add(1, Ordering::SeqCst);
+                                    tokio::time::sleep(Duration::from_millis(rules.get_delay_ms.load(Ordering::SeqCst))).await;
                                 }
-                                if list && line.contains("continuation-token") && rules.deny_page2.load(Ordering::SeqCst) {
+                                if list && (rules.deny_list.load(Ordering::SeqCst)
+                                    || line.contains("continuation-token") && rules.deny_page2.load(Ordering::SeqCst)) {
                                     let s = 403;
                                     let body = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>no</Message></Error>";
                                     let _ = c.write_all(format!("HTTP/1.1 {s} X\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
@@ -562,31 +595,340 @@ async fn a_corrupt_manifest_blocks_only_when_it_could_be_newer() {
     }
 }
 
+async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> order::FinalSnapshot {
+    let runtime = h.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.supersede_placement(
+            &target(id, generation, "replacement"),
+            &target(id, generation + 1, "elsewhere"),
+            Instant::now() + budget,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+fn known(snapshot_id: Uuid) -> order::FinalSnapshot {
+    order::FinalSnapshot::Known { snapshot_id }
+}
+
+fn unknown(reason: &str) -> order::FinalSnapshot {
+    order::FinalSnapshot::Unknown {
+        reason: reason.into(),
+    }
+}
+
+fn assert_catalog_stopped(h: &Host, id: Uuid, generation: u64) {
+    let store = h.runtime.read_store().unwrap();
+    assert_eq!(
+        store.sandbox(id).unwrap().unwrap().0.state,
+        pp_api::SandboxState::Dead
+    );
+    assert!(h.vmm.fenced.load(Ordering::SeqCst) >= generation);
+    assert!(!h.vmm.live.load(Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local MinIO fixture"]
-async fn supersede_refuses_an_active_upload_and_reports_its_committed_snapshot() {
+async fn supersede_stops_before_waiting_for_its_upload_and_ignores_another_upload() {
     let store = create_bucket().await;
     let id = Uuid::new_v4();
     let initial = snapshot(&store, &placement(id, 1), 10, true).await;
     let h = host(&store).await;
     let ready = place(&h, id, 2, "a", (&initial, 1), None).await.unwrap();
     assert!(matches!(ready, wire::CreateOutcome::Ready { .. }));
-    let permit = h.service.transfer.clone().try_acquire_owned().unwrap();
-    let stop = || {
-        let runtime = h.runtime.clone();
-        tokio::task::spawn_blocking(move || {
-            runtime.supersede_placement(
-                &target(id, 2, "replacement"),
-                &target(id, 3, "elsewhere"),
-                Instant::now() + Duration::from_secs(30),
-            )
-        })
+    let upload = crate::backup::UploadGuard {
+        service: h.service.clone(),
+        _permit: h.service.transfer.clone().try_acquire_owned().unwrap(),
     };
-    assert!(stop().await.unwrap().is_err());
-    assert!(h.vmm.live.load(Ordering::SeqCst));
-    let final_snapshot = snapshot(&store, &placement(id, 2), 20, true).await;
+    h.service.disk_access.lock().unwrap().upload = Some((id, NonZeroU64::new(2).unwrap()));
+    assert_eq!(
+        supersede(&h, id, 2, Duration::from_millis(500)).await,
+        unknown("upload_pending")
+    );
+    assert_catalog_stopped(&h, id, 2);
+    let _newer = snapshot(&store, &placement(id, 3), 30, true).await;
+    let (result, final_snapshot) =
+        tokio::join!(supersede(&h, id, 2, Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let final_snapshot = snapshot(&store, &placement(id, 2), 20, true).await;
+            drop(upload);
+            final_snapshot
+        },);
+    assert_eq!(result, known(final_snapshot.id));
+    let unrelated_upload = crate::backup::UploadGuard {
+        service: h.service.clone(),
+        _permit: h.service.transfer.clone().try_acquire_owned().unwrap(),
+    };
+    h.service.disk_access.lock().unwrap().upload =
+        Some((Uuid::new_v4(), NonZeroU64::new(2).unwrap()));
+    assert_eq!(
+        supersede(&h, id, 2, Duration::from_secs(5)).await,
+        known(final_snapshot.id)
+    );
+    drop(unrelated_upload);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn supersede_reports_unreadable_or_unavailable_inventory_after_acknowledging_stop() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let endpoint = proxy(rules.clone()).await;
+    let h = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+    let ready = place(&h, id, 2, "a", (&initial, 1), None).await.unwrap();
+    assert!(matches!(ready, wire::CreateOutcome::Ready { .. }));
+    let corrupt = Uuid::new_v4();
+    let key = store.manifest_key(corrupt, Some(id));
+    store
+        .put(&key, b"{}".to_vec(), "application/json")
+        .await
+        .unwrap();
+    let stray = format!("{}note.txt", store.manifest_prefix(Some(id)));
+    store
+        .put(&stray, b"notes".to_vec(), "text/plain")
+        .await
+        .unwrap();
+
+    rules.deny_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        supersede(&h, id, 2, Duration::from_secs(5)).await,
+        unknown("storage_unavailable")
+    );
+    assert_catalog_stopped(&h, id, 2);
+    rules.deny_list.store(false, Ordering::SeqCst);
+    assert_eq!(
+        supersede(&h, id, 2, Duration::from_secs(5)).await,
+        unknown(&format!("unreadable_snapshot:{corrupt}"))
+    );
+
+    let fresh = host(&store).await;
+    let refused = place(&fresh, id, 2, "a", (&initial, 1), None)
+        .await
+        .unwrap();
+    assert!(matches!(refused, wire::CreateOutcome::Failed { reason, .. }
+        if reason == format!("unreadable_snapshot:{corrupt}")));
+    assert_eq!(fresh.vmm.boots.load(Ordering::SeqCst), 0);
+
+    let last = snapshot(&store, &placement(id, 2), 20, true).await;
+    assert_eq!(
+        supersede(&h, id, 2, Duration::from_secs(5)).await,
+        known(last.id)
+    );
+    let fresh = host_named(&store, "successor").await;
+    assert!(matches!(
+        place(&fresh, id, 3, "replacement", (&last, 2), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    assert_eq!(
+        supersede(&h, Uuid::new_v4(), 1, Duration::from_secs(5)).await,
+        order::FinalSnapshot::None
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn supersede_uses_the_request_budget_for_2016_legacy_snapshots() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let current = snapshot(&store, &placement(id, 1), 5000, false).await;
+    let mut puts = tokio::task::JoinSet::new();
+    for sequence in 1..2016u128 {
+        let store = store.clone();
+        let mut older = current.clone();
+        older.id = Uuid::from_u128(sequence);
+        older.captured_at_ms = sequence as u64;
+        puts.spawn(async move {
+            store
+                .put(
+                    &store.manifest_key(older.id, Some(id)),
+                    serde_json::to_vec(&older).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap();
+        });
+        if puts.len() == 16 {
+            puts.join_next().await.unwrap().unwrap();
+        }
+    }
+    while let Some(done) = puts.join_next().await {
+        done.unwrap();
+    }
+    let rules = Arc::new(Rules::default());
+    rules.head_delay_ms.store(60, Ordering::SeqCst);
+    rules.get_delay_ms.store(80, Ordering::SeqCst);
+    let endpoint = proxy(rules.clone()).await;
+    let h = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+
+    assert_eq!(
+        supersede(&h, id, 1, Duration::from_millis(600)).await,
+        unknown("deadline")
+    );
+    let start = Instant::now();
+    assert_eq!(
+        supersede(&h, id, 1, Duration::from_secs(120)).await,
+        known(current.id)
+    );
+    assert!(start.elapsed() > Duration::from_secs(15));
+    assert!((2..=16).contains(&rules.maximum_heads.load(Ordering::SeqCst)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn confirm_after_a_reboot_stops_the_old_copy_even_when_storage_is_down() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let endpoint = proxy(rules.clone()).await;
+    let h = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+    assert!(matches!(
+        place(&h, id, 2, "a", (&initial, 1), None).await.unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    let target = target(id, 2, "replacement");
+    assert!(
+        h.runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, Uuid::new_v4())
+            .unwrap()
+    );
+    rules.deny_list.store(true, Ordering::SeqCst);
+    let runtime = h.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.confirm_placement(&target, crate::machine_boot_id().unwrap())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_catalog_stopped(&h, id, 2);
+}
+
+async fn capture(h: &Host, source: &Manifest, at: u64) -> crate::backup::Reply {
+    let (service, vmm) = (h.service.clone(), h.vmm.clone());
+    vmm.capture_time.store(at, Ordering::SeqCst);
+    let request = crate::backup::Request::Capture {
+        sandbox: source.source.clone(),
+        guest: source.guest.clone(),
+        sandbox_type: None,
+        account: Some(ACCOUNT.into()),
+        placement: Some(crate::backup::CapturePlacement {
+            generation: NonZeroU64::new(2).unwrap(),
+            host_id: "replacement".into(),
+        }),
+        report_busy: false,
+        distinguish_capture_busy: false,
+        reuse_unchanged: false,
+    };
+    tokio::task::spawn_blocking(move || service.call(vmm.as_ref(), request))
+        .await
+        .unwrap()
+}
+
+async fn committed_capture(h: &Host, source: &Manifest, at: u64) -> Uuid {
+    let crate::backup::Reply::Snapshot(queued) = capture(h, source, at).await else {
+        panic!("capture was not queued");
+    };
+    // Publication releases the permit only after writing the durable receipt.
+    let permit = tokio::time::timeout(Duration::from_secs(30), h.service.transfer.acquire())
+        .await
+        .unwrap()
+        .unwrap();
     drop(permit);
-    assert_eq!(stop().await.unwrap().unwrap(), Some(final_snapshot.id));
-    assert!(!h.vmm.live.load(Ordering::SeqCst));
-    assert_eq!(stop().await.unwrap().unwrap(), Some(final_snapshot.id));
+    queued.id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_capture() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let endpoint = proxy(rules.clone()).await;
+    let h = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+    assert!(matches!(
+        place(&h, id, 2, "a", (&initial, 1), None).await.unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    let first = committed_capture(&h, &initial, 100).await;
+    let last = committed_capture(&h, &initial, 90).await;
+    let (first, first_object) = store.read_manifest(first, Some(id)).await.unwrap();
+    let (last, last_object) = store.read_manifest(last, Some(id)).await.unwrap();
+    assert_eq!(first_object.sequence().unwrap().unwrap().get(), 1);
+    assert_eq!(last_object.sequence().unwrap().unwrap().get(), 2);
+    assert!(last.captured_at_ms < first.captured_at_ms);
+
+    rules.deny_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        supersede(&h, id, 2, Duration::from_secs(5)).await,
+        known(last.id)
+    );
+    assert_catalog_stopped(&h, id, 2);
+    assert!(matches!(
+        capture(&h, &initial, 110).await,
+        crate::backup::Reply::Error(BackupError::Busy)
+    ));
+    assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 2);
+
+    let fresh = host(&store).await;
+    assert_eq!(
+        supersede(&fresh, id, 2, Duration::from_secs(5)).await,
+        known(last.id)
+    );
+    let fresh = host_named(&store, "successor").await;
+    let refused = place(&fresh, id, 3, "replacement", (&first, 2), None)
+        .await
+        .unwrap();
+    assert!(matches!(refused, wire::CreateOutcome::Failed { reason, .. }
+        if reason == format!("newer_snapshot:{}", last.id)));
+
+    let mut pending = initial;
+    pending.id = Uuid::new_v4();
+    pending.source.id = Uuid::new_v4();
+    let generation = NonZeroU64::new(2).unwrap();
+    let key = h
+        .service
+        .store()
+        .unwrap()
+        .publication_key(pending.source.id, generation);
+    let (record, _) = crate::backup::Publication::reserve(
+        h.service.checks_dir.as_deref().unwrap(),
+        &key,
+        pending.id,
+    )
+    .unwrap();
+    assert_eq!(
+        supersede(
+            &h,
+            pending.source.id,
+            generation.get(),
+            Duration::from_secs(5)
+        )
+        .await,
+        unknown("upload_pending"),
+    );
+    let mut transfer = store.transfer().await.unwrap();
+    transfer
+        .commit_sequenced(&pending, generation, Some(record.sequence))
+        .await
+        .unwrap();
+    transfer.release().await.unwrap();
+    assert_eq!(
+        supersede(
+            &h,
+            pending.source.id,
+            generation.get(),
+            Duration::from_secs(5)
+        )
+        .await,
+        known(pending.id),
+    );
 }
