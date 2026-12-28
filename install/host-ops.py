@@ -610,7 +610,44 @@ def clear_orphaned_retained_hold(operation):
     if phase != "recovery_required" and (os.path.lexists(work)
                                          or (has_status and phase not in TERMINAL)):
         raise RuntimeError("Recover the unfinished host operation before clearing its hold")
+    owner = retained_hold_owner()
+    if owner is None:
+        return
+    if owner != operation:
+        raise RetainedArchiveUncertain(f"{retained_hold_path()}: held by host operation {owner}")
+    try:
+        release = ReleaseCompat.load(ASSETS / "upgrade-compat.json")
+    except FileNotFoundError:
+        release = None
+    check_held_storage(work, release, quarantined=quarantined_archives(operation))
     clear_retained_hold(operation)
+
+
+def quarantined_archives(operation):
+    sandbox_dir = sandbox_path()
+    recovery = sandbox_dir / "retained-recovery"
+    quarantine = recovery / operation
+    try:
+        protected_directory(recovery)
+        protected_directory(quarantine)
+        entries = list(quarantine.iterdir())
+    except FileNotFoundError:
+        return set()
+    device = sandbox_dir.stat().st_dev
+    isolated = set()
+    for path in entries:
+        sandbox = path.name.removesuffix(".deleting")
+        try:
+            id = UUID(sandbox)
+        except ValueError:
+            continue
+        if id.int == 0 or str(id) != sandbox:
+            continue
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_dev != device:
+            raise RetainedArchiveUncertain(f"{path}: invalid quarantined archive")
+        isolated.add(sandbox)
+    return isolated
 
 
 def supports_retained_hold(binary):
@@ -725,7 +762,7 @@ def check_retained_archive(path, sandbox, disk_mib):
 
 
 def blockers(*, include_node=True, release=None, hold_supported=False, reasons=None, read_errors=None,
-             sleepers=None, inventory=None):
+             sleepers=None, inventory=None, quarantined=()):
     # Use one database snapshot for quota, lease intents and catalog ownership.
     with open_db(DATABASE) as db:
         db.execute("BEGIN")
@@ -819,6 +856,8 @@ def blockers(*, include_node=True, release=None, hold_supported=False, reasons=N
                         or type(generation) is not int or generation < 1):
                     raise ValueError("retained disk has no verified stopped owner and quota")
                 if path is None:
+                    if sandbox in quarantined:
+                        continue
                     raise ValueError("stopped sandbox has a disk charge but no retained archive")
                 if not allow_retained:
                     raise ValueError(f"{path}: {RETAINED_SCHEMA_GUIDANCE}")
@@ -1167,24 +1206,31 @@ def bounded_reason(reason, limit=1024):
     return reason if len(reason) <= limit else reason[:limit - 3] + "..."
 
 
+def archive_blocker_line(reason):
+    return bounded_reason(reason.replace("\r", r"\r").replace("\n", r"\n"), 256)
+
+
 def summarize_archive_blockers(reasons):
     limit = 3
-    summary = [bounded_reason(reason, 256) for reason in reasons[:limit]]
+    summary = [archive_blocker_line(reason) for reason in reasons[:limit]]
     if len(reasons) > limit:
         summary.append(f"{len(reasons) - limit} more blockers")
     return "\n".join(summary)
 
 
-def check_offline_archives(release, *, hold_supported, sleepers=None):
+def check_offline_archives(release, *, hold_supported, sleepers=None, quarantined=()):
     reasons = []
     read_errors = []
     try:
         counts = blockers(include_node=False, release=release, hold_supported=hold_supported,
-                          reasons=reasons, read_errors=read_errors, sleepers=sleepers)
+                          reasons=reasons, read_errors=read_errors, sleepers=sleepers,
+                          quarantined=quarantined)
     except (OSError, SandboxMountUnavailable) as error:
         raise RetainedStorageUnavailable(f"Could not read retained archives before restart: {error}") from error
     except OP_ERRORS as error:
         raise RetainedArchiveUncertain(f"Could not verify retained archives before restart: {error}") from error
+    for reason in reasons + read_errors:
+        print(f"Retained archive blocker: {archive_blocker_line(reason)}", file=sys.stderr)
     if read_errors:
         # Reserve room for both definite blockers and a read failure.
         details = reasons[:2] + read_errors + reasons[2:]
@@ -1193,7 +1239,7 @@ def check_offline_archives(release, *, hold_supported, sleepers=None):
         raise RetainedArchiveUncertain(summarize_archive_blockers(reasons))
 
 
-def check_held_storage(work, release, *, committing=False):
+def check_held_storage(work, release, *, committing=False, quarantined=()):
     record = retained_hold_record()
     sleepers = record["sleepers"] if record else {}
     enrolled = work / "sleep-cutover.json"
@@ -1211,7 +1257,7 @@ def check_held_storage(work, release, *, committing=False):
             raise RetainedArchiveUncertain(sleep_blocker(ids, "held checkpoint or lease evidence changed"))
         if committing:
             require_usable_checkpoint_deadlines(current)
-    check_offline_archives(release, hold_supported=True, sleepers=sleepers)
+    check_offline_archives(release, hold_supported=True, sleepers=sleepers, quarantined=quarantined)
 
 
 def restore(work, releases, baseline):

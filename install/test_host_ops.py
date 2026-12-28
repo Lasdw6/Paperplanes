@@ -1176,7 +1176,7 @@ class CutoverTest(unittest.TestCase):
 
     def test_rollback_reports_a_definite_blocker_alongside_a_persistent_read_error(self):
         _, unreadable = self.seed_retained_disk()
-        _, invalid = self.seed_retained_disk()
+        invalid = [self.seed_retained_disk()[1] for _ in range(4)]
         self.request.update(protocol=2, account_id="a", host_id="h")
         read = ops.read_archive_record
         unavailable = False
@@ -1185,7 +1185,8 @@ class CutoverTest(unittest.TestCase):
             nonlocal unavailable
             if not rollback:
                 unavailable = True
-                (invalid / "retain.json").write_text("corrupt")
+                for archive in invalid:
+                    (archive / "retain.json").write_text("corrupt")
                 raise RuntimeError("candidate verification failed")
 
         def read_marker(path):
@@ -1200,9 +1201,10 @@ class CutoverTest(unittest.TestCase):
             for _ in range(2):
                 result = json.loads(self.result.read_bytes())
                 self.assertEqual(result["phase"], "recovery_required")
-                self.assertIn(str(invalid / "retain.json"), result["reason"])
+                self.assertEqual(sum(str(archive / "retain.json") in result["reason"] for archive in invalid), 2)
                 self.assertIn(str(unreadable / "retain.json"), result["reason"])
                 self.assertIn("retained marker read error", result["reason"])
+                self.assertIn("2 more blockers", result["reason"])
                 self.assertTrue((self.state / "work" / OPERATION / "retry-retained-rollback").exists())
                 ops.poll_inbox()
 
@@ -1259,10 +1261,13 @@ class CutoverTest(unittest.TestCase):
 
     def test_archive_reason_limits_each_blocker_before_joining_the_result(self):
         _, archive = self.seed_retained_disk()
-        with patch.object(ops, "check_retained_archive", side_effect=ValueError("x" * 1600)):
+        with (patch.object(ops, "check_retained_archive", side_effect=ValueError("metadata\n" + "x" * 1600)),
+              contextlib.redirect_stderr(io.StringIO()) as journal):
             with self.assertRaises(ops.RetainedArchiveUncertain) as error:
                 ops.check_offline_archives(self.release_manifest(), hold_supported=True)
         self.assertEqual(len(str(error.exception)), 256)
+        self.assertEqual(len(journal.getvalue().splitlines()), 1)
+        self.assertEqual(len(journal.getvalue().rstrip()), len("Retained archive blocker: ") + 256)
         self.assertIn(archive.name, str(error.exception))
         self.assertTrue(str(error.exception).endswith("..."))
 
@@ -1318,6 +1323,68 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse((self.state / "runtime-offline").exists())
         self.assertFalse(ops.already_draining())
         self.assertFalse((self.state / "active-v2.json").exists())
+
+    def test_resume_refuses_a_different_hold_phase_or_committed_cutover(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        work = self.state / "work" / OPERATION
+        work.mkdir()
+        ops.save(work / "prepared.json", {})
+        ops.save(work / "finish.json", {"phase": "succeeded", "reason": "verified"})
+        before = (work / "finish.json").read_bytes()
+        ops.save(self.state / "active-v2.json", {"request": self.request, "deadline_ms": 1})
+
+        for guard in ("hold owner", "required phase", "committed"):
+            with self.subTest(guard=guard):
+                owner = str(uuid4()) if guard == "hold owner" else OPERATION
+                phase = "verifying" if guard == "required phase" else "recovery_required"
+                ops.save(ops.retained_hold_path(), owner, 0o644)
+                ops.save(self.status, phase, 0o644)
+                if guard == "committed":
+                    ops.save(work / "committed", True)
+                with patch.object(ops, "poll_inbox") as resume:
+                    with self.assertRaisesRegex(RuntimeError, "active, uncommitted retained cutover"):
+                        ops.resume_retained_recovery(OPERATION)
+                resume.assert_not_called()
+                self.assertEqual((work / "finish.json").read_bytes(), before)
+                self.assertFalse((work / "retry-retained-rollback").exists())
+                self.assertEqual(ops.retained_hold_owner(), owner)
+
+    def test_clear_hold_rechecks_every_archive_after_quarantine(self):
+        archives = sorted(self.seed_retained_disk()[1] for _ in range(5))
+        for archive in archives:
+            (archive / "retain.json").write_text("corrupt")
+        ops.save(ops.ASSETS / "upgrade-compat.json", self.manifest)
+        ops.save(ops.retained_hold_path(), OPERATION, 0o644)
+        ops.save(self.status, "recovery_required", 0o644)
+        work = self.state / "work" / OPERATION
+        work.mkdir()
+        quarantine = self.sandboxes / "retained-recovery" / OPERATION
+        quarantine.mkdir(parents=True)
+
+        with contextlib.redirect_stderr(io.StringIO()) as journal:
+            with self.assertRaises(ops.RetainedArchiveUncertain) as error:
+                ops.clear_orphaned_retained_hold(OPERATION)
+        summary = str(error.exception)
+        self.assertIn("2 more blockers", summary)
+        messages = journal.getvalue().splitlines()
+        self.assertEqual(len(messages), 5)
+        for archive in archives:
+            self.assertTrue(any(str(archive) in line for line in messages))
+        for archive in archives[:3]:
+            self.assertIn(str(archive), summary)
+            archive.rename(quarantine / archive.name)
+
+        with self.assertRaises(ops.RetainedArchiveUncertain) as error:
+            ops.clear_orphaned_retained_hold(OPERATION)
+        for archive in archives[3:]:
+            self.assertIn(str(archive), str(error.exception))
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+
+        for archive in archives[3:]:
+            archive.rename(quarantine / archive.name)
+        ops.clear_orphaned_retained_hold(OPERATION)
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertEqual(len(list(quarantine.iterdir())), 5)
 
     def test_unrepairable_archive_is_moved_aside_before_clearing_hold_and_starting(self):
         sandbox, damaged = self.seed_retained_disk()

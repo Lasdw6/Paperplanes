@@ -400,6 +400,26 @@ fn customer_lease_marker_without_archive_blocks_node_delete_under_hold() {
 }
 
 #[test]
+fn untracked_customer_lease_marker_blocks_delete_under_hold() {
+    with_hold(
+        "untracked_customer_lease_marker_blocks_delete_under_hold",
+        |path| {
+            let node = fixture_driver(path);
+            let id = Uuid::new_v4();
+            let jail = node.instances().join(id.to_string());
+            seed_archive(&jail, id);
+            assert!(!node.machines().unwrap().contains_key(&id));
+            assert!(matches!(
+                node.delete(id),
+                Err(VmmError::Driver(reason)) if reason == "retained disk cutover hold is active"
+            ));
+            assert_eq!(fs::read(jail.join("disk")).unwrap(), DISK);
+            assert!(jail.join(MARKER).is_file());
+        },
+    );
+}
+
+#[test]
 fn held_template_delete_never_falls_through_to_archive_removal() {
     with_hold(
         "held_template_delete_never_falls_through_to_archive_removal",

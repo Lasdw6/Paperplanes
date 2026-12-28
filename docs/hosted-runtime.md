@@ -230,10 +230,12 @@ before retrying. A hosted cutover can interrupt host API service.
 
 ### Clear a recovery-required operation
 
-Read the operation's `<id>.result.json` for the archive and error. If a
-mount or archive read fails, the host stays fenced and the timer retries
-rollback when storage is readable. Permanent problems such as a missing,
-symlinked, or damaged archive record need operator repair.
+The operation's `<id>.result.json` shows up to three archive blockers and
+the number omitted. Read the full list with
+`journalctl -u paperplanes-host-ops.service`. If a mount or archive read
+fails, the host stays fenced and the timer retries rollback when storage
+is readable. Missing, symlinked, or damaged archive records need operator
+repair.
 
 After repairing the archive and verifying that its contents match the
 drained catalog, resume the original operation with:
@@ -262,19 +264,21 @@ final local state, use the manual procedure below.
    keep the host fenced. Verify that the database still records the drain
    and that each archive you are keeping matches the catalog.
 3. Find `SANDBOX_DIR` in `/etc/paperplanes/node.env` and confirm its filesystem
-   is mounted. Move `$SANDBOX_DIR/retained/<sandbox-id>` into a root-owned
-   directory such as `$SANDBOX_DIR/retained-recovery/<operation-id>/` on the
-   same filesystem. Move any corresponding `<sandbox-id>.deleting` and
+   is mounted. Move `$SANDBOX_DIR/retained/<sandbox-id>` into the root-owned
+   directory `$SANDBOX_DIR/retained-recovery/<operation-id>/` on the same
+   filesystem. Move any corresponding `<sandbox-id>.deleting` and
    `<sandbox-id>.delete.json` entries there as well. Keep the quarantined
-   files and the catalog record. The runtime can no longer use that archive
-   for the sandbox's final state. Previously completed backups remain
-   available.
+   files and the catalog record. Previously completed backups remain
+   available. The missing archive blocks the next upgrade until
+   finished-disk release clears its catalog charge or the sandbox is deleted.
 4. Resolve the failed operation in the control plane and stop
    `pilot.service` before clearing the inbox. If `inbox/request.json`
    exists, confirm its ID matches the active record, then move it into
    `work/<id>/`. Move the active record into that directory and keep the
    terminal status. With the runtime still stopped, run
-   `sudo paperplanes-host-ops --clear-retained-hold OPERATION`.
+   `sudo paperplanes-host-ops --clear-retained-hold OPERATION`. The command
+   rechecks the archives and lists any remaining blockers before it clears
+   the hold.
 5. Remove `/var/lib/paperplanes-host-ops/runtime-offline` if present and
    start the runtime socket, node, and server. Start Pilot and the host
    operations timer. Verify runtime health, enrollment, sandbox limits, and
