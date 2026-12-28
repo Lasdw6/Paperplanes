@@ -59,23 +59,16 @@ pub(super) async fn put_type(
     let result = state
         .app
         .run_runtime(move |runtime| {
-            runtime.put_hosted_type(
-                &state.enrollment,
-                request,
-                |profile, check_internet| {
-                    runtime.check_hosted_type_profile(profile, check_internet)
-                },
-                |approval, closed| {
-                    approve(
-                        approval,
-                        &state.enrollment.account_id,
-                        &type_id,
-                        revision,
-                        closed,
-                        |proof| runtime.verify_hosted_type_approval(proof),
-                    )
-                },
-            )
+            runtime.put_hosted_type(&state.enrollment, request, |approval, closed| {
+                approve(
+                    approval,
+                    &state.enrollment.account_id,
+                    &type_id,
+                    revision,
+                    closed,
+                    |proof| runtime.verify_hosted_type_approval(proof),
+                )
+            })
         })
         .await;
     match result {
@@ -171,6 +164,7 @@ fn type_error(error: RuntimeError) -> Response {
         LimitExceeded => (StatusCode::UNPROCESSABLE_ENTITY, "type_limit_exceeded"),
         SleepUnavailable => (StatusCode::UNPROCESSABLE_ENTITY, "type_sleep_unavailable"),
         InternetDisabled => (StatusCode::FORBIDDEN, "type_internet_disabled"),
+        InternetCheckFailed => (StatusCode::SERVICE_UNAVAILABLE, "type_internet_check_failed"),
         ApprovalRequired => (StatusCode::FORBIDDEN, "type_approval_required"),
         ApprovalInvalid => (StatusCode::FORBIDDEN, "type_approval_invalid"),
         TooMany => (StatusCode::CONFLICT, "type_too_many"),
@@ -279,9 +273,6 @@ mod approval_persistence {
             runtime.put_hosted_type(
                 &enrollment,
                 serde_json::from_value(body).unwrap(),
-                |profile, check_internet| {
-                    runtime.check_hosted_type_profile(profile, check_internet)
-                },
                 |proof, closed| {
                     approve(proof, "test-account", "browser", upper, closed, |proof| {
                         verify_type_assertion(&binary, &credential, proof)
@@ -292,19 +283,36 @@ mod approval_persistence {
         let runtime = open();
         let mut open_request = fixture["runtime_put_open"].clone();
         assert!(put(&runtime, open_request.clone()).is_ok());
+        std::fs::write(
+            &credential,
+            fixture["internet_approval"]["wrong_pins"].to_string(),
+        )
+        .unwrap();
+        let mut stop = open_request.clone();
+        stop["version"] = json!(5);
+        stop["active"] = json!(false);
+        assert!(
+            put(&runtime, stop).is_ok(),
+            "old proof must not block a stop"
+        );
+        std::fs::write(
+            &credential,
+            fixture["internet_approval"]["pins"].to_string(),
+        )
+        .unwrap();
         let mut close = fixture["runtime_put"].clone();
-        close["version"] = json!(5);
+        close["version"] = json!(6);
         assert!(put(&runtime, close).is_ok());
         drop(runtime);
 
         let runtime = open();
-        open_request["version"] = json!(6);
+        open_request["version"] = json!(7);
         assert!(matches!(
             put(&runtime, open_request),
             Err(RuntimeError::SandboxType(TypeError::ApprovalInvalid))
         ));
         let current = runtime.list_hosted_types("test-account").unwrap();
-        assert_eq!(current["types"][0]["version"], 5);
+        assert_eq!(current["types"][0]["version"], 6);
         assert_eq!(current["types"][0]["spec"]["internet"], "blocked");
     }
 }

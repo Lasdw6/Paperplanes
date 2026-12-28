@@ -53,7 +53,6 @@ fn put(
     runtime.put_hosted_type(
         enrollment,
         serde_json::from_value(request).unwrap(),
-        |_, _| Ok(()),
         |_, _| Err(TypeError::ApprovalRequired),
     )
 }
@@ -394,4 +393,159 @@ fn excess_active_types_fail_atomically_without_replacing_the_implicit_agent() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn stopped_records_share_the_revision_budget_and_the_baseline_has_one_extra_record() {
+    let enrolled = enrollment();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let mut baseline = fixtures()["baseline"]["stop"].clone();
+    baseline["account_id"] = json!(enrolled.account_id);
+    baseline["host_id"] = json!(enrolled.host_id);
+    put(&runtime, &enrolled, baseline).unwrap();
+    let spec = fixtures()["presets"]["agent"]["spec"].clone();
+    for index in 0..200 {
+        let mut request = type_request(spec.clone(), &format!("type-{index:03}"), 1);
+        request["active"] = json!(index < 50);
+        put(&runtime, &enrolled, request).unwrap();
+    }
+    let mut extra = type_request(spec, "overflow", 1);
+    extra["active"] = json!(false);
+    assert!(matches!(
+        put(&runtime, &enrolled, extra),
+        Err(RuntimeError::SandboxType(TypeError::TooMany))
+    ));
+    let catalog = runtime.list_hosted_types(&enrolled.account_id).unwrap();
+    assert_eq!(catalog["types"].as_array().unwrap().len(), 201);
+    assert_eq!(catalog["versions"].as_array().unwrap().len(), 200);
+    assert_eq!(catalog["types"][0]["baseline"], true);
+    assert_eq!(catalog["types"][200]["active"], false);
+}
+
+#[test]
+fn retaining_or_preparing_to_offer_an_open_revision_does_not_grant_approval() {
+    let enrolled = enrollment();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let fixtures = fixtures();
+    let mut open = fixtures["runtime_put_open"].clone();
+    open.as_object_mut().unwrap().remove("approval");
+    let revision = open["revision"].as_str().unwrap().to_owned();
+    let mut retained = open.clone();
+    retained["retain_only"] = json!(true);
+    assert!(matches!(
+        put(&runtime, &enrolled, retained),
+        Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+    ));
+
+    put(&runtime, &enrolled, fixtures["runtime_put"].clone()).unwrap();
+    let mut stopped = open.clone();
+    stopped["active"] = json!(false);
+    put(&runtime, &enrolled, stopped).unwrap();
+    {
+        let store = runtime.read_store().unwrap();
+        assert!(
+            runtime
+                .select_hosted_type(&store, &enrolled, "browser", &revision, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+    open["version"] = json!(5);
+    assert!(matches!(
+        put(&runtime, &enrolled, open),
+        Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+    ));
+}
+
+#[test]
+fn a_closed_agent_cannot_reopen_or_restore_its_open_baseline() {
+    let enrolled = enrollment();
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    profiles[0].egress.mode = EgressMode::Internet;
+    let runtime = Runtime::new(Store::in_memory("local").unwrap(), &profiles, None, MAX).unwrap();
+    runtime.pin_hosted(&enrolled).unwrap();
+    let spec = fixtures()["presets"]["agent"]["spec"].clone();
+    let mut open_spec = spec.clone();
+    open_spec["internet"] = json!("open");
+    let original = type_request(open_spec.clone(), "agent", 2);
+    put(&runtime, &enrolled, original.clone()).unwrap();
+    put(&runtime, &enrolled, type_request(spec, "agent", 3)).unwrap();
+    assert!(matches!(
+        put(&runtime, &enrolled, original),
+        Err(RuntimeError::SandboxType(TypeError::Stale))
+    ));
+    assert!(matches!(
+        put(&runtime, &enrolled, type_request(open_spec, "agent", 4)),
+        Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+    ));
+
+    let mut baseline = fixtures()["baseline"]["offer"].clone();
+    baseline["account_id"] = json!(enrolled.account_id);
+    baseline["host_id"] = json!(enrolled.host_id);
+    baseline["version"] = json!(5);
+    assert!(matches!(
+        put(&runtime, &enrolled, baseline),
+        Err(RuntimeError::SandboxType(TypeError::Stale))
+    ));
+    let store = runtime.read_store().unwrap();
+    assert!(
+        runtime
+            .hosted_baseline(&store, &enrolled, "agent", "enrolled-agent-r1", true)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn matching_a_warm_profile_never_inherits_its_sleep_policy_for_a_versioned_create() {
+    let enrolled = enrollment();
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    let sleep = pp_profile::SleepPolicy {
+        enabled: true,
+        idle_seconds: NonZeroU32::MIN,
+        allow_background: false,
+        allow_connections: false,
+        max_sleep_seconds: NonZeroU32::new(3600).unwrap(),
+    };
+    profiles[0].sleep = Some(sleep);
+    let runtime = Runtime::new(Store::in_memory("local").unwrap(), &profiles, None, MAX).unwrap();
+    runtime.pin_hosted(&enrolled).unwrap();
+    let request = type_request(fixtures()["presets"]["agent"]["spec"].clone(), "alias", 1);
+    let revision = request["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrolled, request).unwrap();
+    let verify = |outcome, expected| {
+        let CreateOutcome::Ready { sandbox, .. } = outcome else {
+            panic!("create failed: {outcome:?}")
+        };
+        let store = runtime.read_store().unwrap();
+        let id = sandbox.target.sandbox_id;
+        assert_eq!(store.sandbox(id).unwrap().unwrap().0.profile_id, "agent");
+        assert_eq!(store.sandbox_sleep_policy(id).unwrap(), expected);
+    };
+    verify(
+        create(&runtime, &enrolled, "agent", "enrolled-agent-r1", 1),
+        Some(sleep),
+    );
+    verify(create(&runtime, &enrolled, "alias", &revision, 2), None);
+}
+
+#[test]
+fn blocking_an_open_warm_agent_is_cold_and_a_type_cap_cannot_raise_the_disk_share() {
+    let mut base = pp_profile::built_in_profiles().unwrap().remove(0);
+    base.egress.mode = EgressMode::Internet;
+    assert!(matches!(base.start, StartMode::Warm { .. }));
+    let mut spec = fixtures()["presets"]["agent"]["spec"].clone();
+    spec["max_per_server"] = json!(1);
+    let request = type_request(spec, "blocked", 1);
+    let request: TypePut = serde_json::from_value(request).unwrap();
+    let profile = request
+        .spec
+        .unwrap()
+        .compile("blocked", &request.revision, &base, MAX)
+        .unwrap();
+    assert_eq!(profile.resources, base.resources);
+    assert_eq!(profile.start, StartMode::Cold);
+    assert_eq!(profile.egress.mode, EgressMode::DenyByDefault);
+    assert_ne!(profile.id, base.id);
+    assert_eq!(profile.admission.max_per_node, MAX);
 }

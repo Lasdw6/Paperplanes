@@ -19,7 +19,14 @@ current owner passkeys in the root-managed host operations file. The runtime
 node reads those pins for each required approval, including on installs that
 upgrade only the binaries. The runtime stores the last accepted Blocked version
 and compares it with future approvals. Missing or invalid owner pins leave
-approval unavailable.
+approval unavailable. A server that has not received a close can still accept
+an older valid approval. To block access on that server immediately, turn off
+its server internet switch. To stop a passkey from authorizing future type
+changes on that server, remove it from the server's passkey pins.
+
+Managed nodes read the committed switch and the nftables table under a shared
+read-only lock. An unreadable or contended check returns the retryable
+type_internet_check_failed. A confirmed Off switch returns type_internet_disabled.
 
 The local catalog keeps historical versions for restore. New creates check the
 offered version, while a restore can request the saved revision. If that revision
@@ -41,13 +48,27 @@ The ignored Firecracker tests use the existing isolated warm-pool fixture
 variables PP_WARM_POOL_TEST_DIR, PP_WARM_POOL_TEST_JAILER and
 PP_WARM_POOL_TEST_FIRECRACKER. The fixture must use the standard guest image,
 2 or more logical CPUs and enough memory and storage for the Browser preset.
-The egress test also needs a working IPv4 route from its open control sandbox to
-1.1.1.1:443.
+The egress tests need a working IPv4 route from the open control sandbox to
+1.1.1.1:443. Run the tests serially on the KVM host.
 
-Run both acceptance tests serially on the KVM host.
+    cargo test -p pp-server --test hosted_types_kvm -- --ignored --test-threads=1 --skip approved_open_type_obeys_the_real_server_switch
 
-    cargo test -p pp-server --test hosted_types_kvm -- --ignored --test-threads=1
+Run approved_open_type_obeys_the_real_server_switch only in an isolated mount
+and network fixture with the real guest-access helper, a locally built Pilot
+binary, and the owner pins from hosted-types.fixtures.json installed. Set
+PP_TEST_ISOLATED_TYPE_SWITCH=1 in that fixture.
 
-The runtime's ignored pinned-approval test uses PP_TEST_PILOT_BIN set to a
-locally built Pilot binary. It invokes the same local approval verifier used by
-the management route.
+The two ignored pinned-approval tests require PP_TEST_PILOT_BIN to point to a
+locally built Pilot binary. They invoke the same verifier used by the node.
+
+    PP_TEST_PILOT_BIN=/absolute/path/to/paperplanes-pilot cargo test -p pp-server --lib hosted::types:: -- --ignored
+
+To exercise the shipped systemd node restrictions and the real switch on an
+isolated Linux host, build the library test with cargo test -p pp-server --lib
+--no-run and pass the reported test executable to install/test-sandbox-type-internet.sh
+as root. The test uses a separate network namespace and fixture-mounted paths.
+
+Pilot exposes runtime.hosted.type_list under hosted.types.v1. This operation
+reads the current catalog and returns at most 201 active and stopped records
+sorted by type_id. Each record includes type_id, version, revision and active,
+plus baseline for an explicit enrolled Agent baseline.

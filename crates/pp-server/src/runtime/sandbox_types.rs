@@ -60,6 +60,8 @@ pub enum TypeError {
     LimitExceeded,
     #[error("this server's internet switch is off")]
     InternetDisabled,
+    #[error("could not check this server's internet switch")]
+    InternetCheckFailed,
     #[error("owner passkey approval is required")]
     ApprovalRequired,
     #[error("owner passkey approval is invalid")]
@@ -137,7 +139,9 @@ impl TypeSpec {
         profile.start = StartMode::Cold;
         profile.lifecycle = Lifecycle::Delete;
         profile.sleep = None;
-        profile.admission.max_per_node = self.max_per_server.unwrap_or(limit);
+        // Public type admission applies max_per_server across all revisions.
+        // The node's disk share uses the server density, independent of this cap.
+        profile.admission.max_per_node = limit;
         profile.validate().map_err(|_| TypeError::Invalid)?;
         Ok(profile)
     }
@@ -321,7 +325,6 @@ impl Runtime {
         &self,
         enrollment: &HostedEnrollment,
         request: TypePut,
-        check_host: impl FnOnce(&Profile, bool) -> Result<(), RuntimeError>,
         check_approval: impl FnOnce(Option<&serde_json::Value>, u64) -> Result<u64, TypeError>,
     ) -> Result<TypePutResult, RuntimeError> {
         self.storage.require_available()?;
@@ -409,10 +412,17 @@ impl Runtime {
                 }
                 .into());
             }
-            check_host(
-                profile,
-                spec.internet == Internet::Open && (request.active || request.retain_only),
-            )?;
+            if request.active
+                || request.retain_only
+                || current
+                    .as_ref()
+                    .is_none_or(|row| row.revision != request.revision)
+            {
+                self.check_hosted_type_profile(
+                    profile,
+                    spec.internet == Internet::Open && (request.active || request.retain_only),
+                )?;
+            }
             spec.check_limits(self.max_sandboxes)?;
             if spec.sleep.is_some() {
                 return Err(TypeError::SleepUnavailable.into());
@@ -574,6 +584,7 @@ impl Runtime {
             Some(ImageMissing) => return Err(TypeError::ImageMissing.into()),
             Some(DiskBelowImage) => return Err(TypeError::Invalid.into()),
             Some(InternetDisabled) => return Err(TypeError::InternetDisabled.into()),
+            Some(InternetCheckFailed) => return Err(TypeError::InternetCheckFailed.into()),
             Some(Vcpu(limit)) => ("vcpu", limit),
             Some(Memory(limit)) => ("memory_mb", limit),
             Some(Disk(limit)) => ("disk_mb", limit),

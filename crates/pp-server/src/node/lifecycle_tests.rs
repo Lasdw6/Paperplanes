@@ -158,6 +158,7 @@ struct TestVmm {
     guest_finished: Option<Arc<tokio::sync::Notify>>,
     guest_disconnect: Option<Arc<GuestDisconnect>>,
     capacity_resource: Option<&'static str>,
+    type_capacity: Option<hosted::Resources>,
     fail_delete: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
@@ -185,6 +186,7 @@ impl TestVmm {
             guest_finished: None,
             guest_disconnect: None,
             capacity_resource: None,
+            type_capacity: None,
             fail_delete: None,
             delete_gate: None,
             fail_template_cleanup: None,
@@ -202,6 +204,20 @@ impl Vmm for TestVmm {
 
     fn prepare_image(&self, guest: &pp_profile::Guest) -> Result<PreparedImage, VmmError> {
         self.driver.prepare_image(guest)
+    }
+
+    fn admission_capacity(
+        &self,
+        _: &MachineConfig,
+        _: Option<&str>,
+    ) -> Result<Option<hosted::AdmissionCapacity>, VmmError> {
+        Ok(self
+            .type_capacity
+            .as_ref()
+            .map(|capacity| hosted::AdmissionCapacity {
+                capacity: capacity.clone(),
+                headroom: capacity.clone(),
+            }))
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
@@ -3729,4 +3745,52 @@ async fn sleep_disabled_and_legacy_nodes_follow_main_lifecycle_calls() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_checks_each_type_resource_against_empty_host_capacity() {
+    use crate::runtime::sandbox_types::TypeError;
+
+    const MIB: u64 = 1024 * 1024;
+    let artifacts = tempfile::tempdir().unwrap();
+    let image = artifacts.path().join("image.ext4");
+    fs::write(&image, b"configured image").unwrap();
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    let mut good = profiles.remove(0);
+    good.guest.image_ref = image.to_str().unwrap().into();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.type_capacity = Some(hosted::Resources {
+        slots: 1,
+        cpu_millis: 1000,
+        memory_bytes: 2048 * MIB,
+        disk_bytes: (4096 + pp_profile::HOSTED_DISK_OVERHEAD_MIB) * MIB,
+    });
+    let (address, server) = serve_fixture(fixture).await;
+    tokio::task::block_in_place(|| {
+        let runtime = Runtime::new(
+            Store::in_memory("capacity").unwrap(),
+            std::slice::from_ref(&good),
+            Some(client(address)),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        runtime.check_hosted_type_profile(&good, false).unwrap();
+
+        let mut cpu = good.clone();
+        cpu.resources.vcpu = 2.try_into().unwrap();
+        let mut memory = good.clone();
+        memory.resources.memory_mb = 2048.try_into().unwrap();
+        let mut disk = good.clone();
+        disk.resources.disk_mb = 5120.try_into().unwrap();
+        for (profile, resource) in [(cpu, "vcpu"), (memory, "memory_mb"), (disk, "disk_mb")] {
+            let result = runtime.check_hosted_type_profile(&profile, false);
+            assert!(
+                matches!(result, Err(RuntimeError::SandboxType(TypeError::TooLarge {
+                resource: reported, ..
+            })) if reported == resource),
+                "{result:?}"
+            );
+        }
+    });
+    server.abort();
 }

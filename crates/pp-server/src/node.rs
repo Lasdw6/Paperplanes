@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
 mod transport;
+mod type_internet;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
@@ -961,6 +962,7 @@ pub(crate) enum TypeProfileRejection {
     Memory(u64),
     Disk(u64),
     InternetDisabled,
+    InternetCheckFailed,
 }
 
 fn check_type_profile(
@@ -1012,39 +1014,19 @@ fn check_type_profile(
             return Ok(NodeReply::TypeProfileCheck(Some(rejection)));
         }
     }
-    if check_internet && !hosted_type_internet_enabled() {
-        return Ok(NodeReply::TypeProfileCheck(Some(
-            TypeProfileRejection::InternetDisabled,
-        )));
-    }
-    Ok(NodeReply::TypeProfileCheck(None))
-}
-
-fn hosted_type_internet_enabled() -> bool {
-    use std::{
-        fs,
-        path::Path,
-        process::{Command, Stdio},
+    let rejection = if check_internet {
+        match type_internet::enabled() {
+            Ok(true) => None,
+            Ok(false) => Some(TypeProfileRejection::InternetDisabled),
+            Err(error) => {
+                tracing::warn!(%error, "could not check the managed guest access switch");
+                Some(TypeProfileRejection::InternetCheckFailed)
+            }
+        }
+    } else {
+        None
     };
-    let script = "/usr/local/sbin/paperplanes-sandbox-internet";
-    let dropin = "/etc/systemd/system/paperplanes-node.service.d/30-managed-guest-access.conf";
-    let mode_file = "/var/lib/paperplanes-bootstrap/sandbox-internet";
-    if [script, dropin, mode_file]
-        .into_iter()
-        .all(|path| matches!(Path::new(path).try_exists(), Ok(false)))
-    {
-        // Hosts without the managed switch still enforce the VM's egress policy.
-        return true;
-    }
-    // The root node sees both the configured switch and the effective firewall.
-    // A temporary opening trial never authorizes a type.
-    fs::read_to_string(mode_file).is_ok_and(|mode| mode.trim_end() == "on")
-        && Command::new("/usr/bin/timeout")
-            .args(["3", script, "confirm", "on"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+    Ok(NodeReply::TypeProfileCheck(rejection))
 }
 
 pub(crate) fn verify_type_assertion(

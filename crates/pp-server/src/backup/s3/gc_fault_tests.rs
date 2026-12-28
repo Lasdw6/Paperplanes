@@ -1832,14 +1832,25 @@ async fn a_stopped_type_restores_an_open_snapshot_under_its_current_blocked_revi
         )
         .unwrap();
         runtime.pin_hosted(&enrollment).unwrap();
-        let body: TypePut = serde_json::from_value(stopped.clone()).unwrap();
+        let mut open_type = fixtures["runtime_put_open"].clone();
+        assert_eq!(open_type["revision"], saved_revision);
+        open_type["account_id"] = json!(ACCOUNT);
         runtime
             .put_hosted_type(
                 &enrollment,
-                body,
-                |profile, internet| runtime.check_hosted_type_profile(profile, internet),
-                |_, _| panic!("blocking internet should require no proof"),
+                serde_json::from_value(open_type).unwrap(),
+                |proof, closed| {
+                    assert!(proof.is_some());
+                    assert_eq!(closed, 0);
+                    Ok(4)
+                },
             )
+            .unwrap();
+        let body: TypePut = serde_json::from_value(stopped.clone()).unwrap();
+        runtime
+            .put_hosted_type(&enrollment, body, |_, _| {
+                panic!("blocking internet should require no proof")
+            })
             .unwrap();
 
         let attempt = |name: &str, snapshot: Uuid, target: &str, saved: Option<&str>| {
@@ -1935,7 +1946,6 @@ async fn a_stopped_type_restores_an_open_snapshot_under_its_current_blocked_revi
             .put_hosted_type(
                 &enrollment,
                 serde_json::from_value(resized).unwrap(),
-                |profile, internet| runtime.check_hosted_type_profile(profile, internet),
                 |_, _| panic!("blocking internet should require no proof"),
             )
             .unwrap();
