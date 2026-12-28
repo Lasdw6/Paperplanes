@@ -14,7 +14,7 @@ pub(super) fn router(state: DataState) -> Router {
 fn unavailable() -> HostedFailure {
     HostedFailure(
         StatusCode::SERVICE_UNAVAILABLE,
-        "service_unavailable",
+        super::super::HostedFailureCode::ServiceUnavailable,
         "hosted journal unavailable",
     )
 }
@@ -22,7 +22,7 @@ fn unavailable() -> HostedFailure {
 fn conflict() -> HostedFailure {
     HostedFailure(
         StatusCode::CONFLICT,
-        "conflict",
+        super::super::HostedFailureCode::Conflict,
         "hosted journal update conflicts with local state",
     )
 }

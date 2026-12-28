@@ -444,7 +444,7 @@ impl HostNetwork {
         }
     }
 
-    fn nft(&self, rules: &str) -> io::Result<()> {
+    pub(super) fn nft(&self, rules: &str) -> io::Result<()> {
         nft(&mut self.command("nft"), rules)
     }
 
@@ -1534,7 +1534,7 @@ fn internet_guard_forward(dev: &str, connections: u32) -> String {
     )
 }
 
-fn internet_guard_table(device: &str) -> String {
+pub(super) fn internet_guard_table(device: &str) -> String {
     format!("paperplanes_{device}")
 }
 

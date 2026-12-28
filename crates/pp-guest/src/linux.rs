@@ -714,28 +714,41 @@ fn background_processes() -> io::Result<usize> {
     Ok(count)
 }
 
-fn cpu_busy_percent() -> io::Result<u8> {
-    fn sample() -> io::Result<([u64; 8], (u64, u64))> {
-        let stat = fs::read_to_string("/proc/stat")?;
-        let cpu = cpu_ticks(stat.lines().next().ok_or(io::ErrorKind::InvalidData)?)?;
-        let disk = disk_bytes(&fs::read_to_string("/proc/diskstats")?)
-            .ok_or(io::ErrorKind::InvalidData)?;
-        Ok((cpu, disk))
-    }
-    let (before_cpu, before_disk) = sample()?;
-    std::thread::sleep(std::time::Duration::from_millis(750));
-    let (after_cpu, after_disk) = sample()?;
-    activity_percent(before_cpu, after_cpu, before_disk, after_disk)
+struct ActivitySample {
+    cpu: [u64; 8],
+    disk: (u64, u64),
+    runnable: bool,
 }
 
-fn activity_percent(
-    before: [u64; 8],
-    after: [u64; 8],
-    before_disk: (u64, u64),
-    after_disk: (u64, u64),
-) -> io::Result<u8> {
-    let mut ticks = after;
-    for (tick, previous) in ticks.iter_mut().zip(before) {
+impl ActivitySample {
+    fn read() -> io::Result<Self> {
+        let stat = fs::read_to_string("/proc/stat")?;
+        let cpu = cpu_ticks(stat.lines().next().ok_or(io::ErrorKind::InvalidData)?)?;
+        let runnable = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("procs_running "))
+            .and_then(|count| count.trim().parse::<u64>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let disk = disk_bytes(&fs::read_to_string("/proc/diskstats")?)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self {
+            cpu,
+            disk,
+            runnable: runnable > 1,
+        })
+    }
+}
+
+fn cpu_busy_percent() -> io::Result<u8> {
+    let before = ActivitySample::read()?;
+    std::thread::sleep(std::time::Duration::from_millis(750));
+    let after = ActivitySample::read()?;
+    activity_percent(&before, &after)
+}
+
+fn activity_percent(before: &ActivitySample, after: &ActivitySample) -> io::Result<u8> {
+    let mut ticks = after.cpu;
+    for (tick, previous) in ticks.iter_mut().zip(before.cpu) {
         *tick = tick
             .checked_sub(previous)
             .ok_or(io::ErrorKind::InvalidData)?;
@@ -744,10 +757,22 @@ fn activity_percent(
     let [user, nice, system, idle, iowait, irq, softirq, steal] = ticks;
     let busy = user + nice + system + iowait + irq + softirq;
     let available = busy + idle;
-    // A heavily throttled guest can have too few ticks to show work reliably.
-    // Direct disk I/O also counts when the CPU spends little time waiting.
-    if available < 5 || available <= steal / 19 || before_disk != after_disk {
+    if available < 5 || available <= steal / 19 || before.disk != after.disk {
         return Ok(100);
+    }
+    // Each running-task sample includes this reader. Count steal as demand
+    // only when another task is runnable. Work that is runnable in both
+    // samples can still be starved where the host reports no steal.
+    if before.runnable || after.runnable {
+        let demand = (busy + steal)
+            .saturating_mul(100)
+            .div_ceil(available + steal);
+        let floor = if before.runnable && after.runnable {
+            6
+        } else {
+            0
+        };
+        return Ok(demand.max(floor) as u8);
     }
     Ok(busy.saturating_mul(100).div_ceil(available) as u8)
 }
@@ -768,23 +793,79 @@ fn cpu_ticks(line: &str) -> io::Result<[u64; 8]> {
 }
 
 #[test]
-fn cpu_sample_refuses_work_even_when_host_time_is_stolen() {
+fn cpu_sample_distinguishes_runnable_work_from_idle_steal() {
     let disk = (512, 1024);
+    let before = ActivitySample {
+        cpu: [0; 8],
+        disk,
+        runnable: false,
+    };
+    for share in [5, 10, 15, 18, 50] {
+        // Four vCPUs and one spinning thread. Idle guests can be observed
+        // with the same steal but have no runnable task or consumed work.
+        let available = 100 + share;
+        let steal = 400 - available;
+        let spinning = ActivitySample {
+            cpu: [share, 0, 0, 100, 0, 0, 0, steal],
+            disk,
+            runnable: true,
+        };
+        let idle = ActivitySample {
+            cpu: [0, 0, 0, available, 0, 0, 0, steal],
+            disk,
+            runnable: false,
+        };
+        assert!(
+            activity_percent(&before, &spinning).unwrap() > 5,
+            "{share}% share"
+        );
+        assert_eq!(
+            activity_percent(&before, &idle).unwrap(),
+            0,
+            "{share}% share"
+        );
+    }
+    // Without steal accounting, only work waiting in both samples counts.
+    let mut waiting = ActivitySample {
+        cpu: [1, 0, 0, 299, 0, 0, 0, 0],
+        disk,
+        runnable: true,
+    };
+    assert_eq!(activity_percent(&before, &waiting).unwrap(), 1);
+    waiting.cpu = [2, 0, 0, 598, 0, 0, 0, 0];
+    let earlier = ActivitySample {
+        cpu: [1, 0, 0, 299, 0, 0, 0, 0],
+        disk,
+        runnable: true,
+    };
+    assert_eq!(activity_percent(&earlier, &waiting).unwrap(), 6);
+}
+
+#[test]
+fn cpu_sample_refuses_each_inconclusive_sample_and_disk_io() {
+    let disk = (512, 1024);
+    let before = ActivitySample {
+        cpu: [0; 8],
+        disk,
+        runnable: false,
+    };
     for (line, after_disk, percent) in [
+        // These two cases each meet just one of the low-sample conditions.
+        ("cpu 0 0 0 4 0 0 0 0", disk, 100),
+        ("cpu 0 0 0 6 0 0 0 120", disk, 100),
         ("cpu 0 0 0 75 0 0 0 0", disk, 0),
         ("cpu 75 0 0 0 0 0 0 0", disk, 100),
-        ("cpu 31 0 44 0 0 0 0 0", disk, 100),
-        ("cpu 3 0 0 0 0 0 0 72", disk, 100),
-        ("cpu 13 0 0 39 0 0 0 248", disk, 25),
-        ("cpu 75 0 0 225 0 0 0 0", disk, 25),
         ("cpu 0 0 0 63 12 0 0 0", disk, 16),
         ("cpu 0 0 0 75 0 0 0 0", (512, 2048), 100),
-        ("cpu 0 0 0 2 0 0 0 73", disk, 100),
         ("cpu 0 0 0 75 0 0 0 0", (1024, 1024), 100),
     ] {
-        let ticks = cpu_ticks(line).unwrap();
+        let after = ActivitySample {
+            cpu: cpu_ticks(line).unwrap(),
+            disk: after_disk,
+            runnable: false,
+        };
         assert_eq!(
-            activity_percent([0; 8], ticks, disk, after_disk).unwrap(),
+            activity_percent(&before, &after).unwrap(),
             percent,
             "{line}"
         );
@@ -794,7 +875,12 @@ fn cpu_sample_refuses_work_even_when_host_time_is_stolen() {
         [5, 1, 3, 100, 200, 2, 4, 300],
     );
     assert!(cpu_ticks("cpu 5 1 3 100").is_err());
-    assert!(activity_percent([1; 8], [0; 8], disk, disk).is_err());
+    let later = ActivitySample {
+        cpu: [1; 8],
+        disk,
+        runnable: false,
+    };
+    assert!(activity_percent(&later, &before).is_err());
 }
 
 fn tcp_may_be_active() -> io::Result<bool> {

@@ -117,13 +117,33 @@ retires the VM and retains its disk.
 | Point in wake | Standalone node restart | Wake retry | Host command fails | Journal write fails |
 | --- | --- | --- | --- | --- |
 | Requested or verifying | Find the saved checkpoint | Verify again | Keep the checkpoint | Keep the checkpoint |
-| Loaded, before commit | Stop the paused loader | Load the same checkpoint | Keep the checkpoint | Keep the checkpoint |
+| Loaded, before commit | Stop the paused loader | Load the same checkpoint | Stop the loader and keep the checkpoint. If the stop also fails, the next wake or sweep finishes it | Same as a failed host command |
 | Committed, names still present | Reattach the paused loader | Remove the checkpoint names | Keep the loader | Retry the pending transition |
 | Names removed, loader paused | Reattach the paused loader | Resume the same loader | Keep the loader while it can still resume | Retry the pending transition |
-| Running, guest acknowledgement pending | Reattach with the uplink fenced | Repeat guest wake | An unconfirmed guest can require a disk boot | Keep the pending wake |
+| Running, guest acknowledgement pending | Reattach with the uplink fenced | Repeat guest wake, up to three counted tries | Retry without counting a try | Keep the pending wake |
 | Acknowledged, uplink fenced | Reattach with the uplink fenced | Open the uplink on the same VM | Report `waking` | Keep the pending wake |
 | Uplink open, final journal write pending | Fence the link and verify policy | Finish wake on the same VM | Report `waking` | Keep the live VM |
 | Awake with network | Reattach the running VM | Return its existing boot | Normal lifecycle rules apply | Normal lifecycle rules apply |
+
+A saved checkpoint is removed only when a committed wake consumes it, when it
+or its lease expires, when the sandbox is deleted, or when its owner accepts
+the memory loss. A checkpoint whose journal is damaged cannot be loaded and is
+also removed.
+
+The table covers a standalone node restart. Other events behave as follows:
+
+| Event | Before the names are removed | After the names are removed |
+| --- | --- | --- |
+| Hosted node restart | The VM stops. Wake loads the checkpoint again | The VM stops. The memory is lost and wake starts from disk |
+| Firecracker exits | Wake loads the checkpoint again | The memory is lost. Wake starts from disk under the memory-loss rules |
+| Guest never acknowledges wake | Not applicable | After three tries, a wake that allows memory loss makes one last try and then starts from disk. Without that consent the VM stays and wake asks for it |
+| Host reboot | Hosted sandboxes wait for placement confirmation. Standalone sandboxes start from disk with consent | Same |
+| Upgrade hold | New wakes wait for the upgrade to finish | The upgrade waits for the wake to finish |
+| Lease renewal | The wake continues with the new lease | Same |
+
+If the host has no internet capacity left when the node restarts, a waking
+internet sandbox stays fenced with its memory. Each wake retry rebuilds and
+checks its firewall policy before the uplink opens.
 
 Each sleep is backed up once when backups are on. If the disk of a hosted
 sandbox has not changed, the check confirms its last backup again instead of

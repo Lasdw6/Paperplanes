@@ -3997,10 +3997,8 @@ fn recover_networks(
                 Err(fence_error) => {
                     failure.get_or_insert(fence_error);
                 }
-                Ok(_)
-                    if !waking.contains(&record.id)
-                        && network::internet_admission_error(&error).is_some() =>
-                {
+                // A waking sandbox rebuilds its policy before its link opens.
+                Ok(_) if network::internet_admission_error(&error).is_some() => {
                     tracing::warn!(sandbox = %record.id, %error, "sandbox internet remains fenced due to host internet capacity");
                 }
                 Ok(_) => {
