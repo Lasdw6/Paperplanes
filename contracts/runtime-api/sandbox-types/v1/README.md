@@ -73,3 +73,9 @@ Pilot exposes runtime.hosted.type_list under hosted.types.v1. This operation
 reads the current catalog and returns at most 201 active and stopped records
 sorted by type_id. Each record includes type_id, version, revision and active,
 plus baseline for an explicit enrolled Agent baseline.
+
+If all saved revisions are protected, stopping an existing type still records
+the new stop version and makes that type inactive. The put acknowledges the
+requested revision for compatibility. Type list reports the revision actually
+stored on the server. A retry of that stop version is safe. The unsaved revision
+is unavailable for create and restore until it is installed by a later request.

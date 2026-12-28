@@ -2605,6 +2605,15 @@ impl IdleTestRuntime {
         retry_support: bool,
         sleep_support: FixtureSleepSupport,
     ) -> Self {
+        Self::with_profile_limit(policy, retry_support, sleep_support, None).await
+    }
+
+    async fn with_profile_limit(
+        policy: Option<backup::Policy>,
+        retry_support: bool,
+        sleep_support: FixtureSleepSupport,
+        admission_limit: Option<NonZeroU32>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let control = Arc::new(IdleSleepFixture {
             sleep_support,
@@ -2618,6 +2627,9 @@ impl IdleTestRuntime {
         let (address, server) = serve_fixture(fixture).await;
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         profile.start = StartMode::Cold;
+        if let Some(admission_limit) = admission_limit {
+            profile.admission.max_per_node = admission_limit;
+        }
         profile.sleep = Some(pp_profile::SleepPolicy {
             enabled: true,
             idle_seconds: NonZeroU32::MIN,
@@ -3009,6 +3021,18 @@ async fn create_idle_hosted_attempt(
     fixture: &IdleTestRuntime,
     operation: String,
 ) -> hosted::Target {
+    let hosted::CreateOutcome::Ready { sandbox, .. } =
+        try_create_idle_hosted(fixture, operation).await
+    else {
+        panic!("expected hosted sandbox");
+    };
+    sandbox.target
+}
+
+async fn try_create_idle_hosted(
+    fixture: &IdleTestRuntime,
+    operation: String,
+) -> hosted::CreateOutcome {
     let runtime = Arc::clone(&fixture.state.runtime);
     let profile_id = fixture.profile_id.clone();
     spawn_blocking(move || {
@@ -3031,7 +3055,7 @@ async fn create_idle_hosted_attempt(
             release_finished_disks: false,
         };
         runtime.pin_hosted(&enrollment).unwrap();
-        let hosted::CreateOutcome::Ready { sandbox, .. } = runtime
+        runtime
             .hosted_create(
                 &enrollment,
                 hosted::Create {
@@ -3052,10 +3076,6 @@ async fn create_idle_hosted_attempt(
                 Instant::now() + Duration::from_secs(10),
             )
             .unwrap()
-        else {
-            panic!("expected hosted sandbox");
-        };
-        sandbox.target
     })
     .await
     .unwrap()
@@ -3847,4 +3867,33 @@ async fn parked_sandboxes_free_type_slots_across_revisions() {
         assert!(matches!(create("alias", &alias, "alias-after-edit"), hosted::CreateOutcome::Ready { .. }));
         assert!(matches!(create("alias", &alias, "alias-full"), hosted::CreateOutcome::Rejected { reason: hosted::RejectionReason::Capacity, .. }));
     }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_original_agent_counts_parked_slot_credit_only_once() {
+    let fixture = IdleTestRuntime::with_profile_limit(
+        None,
+        false,
+        FixtureSleepSupport::Enabled,
+        Some(NonZeroU32::MIN),
+    )
+    .await;
+    let baseline = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || {
+        assert_eq!(
+            runtime.sleep(baseline.sandbox_id, true).unwrap().power,
+            pp_api::power::SleepState::Asleep
+        );
+    })
+    .await
+    .unwrap();
+    create_idle_hosted_attempt(&fixture, "replacement".into()).await;
+    assert!(matches!(
+        try_create_idle_hosted(&fixture, "exceeds-agent-limit".into()).await,
+        hosted::CreateOutcome::Rejected {
+            reason: hosted::RejectionReason::Capacity,
+            ..
+        }
+    ));
 }
