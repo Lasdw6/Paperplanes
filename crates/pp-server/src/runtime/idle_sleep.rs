@@ -19,7 +19,30 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const CONCURRENT_ATTEMPTS: usize = 4;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(3600);
-const WAIT_FOR_IDLE_SLEEP: Duration = Duration::from_secs(30);
+pub(super) const WAIT_FOR_IDLE_SLEEP: Duration = Duration::from_secs(30);
+const SLEEP_RETRY: Duration = Duration::from_millis(50);
+
+pub(super) fn retry_sleep_before(deadline: Instant) -> Result<(), VmmError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(VmmError::SleepBusy);
+    }
+    std::thread::sleep(remaining.min(SLEEP_RETRY));
+    Ok(())
+}
+
+pub(super) fn lock_sleep_operation<T>(
+    lock: &Mutex<T>,
+    deadline: Instant,
+) -> Result<MutexGuard<'_, T>, RuntimeError> {
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => retry_sleep_before(deadline)?,
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(RuntimeError::Poisoned),
+        }
+    }
+}
 const START_RETRY: Duration = Duration::from_secs(5);
 
 pub(super) struct IdleSleep {
@@ -39,7 +62,6 @@ struct Entry {
     last_activity: Instant,
     active: usize,
     attempt: Option<u64>,
-    uncertain_attempt: Option<u64>,
     cancelled: bool,
     retry_at: Instant,
     failures: u32,
@@ -56,7 +78,6 @@ impl Entry {
             last_activity: now,
             active: 0,
             attempt: None,
-            uncertain_attempt: None,
             cancelled: false,
             retry_at: now,
             failures: 0,
@@ -116,7 +137,6 @@ impl Schedule {
         entry.activity(now);
         entry.woke_during_attempt = entry.attempt.is_some();
         entry.check_power = false;
-        entry.uncertain_attempt = None;
         let was_parked = std::mem::take(&mut entry.parked);
         self.health.wakes += u64::from(was_parked);
         was_parked
@@ -305,31 +325,41 @@ impl Runtime {
     // Call under the sandbox lock. A worker that has not yet dispatched
     // cannot pass its recheck, and a dispatched worker is fenced on the node.
     // Keep the disk if the node cannot confirm that its lifecycle lock cleared.
-    pub(super) fn wait_for_idle_sleep(&self, id: Uuid) -> Result<(), RuntimeError> {
-        if !self.idle_sleep.tracking() {
+    pub(super) fn wait_for_idle_sleep(
+        &self,
+        id: Uuid,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        let Backend::Node(node) = &self.backend else {
+            return Ok(());
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if self.idle_sleep.status() != IdleSleepStatus::Ready
+            && !self
+                .check_sleep_support(remaining)
+                .map_err(|_| VmmError::SleepBusy)?
+        {
             return Ok(());
         }
-        let attempt = {
-            let mut schedule = self.idle_sleep.schedule();
-            schedule.entries.get_mut(&id).and_then(|entry| {
-                let attempt = entry.attempt.or(entry.uncertain_attempt)?;
-                entry.cancelled = true;
-                Some(attempt)
-            })
-        };
-        let Some(attempt) = attempt else {
-            return Ok(());
-        };
+
+        // The node can still be operating after an API restart, or it can
+        // be waking or serving an explicit sleep that never had an idle claim.
+        let attempt = create_clock_us();
+        if self.idle_sleep.tracking()
+            && let Some(entry) = self.idle_sleep.schedule().entries.get_mut(&id)
+        {
+            entry.cancelled = true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(VmmError::SleepBusy.into());
+        }
         let request = NodeRequest::CancelIdleSleep {
             id,
             attempt,
             wait: true,
         };
-        let result = match &self.backend {
-            Backend::Node(node) => node.call_with_timeout(request, Some(WAIT_FOR_IDLE_SLEEP)),
-            Backend::Fake(vmm) => crate::node::apply(vmm, request, Default::default()),
-        };
-        match result {
+        match node.call_with_timeout(request, Some(remaining)) {
             Ok(NodeReply::Ok) | Err(VmmError::NotFound(_)) => Ok(()),
             _ => Err(VmmError::SleepBusy.into()),
         }
@@ -502,12 +532,11 @@ impl Runtime {
         let Some(entry) = schedule.entries.get_mut(&id) else {
             return;
         };
-        let attempt = entry.attempt.take();
+        entry.attempt = None;
         match refusal {
             None => {
                 entry.parked = !entry.woke_during_attempt;
                 entry.capture_failures = 0;
-                entry.uncertain_attempt = None;
                 let woke = entry.woke_during_attempt;
                 schedule.health.sleeps += 1;
                 schedule.health.wakes += u64::from(woke);
@@ -521,7 +550,6 @@ impl Runtime {
                     IdleSleepRefusal::Failed | IdleSleepRefusal::CaptureFailed
                 ) {
                     entry.check_power = true;
-                    entry.uncertain_attempt = attempt;
                 }
                 entry.refused(now, reason, jitter(id));
                 *schedule
@@ -546,13 +574,12 @@ impl Runtime {
         let lock = self.sandbox_lock(id, "wake_standalone_idle")?;
         let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
         let sandbox = self.power_target(id, false)?;
-        self.wait_for_idle_sleep(id)?;
+        self.wait_for_idle_sleep(id, Instant::now() + WAIT_FOR_IDLE_SLEEP)?;
         let power = self.power(id)?;
         if power.power != SleepState::Awake {
-            self.wake_locked(sandbox, false, false)?;
+            self.wake_locked(sandbox, false, false, None)?;
         } else if let Some(entry) = self.idle_sleep.schedule().entries.get_mut(&id) {
             entry.check_power = false;
-            entry.uncertain_attempt = None;
         }
         Ok(())
     }

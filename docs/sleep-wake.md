@@ -38,8 +38,10 @@ need to reconnect after wake.
 The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
-it would take more than 20 seconds to abort. It uses a recent save rate
-when available and starts with a conservative 125 MiB/s. A request can
+it would take more than 20 seconds to abort. The estimate starts at 125 MiB/s.
+It uses the slowest recent save of at least 512 MiB to avoid short disk
+bursts. A faster rate applies only within 25% of the largest measured save.
+A failed save lowers the rate. A request can
 cancel a capture before it commits. A request that arrives after commit
 uses the wake path. Standalone data
 requests can restore memory automatically. Starting a standalone sandbox
@@ -48,6 +50,7 @@ from disk still requires an explicit wake with consent.
 `GET /v0/healthz` reports process-local counters under `recovery.idle_sleep`
 for automatic sleeps, wakes observed by the scheduler and refusals by reason.
 Health also shows whether the support check is starting, ready, or disabled.
+Restart the API if the node gains sleep support after reporting sleep disabled.
 Saved memory is discarded after `max_sleep_seconds`. After that, a standalone
 sandbox can start from disk once its owner accepts memory loss.
 

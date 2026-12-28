@@ -148,9 +148,20 @@ impl Runtime {
     ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "capture_backup")?;
-        let _guard = lock
-            .try_lock()
-            .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
+        let deadline = Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP;
+        let _guard = if trigger == Trigger::Request {
+            super::idle_sleep::lock_sleep_operation(&lock, deadline).map_err(
+                |error| match error {
+                    RuntimeError::Driver(VmmError::SleepBusy) => {
+                        RuntimeError::Backup(BackupError::Busy)
+                    }
+                    error => error,
+                },
+            )?
+        } else {
+            lock.try_lock()
+                .map_err(|_| RuntimeError::Backup(BackupError::Busy))?
+        };
         let sandbox = {
             let store = self.read_store()?;
             let sandbox = match &account {
@@ -171,7 +182,7 @@ impl Runtime {
             return Err(RuntimeError::SandboxDead);
         }
         if trigger == Trigger::Request {
-            self.wait_for_idle_sleep(id)?;
+            self.wait_for_idle_sleep(id, deadline)?;
         } else if self.idle_capture_pending(id) {
             return Err(RuntimeError::Backup(BackupError::Busy));
         }
@@ -318,6 +329,22 @@ impl Runtime {
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
+        let _ = self.capture_lifecycle_disk(sandbox, None);
+    }
+
+    pub(super) fn capture_before_stop(
+        &self,
+        sandbox: &Sandbox,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        self.capture_lifecycle_disk(sandbox, Some(deadline))
+    }
+
+    fn capture_lifecycle_disk(
+        &self,
+        sandbox: &Sandbox,
+        deadline: Option<Instant>,
+    ) -> Result<(), RuntimeError> {
         let result = (|| {
             let account = self.read_store()?.hosted_backup_account(sandbox.id)?;
             if account.is_some() != self.backup_policy().hosted {
@@ -326,11 +353,48 @@ impl Runtime {
             if ensure_unprotected(sandbox).is_err() {
                 return Ok(());
             }
-            self.submit_capture(sandbox.clone(), account, true, true, None)
-                .map(drop)
+            if let Some(deadline) = deadline {
+                self.submit_final_capture(sandbox.clone(), account, deadline)
+                    .map(drop)
+            } else {
+                self.submit_capture(sandbox.clone(), account, true, true, None)
+                    .map(drop)
+            }
         })();
-        if let Err(error) = result {
-            tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
+        match result {
+            Err(error @ RuntimeError::Backup(BackupError::Busy)) if deadline.is_some() => {
+                Err(error)
+            }
+            Err(error) => {
+                tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    pub(super) fn submit_final_capture(
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        deadline: Instant,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let busy = RuntimeError::Backup(BackupError::Busy);
+        loop {
+            if Instant::now() >= deadline {
+                return Err(busy);
+            }
+            match self.submit_capture(sandbox.clone(), account.clone(), true, true, Some(deadline))
+            {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(RuntimeError::Backup(BackupError::Busy)) => {}
+                Err(_) if Instant::now() >= deadline => return Err(busy),
+                Err(error) => return Err(error),
+            }
+            super::idle_sleep::retry_sleep_before(deadline)
+                .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
+            self.wait_for_idle_sleep(sandbox.id, deadline)
+                .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
         }
     }
 

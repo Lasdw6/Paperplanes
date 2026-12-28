@@ -119,7 +119,7 @@ pub struct Firecracker {
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     sleep_enabled: bool,
-    sleep_writer: Mutex<Option<sleep::SaveRate>>,
+    sleep_writer: Mutex<sleep::SaveRates>,
     idle_sleep_epoch: Mutex<u64>,
     wake_slots: AtomicUsize,
     wake_reserve_slots: u32,
@@ -597,7 +597,7 @@ impl Firecracker {
                 cpu_model,
             },
             sleep_enabled: false,
-            sleep_writer: Mutex::new(None),
+            sleep_writer: Mutex::new(sleep::SaveRates::default()),
             idle_sleep_epoch: Mutex::new(0),
             wake_slots: AtomicUsize::new(0),
             wake_reserve_slots: 1,
@@ -1639,8 +1639,13 @@ impl Vmm for Firecracker {
         {
             let mut cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
             *cancelled = (*cancelled).max(attempt);
+            vm.signal_sleep_demand();
         }
-        let _lifecycle = vm.lifecycle.lock().map_err(lock_error)?;
+        let _lifecycle = sleep::sleep_lock_before(
+            &vm.lifecycle,
+            Instant::now() + sleep::SLEEP_OPERATION_WAIT,
+            || Ok(()),
+        )?;
         if vm.sleep_state() == Some(pp_api::power::SleepState::Sleeping) {
             return Err(VmmError::SleepBusy);
         }

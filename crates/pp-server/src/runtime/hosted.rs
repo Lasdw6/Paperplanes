@@ -529,16 +529,18 @@ impl Runtime {
         match self.backend.call(NodeRequest::HostedLeaseStatus { id })? {
             NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
             NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
-                self.wait_for_idle_sleep(id)?;
+                let deadline = Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP;
+                self.wait_for_idle_sleep(id, deadline)?;
                 if !self.release_hosted_disks.load(Ordering::Acquire) {
-                    self.capture_on_hosted_stop(id);
+                    self.capture_on_hosted_stop(id, deadline)?;
                 }
                 Ok(self.store()?.finish_hosted_expiry(id)?)
             }
             NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {
-                self.wait_for_idle_sleep(id)?;
+                let deadline = Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP;
+                self.wait_for_idle_sleep(id, deadline)?;
                 if !self.release_hosted_disks.load(Ordering::Acquire) {
-                    self.capture_on_hosted_stop(id);
+                    self.capture_on_hosted_stop(id, deadline)?;
                 }
                 Ok(self.store()?.mark_sandbox_dead(id)?)
             }
@@ -691,7 +693,9 @@ impl Runtime {
         if disk.is_released() {
             return Ok(false);
         }
-        self.wait_for_idle_sleep(id)?;
+        let final_backup_deadline =
+            deadline.min(Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP);
+        self.wait_for_idle_sleep(id, final_backup_deadline)?;
         // The runtime only supplies Dead to a capture request after the
         // node confirmed the sandbox stopped. A scheduled export can still
         // be pending when that happens, then complete with a Running source.
@@ -770,12 +774,13 @@ impl Runtime {
             if policy.hosted && self.take_stop_retry(id) {
                 self.store()?
                     .set_hosted_disk(target, HostedDisk::Capture(None))?;
+                // A busy capture stays pending for the next release sweep.
                 let snapshot = self.submit_capture(
                     sandbox,
                     Some(target.account_id.clone()),
                     true,
                     true,
-                    Some(deadline),
+                    Some(final_backup_deadline),
                 )?;
                 self.store()?
                     .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
@@ -810,9 +815,9 @@ impl Runtime {
         }
     }
 
-    fn capture_on_hosted_stop(&self, id: Uuid) {
+    fn capture_on_hosted_stop(&self, id: Uuid, deadline: Instant) -> Result<(), RuntimeError> {
         if pp_vmm::retained_cutover_held() {
-            return;
+            return Ok(());
         }
         let policy = self.backup_policy();
         if policy.hosted
@@ -821,8 +826,9 @@ impl Runtime {
                 self.read_store().and_then(|store| Ok(store.sandbox(id)?))
             && sandbox.state != SandboxState::Dead
         {
-            self.capture_on_transition(&sandbox);
+            self.capture_before_stop(&sandbox, deadline)?;
         }
+        Ok(())
     }
 
     pub(super) fn reconcile_hosted_leases(&self) -> Result<(), RuntimeError> {
@@ -1027,7 +1033,8 @@ impl Runtime {
         request.budget = EMPTY_BUDGET;
         let digest = fingerprint(&request)?;
         let lock = self.sandbox_lock(id, "hosted_delete")?;
-        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let wait_deadline = deadline.min(Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP);
+        let _guard = super::idle_sleep::lock_sleep_operation(&lock, wait_deadline)?;
         ensure_hosted_delete_unheld()?;
         self.storage.require_available()?;
         self.resolve_hosted_lease(id)?;
@@ -1059,7 +1066,7 @@ impl Runtime {
         drop(store);
         let deleting = record.sandbox.state != wire::SandboxState::Deleted;
         if deleting {
-            self.wait_for_idle_sleep(id)?;
+            self.wait_for_idle_sleep(id, wait_deadline)?;
         }
         // The hold can become active while we wait for the node. A refused
         // delete must leave the receipt, catalog and disk available for retry.
@@ -1072,7 +1079,7 @@ impl Runtime {
         }
         if deleting {
             if !released {
-                self.capture_on_hosted_stop(id);
+                self.capture_on_hosted_stop(id, wait_deadline)?;
             }
             ensure_hosted_delete_unheld()?;
             self.backend.delete(id)?;

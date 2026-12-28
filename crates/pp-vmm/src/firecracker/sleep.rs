@@ -18,34 +18,103 @@ const IDLE_ABORT_LIMIT: Duration = Duration::from_secs(20);
 const IDLE_RESUME_ALLOWANCE: Duration = Duration::from_secs(4);
 const INITIAL_SAVE_MIB_PER_SEC: u64 = 125;
 const SAVE_RATE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+// Short checkpoints often finish while the disk is still using burst credits.
+const MIN_SAVE_SAMPLE_MIB: u64 = 512;
+const SAVE_RATE_SAMPLES: usize = 8;
+pub(super) const SLEEP_OPERATION_WAIT: Duration = Duration::from_secs(30);
 
-pub(super) struct SaveRate {
+struct SaveRate {
     at: Instant,
     mib_per_sec: u64,
+    image_mib: u64,
 }
 
-impl SaveRate {
-    fn observed(mib: u64, elapsed: Duration, at: Instant) -> Self {
-        let secs = elapsed.as_millis().max(1);
-        let rate = (u128::from(mib) * 1000 / secs).clamp(1, u128::from(u64::MAX));
-        Self {
+#[derive(Default)]
+pub(super) struct SaveRates {
+    recent: std::collections::VecDeque<SaveRate>,
+    failure: Option<SaveRate>,
+}
+
+impl SaveRates {
+    fn record(&mut self, mib: u64, elapsed: Duration, at: Instant) {
+        if mib < MIN_SAVE_SAMPLE_MIB {
+            return;
+        }
+        let millis = elapsed.as_millis().max(1);
+        let rate = (u128::from(mib) * 1000 / millis).clamp(1, u128::from(u64::MAX));
+        if self.recent.len() == SAVE_RATE_SAMPLES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(SaveRate {
             at,
             mib_per_sec: rate as u64,
+            image_mib: mib,
+        });
+    }
+
+    fn rate(&self, image_mib: u64, now: Instant) -> u64 {
+        let fresh =
+            |sample: &&SaveRate| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE;
+        let recent = self.recent.iter().filter(fresh);
+        let largest = recent
+            .clone()
+            .map(|sample| sample.image_mib)
+            .max()
+            .unwrap_or(0);
+        let mut rate = recent
+            .map(|sample| sample.mib_per_sec)
+            .min()
+            .unwrap_or(INITIAL_SAVE_MIB_PER_SEC);
+        // Use faster rates only for sizes within 25% of a measured save.
+        // Slower observations and failed saves always lower the estimate.
+        if image_mib > largest.saturating_add(largest / 4) {
+            rate = rate.min(INITIAL_SAVE_MIB_PER_SEC);
         }
+        if let Some(sample) = self.failure.as_ref().filter(fresh) {
+            rate = rate.min(sample.mib_per_sec);
+        }
+        rate
+    }
+
+    fn failed(&mut self, image_mib: u64, now: Instant) {
+        let rate = self.rate(image_mib, now).min(INITIAL_SAVE_MIB_PER_SEC);
+        self.failure = Some(SaveRate {
+            at: now,
+            mib_per_sec: (rate / 2).max(1),
+            image_mib,
+        });
     }
 }
 
 fn idle_abort_budget(
     image_mib: u64,
     write_limit: u32,
-    recent: Option<&SaveRate>,
+    rates: &SaveRates,
     now: Instant,
 ) -> Duration {
-    let rate = recent
-        .filter(|sample| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE)
-        .map_or(INITIAL_SAVE_MIB_PER_SEC, |sample| sample.mib_per_sec)
-        .min(u64::from(write_limit));
+    let rate = rates.rate(image_mib, now).min(u64::from(write_limit));
     Duration::from_secs(image_mib.div_ceil(rate)) + IDLE_RESUME_ALLOWANCE
+}
+
+pub(super) fn sleep_lock_before<'a, T>(
+    lock: &'a Mutex<T>,
+    deadline: Instant,
+    check: impl Fn() -> Result<(), VmmError>,
+) -> Result<MutexGuard<'a, T>, VmmError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(VmmError::SleepBusy);
+        }
+        check()?;
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+            Err(TryLockError::WouldBlock) => {
+                thread::sleep(remaining.min(Duration::from_millis(25)))
+            }
+        }
+    }
 }
 
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
@@ -1187,6 +1256,7 @@ impl Firecracker {
         policy: pp_profile::SleepPolicy,
         automatic: Option<crate::IdleSleepAttempt>,
     ) -> Result<(), VmmError> {
+        let started = crate::create_clock_us();
         let vm = self.machine(id)?;
         self.check_sleep_enabled(&vm)?;
         self.check_sleep_upgrade(id)?;
@@ -1219,7 +1289,15 @@ impl Firecracker {
                 operation: "sleep",
             });
         }
-        vm.sleep_demand.store(CAPTURING, Ordering::Release);
+        {
+            // Arm the request flag while holding the cancellation watermark
+            // so a wait RPC cannot lose its signal before capture starts.
+            let cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
+            if automatic.is_none() && *cancelled >= started {
+                return Err(VmmError::SleepBusy);
+            }
+            vm.sleep_demand.store(CAPTURING, Ordering::Release);
+        }
         if vm
             .guest_operations
             .compare_exchange(0, BLOCK_GUESTS, Ordering::AcqRel, Ordering::Acquire)
@@ -1341,9 +1419,9 @@ impl Firecracker {
             } if automatic.is_some() => VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace),
             error => error,
         };
-        let check_abort_budget = |rate: Option<&SaveRate>| {
+        let check_abort_budget = |rates: &SaveRates| {
             if automatic.is_some()
-                && idle_abort_budget(image_mib, write_limit, rate, Instant::now())
+                && idle_abort_budget(image_mib, write_limit, rates, Instant::now())
                     > IDLE_ABORT_LIMIT
             {
                 return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow));
@@ -1359,7 +1437,7 @@ impl Firecracker {
                 .sleep_writer
                 .try_lock()
                 .map_err(|_| VmmError::SleepBusy)?;
-            check_abort_budget(writer.as_ref())?;
+            check_abort_budget(&writer)?;
         }
         if vm
             .state(CreateCheck::default(), Duration::from_secs(3))
@@ -1404,11 +1482,18 @@ impl Firecracker {
             sampled
         };
         self.check_idle_capture(vm, automatic, true)?;
-        let mut writer = self
-            .sleep_writer
-            .try_lock()
-            .map_err(|_| VmmError::SleepBusy)?;
-        check_abort_budget(writer.as_ref())?;
+        let mut writer = if automatic.is_some() {
+            self.sleep_writer
+                .try_lock()
+                .map_err(|_| VmmError::SleepBusy)?
+        } else {
+            sleep_lock_before(
+                &self.sleep_writer,
+                Instant::now() + SLEEP_OPERATION_WAIT,
+                || self.check_idle_capture(vm, automatic, true),
+            )?
+        };
+        check_abort_budget(&writer)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self.sleep_compatibility(vm).map_err(driver_error)?;
         let lease = current_lease()?;
@@ -1462,14 +1547,16 @@ impl Firecracker {
             checkpoint_test_fault("paused");
             discard_files(vm.root()).map_err(driver_error)?;
             let saving = Instant::now();
-            (journal.memory_bytes, journal.state_bytes) =
-                vm.save_sleep_files(pause_budget).map_err(driver_error)?;
+            (journal.memory_bytes, journal.state_bytes) = vm
+                .save_sleep_files(pause_budget)
+                .inspect_err(|_| writer.failed(image_mib, Instant::now()))
+                .map_err(driver_error)?;
             let saved = Instant::now();
-            *writer = Some(SaveRate::observed(
+            writer.record(
                 (journal.memory_bytes + journal.state_bytes).div_ceil(MIB),
                 saved.duration_since(saving),
                 saved,
-            ));
+            );
             self.check_idle_capture(vm, automatic, false)?;
             #[cfg(test)]
             if FAIL_IDLE_DIGEST.with(std::cell::Cell::get) {
@@ -2360,15 +2447,26 @@ mod tests {
     }
 
     #[test]
-    fn idle_abort_budget_uses_recent_save_rate_and_write_ceiling() {
+    fn idle_abort_budget_uses_slowest_recent_rate_without_large_extrapolation() {
         let now = Instant::now();
-        assert!(idle_abort_budget(2016, 500, None, now) > IDLE_ABORT_LIMIT);
-        assert_eq!(idle_abort_budget(2000, 500, None, now), IDLE_ABORT_LIMIT);
-        let fast = SaveRate::observed(1024, Duration::from_secs(2), now);
-        assert!(idle_abort_budget(4096, 500, Some(&fast), now) < IDLE_ABORT_LIMIT);
-        assert!(idle_abort_budget(4096, 100, Some(&fast), now) > IDLE_ABORT_LIMIT);
+        let mut rates = SaveRates::default();
+        assert_eq!(idle_abort_budget(2000, 500, &rates, now), IDLE_ABORT_LIMIT);
+        rates.record(144, Duration::from_millis(200), now);
+        assert_eq!(rates.rate(144, now), 125);
+        assert!(idle_abort_budget(6144 + 16, 500, &rates, now) > IDLE_ABORT_LIMIT);
+        rates.record(1024, Duration::from_secs(2), now);
+        assert_eq!(rates.rate(1200, now), 512);
+        assert_eq!(rates.rate(1300, now), 125);
+        assert!(idle_abort_budget(6144, 500, &rates, now) > IDLE_ABORT_LIMIT);
+        assert!(idle_abort_budget(2048, 100, &rates, now) > IDLE_ABORT_LIMIT);
+        rates.record(1024, Duration::from_secs(4), now);
+        rates.record(1024, Duration::from_secs(2), now);
+        assert_eq!(rates.rate(1200, now), 256);
+        rates.failed(1200, now);
+        assert_eq!(rates.rate(1200, now), 62);
+        assert_eq!(rates.rate(6144, now), 62);
         let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
-        assert!(idle_abort_budget(4096, 500, Some(&fast), later) > IDLE_ABORT_LIMIT);
+        assert_eq!(rates.rate(1200, later), 125);
     }
 
     #[test]

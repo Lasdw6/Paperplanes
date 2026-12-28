@@ -1149,17 +1149,18 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     });
     let original = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
     let disk_reservation = vm.reserved_disk_mib.load(Ordering::Acquire);
-    {
-        let _other_capture = vmm.sleep_writer.lock().unwrap();
-        assert!(matches!(
-            vmm.sleep(id, sleep_policy()),
-            Err(VmmError::SleepBusy)
-        ));
-        assert_eq!(
-            vmm.sandbox_power(id).unwrap().power,
-            pp_api::power::SleepState::Awake
-        );
-    }
+    thread::scope(|scope| {
+        let other_capture = vmm.sleep_writer.lock().unwrap();
+        let explicit = scope.spawn(|| vmm.sleep(id, sleep_policy()));
+        wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Sleeping);
+        // Both activity samples finish before this competing capture releases
+        // the writer. Explicit sleep must wait instead of refusing.
+        thread::sleep(Duration::from_secs(2));
+        assert!(!explicit.is_finished());
+        drop(other_capture);
+        explicit.join().unwrap().unwrap();
+    });
+    assert!(vmm.wake(id, false).unwrap());
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(true));
     assert!(vmm.sleep(id, sleep_policy()).is_err());
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
