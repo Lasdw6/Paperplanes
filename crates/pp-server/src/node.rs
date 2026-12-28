@@ -260,6 +260,13 @@ pub(crate) enum NodeReply {
     PlacementNewerSnapshot {
         snapshot_id: Uuid,
     },
+    PlacementUnreadableSnapshot {
+        snapshot_id: Uuid,
+    },
+    PlacementRetired {
+        stopped_current: bool,
+        final_snapshot_id: Option<Uuid>,
+    },
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
@@ -663,6 +670,7 @@ type PlacementLocks = Arc<Mutex<HashMap<Uuid, Weak<RwLock<()>>>>>;
 #[derive(Clone)]
 struct NodeState {
     placements: PlacementLocks,
+    placement_changes: PlacementLocks,
     vmm: Arc<dyn Vmm>,
     guest_workers: Arc<GuestSlots>,
     creates: Arc<Mutex<CreateClaims>>,
@@ -679,7 +687,7 @@ impl NodeState {
                 after.saturating_sub(create_clock_us()),
             ))
             .await;
-            let Ok(lock) = state.placement_lock(id) else {
+            let Ok(lock) = Self::placement_lock_in(&state.placement_changes, id) else {
                 return;
             };
             let guard = lock.write_owned().await;
@@ -694,7 +702,11 @@ impl NodeState {
     }
 
     fn placement_lock(&self, id: Uuid) -> Result<Arc<RwLock<()>>, VmmError> {
-        let mut locks = self.placements.lock().map_err(driver_error)?;
+        Self::placement_lock_in(&self.placements, id)
+    }
+
+    fn placement_lock_in(locks: &PlacementLocks, id: Uuid) -> Result<Arc<RwLock<()>>, VmmError> {
+        let mut locks = locks.lock().map_err(driver_error)?;
         if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
             return Ok(lock);
         }
@@ -720,6 +732,7 @@ pub fn node_router_with_backup(
 ) -> Router {
     let state = NodeState {
         placements: Arc::default(),
+        placement_changes: Arc::default(),
         vmm,
         guest_workers: Arc::new(GuestSlots::new("node")),
         creates: Arc::new(Mutex::new(CreateClaims::default())),
@@ -885,7 +898,7 @@ async fn handle_node(
             if let Some(mut pending) = pending {
                 let _ = pending.wait_for(|finished| *finished).await;
             }
-            let write = match state.placement_lock(id) {
+            let write = match NodeState::placement_lock_in(&state.placement_changes, id) {
                 Ok(lock) => lock.write_owned().await,
                 Err(error) => return Ok(reply_for(Err(error))),
             };
@@ -971,22 +984,29 @@ async fn handle_node(
     } else {
         None
     };
-    let placement = match &request {
+    let (placement, changes) = match &request {
         NodeRequest::StartPlacement { id, .. }
         | NodeRequest::SupersedePlacement { id, .. }
         | NodeRequest::HostedCreate { id, .. }
         | NodeRequest::RestoreDisk {
             id, lease: Some(_), ..
         } => {
-            match state
-                .placement_lock(*id)
-                .and_then(|lock| lock.try_write_owned().map_err(|_| VmmError::SleepBusy))
-            {
-                Ok(guard) => Some(guard),
+            let guards = (|| {
+                let changes = NodeState::placement_lock_in(&state.placement_changes, *id)?
+                    .try_write_owned()
+                    .map_err(|_| VmmError::SleepBusy)?;
+                let access = state
+                    .placement_lock(*id)?
+                    .try_write_owned()
+                    .map_err(|_| VmmError::SleepBusy)?;
+                Ok((Some(access), Some(changes)))
+            })();
+            match guards {
+                Ok(guards) => guards,
                 Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     let queued = Instant::now();
     let create = match &request {
@@ -997,6 +1017,7 @@ async fn handle_node(
         // The worker owns the permit even if the API drops the request.
         let _capacity_probe = capacity_probe;
         let _placement = placement;
+        let _changes = changes;
         let _wake_guard = wake_guard;
         let _worker = create.map(|id| {
             CreatePhase::record(id, "node_create_worker_wait", queued.elapsed());
@@ -1052,6 +1073,16 @@ async fn handle_node(
                     })
                 }
             }
+            NodeRequest::SupersedePlacement { id, generation } => {
+                let retire = || vmm.retire_placement_through(id, generation);
+                reply_for(match &state.backup {
+                    Some(backup) => backup.with_placement_retirement(id, generation, retire),
+                    None => retire().map(|stopped_current| NodeReply::PlacementRetired {
+                        stopped_current,
+                        final_snapshot_id: None,
+                    }),
+                })
+            }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
@@ -1089,7 +1120,10 @@ async fn handle_node(
                             None => NodeReply::Ok,
                         },
                         Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
-                        Err(backup::RestoreError::NewerPlacementSnapshot(_)) => {
+                        Err(
+                            backup::RestoreError::NewerPlacementSnapshot(_)
+                            | backup::RestoreError::UnreadablePlacementSnapshot(_),
+                        ) => {
                             unreachable!("restore-as-copy has no placement source check")
                         }
                         Err(backup::RestoreError::DiskSizeMismatch) => {
@@ -1443,9 +1477,8 @@ pub(crate) fn apply(
             ));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
-        NodeRequest::SupersedePlacement { id, generation } => {
-            vmm.fence_placement(id, generation)?;
-            vmm.supersede_placement(id)?;
+        NodeRequest::SupersedePlacement { .. } => {
+            unreachable!("placement retirement drains uploads first")
         }
         NodeRequest::DeletePlacement { .. } => {
             unreachable!("placement delete joins the create worker")
@@ -1524,7 +1557,7 @@ fn start_placement(
             Err(backup::RestoreError::Backup(
                 BackupError::Busy | BackupError::Unavailable | BackupError::Capture
             ) | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
-        ) && check.check().is_ok()
+        ) && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;
             return Ok(NodeReply::SleepBusy);
@@ -1540,6 +1573,15 @@ fn start_placement(
         ) = (&launch, &stopped)
         {
             return Ok(NodeReply::PlacementNewerSnapshot {
+                snapshot_id: *snapshot_id,
+            });
+        }
+        if let (
+            Err(backup::RestoreError::UnreadablePlacementSnapshot(snapshot_id)),
+            NodeReply::PlacementStopped { retained: false },
+        ) = (&launch, &stopped)
+        {
+            return Ok(NodeReply::PlacementUnreadableSnapshot {
                 snapshot_id: *snapshot_id,
             });
         }

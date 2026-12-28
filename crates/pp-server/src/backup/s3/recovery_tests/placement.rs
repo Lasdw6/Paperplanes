@@ -47,7 +47,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
         DEFAULT_FULL_VERIFY,
         DEFAULT_COORDINATION_STALE_SECONDS,
     ));
-    let vmm = Arc::new(
+    let mut vmm = Arc::new(
         Firecracker::open(
             &directory.join("assets"),
             &directory.join("state"),
@@ -77,6 +77,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
         )
         .unwrap(),
     );
+    Arc::get_mut(&mut vmm).unwrap().set_sleep_options(true, 1);
     let mut profile = pp_profile::built_in_profiles()
         .unwrap()
         .into_iter()
@@ -152,7 +153,10 @@ async fn minio_same_id_restore_from_committed_snapshot() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     tokio::task::spawn_blocking(move || {
+        let command_node =
+            Arc::new(NodeClient::new(path.clone(), uid, "node-fixture".into()).unwrap());
         let node = NodeClient::new(path, uid, "node-fixture".into()).unwrap();
+        let command_config = crate::node::machine_config(vmm.as_ref(), &profile).unwrap();
         let profile_id = profile.id.clone();
         let runtime = Runtime::new(
             Store::open(&directory.join("db/placements.sqlite"), "local").unwrap(),
@@ -270,7 +274,22 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             "from-snapshot"
         );
         assert!(vmm.check_placement_guest(id, 2).is_err());
-        runtime
+        vmm.sleep(
+            id,
+            pp_profile::SleepPolicy {
+                enabled: true,
+                idle_seconds: NonZeroU32::MIN,
+                allow_background: true,
+                allow_connections: false,
+                max_sleep_seconds: NonZeroU32::new(900).unwrap(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            vmm.sandbox_power(id).unwrap().power,
+            pp_api::power::SleepState::Asleep
+        );
+        let final_snapshot = runtime
             .supersede_placement(
                 &wire::Target {
                     generation: 5,
@@ -281,12 +300,40 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     generation: 6,
                     ..target.clone()
                 },
+                Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
+        assert_eq!(final_snapshot, Some(snapshot));
         assert!(matches!(
             vmm.hosted_lease_status(id).unwrap(),
             pp_vmm::LeaseStatus::Retired { .. }
         ));
+        let kept = directory
+            .join("s/retained")
+            .join(id.to_string())
+            .join("root");
+        assert!(kept.is_dir());
+        assert!(!kept.join("sleep-memory").exists());
+        assert!(!kept.join("sleep-vmstate").exists());
+        assert!(vmm.wake(id, true).is_err());
+        let actual_successor = wire::Target {
+            host_id: "actual-successor".into(),
+            generation: 5,
+            ..target.clone()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                runtime
+                    .supersede_placement(
+                        &target,
+                        &actual_successor,
+                        Instant::now() + Duration::from_secs(30),
+                    )
+                    .unwrap(),
+                Some(snapshot)
+            );
+        }
+
         let budget = wire::Budget {
             deadline_ms: crate::runtime::now_ms().unwrap() + 120_000,
             remaining_ms: 120_000,
@@ -348,6 +395,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     host_id: "next-host".into(),
                     ..legacy.clone()
                 },
+                Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
         assert!(matches!(runtime.hosted_delete(wire::Delete {
@@ -363,6 +411,54 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 .iter()
                 .any(|(expired, _)| *expired == legacy.sandbox_id)
         );
+        let command_id = Uuid::new_v4();
+        vmm.create(command_id, &command_config).unwrap();
+        vmm.start(command_id).unwrap();
+        let guest_node = command_node.clone();
+        let command = tokio::runtime::Handle::current().spawn(async move {
+            guest_node
+                .call_guest(
+                    command_id,
+                    pp_guest::Request::exec(pp_api::ExecRequest {
+                        argv: vec![
+                            "/bin/sh".into(),
+                            "-ec".into(),
+                            "touch /tmp/placement-delete-exec; sleep 90".into(),
+                        ],
+                        timeout_ms: Some(100_000),
+                    }),
+                    None,
+                    pp_vmm::create_clock_us() + 5_000_000,
+                )
+                .await
+        });
+        let waiting = Instant::now() + Duration::from_secs(10);
+        loop {
+            if exec(
+                vmm.as_ref(),
+                command_id,
+                "if test -e /tmp/placement-delete-exec; then echo started; fi",
+            )
+            .trim()
+                == "started"
+            {
+                break;
+            }
+            assert!(Instant::now() < waiting && !command.is_finished());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!command.is_finished());
+        assert!(matches!(
+            command_node
+                .call_with_timeout(
+                    crate::node::NodeRequest::Delete { id: command_id },
+                    Some(Duration::from_secs(10))
+                )
+                .unwrap(),
+            crate::node::NodeReply::Ok
+        ));
+        assert!(vmm.confirm_hosted_disk_missing(command_id).unwrap());
+        let _ = tokio::runtime::Handle::current().block_on(command).unwrap();
     })
     .await
     .unwrap();

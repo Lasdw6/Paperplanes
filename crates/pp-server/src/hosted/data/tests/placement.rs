@@ -3,7 +3,10 @@ use crate::node::NodeReply;
 use pp_api::placement as wire_placement;
 use pp_vmm::Vmm as _;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 const PLACE: &str = "/hosted/v1/placements";
 const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
@@ -17,6 +20,9 @@ struct NodeFixture {
     deletes: AtomicUsize,
     supersedes: AtomicUsize,
     stop_busy: AtomicBool,
+    stop_delay_ms: AtomicUsize,
+    server: Mutex<Option<tokio::task::AbortHandle>>,
+    power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
     restore_stopped: AtomicUsize,
 }
 
@@ -31,7 +37,7 @@ async fn placement_fixture() -> (
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
     let node = Arc::new(NodeFixture::default());
-    tokio::spawn({
+    let server = tokio::spawn({
         let node = Arc::clone(&node);
         async move {
             let app = Router::new().route("/node", post(move |Json(request): Json<Value>| {
@@ -43,7 +49,8 @@ async fn placement_fixture() -> (
                             node.probes.load(Ordering::SeqCst).then(|| crate::machine_boot_id().unwrap())
                         ),
                         "inventory" => NodeReply::Inventory {
-                            machines: Vec::new(), sleeping: Default::default(), wake_reserve_slots: None,
+                            machines: Vec::new(),
+                            sleeping: node.power.lock().unwrap().iter().copied().collect(), wake_reserve_slots: None,
                             untracked_jails: Vec::new(), reattached_paused: Vec::new(),
                             warm_pools: Default::default(), backup: None,
                         },
@@ -64,10 +71,12 @@ async fn placement_fixture() -> (
                         "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
                         "supersede_placement" => {
                             node.supersedes.fetch_add(1, Ordering::SeqCst);
+                            let delay = node.stop_delay_ms.load(Ordering::SeqCst);
+                            if delay != 0 { tokio::time::sleep(Duration::from_millis(delay as u64)).await; }
                             if node.stop_busy.load(Ordering::SeqCst) {
                                 NodeReply::SleepBusy
                             } else {
-                                NodeReply::Ok
+                                NodeReply::PlacementRetired { stopped_current: true, final_snapshot_id: None }
                             }
                         }
                         "delete_placement" | "delete" => {
@@ -82,6 +91,7 @@ async fn placement_fixture() -> (
             axum::serve(listener, app).await.unwrap();
         }
     });
+    *node.server.lock().unwrap() = Some(server.abort_handle());
     let (_, signer, jwk) = new_key();
     let hosted = tokio::task::spawn_blocking(move || {
         let set = wire::SignerSetClaims {
@@ -389,6 +399,14 @@ async fn placement_http_requires_source_proof_and_replays_the_exact_attempt() {
         (
             "/order/fallback/snapshot_release/target/generation",
             json!(2),
+        ),
+        (
+            "/order/fallback/snapshot_release/target/account_id",
+            json!("other-tenant"),
+        ),
+        (
+            "/order/fallback/snapshot_release/target/sandbox_id",
+            json!(Uuid::new_v4()),
         ),
         (
             "/order/fallback/snapshot_release/fence",
@@ -710,6 +728,13 @@ enum LocalPlacement {
     FailedBeforeDisk,
     NeverSeen,
     Deleted,
+    Sleeping,
+    FallingAsleep,
+    Waking,
+    CreatePending,
+    BackupRunning,
+    CommandRunning,
+    Superseded,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -750,6 +775,19 @@ async fn placement_http_local_transition_matrix() {
         (FailedBeforeDisk, [ok, missing, ok, ok]),
         (NeverSeen, [ok, missing, ok, ok]),
         (Deleted, [conflict, conflict, conflict, ok]),
+        (Sleeping, [conflict, ok, ok, ok]),
+        (FallingAsleep, [conflict, ok, ok, ok]),
+        (Waking, [conflict, ok, ok, ok]),
+        (CreatePending, [conflict, missing, ok, ok]),
+        (
+            BackupRunning,
+            [conflict, ok, StatusCode::SERVICE_UNAVAILABLE, ok],
+        ),
+        (
+            CommandRunning,
+            [conflict, ok, StatusCode::SERVICE_UNAVAILABLE, ok],
+        ),
+        (Superseded, [conflict, conflict, ok, ok]),
     ];
     for (initial, expected) in cases {
         for (action, expected_status) in [Place, Confirm, Supersede, Delete]
@@ -766,6 +804,13 @@ async fn placement_http_local_transition_matrix() {
                 FailedBeforeDisk => 2,
                 _ => 0,
             };
+            let next = wire::Target {
+                generation: 3,
+                ..original.clone()
+            };
+            if initial == CreatePending {
+                node.restore_busy.store(true, Ordering::SeqCst);
+            }
             if initial != NeverSeen {
                 node.restore_stopped.store(mode, Ordering::SeqCst);
                 let seeded =
@@ -780,6 +825,7 @@ async fn placement_http_local_transition_matrix() {
                         assert_eq!(seeded.1["state"], "failed");
                         assert!(seeded.1.get("released_at").is_some());
                     }
+                    CreatePending => assert_eq!(seeded.1["state"], "pending"),
                     _ => assert_eq!(seeded.1["state"], "ready"),
                 }
                 node.restore_stopped.store(0, Ordering::SeqCst);
@@ -792,10 +838,35 @@ async fn placement_http_local_transition_matrix() {
                     );
                 }
             }
-            let next = wire::Target {
-                generation: 3,
-                ..original.clone()
+            let power = match initial {
+                Sleeping => Some(pp_api::power::SleepState::Asleep),
+                FallingAsleep => Some(pp_api::power::SleepState::Sleeping),
+                Waking => Some(pp_api::power::SleepState::Waking),
+                _ => None,
             };
+            *node.power.lock().unwrap() = power.map(|state| (original.sandbox_id, state));
+            if matches!(initial, BackupRunning | CommandRunning) {
+                node.stop_busy.store(true, Ordering::SeqCst);
+            }
+            let successor = if initial == Superseded {
+                wire::Target {
+                    host_id: "elsewhere".into(),
+                    ..next.clone()
+                }
+            } else {
+                next.clone()
+            };
+            if initial == Superseded {
+                let seeded = signed(
+                    app,
+                    &signer,
+                    SUPERSEDE,
+                    &header(wire_placement::SUPERSEDE),
+                    &claims(&original, json!({"successor":successor})),
+                )
+                .await;
+                assert_eq!(seeded.0, ok, "{seeded:?}");
+            }
             let response = match action {
                 Place => {
                     if initial != NeverSeen {
@@ -803,7 +874,8 @@ async fn placement_http_local_transition_matrix() {
                             signed(app, &signer, PLACE, &header(wire_placement::PLACE), &first)
                                 .await;
                         match initial {
-                            Deleted => assert_eq!(replay.0, conflict, "{replay:?}"),
+                            Deleted | Superseded => assert_eq!(replay.0, conflict, "{replay:?}"),
+                            CreatePending => assert_eq!(replay.1["state"], "pending", "{replay:?}"),
                             FailedBeforeDisk | KeptDisk => {
                                 assert_eq!(replay.1["state"], "failed", "{replay:?}")
                             }
@@ -811,7 +883,8 @@ async fn placement_http_local_transition_matrix() {
                         }
                     }
                     let order = match initial {
-                        Running | KeptDisk => {
+                        Running | KeptDisk | Sleeping | FallingAsleep | Waking | BackupRunning
+                        | CommandRunning | Superseded => {
                             let mut order = place(&next);
                             order["order"]["predecessor"] = json!(original);
                             order["order"]["source"] = json!({"kind":"retained_disk"});
@@ -833,7 +906,7 @@ async fn placement_http_local_transition_matrix() {
                             order
                         }
                         NeverSeen => first,
-                        Deleted => place(&next),
+                        Deleted | CreatePending => place(&next),
                     };
                     signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order).await
                 }
@@ -853,7 +926,7 @@ async fn placement_http_local_transition_matrix() {
                         &signer,
                         SUPERSEDE,
                         &header(wire_placement::SUPERSEDE),
-                        &claims(&original, json!({"successor":next})),
+                        &claims(&original, json!({"successor":successor})),
                     )
                     .await
                 }
@@ -892,4 +965,139 @@ async fn placement_http_accepts_a_fenced_lost_retained_disk_generation() {
     )
     .await;
     assert_eq!(response.1["state"], "ready", "{response:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_snapshot_orders_check_the_local_predecessor_host() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    node.probes.store(true, Ordering::SeqCst);
+    let old = target(2);
+    node.restore_stopped.store(2, Ordering::SeqCst);
+    let first = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &place(&old),
+    )
+    .await;
+    assert_eq!(first.1["state"], "failed");
+    node.restore_stopped.store(0, Ordering::SeqCst);
+    let next = wire::Target {
+        generation: 3,
+        ..old
+    };
+    let result = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &place(&next),
+    )
+    .await;
+    assert_eq!(result.0, StatusCode::CONFLICT, "{result:?}");
+    assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_an_old_copy_leaves_the_pending_placement_retryable() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    node.probes.store(true, Ordering::SeqCst);
+    node.restore_busy.store(true, Ordering::SeqCst);
+    let pending = target(3);
+    let request = place(&pending);
+    let result = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &request,
+    )
+    .await;
+    assert_eq!(result.1["state"], "pending", "{result:?}");
+    let old = wire::Target {
+        generation: 2,
+        ..pending
+    };
+    let deleted = delete_target(&routers.management, &old, "remove-old-copy").await;
+    assert_eq!(deleted.1["state"], "absent", "{deleted:?}");
+    assert_eq!(node.deletes.load(Ordering::SeqCst), 0);
+    node.restore_busy.store(false, Ordering::SeqCst);
+    let result = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &request,
+    )
+    .await;
+    assert_eq!(result.1["state"], "ready", "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supersede_refuses_unconfirmed_retirement_before_a_successful_retry() {
+    for problem in ["refused", "timeout", "down"] {
+        let (routers, signer, node, _dir) = placement_fixture().await;
+        let app = &routers.management;
+        node.probes.store(true, Ordering::SeqCst);
+        let old = target(2);
+        let successor = wire::Target {
+            generation: 3,
+            host_id: "elsewhere".into(),
+            ..old.clone()
+        };
+        assert_eq!(
+            signed(
+                app,
+                &signer,
+                PLACE,
+                &header(wire_placement::PLACE),
+                &place(&old)
+            )
+            .await
+            .1["state"],
+            "ready"
+        );
+        match problem {
+            "refused" => node.stop_busy.store(true, Ordering::SeqCst),
+            "timeout" => node.stop_delay_ms.store(800, Ordering::SeqCst),
+            "down" => node.server.lock().unwrap().as_ref().unwrap().abort(),
+            _ => unreachable!(),
+        }
+        let command = claims(&old, json!({"successor":successor}));
+        let order = signer
+            .sign(&header(wire_placement::SUPERSEDE), &command)
+            .unwrap();
+        let result = post_json(
+            app,
+            SUPERSEDE,
+            "lifecycle",
+            json!({
+                "signed_order":order,
+                "budget":{"deadline_ms":now_ms().unwrap()+250,"remaining_ms":250}
+            }),
+        )
+        .await;
+        assert_eq!(
+            result.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{problem}: {result:?}"
+        );
+        if problem != "down" {
+            node.stop_busy.store(false, Ordering::SeqCst);
+            node.stop_delay_ms.store(0, Ordering::SeqCst);
+            assert_eq!(
+                signed(
+                    app,
+                    &signer,
+                    SUPERSEDE,
+                    &header(wire_placement::SUPERSEDE),
+                    &command
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+    }
 }

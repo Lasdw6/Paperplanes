@@ -925,6 +925,10 @@ impl BackupService {
                 },
             )
         };
+        if let Some(placement) = &placement {
+            vmm.check_placement_capture(source.id, placement.generation.get())
+                .map_err(|_| BackupError::Busy)?;
+        }
         let (mut disk, layout, captured_at_ms) = match vmm.capture_disk(source.id) {
             Ok(disk) => disk,
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
@@ -1009,6 +1013,43 @@ impl BackupService {
             }
         });
         Ok(Reply::Snapshot(summary))
+    }
+
+    pub(crate) fn with_placement_retirement(
+        &self,
+        id: Uuid,
+        generation: u64,
+        retire: impl FnOnce() -> Result<bool, VmmError>,
+    ) -> Result<crate::node::NodeReply, VmmError> {
+        // A capture owns this permit until publication, including while it
+        // reads the live disk. Retry instead of reporting a premature cutoff.
+        let _permit = self
+            .transfer
+            .try_acquire()
+            .map_err(|_| VmmError::SleepBusy)?;
+        let stopped_current = retire()?;
+        let final_snapshot_id = match &self.store {
+            Some(store) => {
+                let through = NonZeroU64::new(generation).ok_or(VmmError::SleepBusy)?;
+                Handle::current().block_on(async {
+                    let guard = store.transfer_as(None).await.map_err(|_| VmmError::SleepBusy)?;
+                    let cancelled = AtomicBool::new(false);
+                    let check = CreateCheck::new(&cancelled, pp_vmm::create_clock_us() + 15_000_000);
+                    let latest = guard.placement_inventory(id, s3::PlacementInventory::Through(through), check).await;
+                    let release = guard.release().await;
+                    release.map_err(|_| VmmError::SleepBusy)?;
+                    latest.map_err(|error| {
+                        tracing::warn!(sandbox=%id, ?error, "could not confirm final placement snapshot");
+                        VmmError::SleepBusy
+                    })
+                })?
+            }
+            None => None,
+        };
+        Ok(crate::node::NodeReply::PlacementRetired {
+            stopped_current,
+            final_snapshot_id,
+        })
     }
 
     pub(crate) fn capturing_disk(&self, id: Uuid) -> bool {
@@ -1483,11 +1524,18 @@ impl BackupService {
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = match placement {
                 Some(order) => {
-                    let (manifest, _) = handle.block_on(store.manifest_for_generation(
-                        snapshot,
-                        source,
-                        order.generation,
-                    ))?;
+                    let read = store.manifest_for_generation(snapshot, source, order.generation);
+                    let timeout = check
+                        .limit(Duration::from_secs(15))
+                        .map_err(|_| BackupError::Unavailable)?;
+                    let (manifest, _) = handle.block_on(async { tokio::time::timeout(timeout, read).await })
+                        .map_err(|_| BackupError::Unavailable)?
+                        .map_err(|error| {
+                            if error == BackupError::Corrupt {
+                                tracing::warn!(%snapshot, ?source, "could not read selected placement manifest");
+                                RestoreError::UnreadablePlacementSnapshot(snapshot)
+                            } else { error.into() }
+                        })?;
                     if let Some(newer) = handle.block_on(guard.newer_placement_snapshot(
                         &manifest,
                         order.generation,
@@ -1544,7 +1592,7 @@ impl BackupService {
                 );
             }
             let config = crate::node::machine_config(vmm, &profile)?;
-            check.check()?;
+            check.check().map_err(|_| BackupError::Unavailable)?;
             let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
             self.download(&guard, disk.file.as_file_mut(), &manifest, check)?;
             if let Some(source) = source {
@@ -1565,7 +1613,7 @@ impl BackupService {
         let release = handle.block_on(guard.release());
         let (config, disk, layout) = staged?;
         release?;
-        check.check()?;
+        check.check().map_err(|_| BackupError::Unavailable)?;
         match placement {
             Some(order) => vmm.boot_placement_disk(id, &config, disk, &layout, order.lease, check),
             None => vmm.create_from_disk(id, &config, disk, &layout, check),
@@ -1688,6 +1736,7 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
 pub(crate) enum RestoreError {
     DiskSizeMismatch,
     NewerPlacementSnapshot(Uuid),
+    UnreadablePlacementSnapshot(Uuid),
     Backup(BackupError),
     Driver(VmmError),
 }

@@ -37,6 +37,8 @@ const OP_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
 const GENERATION: &str = "generation";
+const CAPTURED_AT: &str = "captured-at-ms";
+const PLACEMENT_READS: usize = 16;
 const PINS: &str = "retention/pins/";
 const DELETIONS: &str = "retention/deleted/";
 const EXPIRATIONS: &str = "retention/expired/";
@@ -260,6 +262,19 @@ impl S3 {
         etag: Option<&str>,
         generation: Option<NonZeroU64>,
     ) -> Result<bool, MutationError> {
+        self.conditional_put_version(key, data, content_type, etag, generation, None)
+            .await
+    }
+
+    async fn conditional_put_version(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        content_type: &'static str,
+        etag: Option<&str>,
+        generation: Option<NonZeroU64>,
+        captured_at_ms: Option<u64>,
+    ) -> Result<bool, MutationError> {
         let data = SdkBody::from(data);
         let mut backoff = MutationBackoff::default();
         loop {
@@ -267,6 +282,11 @@ impl S3 {
             let put = self.prepare_put(key, stream, content_type);
             let put = if let Some(generation) = generation {
                 put.metadata(GENERATION, generation.to_string())
+            } else {
+                put
+            };
+            let put = if let Some(at) = captured_at_ms {
+                put.metadata(CAPTURED_AT, at.to_string())
             } else {
                 put
             };
@@ -306,6 +326,20 @@ impl S3 {
 
     async fn get(&self, key: &str, limit: usize) -> Result<Vec<u8>, BackupError> {
         self.get_object(key, limit).await.map(|object| object.data)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn put_test_manifest(&self, manifest: &Manifest) -> Result<bool, BackupError> {
+        self.conditional_put_version(
+            &self.manifest_key(manifest.id, Some(manifest.source.id)),
+            serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?,
+            "application/json",
+            None,
+            Some(INITIAL_GENERATION),
+            Some(manifest.captured_at_ms),
+        )
+        .await
+        .map_err(|error| error.backup_error())
     }
 
     async fn get_object(&self, key: &str, limit: usize) -> Result<Object, BackupError> {
@@ -1098,38 +1132,183 @@ impl S3 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PlacementInventory {
+    Newer {
+        generation: NonZeroU64,
+        captured_at: u64,
+        exclude: Uuid,
+    },
+    Through(NonZeroU64),
+}
+
+impl PlacementInventory {
+    fn includes_generation(self, generation: NonZeroU64) -> bool {
+        match self {
+            Self::Newer {
+                generation: selected,
+                ..
+            } => generation >= selected,
+            Self::Through(through) => generation <= through,
+        }
+    }
+
+    fn includes(self, generation: NonZeroU64, captured_at: u64) -> bool {
+        match self {
+            Self::Newer {
+                generation: selected,
+                captured_at: selected_at,
+                ..
+            } => generation > selected || (generation == selected && captured_at > selected_at),
+            Self::Through(through) => generation <= through,
+        }
+    }
+}
+
+impl S3 {
+    async fn placement_header(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+        select: PlacementInventory,
+    ) -> Result<Option<SnapshotHeader>, super::RestoreError> {
+        let key = listed.key().ok_or(BackupError::Corrupt)?;
+        let (id, source) = self.parse_manifest_key(key).ok_or(BackupError::Corrupt)?;
+        if matches!(select, PlacementInventory::Newer { exclude, .. } if exclude == id) {
+            return Ok(None);
+        }
+        let result = async {
+            let etag = listed
+                .e_tag()
+                .filter(|tag| !tag.is_empty())
+                .ok_or(BackupError::Corrupt)?;
+            let published_at = listed
+                .last_modified()
+                .and_then(|at| at.to_millis().ok())
+                .ok_or(BackupError::Corrupt)?;
+            let head = self
+                .client
+                .head_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .if_match(etag)
+                .send()
+                .await
+                .map_err(|_| BackupError::Unavailable)?;
+            if head.e_tag() != Some(etag)
+                || head
+                    .last_modified()
+                    .and_then(|at| at.to_millis().ok())
+                    .map(|ms| ms / 1000)
+                    != Some(published_at / 1000)
+            {
+                return Err(BackupError::Busy);
+            }
+            let generation = match head.metadata().and_then(|m| m.get(GENERATION)) {
+                Some(value) => canonical(value).ok_or(BackupError::Corrupt)?,
+                None => INITIAL_GENERATION,
+            };
+            if !select.includes_generation(generation) {
+                return Ok(None);
+            }
+            let header = match head.metadata().and_then(|m| m.get(CAPTURED_AT)) {
+                Some(value) => SnapshotHeader {
+                    id,
+                    source,
+                    generation,
+                    published_at,
+                    captured_at: value.parse().map_err(|_| BackupError::Corrupt)?,
+                },
+                None => self.listed_snapshot(listed).await?.0,
+            };
+            Ok(select
+                .includes(header.generation, header.captured_at)
+                .then_some(header))
+        }
+        .await;
+        result.map_err(|error| {
+            tracing::warn!(object=%key, ?error, "could not verify placement snapshot");
+            if error == BackupError::Corrupt {
+                super::RestoreError::UnreadablePlacementSnapshot(id)
+            } else {
+                error.into()
+            }
+        })
+    }
+}
+
 impl Guard<'_> {
     pub(super) async fn newer_placement_snapshot(
         &self,
         chosen: &Manifest,
         generation: NonZeroU64,
         check: pp_vmm::CreateCheck<'_>,
-    ) -> Result<Option<Uuid>, BackupError> {
+    ) -> Result<Option<Uuid>, super::RestoreError> {
+        self.placement_inventory(
+            chosen.source.id,
+            PlacementInventory::Newer {
+                generation,
+                captured_at: chosen.captured_at_ms,
+                exclude: chosen.id,
+            },
+            check,
+        )
+        .await
+    }
+
+    pub(super) async fn placement_inventory(
+        &self,
+        sandbox: Uuid,
+        select: PlacementInventory,
+        check: pp_vmm::CreateCheck<'_>,
+    ) -> Result<Option<Uuid>, super::RestoreError> {
         let mut newest = None;
-        let source = Some(chosen.source.id);
         let mut pages = self
             .store
             .client
             .list_objects_v2()
             .bucket(&self.store.bucket)
-            .prefix(self.store.manifest_prefix(source))
+            .prefix(self.store.manifest_prefix(Some(sandbox)))
             .into_paginator()
             .send();
-        while let Some(page) = pages.next().await {
-            for entry in page.map_err(|_| BackupError::Unavailable)?.contents() {
-                check.check().map_err(|_| BackupError::Unavailable)?;
-                let (header, _) = self.store.listed_snapshot(entry).await?;
-                if header.generation > generation
-                    || (header.generation == generation
-                        && header.captured_at > chosen.captured_at_ms)
-                {
-                    let key = (
-                        header.generation,
-                        header.captured_at,
-                        header.published_at,
-                        header.id,
-                    );
-                    newest = newest.max(Some(key));
+        loop {
+            let timeout = check
+                .limit(OP_TIMEOUT)
+                .map_err(|_| BackupError::Unavailable)?;
+            let Some(page) = tokio::time::timeout(timeout, pages.next())
+                .await
+                .map_err(|_| BackupError::Unavailable)?
+            else {
+                break;
+            };
+            let page = page.map_err(|error| {
+                tracing::warn!(%sandbox, %error, "could not list placement snapshots");
+                BackupError::Unavailable
+            })?;
+            // A timeout drops this batch and cancels its outstanding reads.
+            for entries in page.contents().chunks(PLACEMENT_READS) {
+                let mut reads = tokio::task::JoinSet::new();
+                for entry in entries {
+                    let store = self.store.clone();
+                    let entry = entry.clone();
+                    reads.spawn(async move { store.placement_header(&entry, select).await });
+                }
+                while !reads.is_empty() {
+                    let timeout = check
+                        .limit(OP_TIMEOUT)
+                        .map_err(|_| BackupError::Unavailable)?;
+                    let header = tokio::time::timeout(timeout, reads.join_next())
+                        .await
+                        .map_err(|_| BackupError::Unavailable)?
+                        .expect("nonempty read batch")
+                        .map_err(|_| BackupError::Unavailable)??;
+                    if let Some(header) = header {
+                        newest = newest.max(Some((
+                            header.generation,
+                            header.captured_at,
+                            header.published_at,
+                            header.id,
+                        )));
+                    }
                 }
             }
         }
@@ -1240,7 +1419,14 @@ impl Guard<'_> {
         }
         let put = self
             .store
-            .conditional_put(&key, json, "application/json", None, Some(generation))
+            .conditional_put_version(
+                &key,
+                json,
+                "application/json",
+                None,
+                Some(generation),
+                Some(manifest.captured_at_ms),
+            )
             .await;
         // A dropped response may follow a committed write.
         if put == Ok(true)

@@ -1886,6 +1886,14 @@ impl Vmm for Firecracker {
         self.complete_placement(id, ready)
     }
 
+    fn check_placement_capture(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.check_placement_capture_source(id, generation)
+    }
+
+    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        self.retire_placement_at_or_below(id, generation)
+    }
+
     fn supersede_placement(&self, id: Uuid) -> Result<(), VmmError> {
         self.retire_retained(id)?;
         self.verify_no_placement_jail(id)?;

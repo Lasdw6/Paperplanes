@@ -27,7 +27,7 @@ pub(super) fn check_order(
     let conflict: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
            WHERE runtime_account_id=?1 AND sandbox_id=?2
-             AND (disposition='deleted' AND successor_host_id IS NULL
+             AND (disposition='deleted' AND successor_host_id IS NULL AND copy_deleted=0
                OR generation>?3
                OR generation=?3 AND (disposition!='placed' OR attempt_key IS NOT ?4)))",
         params![
@@ -60,7 +60,7 @@ pub(super) fn prepare_order(
                 WHERE p.runtime_account_id=s.account_id AND p.sandbox_id=s.id
                     AND p.generation=json_extract(h.summary,'$.target.generation')
                     AND p.generation<?3 AND p.disposition='deleted'
-                    AND p.successor_host_id IS NOT NULL)
+                    AND (p.successor_host_id IS NOT NULL OR p.copy_deleted=1))
              FROM sandboxes s LEFT JOIN hosted_sandboxes h
              ON h.runtime_account_id=s.account_id AND h.sandbox_id=s.id
              WHERE s.account_id=?1 AND s.id=?2",
@@ -160,6 +160,32 @@ pub(super) fn save_order(
 }
 
 impl Store {
+    pub fn verify_placement_target(&self, target: &Target) -> Result<(), StoreError> {
+        let conflicts: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
+              WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
+                AND (copy_deleted=0 OR attempt_key IS NOT NULL OR successor_host_id IS NOT NULL)
+                AND (account_id!=?4 OR host_id!=?5))",
+            params![
+                self.account_id,
+                target.sandbox_id,
+                target.generation as i64,
+                target.account_id,
+                target.host_id
+            ],
+            |row| row.get(0),
+        )?;
+        if conflicts
+            || self
+                .hosted_target(target.sandbox_id)?
+                .is_some_and(|local| local.generation == target.generation && local != *target)
+        {
+            Err(StoreError::PlacementConflict)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn verify_placement_provenance(&self, proof: &SnapshotFallback) -> Result<(), StoreError> {
         for (target, origin) in std::iter::once((&proof.snapshot_release.target, None)).chain(
             proof
@@ -242,9 +268,15 @@ impl Store {
     pub fn delete_placement(&self, target: &Target) -> Result<(), StoreError> {
         self.db.execute(
             "INSERT INTO hosted_placement_orders
-             (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition)
-             VALUES (?1,?2,?3,?4,?5,'deleted')
-             ON CONFLICT DO UPDATE SET disposition='deleted'",
+             (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,copy_deleted)
+             VALUES (?1,?2,?3,?4,?5,'deleted',EXISTS (
+                SELECT 1 FROM hosted_placement_orders
+                WHERE runtime_account_id=?1 AND sandbox_id=?4 AND generation>?5
+                  AND disposition IN ('placed','superseded')
+             ))
+             ON CONFLICT DO UPDATE SET disposition='deleted',
+                copy_deleted=MAX(hosted_placement_orders.copy_deleted, excluded.copy_deleted,
+                    hosted_placement_orders.disposition='superseded')",
             params![
                 self.account_id,
                 target.account_id,
@@ -272,7 +304,8 @@ impl Store {
              ON CONFLICT DO UPDATE SET disposition='superseded',successor_host_id=excluded.successor_host_id
              WHERE hosted_placement_orders.disposition='placed'
                 OR (hosted_placement_orders.disposition='superseded'
-                    AND hosted_placement_orders.successor_host_id=excluded.successor_host_id)",
+                    AND (hosted_placement_orders.successor_host_id IS NULL
+                      OR hosted_placement_orders.successor_host_id=excluded.successor_host_id))",
             params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64,
                     successor.host_id],
         )?;
@@ -284,12 +317,17 @@ impl Store {
             // the earlier local copy. Preserve an existing successor or delete.
             tx.execute(
                 "INSERT INTO hosted_placement_orders
-                 (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id)
-                 VALUES (?1,?2,?3,?4,?5,'superseded',?6)
-                 ON CONFLICT DO UPDATE SET disposition='superseded',successor_host_id=excluded.successor_host_id
+                 (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition)
+                 VALUES (?1,?2,?3,?4,?5,'superseded')
+                 ON CONFLICT DO UPDATE SET disposition='superseded'
                  WHERE hosted_placement_orders.disposition='placed'",
-                 params![self.account_id,earlier.account_id,earlier.host_id,earlier.sandbox_id,earlier.generation as i64,
-                         successor.host_id],
+                params![
+                    self.account_id,
+                    earlier.account_id,
+                    earlier.host_id,
+                    earlier.sandbox_id,
+                    earlier.generation as i64
+                ],
             )?;
         }
         tx.commit()?;
@@ -334,6 +372,41 @@ mod tests {
             disk_mib: 1,
             max_disk_mib: 1,
         }
+    }
+
+    #[test]
+    fn a_through_fence_outlives_removal_of_the_later_generation() {
+        let mut store = Store::in_memory("local").unwrap();
+        store
+            .pin_hosted_enrollment("account", "host", "https://host.example")
+            .unwrap();
+        let earlier = Target {
+            account_id: "account".into(),
+            host_id: "host".into(),
+            sandbox_id: Uuid::new_v4(),
+            generation: 2,
+        };
+        let unseen = Target {
+            generation: 3,
+            ..earlier.clone()
+        };
+        let successor = Target {
+            generation: 4,
+            host_id: "elsewhere".into(),
+            ..earlier.clone()
+        };
+        store
+            .supersede_placement(&unseen, &successor, Some(&earlier))
+            .unwrap();
+        store.delete_placement(&unseen).unwrap();
+        assert!(store.placement_fenced(&earlier).unwrap());
+        let actual = Target {
+            generation: 3,
+            host_id: "true-successor".into(),
+            ..earlier.clone()
+        };
+        store.supersede_placement(&earlier, &actual, None).unwrap();
+        store.supersede_placement(&earlier, &actual, None).unwrap();
     }
 
     fn placement_attempt(target: &Target, operation: &str) -> Attempt {

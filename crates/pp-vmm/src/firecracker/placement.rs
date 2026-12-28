@@ -58,8 +58,10 @@ impl Firecracker {
         if crate::retained_cutover_held() {
             return Err(VmmError::SleepBusy);
         }
-        if self.machines()?.contains_key(&id)
+        let machine = self.machines()?.get(&id).cloned();
+        if let Some(machine) = machine
             && self.leases.current(id).map_err(driver_error)?.is_none()
+            && retained::hosted_lease_sandbox(&machine.directory).map_err(driver_error)? != Some(id)
         {
             return Err(VmmError::InvalidState {
                 id,
@@ -85,6 +87,42 @@ impl Firecracker {
             },
         )
         .map_err(driver_error)
+    }
+
+    pub(super) fn check_placement_capture_source(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<(), VmmError> {
+        match read_json::<Launch>(&self.placement_path(id)) {
+            Ok(saved) if saved.fenced || saved.generation != generation => {
+                Err(VmmError::NotFound(id))
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(driver_error(error)),
+        }
+    }
+
+    pub(super) fn retire_placement_at_or_below(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<bool, VmmError> {
+        match read_json::<Launch>(&self.placement_path(id)) {
+            Ok(saved) if saved.generation > generation => {
+                // Never overwrite a later intent or stop its VM. With no
+                // local compute or ambiguous jail, the lower copy is stopped.
+                self.verify_no_placement_jail(id)?;
+                return Ok(false);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(driver_error(error)),
+        }
+        self.fence_placement_launch(id, generation)?;
+        self.supersede_placement(id)?;
+        Ok(true)
     }
 
     pub(super) fn claim_placement(

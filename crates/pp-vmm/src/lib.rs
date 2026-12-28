@@ -591,6 +591,16 @@ pub trait Vmm: Send + Sync {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }
 
+    fn check_placement_capture(&self, _id: Uuid, _generation: u64) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        self.fence_placement(id, generation)?;
+        self.supersede_placement(id)?;
+        Ok(true)
+    }
+
     fn supersede_placement(&self, _id: Uuid) -> Result<(), VmmError> {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }
@@ -747,7 +757,7 @@ impl<'a> CreateCheck<'a> {
         self.limit(Duration::MAX).map(drop)
     }
 
-    fn limit(self, timeout: Duration) -> Result<Duration, VmmError> {
+    pub fn limit(self, timeout: Duration) -> Result<Duration, VmmError> {
         if self.is_cancelled() {
             return Err(VmmError::Driver("sandbox create was cancelled".into()));
         }

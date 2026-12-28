@@ -9,6 +9,7 @@ CREATE TABLE hosted_placement_orders (
     attempt_key TEXT,
     started_from TEXT,
     successor_host_id TEXT,
+    copy_deleted INTEGER NOT NULL DEFAULT 0 CHECK (copy_deleted IN (0, 1)),
     disposition TEXT NOT NULL CHECK (disposition IN ('placed', 'superseded', 'deleted')),
     PRIMARY KEY (runtime_account_id, sandbox_id, generation),
     FOREIGN KEY (account_id, host_id) REFERENCES hosted_enrollment(account_id, host_id)

@@ -184,3 +184,92 @@ fn same_id_placement_recovers_between_durable_steps() {
         eprintln!("{step}: one recoverable disk and no duplicate VM");
     }
 }
+
+#[test]
+#[ignore = "requires KVM fixture"]
+fn placement_deletes_a_sleeping_second_generation() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let config = vmm.machine(id).unwrap().record.config.clone();
+    vmm.retire(id).unwrap();
+    start_retained(&vmm, id, &config, order(&vmm, id, 2));
+    let mut slept = vmm.sleep(id, sleep_policy());
+    for _ in 0..20 {
+        if slept.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+        slept = vmm.sleep(id, sleep_policy());
+    }
+    slept.unwrap();
+    // NodeRequest::DeletePlacement runs exactly fence_placement, then delete.
+    vmm.fence_placement(id, 2).unwrap();
+    vmm.delete(id).unwrap();
+    assert!(vmm.confirm_hosted_disk_missing(id).unwrap());
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn placement_retires_through_sleep_transitions() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    for state in [
+        pp_api::power::SleepState::Sleeping,
+        pp_api::power::SleepState::Waking,
+    ] {
+        let id = Uuid::new_v4();
+        setup_sleep_guest(&vmm, id);
+        vmm.install_hosted_lease(id, 180, 240).unwrap();
+        if state == pp_api::power::SleepState::Waking {
+            vmm.sleep(id, sleep_policy()).unwrap();
+        }
+        thread::scope(|scope| {
+            let transition = scope.spawn(|| {
+                if state == pp_api::power::SleepState::Sleeping {
+                    vmm.sleep(id, sleep_policy())
+                } else {
+                    vmm.wake(id, false).map(|_| ())
+                }
+            });
+            wait_for(|| vmm.sandbox_power(id).unwrap().power == state);
+            vmm.retire_placement_through(id, 2).unwrap();
+            let _ = transition.join().unwrap();
+        });
+        assert!(matches!(
+            vmm.hosted_lease_status(id).unwrap(),
+            LeaseStatus::Retired { .. }
+        ));
+        assert!(vmm.wake(id, true).is_err());
+        assert!(vmm.check_placement_guest(id, 1).is_err());
+        let root = vmm.retained_dir.join(id.to_string()).join("root");
+        assert!(
+            root.is_dir()
+                && !root.join("sleep-memory").exists()
+                && !root.join("sleep-vmstate").exists()
+        );
+        vmm.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn placement_retires_a_lower_generation_after_a_diskless_failure() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let id = Uuid::new_v4();
+    assert!(matches!(
+        vmm.prepare_placement(id, order(&vmm, id, 3), false)
+            .unwrap(),
+        PlacementPreparation::New
+    ));
+    vmm.finish_placement(id, false).unwrap();
+    assert!(!vmm.retire_placement_through(id, 2).unwrap());
+    assert!(vmm.confirm_hosted_disk_missing(id).unwrap());
+    assert!(
+        vmm.prepare_placement(id, order(&vmm, id, 2), false)
+            .is_err()
+    );
+}

@@ -534,6 +534,31 @@
           }
         }
       ]
+    },
+    "Superseded": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "final_snapshot_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "target",
+        "boot_id",
+        "final_snapshot_id"
+      ],
+      "additionalProperties": false
     }
   }
 }

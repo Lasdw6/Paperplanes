@@ -60,6 +60,13 @@ impl Vmm for RvVmm {
             LeaseStatus::Missing
         })
     }
+    fn fence_placement(&self, _: Uuid, _: u64) -> Result<(), VmmError> {
+        Ok(())
+    }
+    fn supersede_placement(&self, _: Uuid) -> Result<(), VmmError> {
+        self.live.store(false, Ordering::SeqCst);
+        Ok(())
+    }
     fn confirm_hosted_disk_missing(&self, _: Uuid) -> Result<bool, VmmError> {
         Ok(!self.live.load(Ordering::SeqCst))
     }
@@ -102,6 +109,8 @@ impl Vmm for RvVmm {
 
 struct Host {
     runtime: Arc<Runtime>,
+    service: Arc<BackupService>,
+    lease_base: u64,
     vmm: Arc<RvVmm>,
     enrollment: Arc<HostedEnrollment>,
     profile: String,
@@ -168,6 +177,8 @@ async fn host(store: &S3) -> Host {
     .unwrap();
     Host {
         runtime,
+        service,
+        lease_base: crate::runtime::now_ms().unwrap(),
         vmm,
         enrollment,
         profile: name,
@@ -197,6 +208,18 @@ async fn place(
     previous_host: &str,
     source: (&Manifest, u64),
     chain: Option<Vec<(u64, &str, order::Origin)>>,
+) -> Result<wire::CreateOutcome, String> {
+    place_with_budget(h, id, generation, previous_host, source, chain, 30_000).await
+}
+
+async fn place_with_budget(
+    h: &Host,
+    id: Uuid,
+    generation: u64,
+    previous_host: &str,
+    source: (&Manifest, u64),
+    chain: Option<Vec<(u64, &str, order::Origin)>>,
+    ms: u32,
 ) -> Result<wire::CreateOutcome, String> {
     let now = crate::runtime::now_ms().unwrap();
     let ts = crate::runtime::hosted::from_ms;
@@ -241,8 +264,8 @@ async fn place(
                     .collect(),
             }),
             revision_floor: 5,
-            lease_expires_at: ts(now / 60_000 * 60_000 + 180_000).unwrap(),
-            lease_maximum_at: ts(now / 60_000 * 60_000 + 200_000).unwrap(),
+            lease_expires_at: ts(h.lease_base + 180_000).unwrap(),
+            lease_maximum_at: ts(h.lease_base + 200_000).unwrap(),
             metadata: BTreeMap::new(),
             binding: None,
         },
@@ -254,10 +277,10 @@ async fn place(
                 &enrollment,
                 claims,
                 wire::Budget {
-                    deadline_ms: now + 30_000,
-                    remaining_ms: 30_000,
+                    deadline_ms: now + u64::from(ms),
+                    remaining_ms: ms,
                 },
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + Duration::from_millis(u64::from(ms)),
             )
             .map_err(|error| format!("{error:?}"))
     })
@@ -368,4 +391,202 @@ async fn ordinary_same_id_restore_refuses_older_snapshot_and_names_the_newer_one
     assert!(matches!(refused, wire::CreateOutcome::Failed { reason, .. }
         if reason == format!("newer_snapshot:{}", newer.id)));
     assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+}
+
+use std::sync::atomic::AtomicU64;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[derive(Default)]
+struct Rules {
+    head_delay_ms: AtomicU64,
+    gets: AtomicUsize,
+    heads: AtomicUsize,
+    concurrent_heads: AtomicUsize,
+    maximum_heads: AtomicUsize,
+    deny_page2: AtomicBool,
+}
+
+/// One TCP proxy; GETs have no body, so each client chunk starting with GET is one request.
+async fn proxy(rules: Arc<Rules>) -> String {
+    let upstream = std::env::var("PP_BACKUP_ENDPOINT")
+        .unwrap()
+        .replace("http://", "");
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = l.accept().await.unwrap();
+            let (rules, upstream) = (rules.clone(), upstream.clone());
+            tokio::spawn(async move {
+                let mut u = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+                loop {
+                    tokio::select! {
+                        n = c.read(&mut a) => { let Ok(n) = n else { return }; if n == 0 { return }
+                            if a[..n].starts_with(b"GET ") || a[..n].starts_with(b"HEAD ") {
+                                let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap().to_owned();
+                                let list = line.contains("list-type=2") && line.contains("manifests");
+                                let head = line.starts_with("HEAD ") && line.contains("manifests");
+                                if head {
+                                    rules.heads.fetch_add(1, Ordering::SeqCst);
+                            let active = rules.concurrent_heads.fetch_add(1, Ordering::SeqCst) + 1;
+                            rules.maximum_heads.fetch_max(active, Ordering::SeqCst);
+
+                                    tokio::time::sleep(Duration::from_millis(rules.head_delay_ms.load(Ordering::SeqCst))).await;
+                            rules.concurrent_heads.fetch_sub(1, Ordering::SeqCst);
+                                } else if line.contains("manifests") && !list {
+                                    rules.gets.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if list && line.contains("continuation-token") && rules.deny_page2.load(Ordering::SeqCst) {
+                                    let s = 403;
+                                    let body = "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>no</Message></Error>";
+                                    let _ = c.write_all(format!("HTTP/1.1 {s} X\r\ncontent-type: application/xml\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                                    return;
+                                }
+                            }
+                            if u.write_all(&a[..n]).await.is_err() { return } }
+                        n = u.read(&mut b) => { let Ok(n) = n else { return }; if n == 0 || c.write_all(&b[..n]).await.is_err() { return } }
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+async fn via(store: &S3, account: &str, endpoint: Option<String>) -> S3 {
+    let mut config = Config::from_env().unwrap().unwrap();
+    config.account = Some(account.into());
+    config.bucket = store.bucket.clone();
+    config.host_id = "replacement".into();
+    if endpoint.is_some() {
+        config.endpoint = endpoint;
+    }
+    S3::new(config).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn inventory_of_2016_snapshots_is_bounded_and_retries_partial_listing() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let current = snapshot(&store, &placement(id, 1), 5000, true).await;
+    let mut puts = tokio::task::JoinSet::new();
+    for sequence in 1..2016u128 {
+        let mut old = current.clone();
+        old.id = Uuid::from_u128(sequence);
+        old.captured_at_ms = sequence as u64;
+        let store = store.clone();
+        puts.spawn(async move {
+            store.put_test_manifest(&old).await.unwrap();
+        });
+        if puts.len() == 16 {
+            puts.join_next().await.unwrap().unwrap();
+        }
+    }
+    while let Some(done) = puts.join_next().await {
+        done.unwrap();
+    }
+    let rules = Arc::new(Rules::default());
+    let endpoint = proxy(rules.clone()).await;
+    let h = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+    rules.head_delay_ms.store(250, Ordering::SeqCst);
+    let outcome = place_with_budget(&h, id, 2, "a", (&current, 1), None, 500)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, wire::CreateOutcome::Pending { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    assert!((2..=16).contains(&rules.maximum_heads.load(Ordering::SeqCst)));
+    rules.head_delay_ms.store(0, Ordering::SeqCst);
+    rules.deny_page2.store(true, Ordering::SeqCst);
+    let outcome = place(&h, id, 2, "a", (&current, 1), None).await.unwrap();
+    assert!(
+        matches!(outcome, wire::CreateOutcome::Pending { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    rules.deny_page2.store(false, Ordering::SeqCst);
+    rules.gets.store(0, Ordering::SeqCst);
+    rules.heads.store(0, Ordering::SeqCst);
+    let outcome = place(&h, id, 2, "a", (&current, 1), None).await.unwrap();
+    assert!(
+        matches!(outcome, wire::CreateOutcome::Ready { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 1);
+    assert_eq!(rules.heads.load(Ordering::SeqCst), 2015);
+    assert_eq!(
+        rules.gets.load(Ordering::SeqCst),
+        1,
+        "only the selected manifest body is needed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_corrupt_manifest_blocks_only_when_it_could_be_newer() {
+    let store = create_bucket().await;
+    for (chosen_generation, accepted) in [(1, false), (2, true)] {
+        let id = Uuid::new_v4();
+        let chosen = snapshot(&store, &placement(id, chosen_generation), 10, true).await;
+        let corrupt = Uuid::new_v4();
+        store
+            .put(
+                &store.manifest_key(corrupt, Some(id)),
+                b"{}".to_vec(),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        let h = host(&store).await;
+        let result = place(
+            &h,
+            id,
+            chosen_generation + 1,
+            "a",
+            (&chosen, chosen_generation),
+            None,
+        )
+        .await
+        .unwrap();
+        if accepted {
+            assert!(
+                matches!(result, wire::CreateOutcome::Ready { .. }),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, wire::CreateOutcome::Failed { reason, .. }
+                if reason == format!("unreadable_snapshot:{corrupt}")));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn supersede_refuses_an_active_upload_and_reports_its_committed_snapshot() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let h = host(&store).await;
+    let ready = place(&h, id, 2, "a", (&initial, 1), None).await.unwrap();
+    assert!(matches!(ready, wire::CreateOutcome::Ready { .. }));
+    let permit = h.service.transfer.clone().try_acquire_owned().unwrap();
+    let stop = || {
+        let runtime = h.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime.supersede_placement(
+                &target(id, 2, "replacement"),
+                &target(id, 3, "elsewhere"),
+                Instant::now() + Duration::from_secs(30),
+            )
+        })
+    };
+    assert!(stop().await.unwrap().is_err());
+    assert!(h.vmm.live.load(Ordering::SeqCst));
+    let final_snapshot = snapshot(&store, &placement(id, 2), 20, true).await;
+    drop(permit);
+    assert_eq!(stop().await.unwrap().unwrap(), Some(final_snapshot.id));
+    assert!(!h.vmm.live.load(Ordering::SeqCst));
+    assert_eq!(stop().await.unwrap().unwrap(), Some(final_snapshot.id));
 }

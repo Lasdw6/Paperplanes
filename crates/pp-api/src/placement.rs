@@ -135,6 +135,14 @@ pub struct Acknowledged {
     pub boot_id: Uuid,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Superseded {
+    pub target: Target,
+    pub boot_id: Uuid,
+    pub final_snapshot_id: Option<Uuid>,
+}
+
 impl Fence {
     pub fn remote_evidence(&self) -> Option<&str> {
         match self {

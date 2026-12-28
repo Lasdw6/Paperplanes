@@ -54,7 +54,7 @@ fn authorize<T: DeserializeOwned>(
         return Err(denied());
     }
     let Some(boot_id) = runtime.placement_boot_id() else {
-        return Err(RuntimeError::Conflict("node placement support unavailable"));
+        return Err(RuntimeError::Backup(pp_api::BackupError::Busy));
     };
     if boot_id != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
@@ -124,7 +124,7 @@ async fn supersede(
     State(state): State<DataState>,
     headers: HeaderMap,
     input: Payload<placement::Request>,
-) -> HostedResponse<placement::Acknowledged> {
+) -> HostedResponse<placement::Superseded> {
     let mut request = payload(&state.host.lifecycle, &headers, input)?;
     let deadline = cap_budget(&mut request.budget)?;
     Ok(Json(
@@ -146,8 +146,10 @@ async fn supersede(
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                runtime.supersede_placement(&claims.target, &successor)?;
-                Ok(placement::Acknowledged {
+                let final_snapshot_id =
+                    runtime.supersede_placement(&claims.target, &successor, deadline)?;
+                Ok(placement::Superseded {
+                    final_snapshot_id,
                     target: claims.target,
                     boot_id: claims.boot_id,
                 })
