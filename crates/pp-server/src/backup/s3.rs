@@ -1771,6 +1771,7 @@ mod tests {
                 &vmm,
                 Request::Capture {
                     sandbox: sample.source,
+                    sandbox_type: None,
                     guest: sample.guest,
                     report_busy: true,
                     distinguish_capture_busy,

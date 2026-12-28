@@ -51,6 +51,7 @@ struct IdleSleepFixture {
     upload_busy: AtomicBool,
     reported_upload_busy: AtomicUsize,
     snapshots: Mutex<HashMap<Uuid, pp_api::StateSnapshot>>,
+    captured_types: Mutex<Vec<backup::SnapshotType>>,
     completed_probe: Mutex<Option<Uuid>>,
     indexed_probe: Mutex<Option<pp_api::StateSnapshot>>,
     backup_lookup_unavailable: AtomicBool,
@@ -799,7 +800,7 @@ async fn idle_fixture_node(
         Ok(NodeRequest::Backup {
             request:
                 backup::Request::Capture {
-                    sandbox_type: None,
+                    sandbox_type,
                     sandbox,
                     distinguish_capture_busy,
                     report_busy,
@@ -807,6 +808,13 @@ async fn idle_fixture_node(
                 },
         }) if control.backup_policy.lock().unwrap().is_some() => {
             let id = sandbox.id;
+            if let Some(sandbox_type) = sandbox_type.as_ref() {
+                control
+                    .captured_types
+                    .lock()
+                    .unwrap()
+                    .push(sandbox_type.clone());
+            }
             let busy = if distinguish_capture_busy {
                 backup::Reply::CaptureBusy
             } else {
@@ -856,7 +864,14 @@ async fn idle_fixture_node(
             let snapshot = pp_api::StateSnapshot {
                 id: Uuid::new_v4(),
                 status: pp_api::BackupStatus::Pending,
-                source: sandbox,
+                source: match sandbox_type {
+                    Some(sandbox_type) => Sandbox {
+                        profile_id: sandbox_type.id.clone(),
+                        template_id: sandbox_type.id,
+                        ..sandbox
+                    },
+                    None => sandbox,
+                },
                 captured_at_ms: 1,
                 checked_at_ms: None,
                 uploaded_bytes: None,
@@ -4946,4 +4961,103 @@ async fn stopped_capture_backoff_counts_actual_attempts_and_late_upload_failure(
             (id, "backup"),
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_owed_backup_and_retry_keep_the_sandboxes_original_type_revision() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = IdleTestRuntime::with_support(
+        Some(backup::Policy {
+            hosted: true,
+            on_stop: true,
+            ..Default::default()
+        }),
+        false,
+        FixtureSleepSupport::Disabled,
+    )
+    .await;
+    create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let enrollment: HostedEnrollment = serde_json::from_value(serde_json::json!({
+            "account_id": "acct", "host_id": "host", "data_origin": "https://host.example",
+            "trust_root_id": "root",
+            "profiles": {"agent": {"revision": "1", "lease": {"default_seconds": 120, "maximum_seconds": 120}}}
+        }))
+        .unwrap();
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/runtime-api/sandbox-types/v1/hosted-types.fixtures.json"
+        ))
+        .unwrap();
+        let type_id = "backup-alias";
+        let install = |version: u64, lease: u64| {
+            let mut spec = fixtures["presets"]["agent"]["spec"].clone();
+            spec["lease"]["default_seconds"] = lease.into();
+            let revision = format!("sha256-{:x}", Sha256::digest(spec.to_string()));
+            let request = serde_json::from_value(serde_json::json!({
+                "account_id": "acct", "host_id": "host", "type_id": type_id,
+                "version": version, "revision": revision, "spec": spec,
+                "active": true, "retain_only": false
+            }))
+            .unwrap();
+            runtime
+                .put_hosted_type(&enrollment, request, |_, _| panic!("type needs no approval"))
+                .unwrap();
+            revision
+        };
+        let original = install(1, 900);
+        let hosted::CreateOutcome::Ready { sandbox, .. } = runtime
+            .hosted_create(
+                &enrollment,
+                hosted::Create {
+                    attempt: hosted::Attempt {
+                        account_id: "acct".into(),
+                        host_id: "host".into(),
+                        attempt_key: "typed-owed-backup".into(),
+                        operation_id: "typed-owed-backup".into(),
+                    },
+                    budget: idle_request_budget(),
+                    profile_id: type_id.into(),
+                    profile_revision: original.clone(),
+                    metadata: Default::default(),
+                    timeout_seconds: None,
+                    binding: None,
+                },
+                None,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+        else {
+            panic!("expected a sandbox with the versioned type");
+        };
+        let id = sandbox.target.sandbox_id;
+        let new_revision = install(2, 1000);
+        assert_ne!(original, new_revision);
+        runtime
+            .store()
+            .unwrap()
+            .defer_hosted_backup_policy(&sandbox.target)
+            .unwrap();
+        control.retired.lock().unwrap().insert(id);
+        runtime.reconcile_node().unwrap();
+        assert!(control.captured_types.lock().unwrap().is_empty());
+        control.capture_error.store(true, Ordering::Release);
+        assert_eq!(runtime.release_finished_hosted_disks().unwrap(), 0);
+        runtime.advance_stop_retry_for_test(id, Duration::from_secs(301));
+        assert_eq!(runtime.release_finished_hosted_disks().unwrap(), 0);
+
+        let original = backup::SnapshotType {
+            id: type_id.into(),
+            revision: original,
+        };
+        assert_eq!(*control.captured_types.lock().unwrap(), [original.clone(), original]);
+        assert_eq!(
+            *control.events.lock().unwrap(),
+            [(id, "backup_error"), (id, "backup")]
+        );
+    })
+    .await
+    .unwrap();
 }

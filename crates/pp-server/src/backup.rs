@@ -1956,6 +1956,10 @@ mod tests {
         service.checks_dir = Some(dir.path().to_owned());
         let mut backup = manifest();
         backup.account_id = Some("test-account".into());
+        backup.sandbox_type = Some(SnapshotType {
+            id: "backup-alias".into(),
+            revision: format!("sha256:{}", "a".repeat(64)),
+        });
         let id = backup.source.id;
         Checked::save(dir.path(), Uuid::new_v4(), &backup, 3, 2).unwrap();
         assert!(service.disk_capture_for_release(id, true).is_none());
@@ -1966,6 +1970,8 @@ mod tests {
         let completed = service.disk_capture_for_release(id, true).unwrap();
         assert_eq!(completed.id, backup.id);
         assert_eq!(completed.status, BackupStatus::Complete);
+        assert_eq!(completed.source.profile_id, "backup-alias");
+        assert_eq!(completed.source.template_id, "backup-alias");
     }
 
     #[test]
