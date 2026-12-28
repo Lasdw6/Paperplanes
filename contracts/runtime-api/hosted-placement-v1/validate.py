@@ -61,10 +61,10 @@ validate("SupersedeClaims", {**claims, "target": predecessor, "order": {"success
 validate("Acknowledged", {"target": target, "boot_id": boot})
 retired = {"target": predecessor, "boot_id": boot}
 for final in (
-    {"state": "known", "snapshot_id": snapshot},
+    {"state": "known", "snapshot_id": snapshot, "generation": 1},
     {"state": "none"},
     *({"state": "unknown", "reason": reason} for reason in (
-        "upload_pending", "deadline", "storage_unavailable", f"unreadable_snapshot:{snapshot}",
+        "upload_pending", "deadline", "storage_unavailable", "backups_disabled", f"unreadable_snapshot:{snapshot}",
     )),
 ):
     validate("Superseded", {**retired, "final_snapshot": final})
@@ -72,6 +72,8 @@ validate("Superseded", retired, expected=False)
 for invalid in (
     None,
     {"state": "known"},
+    {"state": "known", "snapshot_id": snapshot},
+    {"state": "known", "snapshot_id": snapshot, "generation": 0},
     {"state": "none", "snapshot_id": snapshot},
     {"state": "unknown"},
     {"state": "unknown", "reason": "storage_unavailable", "snapshot_id": snapshot},

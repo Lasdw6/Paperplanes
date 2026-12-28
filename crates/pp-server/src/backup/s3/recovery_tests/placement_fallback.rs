@@ -144,6 +144,10 @@ async fn host(store: &S3) -> Host {
 }
 
 async fn host_named(store: &S3, host_id: &str) -> Host {
+    host_with_backup(store, host_id, true).await
+}
+
+async fn host_with_backup(store: &S3, host_id: &str, backup: bool) -> Host {
     use std::os::unix::fs::MetadataExt;
     let host_id = host_id.to_owned();
     let dir = tempfile::tempdir().unwrap();
@@ -164,7 +168,7 @@ async fn host_named(store: &S3, host_id: &str) -> Host {
     let router = crate::node::node_router_with_backup(
         vmm.clone(),
         RuntimeToken::new("node").unwrap(),
-        Some(service.clone()),
+        backup.then(|| service.clone()),
     );
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
@@ -429,6 +433,8 @@ struct Rules {
     head_delay_ms: AtomicU64,
     get_delay_ms: AtomicU64,
     deny_list: AtomicBool,
+    manifest_put: AtomicUsize,
+    missing_manifest: std::sync::Mutex<Option<Uuid>>,
     gets: AtomicUsize,
     heads: AtomicUsize,
     concurrent_heads: AtomicUsize,
@@ -450,9 +456,34 @@ async fn proxy(rules: Arc<Rules>) -> String {
             tokio::spawn(async move {
                 let mut u = tokio::net::TcpStream::connect(upstream).await.unwrap();
                 let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+                let mut lose_response = false;
                 loop {
                     tokio::select! {
                         n = c.read(&mut a) => { let Ok(n) = n else { return }; if n == 0 { return }
+                            let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap_or_default().to_owned();
+                            if line.starts_with("PUT ") && line.contains("/manifests/") {
+                                match rules.manifest_put.load(Ordering::SeqCst) {
+                                    1 => return,
+                                    2 => lose_response = true,
+                                    status @ (403 | 500 | 503) => {
+                                        let code = if status == 403 { "AccessDenied" } else { "InternalError" };
+                                        send_s3_error(&mut c, status, code).await;
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let removed = line.starts_with("GET ") && line.contains("/manifests/")
+                                && rules.missing_manifest.lock().unwrap().is_some_and(|id| line.contains(&id.to_string()));
+                            if line.starts_with("GET ") && line.contains("/manifests/")
+                                && !line.contains("list-type=2") && rules.manifest_put.load(Ordering::SeqCst) == 2 {
+                                send_s3_error(&mut c, 503, "InternalError").await;
+                                return;
+                            }
+                            if removed {
+                                send_s3_error(&mut c, 404, "NoSuchKey").await;
+                                return;
+                            }
                             if a[..n].starts_with(b"GET ") || a[..n].starts_with(b"HEAD ") {
                                 let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap().to_owned();
                                 let list = line.contains("list-type=2") && line.contains("manifests");
@@ -477,13 +508,24 @@ async fn proxy(rules: Arc<Rules>) -> String {
                                 }
                             }
                             if u.write_all(&a[..n]).await.is_err() { return } }
-                        n = u.read(&mut b) => { let Ok(n) = n else { return }; if n == 0 || c.write_all(&b[..n]).await.is_err() { return } }
+                        n = u.read(&mut b) => {
+                            let Ok(n) = n else { return };
+                            if n == 0 || lose_response || c.write_all(&b[..n]).await.is_err() { return }
+                        }
                     }
                 }
             });
         }
     });
     address
+}
+async fn send_s3_error(out: &mut tokio::net::TcpStream, status: usize, code: &str) {
+    let body = format!("<Error><Code>{code}</Code><Message>fixture</Message></Error>");
+    let response = format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let _ = out.write_all(response.as_bytes()).await;
 }
 async fn via(store: &S3, account: &str, endpoint: Option<String>) -> S3 {
     let mut config = Config::from_env().unwrap().unwrap();
@@ -609,8 +651,11 @@ async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> ord
     .unwrap()
 }
 
-fn known(snapshot_id: Uuid) -> order::FinalSnapshot {
-    order::FinalSnapshot::Known { snapshot_id }
+fn known(snapshot_id: Uuid, generation: u64) -> order::FinalSnapshot {
+    order::FinalSnapshot::Known {
+        snapshot_id,
+        generation,
+    }
 }
 
 fn unknown(reason: &str) -> order::FinalSnapshot {
@@ -656,7 +701,7 @@ async fn supersede_stops_before_waiting_for_its_upload_and_ignores_another_uploa
             drop(upload);
             final_snapshot
         },);
-    assert_eq!(result, known(final_snapshot.id));
+    assert_eq!(result, known(final_snapshot.id, 2));
     let unrelated_upload = crate::backup::UploadGuard {
         service: h.service.clone(),
         _permit: h.service.transfer.clone().try_acquire_owned().unwrap(),
@@ -665,7 +710,7 @@ async fn supersede_stops_before_waiting_for_its_upload_and_ignores_another_uploa
         Some((Uuid::new_v4(), NonZeroU64::new(2).unwrap()));
     assert_eq!(
         supersede(&h, id, 2, Duration::from_secs(5)).await,
-        known(final_snapshot.id)
+        known(final_snapshot.id, 2)
     );
     drop(unrelated_upload);
 }
@@ -716,7 +761,7 @@ async fn supersede_reports_unreadable_or_unavailable_inventory_after_acknowledgi
     let last = snapshot(&store, &placement(id, 2), 20, true).await;
     assert_eq!(
         supersede(&h, id, 2, Duration::from_secs(5)).await,
-        known(last.id)
+        known(last.id, 2)
     );
     let fresh = host_named(&store, "successor").await;
     assert!(matches!(
@@ -773,7 +818,7 @@ async fn supersede_uses_the_request_budget_for_2016_legacy_snapshots() {
     let start = Instant::now();
     assert_eq!(
         supersede(&h, id, 1, Duration::from_secs(120)).await,
-        known(current.id)
+        known(current.id, 1)
     );
     assert!(start.elapsed() > Duration::from_secs(15));
     assert!((2..=16).contains(&rules.maximum_heads.load(Ordering::SeqCst)));
@@ -869,7 +914,7 @@ async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_c
     rules.deny_list.store(true, Ordering::SeqCst);
     assert_eq!(
         supersede(&h, id, 2, Duration::from_secs(5)).await,
-        known(last.id)
+        known(last.id, 2)
     );
     assert_catalog_stopped(&h, id, 2);
     assert!(matches!(
@@ -881,7 +926,7 @@ async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_c
     let fresh = host(&store).await;
     assert_eq!(
         supersede(&fresh, id, 2, Duration::from_secs(5)).await,
-        known(last.id)
+        known(last.id, 2)
     );
     let fresh = host_named(&store, "successor").await;
     let refused = place(&fresh, id, 3, "replacement", (&first, 2), None)
@@ -899,10 +944,12 @@ async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_c
         .store()
         .unwrap()
         .publication_key(pending.source.id, generation);
-    let (record, _) = crate::backup::Publication::reserve(
+    let record = crate::backup::Publication::reserve(
         h.service.checks_dir.as_deref().unwrap(),
         &key,
         pending.id,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -929,6 +976,372 @@ async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_c
             Duration::from_secs(5)
         )
         .await,
-        known(pending.id),
+        known(pending.id, 2),
+    );
+}
+
+fn publication_dir(host: &Host) -> &std::path::Path {
+    host.service.checks_dir.as_deref().unwrap()
+}
+
+fn publication_key(host: &Host, id: Uuid) -> String {
+    host.service
+        .store()
+        .unwrap()
+        .publication_key(id, NonZeroU64::new(2).unwrap())
+}
+
+fn reserve_publication(host: &Host, id: Uuid, snapshot: Uuid) -> crate::backup::Publication {
+    let key = publication_key(host, id);
+    let dir = publication_dir(host);
+    let previous = crate::backup::Publication::load(dir, &key).unwrap();
+    crate::backup::Publication::reserve(dir, &key, snapshot, previous, None).unwrap()
+}
+
+fn grace_elapsed(host: &Host, snapshot: Uuid) {
+    let mut missing = host.service.missing_publications.lock().unwrap();
+    *missing
+        .get_mut(&snapshot)
+        .expect("observed a quiescent missing publication") =
+        Instant::now() - crate::backup::s3::PUBLICATION_GRACE;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn failed_publication_settles_after_storage_recovers() {
+    for failure in [1, 403, 500, 503] {
+        let store = create_bucket().await;
+        let id = Uuid::new_v4();
+        let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+        let rules = Arc::new(Rules::default());
+        let endpoint = proxy(rules.clone()).await;
+        let host = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+        assert!(matches!(
+            place(&host, id, 2, "old", (&initial, 1), None)
+                .await
+                .unwrap(),
+            wire::CreateOutcome::Ready { .. }
+        ));
+        let previous = committed_capture(&host, &initial, 100).await;
+        rules.manifest_put.store(failure, Ordering::SeqCst);
+        let failed = committed_capture(&host, &initial, 110).await;
+        assert!(matches!(
+            store.read_manifest(failed, Some(id)).await,
+            Err(BackupError::Missing)
+        ));
+        let key = publication_key(&host, id);
+        let record = crate::backup::Publication::load(publication_dir(&host), &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.sequence.get(), 2);
+        rules.manifest_put.store(0, Ordering::SeqCst);
+        if failure == 403 {
+            // The confirmed rejection recovers the previous receipt immediately.
+            assert_eq!(record.snapshot.unwrap().id, previous);
+            assert!(record.snapshot.unwrap().confirmed);
+        } else {
+            assert_eq!(record.previous.unwrap().id, previous);
+            assert_eq!(
+                supersede(&host, id, 2, Duration::from_secs(5)).await,
+                unknown("upload_pending")
+            );
+            grace_elapsed(&host, failed);
+        }
+        assert_eq!(
+            supersede(&host, id, 2, Duration::from_secs(5)).await,
+            known(previous, 2)
+        );
+        assert_eq!(
+            supersede(&host, id, 2, Duration::from_secs(5)).await,
+            known(previous, 2)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn lost_manifest_put_reply_is_resolved_from_the_committed_manifest() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let endpoint = proxy(rules.clone()).await;
+    let host = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+    assert!(matches!(
+        place(&host, id, 2, "old", (&initial, 1), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    committed_capture(&host, &initial, 100).await;
+    rules.manifest_put.store(2, Ordering::SeqCst);
+    let actual = committed_capture(&host, &initial, 110).await;
+    let record =
+        crate::backup::Publication::load(publication_dir(&host), &publication_key(&host, id))
+            .unwrap()
+            .unwrap();
+    assert!(!record.snapshot.unwrap().confirmed);
+    assert!(store.read_manifest(actual, Some(id)).await.is_ok());
+    assert_eq!(
+        supersede(&host, id, 2, Duration::from_secs(5)).await,
+        unknown("storage_unavailable")
+    );
+    rules.manifest_put.store(0, Ordering::SeqCst);
+    assert_eq!(
+        supersede(&host, id, 2, Duration::from_secs(5)).await,
+        known(actual, 2)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn restart_before_manifest_put_settles_and_fences_the_empty_key() {
+    const CHILD_DIR: &str = "PP_TEST_RESERVE_PUBLICATION_DIR";
+    const CHILD_KEY: &str = "PP_TEST_RESERVE_PUBLICATION_KEY";
+    const CHILD_ID: &str = "PP_TEST_RESERVE_PUBLICATION_ID";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = std::path::PathBuf::from(dir);
+        let key = std::env::var(CHILD_KEY).unwrap();
+        let snapshot = std::env::var(CHILD_ID).unwrap().parse().unwrap();
+        let previous = crate::backup::Publication::load(&dir, &key).unwrap();
+        crate::backup::Publication::reserve(&dir, &key, snapshot, previous, None).unwrap();
+        return;
+    }
+
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let mut restricted = store.clone();
+    if let Ok(access) = std::env::var("PP_BACKUP_TEST_PROBE_ACCESS_KEY_ID") {
+        let credentials = aws_sdk_s3::config::Credentials::new(
+            access,
+            std::env::var("PP_BACKUP_TEST_PROBE_SECRET_ACCESS_KEY").unwrap(),
+            None,
+            None,
+            "restricted MinIO test fixture",
+        );
+        restricted.client = Client::from_conf(
+            store
+                .client
+                .config()
+                .to_builder()
+                .credentials_provider(credentials)
+                .build(),
+        );
+        let denied = restricted
+            .client
+            .delete_object()
+            .bucket(&store.bucket)
+            .key(store.manifest_key(Uuid::new_v4(), Some(id)))
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(denied.raw_response().unwrap().status().as_u16(), 403);
+    }
+    let host = host(&restricted).await;
+    assert!(matches!(
+        place(&host, id, 2, "old", (&initial, 1), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    let previous = committed_capture(&host, &initial, 100).await;
+    let pending = Uuid::new_v4();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            concat!(
+                module_path!(),
+                "::restart_before_manifest_put_settles_and_fences_the_empty_key"
+            )
+            .strip_prefix("pp_server::")
+            .unwrap(),
+        ])
+        .env(CHILD_DIR, publication_dir(&host))
+        .env(CHILD_KEY, publication_key(&host, id))
+        .env(CHILD_ID, pending.to_string())
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let saved =
+        crate::backup::Publication::load(publication_dir(&host), &publication_key(&host, id))
+            .unwrap()
+            .unwrap();
+    assert_eq!(saved.snapshot.unwrap().id, pending);
+
+    // No generation-3 record exists. Its acknowledgment still covers the
+    // unsettled generation-2 writer, including after that writer's exit.
+    assert_eq!(
+        supersede(&host, id, 3, Duration::from_secs(5)).await,
+        unknown("upload_pending")
+    );
+    grace_elapsed(&host, pending);
+    assert_eq!(
+        supersede(&host, id, 3, Duration::from_secs(5)).await,
+        known(previous, 2)
+    );
+
+    let mut manifest = initial.clone();
+    manifest.id = pending;
+    let generation = NonZeroU64::new(2).unwrap();
+    let mut transfer = store.transfer().await.unwrap();
+    assert!(
+        transfer
+            .commit_sequenced(&manifest, generation, Some(saved.sequence))
+            .await
+            .is_err()
+    );
+    transfer.release().await.unwrap();
+    assert!(matches!(
+        store.manifest(pending, Some(id)).await,
+        Err(BackupError::Missing)
+    ));
+    let listed = store.list(None, Some(id)).await.unwrap();
+    assert_eq!(listed.items.len(), 2);
+    assert!(!listed.items.contains(&pending));
+    let preview = store
+        .preview_gc(store.cleanup_now().await.unwrap(), cleanup_policy(7, false))
+        .await
+        .unwrap();
+    assert_eq!(preview.stored.snapshots, 2);
+    assert!(
+        !preview
+            .objects
+            .iter()
+            .any(|entry| entry.object.key == store.manifest_key(pending, Some(id)))
+    );
+
+    let (older, _) = store.read_manifest(previous, Some(id)).await.unwrap();
+    let successor = host_named(&store, "successor").await;
+    assert!(matches!(
+        place(&successor, id, 3, "replacement", (&older, 2), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn publication_that_lands_after_not_found_wins_the_cutoff() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let host = host(&store).await;
+    assert!(matches!(
+        place(&host, id, 2, "old", (&initial, 1), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    let _previous = committed_capture(&host, &initial, 100).await;
+    let mut late = initial;
+    late.id = Uuid::new_v4();
+    let record = reserve_publication(&host, id, late.id);
+    assert_eq!(
+        supersede(&host, id, 3, Duration::from_secs(5)).await,
+        unknown("upload_pending")
+    );
+    let mut transfer = store.transfer().await.unwrap();
+    transfer
+        .commit_sequenced(&late, NonZeroU64::new(2).unwrap(), Some(record.sequence))
+        .await
+        .unwrap();
+    transfer.release().await.unwrap();
+    assert_eq!(
+        supersede(&host, id, 3, Duration::from_secs(5)).await,
+        known(late.id, 2)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn lost_record_recovers_sequence_and_deleted_archive_replays() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let initial = snapshot(&store, &placement(id, 1), 10, true).await;
+    let host = host(&store).await;
+    assert!(matches!(
+        place(&host, id, 2, "old", (&initial, 1), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    committed_capture(&host, &initial, 110).await;
+    let older = committed_capture(&host, &initial, 100).await;
+    std::fs::remove_file(publication_dir(&host).join(publication_key(&host, id))).unwrap();
+    let newest = committed_capture(&host, &initial, 90).await;
+    let (manifest, object) = store.read_manifest(newest, Some(id)).await.unwrap();
+    assert_eq!(object.sequence().unwrap().unwrap().get(), 3);
+    let successor = host_named(&store, "successor").await;
+    assert!(matches!(
+        place(&successor, id, 3, "replacement", (&manifest, 2), None)
+            .await
+            .unwrap(),
+        wire::CreateOutcome::Ready { .. }
+    ));
+    assert_eq!(
+        supersede(&host, id, 2, Duration::from_secs(5)).await,
+        known(newest, 2)
+    );
+    host.runtime
+        .store()
+        .unwrap()
+        .delete_placement(&target(id, 2, "replacement"))
+        .unwrap();
+    store
+        .client
+        .delete_object()
+        .bucket(&store.bucket)
+        .key(store.manifest_key(newest, Some(id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        supersede(&host, id, 2, Duration::from_secs(5)).await,
+        known(older, 2)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn inventory_checks_the_chosen_manifest_is_still_readable() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let older = snapshot(&store, &placement(id, 1), 10, true).await;
+    let last = snapshot(&store, &placement(id, 1), 20, true).await;
+    let rules = Arc::new(Rules::default());
+    let endpoint = proxy(rules.clone()).await;
+    let host = host(&via(&store, ACCOUNT, Some(endpoint)).await).await;
+    *rules.missing_manifest.lock().unwrap() = Some(last.id);
+    assert_eq!(
+        supersede(&host, id, 1, Duration::from_secs(5)).await,
+        unknown("storage_unavailable")
+    );
+    store
+        .client
+        .delete_object()
+        .bucket(&store.bucket)
+        .key(store.manifest_key(last.id, Some(id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        supersede(&host, id, 1, Duration::from_secs(5)).await,
+        known(older.id, 1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local MinIO"]
+async fn disabled_backup_leaves_the_final_snapshot_unknown() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    snapshot(&store, &placement(id, 1), 10, true).await;
+    let host = host_with_backup(&store, "replacement", false).await;
+    assert_eq!(
+        supersede(&host, id, 1, Duration::from_secs(5)).await,
+        unknown("backups_disabled")
     );
 }

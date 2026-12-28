@@ -15,7 +15,10 @@ use pp_api::{
 };
 use pp_profile::Guest;
 use pp_vmm::{CreateCheck, DiskLayout, Vmm, VmmError};
-use s3::{Encryption, S3};
+use s3::{
+    Encryption, S3,
+    placement::{CommittedSnapshot, PublicationReceipt},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -498,6 +501,7 @@ pub struct BackupService {
     reads: Semaphore,
     self_test: Semaphore,
     checks_dir: Option<PathBuf>,
+    missing_publications: Mutex<HashMap<Uuid, Instant>>,
     #[cfg(test)]
     unchanged_disk_reads: std::sync::atomic::AtomicUsize,
     jobs: Mutex<VecDeque<StateSnapshot>>,
@@ -631,6 +635,7 @@ impl BackupService {
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
             checks_dir: None,
+            missing_publications: Mutex::default(),
             #[cfg(test)]
             unchanged_disk_reads: std::sync::atomic::AtomicUsize::new(0),
             jobs: Mutex::new(VecDeque::new()),
@@ -1074,52 +1079,70 @@ impl BackupService {
                 return unknown("upload_pending");
             }
         }
+        let known =
+            |CommittedSnapshot { id, generation }: CommittedSnapshot| FinalSnapshot::Known {
+                snapshot_id: id,
+                generation: generation.get(),
+            };
         if let Some(dir) = self.checks_dir.as_deref() {
-            let key = store.publication_key(id, through);
-            if let Ok(Some(mut record)) = Publication::load(dir, &key)
-                && let Some(snapshot) = record.snapshot.as_mut()
-            {
-                let snapshot_id = snapshot.id;
-                if snapshot.confirmed {
-                    return FinalSnapshot::Known { snapshot_id };
-                }
-                // The previous process might have lost the PUT response.
-                // An empty LIST alone cannot settle the attempted publication.
-                let result = Handle::current().block_on(async {
-                    tokio::time::timeout(
-                        remaining(),
-                        store.placement_manifest(snapshot_id, Some(id), through),
-                    )
-                    .await
-                });
-                match result {
-                    Ok(Ok((_, Some(sequence)))) if sequence == snapshot.sequence => {
-                        snapshot.confirmed = true;
-                        if let Err(error) = record.save(dir, &key) {
-                            tracing::warn!(%snapshot_id, ?error, "could not save reconciled publication");
+            match Publication::latest(dir, &store.publication_prefix(id), through) {
+                Ok(Some((generation, key, mut record))) => {
+                    let placement = Placement {
+                        sandbox_id: id,
+                        generation,
+                    };
+                    let resolved = Handle::current().block_on(async {
+                        tokio::time::timeout(
+                            remaining(),
+                            self.settle_publication(store, &placement, &mut record),
+                        )
+                        .await
+                    });
+                    match resolved {
+                        Ok(Ok(PublicationReceipt::Committed)) => {
+                            if let Err(error) = record.save(dir, &key) {
+                                tracing::warn!(sandbox=%id, ?error, "could not save reconciled publication");
+                            }
+                            if generation == through {
+                                return known(CommittedSnapshot {
+                                    id: record.snapshot.expect("verified publication").id,
+                                    generation,
+                                });
+                            }
                         }
-                        return FinalSnapshot::Known { snapshot_id };
+                        Ok(Ok(PublicationReceipt::Abandoned)) => {
+                            if let Err(error) = record.save(dir, &key) {
+                                tracing::warn!(sandbox=%id, ?error, "could not save cleared publication");
+                            }
+                            // A refused or removed publication can expose an
+                            // older snapshot. Obtain it from current inventory.
+                        }
+                        Ok(Ok(PublicationReceipt::Missing)) => return unknown("upload_pending"),
+                        Ok(Err(BackupError::Corrupt)) => {
+                            let snapshot = record.snapshot.expect("unreadable publication").id;
+                            tracing::warn!(%snapshot, "could not verify placement publication");
+                            return unknown(&format!("unreadable_snapshot:{snapshot}"));
+                        }
+                        Err(_) => return unknown("deadline"),
+                        Ok(Err(error)) => {
+                            tracing::warn!(sandbox=%id, ?error, "could not reconcile placement publication");
+                            return unknown("storage_unavailable");
+                        }
                     }
-                    Ok(Err(BackupError::Missing)) => return unknown("upload_pending"),
-                    Ok(Ok(_)) | Ok(Err(BackupError::Corrupt)) => {
-                        tracing::warn!(%snapshot_id, "could not verify pending placement publication");
-                        return unknown(&format!("unreadable_snapshot:{snapshot_id}"));
-                    }
-                    Err(_) => return unknown("deadline"),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%snapshot_id, ?error, "could not read pending placement publication");
-                        return unknown("storage_unavailable");
-                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(sandbox=%id, ?error, "could not read placement publication records");
+                    return unknown("storage_unavailable");
                 }
             }
         }
 
-        // This read is independent of the upload permit and GC registration.
-        // The node fence prevents another local backup at or below the cutoff.
+        // The node fence and the sandbox's settled upload make this a read-only scan.
         let cancelled = AtomicBool::new(false);
         let check = CreateCheck::new(&cancelled, deadline_us);
         match Handle::current().block_on(store.final_placement_snapshot(id, through, check)) {
-            Ok(Some(snapshot_id)) => FinalSnapshot::Known { snapshot_id },
+            Ok(Some(snapshot)) => known(snapshot),
             Ok(None) => FinalSnapshot::None,
             Err(RestoreError::UnreadablePlacementSnapshot(snapshot)) => {
                 unknown(&format!("unreadable_snapshot:{snapshot}"))
@@ -1130,6 +1153,80 @@ impl BackupService {
                 unknown("storage_unavailable")
             }
         }
+    }
+
+    async fn settle_publication(
+        &self,
+        store: &S3,
+        placement: &Placement,
+        record: &mut Publication,
+    ) -> Result<PublicationReceipt, BackupError> {
+        let Some(snapshot) = record.snapshot else {
+            return Ok(PublicationReceipt::Abandoned);
+        };
+        let mut receipt = store
+            .publication_receipt(
+                placement.sandbox_id,
+                snapshot.id,
+                placement.generation,
+                snapshot.sequence,
+            )
+            .await?;
+        if receipt == PublicationReceipt::Missing {
+            if snapshot.confirmed {
+                receipt = PublicationReceipt::Abandoned;
+            } else {
+                let quiesced = record.writer.as_ref().is_some_and(|writer| {
+                    writer.closed
+                        || fence::publication_writer_quiesced(writer.boot, writer.process.as_ref())
+                });
+                if !quiesced {
+                    return Ok(receipt);
+                }
+                // Wait one S3 operation timeout after observing both writer
+                // quiescence and a missing object, giving a delivered PUT
+                // time to finish. The conditional fence arbitrates even a
+                // later write, so correctness does not depend on the grace.
+                let elapsed = self
+                    .missing_publications
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .entry(snapshot.id)
+                    .or_insert_with(Instant::now)
+                    .elapsed();
+                if elapsed < s3::PUBLICATION_GRACE {
+                    return Ok(receipt);
+                }
+                receipt = store
+                    .fence_publication(
+                        placement.sandbox_id,
+                        snapshot.id,
+                        placement.generation,
+                        snapshot.sequence,
+                    )
+                    .await?;
+            }
+        }
+        match receipt {
+            PublicationReceipt::Committed => {
+                record.snapshot = Some(checks::PublicationSnapshot {
+                    confirmed: true,
+                    ..snapshot
+                });
+                record.previous = None;
+                record.writer = None;
+            }
+            PublicationReceipt::Abandoned => {
+                record.snapshot = record.previous.take();
+                record.writer = None;
+            }
+            PublicationReceipt::Missing => return Ok(receipt),
+        }
+        self.missing_publications
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&snapshot.id);
+        Ok(receipt)
     }
 
     pub(crate) fn capturing_disk(&self, id: Uuid) -> bool {
@@ -1480,26 +1577,57 @@ impl BackupService {
             }
             let mut publication = match (placement, self.checks_dir.as_deref()) {
                 (Some(placement), Some(dir)) => {
-                    let key = store.publication_key(manifest.source.id, placement.generation);
-                    let (record, previous) = Publication::reserve(dir, &key, manifest.id)?;
-                    Some((dir, key, record, previous))
+                    let sandbox_id = manifest.source.id;
+                    let generation = placement.generation;
+                    let scope = Placement { sandbox_id, generation };
+                    let key = store.publication_key(sandbox_id, generation);
+                    let mut last = Publication::load(dir, &key).map_err(|_| BackupError::Capture)?;
+                    if let Some(record) = last.as_mut()
+                        && record.snapshot.is_some_and(|snapshot| !snapshot.confirmed)
+                    {
+                        let settled = handle.block_on(self.settle_publication(store, &scope, record))?;
+                        if settled == PublicationReceipt::Missing {
+                            return Err(BackupError::Busy);
+                        }
+                        record.save(dir, &key)?;
+                    }
+                    let seed = if last.is_none() {
+                        // Recover the placement's high-water mark before a
+                        // node with missing local state can publish again.
+                        let check = CreateCheck::new(&self.stopping,
+                            pp_vmm::create_clock_us().saturating_add(MAX_TRANSFER.as_micros() as u64));
+                        handle.block_on(store.placement_sequence(sandbox_id, generation, check))
+                            .map_err(|error| {
+                                tracing::warn!(%sandbox_id, %generation, ?error, "could not recover placement publication sequence");
+                                BackupError::Unavailable
+                            })?
+                    } else {
+                        None
+                    };
+                    let record = Publication::reserve(dir, &key, manifest.id, last, seed)?;
+                    Some((dir, key, record))
                 }
                 _ => None,
             };
             let publication_result = handle.block_on(guard.commit_sequenced(
                 manifest,
                 placement.map_or(INITIAL_GENERATION, |p| p.generation),
-                publication.as_ref().map(|(_, _, record, _)| record.sequence),
+                publication.as_ref().map(|(_, _, record)| record.sequence),
             ));
-            if let Some((dir, key, record, previous)) = &mut publication {
+            if let Some((dir, key, record)) = &mut publication {
                 if publication_result.is_ok() {
                     if let Some(snapshot) = record.snapshot.as_mut() {
                         snapshot.confirmed = true;
                     }
+                    record.previous = None;
+                    record.writer = None;
                 } else if !guard.has_unconfirmed_write() {
-                    // Keep the reserved sequence, but recover the previous
+                    // Keep the reserved sequence and recover the prior
                     // receipt when this PUT was definitively refused.
-                    record.snapshot = *previous;
+                    record.snapshot = record.previous.take();
+                    record.writer = None;
+                } else if let Some(writer) = record.writer.as_mut() {
+                    writer.closed = true;
                 }
                 if let Err(error) = record.save(dir, key) {
                     tracing::warn!(snapshot=%manifest.id, ?error, "could not save placement publication");

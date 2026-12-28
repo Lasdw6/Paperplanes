@@ -343,7 +343,7 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
                WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
                  AND account_id=?4 AND host_id=?5 AND successor_host_id=?6
-                 AND disposition='superseded' AND retirement_confirmed=1)",
+                 AND disposition IN ('superseded','deleted') AND retirement_confirmed=1)",
             params![
                 self.account_id,
                 target.sandbox_id,

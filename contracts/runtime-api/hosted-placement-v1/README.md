@@ -46,11 +46,11 @@ Confirm returns the target and boot ID after the runtime and node accept the act
 
 The supersede response carries a separate `final_snapshot`.
 
-- `{"state":"known","snapshot_id":"…"}` identifies the latest committed snapshot through the acknowledged generation.
+- `{"state":"known","snapshot_id":"…","generation":2}` identifies the latest committed snapshot through the acknowledged generation and names the generation that published it.
 - `{"state":"none"}` confirms that no committed snapshot was found through that generation.
-- `{"state":"unknown","reason":"…"}` reports a lookup still outstanding. Reasons are `upload_pending`, `deadline`, `storage_unavailable`, and `unreadable_snapshot:<snapshot-id>`. Repeat the same supersede order to refresh this field.
+- `{"state":"unknown","reason":"…"}` reports a lookup still outstanding. Reasons are `upload_pending`, `deadline`, `storage_unavailable`, `backups_disabled`, and `unreadable_snapshot:<snapshot-id>`. Repeat the same supersede order to refresh this field.
 
-The runtime waits only for uploads of the superseded copy, within the request budget. It prefers the node's durable publication record. New snapshots carry a monotonic sequence within their generation. Legacy snapshots fall back to capture time. Placement independently checks committed inventory before boot, including when the supersede acknowledged a stop with an unknown snapshot.
+The runtime waits only for uploads of the superseded copy, within the request budget. It re-reads the snapshot named by the node’s durable publication record before returning it. Once a writer is quiescent and the grace period elapses, a conditional empty marker can settle a missing publication. The marker prevents a delayed PUT from replacing it and is hidden from snapshot inventory, restore, and cleanup. New snapshots carry a monotonic sequence within their generation. Legacy snapshots fall back to capture time. Placement independently checks committed inventory before boot, including when the supersede acknowledged a stop with an unknown snapshot.
 
 Deleting an older copy preserves any newer pending placement. Pilot should finish every required confirmation or supersede before marking a reconnected host ready. An invalid or unauthorized signed order returns 403 with code `policy_denied`. A wrong boot or placement conflict returns 409. A valid data request waiting for boot confirmation receives retryable 503 with reason `waiting_for_boot_confirmation`.
 

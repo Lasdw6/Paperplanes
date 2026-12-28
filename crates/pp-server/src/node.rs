@@ -1087,12 +1087,12 @@ async fn handle_node(
                 generation,
                 deadline_us,
             } => {
-                let snapshot = state
-                    .backup
-                    .as_ref()
-                    .map_or(pp_api::placement::FinalSnapshot::None, |backup| {
-                        backup.placement_final_snapshot(id, generation, deadline_us)
-                    });
+                let snapshot = state.backup.as_ref().map_or(
+                    pp_api::placement::FinalSnapshot::Unknown {
+                        reason: "backups_disabled".into(),
+                    },
+                    |backup| backup.placement_final_snapshot(id, generation, deadline_us),
+                );
                 NodeReply::PlacementFinalSnapshot(snapshot)
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {

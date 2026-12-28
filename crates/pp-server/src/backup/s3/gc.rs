@@ -863,6 +863,11 @@ impl S3 {
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
             for listed in page.contents() {
+                // Keep the immutable fence at its manifest key. It has no
+                // chunk references and a delayed PUT must still lose to it.
+                if self.listed_tombstone(listed).await? {
+                    continue;
+                }
                 let object = CleanupObject::listed(listed, CleanupKind::Snapshot)?;
                 if let Some(snapshot) = cache.cached(&object) {
                     inventory.snapshots.push(snapshot);

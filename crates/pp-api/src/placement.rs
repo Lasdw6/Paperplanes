@@ -146,7 +146,7 @@ pub struct Superseded {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FinalSnapshot {
-    Known { snapshot_id: Uuid },
+    Known { snapshot_id: Uuid, generation: u64 },
     None,
     Unknown { reason: String },
 }

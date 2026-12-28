@@ -274,17 +274,26 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             "from-snapshot"
         );
         assert!(vmm.check_placement_guest(id, 2).is_err());
-        vmm.sleep(
-            id,
-            pp_profile::SleepPolicy {
-                enabled: true,
-                idle_seconds: NonZeroU32::MIN,
-                allow_background: true,
-                allow_connections: false,
-                max_sleep_seconds: NonZeroU32::new(900).unwrap(),
-            },
-        )
-        .unwrap();
+        let sleep_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let result = vmm.sleep(
+                id,
+                pp_profile::SleepPolicy {
+                    enabled: true,
+                    idle_seconds: NonZeroU32::MIN,
+                    allow_background: true,
+                    allow_connections: false,
+                    max_sleep_seconds: NonZeroU32::new(900).unwrap(),
+                },
+            );
+            match result {
+                Ok(()) => break,
+                Err(pp_vmm::VmmError::SleepBusy) if Instant::now() < sleep_deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                error => panic!("could not sleep restored sandbox: {error:?}"),
+            }
+        }
         assert_eq!(
             vmm.sandbox_power(id).unwrap().power,
             pp_api::power::SleepState::Asleep
@@ -306,7 +315,8 @@ async fn minio_same_id_restore_from_committed_snapshot() {
         assert_eq!(
             final_snapshot,
             order::FinalSnapshot::Known {
-                snapshot_id: snapshot
+                snapshot_id: snapshot,
+                generation: 2,
             }
         );
         assert!(matches!(
@@ -336,7 +346,8 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     )
                     .unwrap(),
                 order::FinalSnapshot::Known {
-                    snapshot_id: snapshot
+                    snapshot_id: snapshot,
+                    generation: 2,
                 }
             );
         }

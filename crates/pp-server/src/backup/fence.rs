@@ -188,7 +188,7 @@ fn process_start(pid: u32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct LocalProcess {
     #[serde(flatten)]
     identity: BackupProcess,
@@ -216,16 +216,22 @@ pub(super) fn local_process() -> Option<LocalProcess> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn require_local_exit(owner: &Owner) -> Result<(), FenceError> {
-    use std::os::fd::{FromRawFd, OwnedFd};
     let process: LocalProcess = owner
         .extra
         .get("process")
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .ok_or(FenceError::Mismatch)?;
-    let identity = process.identity;
-    if owner.boot_id.is_none()
-        || owner.boot_id != crate::machine_boot_id()
-        || process_namespace() != Some(identity.pid_namespace)
+    if owner.boot_id.is_none() || owner.boot_id != crate::machine_boot_id() {
+        return Err(FenceError::Mismatch);
+    }
+    require_process_exit(&process)
+}
+
+#[cfg(target_os = "linux")]
+fn require_process_exit(process: &LocalProcess) -> Result<(), FenceError> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let identity = &process.identity;
+    if process_namespace() != Some(identity.pid_namespace)
         || process.time_namespace.is_none()
         || time_namespace() != process.time_namespace
         || !(1..=i32::MAX as u32).contains(&identity.pid)
@@ -246,6 +252,25 @@ pub(super) fn require_local_exit(owner: &Owner) -> Result<(), FenceError> {
         return Ok(());
     }
     Err(FenceError::Unfenced)
+}
+
+// The caller owns the upload slot or has waited for the fenced sandbox's
+// local upload to finish. A different writer must also be proven gone.
+pub(super) fn publication_writer_quiesced(
+    boot: Option<Uuid>,
+    process: Option<&LocalProcess>,
+) -> bool {
+    match (boot, crate::machine_boot_id()) {
+        (Some(previous), Some(current)) if previous != current => return true,
+        (Some(_), Some(_)) => {}
+        _ => return false,
+    }
+    match process {
+        Some(process) if local_process().as_ref() == Some(process) => true,
+        #[cfg(target_os = "linux")]
+        Some(process) => require_process_exit(process).is_ok(),
+        _ => false,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

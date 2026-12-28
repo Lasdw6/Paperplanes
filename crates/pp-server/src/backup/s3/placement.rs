@@ -1,5 +1,7 @@
+use super::{
+    ABANDONED, Guard, Manifest, MutationError, PublicationMetadata, S3, SnapshotHeader, canonical,
+};
 use super::{CAPTURED_AT, GENERATION, INITIAL_GENERATION, OP_TIMEOUT, PLACEMENT_READS, SEQUENCE};
-use super::{Guard, Manifest, S3, SnapshotHeader, canonical};
 use crate::backup::RestoreError;
 use aws_sdk_s3::types::Object;
 use pp_api::BackupError;
@@ -42,6 +44,7 @@ enum Selection {
         exclude: Uuid,
     },
     Through(NonZeroU64),
+    Generation(NonZeroU64),
 }
 
 impl Selection {
@@ -49,6 +52,7 @@ impl Selection {
         match self {
             Self::Newer { selected, .. } => generation >= selected.generation,
             Self::Through(through) => generation <= through,
+            Self::Generation(current) => generation == current,
         }
     }
 
@@ -56,6 +60,7 @@ impl Selection {
         match self {
             Self::Newer { selected, .. } => order > selected,
             Self::Through(through) => order.generation <= through,
+            Self::Generation(current) => order.generation == current,
         }
     }
 }
@@ -63,15 +68,39 @@ impl Selection {
 enum PlacementRead {
     Ignore,
     Candidate(SnapshotHeader),
+    Abandoned(NonZeroU64),
     Unreadable {
         id: Uuid,
         generation: Option<NonZeroU64>,
     },
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::backup) struct CommittedSnapshot {
+    pub(in crate::backup) id: Uuid,
+    pub(in crate::backup) generation: NonZeroU64,
+}
+
+#[derive(Default)]
+struct Inventory {
+    latest: Option<CommittedSnapshot>,
+    max_sequence: Option<NonZeroU64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::backup) enum PublicationReceipt {
+    Missing,
+    Abandoned,
+    Committed,
+}
+
 impl S3 {
+    pub(in crate::backup) fn publication_prefix(&self, id: Uuid) -> String {
+        format!("publication-{}-{id}-", self.publication_scope)
+    }
+
     pub(in crate::backup) fn publication_key(&self, id: Uuid, generation: NonZeroU64) -> String {
-        format!("publication-{}-{id}-{generation}", self.publication_scope)
+        format!("{}{generation}", self.publication_prefix(id))
     }
 
     pub(in crate::backup) async fn final_placement_snapshot(
@@ -79,9 +108,79 @@ impl S3 {
         sandbox: Uuid,
         through: NonZeroU64,
         check: CreateCheck<'_>,
-    ) -> Result<Option<Uuid>, RestoreError> {
-        self.placement_inventory(sandbox, Selection::Through(through), check)
+    ) -> Result<Option<CommittedSnapshot>, RestoreError> {
+        Ok(self
+            .placement_inventory(sandbox, Selection::Through(through), check)
+            .await?
+            .latest)
+    }
+
+    pub(in crate::backup) async fn placement_sequence(
+        &self,
+        sandbox: Uuid,
+        generation: NonZeroU64,
+        check: CreateCheck<'_>,
+    ) -> Result<Option<NonZeroU64>, RestoreError> {
+        Ok(self
+            .placement_inventory(sandbox, Selection::Generation(generation), check)
+            .await?
+            .max_sequence)
+    }
+
+    pub(in crate::backup) async fn publication_receipt(
+        &self,
+        sandbox: Uuid,
+        snapshot: Uuid,
+        generation: NonZeroU64,
+        sequence: NonZeroU64,
+    ) -> Result<PublicationReceipt, BackupError> {
+        let source = Some(sandbox);
+        let object = match self
+            .get_object(&self.manifest_key(snapshot, source), super::MANIFEST_LIMIT)
             .await
+        {
+            Ok(object) => object,
+            Err(BackupError::Missing) => return Ok(PublicationReceipt::Missing),
+            Err(error) => return Err(error),
+        };
+        if object.generation()? != generation || object.sequence()? != Some(sequence) {
+            return Err(BackupError::Corrupt);
+        }
+        if object.abandoned && object.data.is_empty() {
+            return Ok(PublicationReceipt::Abandoned);
+        }
+        self.decode_manifest(snapshot, source, &object)?;
+        Ok(PublicationReceipt::Committed)
+    }
+
+    pub(in crate::backup) async fn fence_publication(
+        &self,
+        sandbox: Uuid,
+        snapshot: Uuid,
+        generation: NonZeroU64,
+        sequence: NonZeroU64,
+    ) -> Result<PublicationReceipt, BackupError> {
+        let key = self.manifest_key(snapshot, Some(sandbox));
+        match self
+            .conditional_put_version(
+                &key,
+                Vec::new(),
+                "application/octet-stream",
+                None,
+                Some(generation),
+                Some(PublicationMetadata::Abandoned(sequence)),
+            )
+            .await
+        {
+            Ok(true) => Ok(PublicationReceipt::Abandoned),
+            Ok(false) | Err(MutationError::Conflict | MutationError::Unconfirmed) => {
+                // The manifest and the fence both use If-None-Match. Read
+                // the actual winner, including when our own reply was lost.
+                self.publication_receipt(sandbox, snapshot, generation, sequence)
+                    .await
+            }
+            Err(error) => Err(error.backup_error()),
+        }
     }
 
     pub(in crate::backup) async fn placement_manifest(
@@ -153,6 +252,15 @@ impl S3 {
                 .and_then(|m| m.get(SEQUENCE))
                 .map(|value| canonical(value).ok_or(BackupError::Corrupt))
                 .transpose()?;
+            if head.content_length() == Some(0)
+                && metadata
+                    .and_then(|m| m.get(ABANDONED))
+                    .is_some_and(|value| value == "1")
+            {
+                return Ok(PlacementRead::Abandoned(
+                    sequence.ok_or(BackupError::Corrupt)?,
+                ));
+            }
             let header = match metadata.and_then(|m| m.get(CAPTURED_AT)) {
                 Some(value) => SnapshotHeader {
                     id,
@@ -191,7 +299,7 @@ impl S3 {
         sandbox: Uuid,
         select: Selection,
         check: CreateCheck<'_>,
-    ) -> Result<Option<Uuid>, RestoreError> {
+    ) -> Result<Inventory, RestoreError> {
         let timeout = || {
             check
                 .limit(OP_TIMEOUT)
@@ -199,6 +307,7 @@ impl S3 {
         };
         let mut newest = None;
         let mut unreadable = None;
+        let mut max_sequence = None;
         let mut pages = self
             .client
             .list_objects_v2()
@@ -231,6 +340,7 @@ impl S3 {
                         .map_err(|_| BackupError::Unavailable)?;
                     match read? {
                         PlacementRead::Candidate(header) => {
+                            max_sequence = max_sequence.max(header.sequence);
                             let key = (header.placement_order(), header.published_at, header.id);
                             if newest.as_ref().is_none_or(|(best, _)| key > *best) {
                                 newest = Some((key, entry));
@@ -240,6 +350,9 @@ impl S3 {
                             // Unknown generation cannot be ruled out by a readable candidate.
                             unreadable =
                                 unreadable.max(Some((generation.is_none(), generation, id)));
+                        }
+                        PlacementRead::Abandoned(sequence) => {
+                            max_sequence = max_sequence.max(Some(sequence));
                         }
                         PlacementRead::Ignore => {}
                     }
@@ -256,7 +369,10 @@ impl S3 {
             return Err(RestoreError::UnreadablePlacementSnapshot(id));
         }
         let Some(((order, _, id), listed)) = newest else {
-            return Ok(None);
+            return Ok(Inventory {
+                max_sequence,
+                ..Inventory::default()
+            });
         };
         // Metadata can eliminate candidates without downloading them. Read
         // the selected manifest to confirm it is usable and still the same object.
@@ -272,7 +388,13 @@ impl S3 {
         if header.placement_order() != order {
             return Err(BackupError::Busy.into());
         }
-        Ok(Some(id))
+        Ok(Inventory {
+            latest: Some(CommittedSnapshot {
+                id,
+                generation: header.generation,
+            }),
+            max_sequence,
+        })
     }
 }
 
@@ -284,7 +406,8 @@ impl Guard<'_> {
         sequence: Option<NonZeroU64>,
         check: CreateCheck<'_>,
     ) -> Result<Option<Uuid>, RestoreError> {
-        self.store
+        Ok(self
+            .store
             .placement_inventory(
                 chosen.source.id,
                 Selection::Newer {
@@ -293,6 +416,8 @@ impl Guard<'_> {
                 },
                 check,
             )
-            .await
+            .await?
+            .latest
+            .map(|snapshot| snapshot.id))
     }
 }

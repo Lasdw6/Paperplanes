@@ -28,18 +28,20 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub(super) mod gc;
-mod placement;
+pub(super) mod placement;
 mod publication_history;
 mod retention;
 use publication_history::InventoryChange;
 mod self_test;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const PUBLICATION_GRACE: Duration = OP_TIMEOUT;
 const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
 const GENERATION: &str = "generation";
 const CAPTURED_AT: &str = "captured-at-ms";
 const SEQUENCE: &str = "placement-sequence";
+const ABANDONED: &str = "placement-abandoned";
 const PLACEMENT_READS: usize = 16;
 const PINS: &str = "retention/pins/";
 const DELETIONS: &str = "retention/deleted/";
@@ -299,14 +301,21 @@ impl S3 {
             } else {
                 put
             };
-            let put = if let Some(publication) = &publication {
-                let put = put.metadata(CAPTURED_AT, publication.captured_at.to_string());
-                match publication.sequence {
-                    Some(sequence) => put.metadata(SEQUENCE, sequence.to_string()),
-                    None => put,
+            let put = match publication {
+                Some(PublicationMetadata::Snapshot {
+                    captured_at,
+                    sequence,
+                }) => {
+                    let put = put.metadata(CAPTURED_AT, captured_at.to_string());
+                    match sequence {
+                        Some(sequence) => put.metadata(SEQUENCE, sequence.to_string()),
+                        None => put,
+                    }
                 }
-            } else {
-                put
+                Some(PublicationMetadata::Abandoned(sequence)) => put
+                    .metadata(ABANDONED, "1")
+                    .metadata(SEQUENCE, sequence.to_string()),
+                None => put,
             };
             let put = match etag {
                 Some(etag) => put.if_match(etag),
@@ -354,7 +363,7 @@ impl S3 {
             "application/json",
             None,
             Some(INITIAL_GENERATION),
-            Some(PublicationMetadata {
+            Some(PublicationMetadata::Snapshot {
                 captured_at: manifest.captured_at_ms,
                 sequence: None,
             }),
@@ -395,6 +404,10 @@ impl S3 {
                 .and_then(|millis| u64::try_from(millis).ok());
             let generation = object.metadata().and_then(|m| m.get(GENERATION)).cloned();
             let sequence = object.metadata().and_then(|m| m.get(SEQUENCE)).cloned();
+            let abandoned = object
+                .metadata()
+                .and_then(|m| m.get(ABANDONED))
+                .is_some_and(|value| value == "1");
             let mut data = Vec::new();
             object
                 .body
@@ -411,6 +424,7 @@ impl S3 {
                 etag,
                 generation,
                 sequence,
+                abandoned,
                 modified_ms,
                 storage_now_ms: u64::try_from(date.0.load(Ordering::Relaxed))
                     .ok()
@@ -823,6 +837,19 @@ impl S3 {
         let object = self
             .get_object(&self.manifest_key(id, source), MANIFEST_LIMIT)
             .await?;
+        let manifest = self.decode_manifest(id, source, &object)?;
+        Ok((manifest, object))
+    }
+
+    fn decode_manifest(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+        object: &Object,
+    ) -> Result<Manifest, BackupError> {
+        if object.abandoned && object.data.is_empty() {
+            return Err(BackupError::Missing);
+        }
         let manifest: Manifest =
             serde_json::from_slice(&object.data).map_err(|_| BackupError::Corrupt)?;
         manifest.validate(id)?;
@@ -831,7 +858,27 @@ impl S3 {
         {
             return Err(BackupError::Corrupt);
         }
-        Ok((manifest, object))
+        Ok(manifest)
+    }
+
+    async fn listed_tombstone(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+    ) -> Result<bool, BackupError> {
+        if listed.size() != Some(0) {
+            return Ok(false);
+        }
+        let key = listed.key().ok_or(BackupError::Corrupt)?;
+        let publication = self.get_object(key, 0).await?;
+        if publication.etag.as_deref() != listed.e_tag()
+            || !listed
+                .last_modified()
+                .and_then(|date| date.to_millis().ok())
+                .is_some_and(|listed| publication.was_published_at(listed))
+        {
+            return Err(BackupError::Busy);
+        }
+        Ok(publication.abandoned)
     }
 
     pub(super) async fn list(
@@ -849,15 +896,21 @@ impl S3 {
             .send()
             .await
             .map_err(|_| BackupError::Unavailable)?;
+        let mut items = Vec::new();
+        for object in page.contents() {
+            if let Some((id, actual_source)) =
+                object.key().and_then(|key| self.parse_manifest_key(key))
+                && actual_source == source
+            {
+                match self.listed_tombstone(object).await {
+                    Ok(false) => items.push(id),
+                    Ok(true) | Err(BackupError::Missing) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         Ok(StateSnapshots {
-            items: page
-                .contents()
-                .iter()
-                .filter_map(|obj| {
-                    let (id, actual_source) = self.parse_manifest_key(obj.key()?)?;
-                    (source == actual_source).then_some(id)
-                })
-                .collect(),
+            items,
             cursor: page.next_continuation_token().map(str::to_owned),
         })
     }
@@ -1277,7 +1330,7 @@ impl Guard<'_> {
                 "application/json",
                 None,
                 Some(generation),
-                Some(PublicationMetadata {
+                Some(PublicationMetadata::Snapshot {
                     captured_at: manifest.captured_at_ms,
                     sequence,
                 }),
@@ -1430,6 +1483,7 @@ struct Object {
     etag: Option<String>,
     generation: Option<String>,
     sequence: Option<String>,
+    abandoned: bool,
     modified_ms: Option<u64>,
     storage_now_ms: Option<u64>,
 }
@@ -1512,9 +1566,13 @@ impl Retired {
     }
 }
 
-struct PublicationMetadata {
-    captured_at: u64,
-    sequence: Option<NonZeroU64>,
+#[derive(Clone, Copy)]
+enum PublicationMetadata {
+    Snapshot {
+        captured_at: u64,
+        sequence: Option<NonZeroU64>,
+    },
+    Abandoned(NonZeroU64),
 }
 
 struct SnapshotHeader {

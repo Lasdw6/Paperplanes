@@ -68,6 +68,18 @@ impl Checked {
 pub(super) struct Publication {
     pub(super) sequence: NonZeroU64,
     pub(super) snapshot: Option<PublicationSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous: Option<PublicationSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) writer: Option<PublicationWriter>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct PublicationWriter {
+    pub(super) boot: Option<Uuid>,
+    pub(super) process: Option<super::fence::LocalProcess>,
+    #[serde(default)]
+    pub(super) closed: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -89,15 +101,54 @@ impl Publication {
             .map_err(Into::into)
     }
 
+    pub(super) fn latest(
+        dir: &Path,
+        prefix: &str,
+        through: NonZeroU64,
+    ) -> io::Result<Option<(NonZeroU64, String, Self)>> {
+        let exact = format!("{prefix}{through}");
+        if let Some(record) = Self::load(dir, &exact)?
+            && record.snapshot.is_some()
+        {
+            return Ok(Some((through, exact, record)));
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut best = None;
+        for entry in entries {
+            let key = entry?.file_name();
+            let Some((key, generation)) = key.to_str().and_then(|key| {
+                let generation = key.strip_prefix(prefix)?.parse::<NonZeroU64>().ok()?;
+                Some((key, generation))
+            }) else {
+                continue;
+            };
+            if generation < through
+                && best
+                    .as_ref()
+                    .is_none_or(|(found, _, _)| generation > *found)
+                && let Some(record) = Self::load(dir, key)?
+                && record.snapshot.is_some()
+            {
+                best = Some((generation, key.to_owned(), record));
+            }
+        }
+        Ok(best)
+    }
+
     pub(super) fn reserve(
         dir: &Path,
         key: &str,
         id: Uuid,
-    ) -> Result<(Self, Option<PublicationSnapshot>), BackupError> {
-        let last = Self::load(dir, key).map_err(|_| BackupError::Capture)?;
-        let sequence = last
-            .as_ref()
-            .map_or(Some(NonZeroU64::MIN), |last| last.sequence.checked_add(1))
+        last: Option<Self>,
+        seed: Option<NonZeroU64>,
+    ) -> Result<Self, BackupError> {
+        let high_water = last.as_ref().map(|last| last.sequence).max(seed);
+        let sequence = high_water
+            .map_or(Some(NonZeroU64::MIN), |last| last.checked_add(1))
             .ok_or(BackupError::Limit)?;
         let publication = Self {
             sequence,
@@ -105,6 +156,12 @@ impl Publication {
                 id,
                 sequence,
                 confirmed: false,
+            }),
+            previous: last.and_then(|last| last.snapshot),
+            writer: Some(PublicationWriter {
+                boot: crate::machine_boot_id(),
+                process: super::fence::local_process(),
+                closed: false,
             }),
         };
         // Reserve before sending the PUT. A crash or a lost reply then
@@ -116,7 +173,7 @@ impl Publication {
                 .and_then(|parent| parent.sync_all())
                 .map_err(|_| BackupError::Capture)?;
         }
-        Ok((publication, last.and_then(|last| last.snapshot)))
+        Ok(publication)
     }
 
     pub(super) fn save(&self, dir: &Path, key: &str) -> Result<(), BackupError> {
