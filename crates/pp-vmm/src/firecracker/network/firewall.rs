@@ -1,6 +1,6 @@
 //! Compare live rules with the same nft executable's rendering of the intended
 //! rules. A disposable network namespace keeps reference rules off the host.
-use super::{output, startup_command};
+use super::{command_failure, output, retry_startup_check, startup_command};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
@@ -67,6 +67,12 @@ impl Ruleset {
     }
 
     pub(super) fn render_list(rules: &str, args: &[&str]) -> io::Result<Self> {
+        // Each attempt creates a disposable network namespace. Only the
+        // reference rules are loaded there.
+        retry_startup_check(|| Self::render_once(rules, args))
+    }
+
+    fn render_once(rules: &str, args: &[&str]) -> io::Result<Self> {
         let mut command = startup_command("unshare");
         command
             .args([
@@ -90,10 +96,11 @@ impl Ruleset {
                 .spawn_scoped(scope, move || stdin.write_all(rules.as_bytes()));
             let output = child.wait_with_output()?;
             if !output.status.success() {
-                return Err(io::Error::other(format!(
-                    "could not render reference nft rules: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )));
+                let error = command_failure(&command, &output);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not render reference nft rules: {error}"),
+                ));
             }
             writer?
                 .join()

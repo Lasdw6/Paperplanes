@@ -52,7 +52,7 @@ pub(super) fn fence_unverified_startup_links(
     max_sandboxes: u32,
     verify_sandboxes: impl FnOnce(BTreeMap<String, (u64, bool)>) -> BTreeSet<String>,
 ) -> io::Result<()> {
-    let links = match startup_links(startup_command("ip")) {
+    let links = match dump_startup_links() {
         Ok(links) => links,
         Err(error) => return Err(fence_after_failed_dump(error)),
     };
@@ -71,12 +71,13 @@ pub(super) fn fence_unverified_startup_links(
     let cap = InternetBudget::new(max_sandboxes).usable_connections().ok();
     let mut unverified: BTreeSet<_> = devices.keys().cloned().collect();
     let policies =
-        Ruleset::read(&mut startup_command("nft"), &["list", "ruleset"]).and_then(|actual| {
-            let expected = Ruleset::render(&shared_firewall_rules(&format!(
-                "{SLOT_NETWORK}/{SLOT_PREFIX}"
-            )))?;
-            Ok((actual, expected))
-        });
+        retry_startup_check(|| Ruleset::read(&mut startup_command("nft"), &["list", "ruleset"]))
+            .and_then(|actual| {
+                let expected = Ruleset::render(&shared_firewall_rules(&format!(
+                    "{SLOT_NETWORK}/{SLOT_PREFIX}"
+                )))?;
+                Ok((actual, expected))
+            });
     if let Err(error) = &policies {
         eprintln!("cannot verify startup firewall state; fencing managed links: {error}");
     }
@@ -154,16 +155,41 @@ pub(super) fn host_lock_held() -> io::Error {
     )
 }
 
+const STARTUP_COMMAND_TIMEOUT: &str = "2s";
+
 fn startup_command(program: &str) -> Command {
     let mut cmd = Command::new("timeout");
-    cmd.args(["--signal=KILL", "2s", program])
-        .env("LC_ALL", "C");
+    cmd.args([
+        "--verbose",
+        "--signal=KILL",
+        STARTUP_COMMAND_TIMEOUT,
+        program,
+    ])
+    .env("LC_ALL", "C");
     cmd
 }
 
-fn startup_links(mut ip: Command) -> io::Result<Vec<serde_json::Value>> {
-    let output = output(ip.args(["-j", "-d", "address", "show", "type", "veth"]))?;
-    let links = parse_startup_links(&output)?;
+fn retry_startup_check<T>(mut check: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..2 {
+        match check() {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+            result => return result,
+        }
+    }
+    check()
+}
+
+fn startup_link_output(ip: &mut Command) -> io::Result<Vec<u8>> {
+    output(ip.args(["-j", "-d", "address", "show", "type", "veth"]))
+}
+
+fn dump_startup_links() -> io::Result<Vec<serde_json::Value>> {
+    let output = retry_startup_check(|| startup_link_output(&mut startup_command("ip")))?;
+    startup_links(&output)
+}
+
+fn startup_links(output: &[u8]) -> io::Result<Vec<serde_json::Value>> {
+    let links = parse_startup_links(output)?;
     // Check the current network namespace independently of ip's type filter.
     // A private network namespace may still have a sysfs mount from the host.
     verify_startup_link_names(&links, &startup_interface_names(Duration::from_secs(2))?)?;
@@ -358,7 +384,9 @@ impl HostNetwork {
     }
 
     pub(super) fn fence_inventory_links(&self) -> io::Result<()> {
-        let links = startup_links(self.command("ip")).map_err(fence_after_failed_dump)?;
+        let links = startup_link_output(&mut self.command("ip"))
+            .and_then(|output| startup_links(&output))
+            .map_err(fence_after_failed_dump)?;
         fence_inventory_devices(
             links.iter().filter_map(open_runtime_link),
             |device| match self.ip(&[
@@ -1012,7 +1040,7 @@ impl Network {
             return false;
         };
         verify_off_rules(
-            host.command("ip").args(["netns", "exec", &self.namespace]),
+            read_off_rules(host.command("ip").args(["netns", "exec", &self.namespace])),
             u64::from(index),
             &expected,
             cache,
@@ -1033,7 +1061,7 @@ impl Network {
         let expected = closed_policy(egress);
         let rules_match_expected = |expected: &str| {
             verify_off_rules(
-                host.command("ip").args(["netns", "exec", &self.namespace]),
+                read_off_rules(host.command("ip").args(["netns", "exec", &self.namespace])),
                 u64::from(index),
                 expected,
                 cache,
@@ -1542,12 +1570,12 @@ pub(super) fn startup_off_rules_match(
         std::process::id(),
         namespace.as_raw_fd()
     );
-    verify_off_rules(
-        startup_command("nsenter").args([&path, "--"]),
-        host_index,
-        &expected,
-        cache,
-    )
+    let result =
+        retry_startup_check(|| read_off_rules(startup_command("nsenter").args([&path, "--"])));
+    if let Err(error) = &result {
+        eprintln!("cannot verify startup namespace firewall: {error}");
+    }
+    verify_off_rules(result, host_index, &expected, cache)
 }
 
 // A verification pass can share references across workers. Per-policy cells
@@ -1570,17 +1598,20 @@ impl OffPolicyCache {
     }
 }
 
+fn read_off_rules(command: &mut Command) -> io::Result<Vec<u8>> {
+    output(command.args([
+        "sh",
+        "-ec",
+        "ip -j -d link show dev uplink; exec nft --json --stateless --numeric-priority list ruleset",
+    ]))
+}
+
 fn verify_off_rules(
-    command: &mut Command,
+    result: io::Result<Vec<u8>>,
     host_index: u64,
     expected: &str,
     cache: &OffPolicyCache,
 ) -> bool {
-    let result = output(command.args([
-        "sh",
-        "-ec",
-        "ip -j -d link show dev uplink; exec nft --json --stateless --numeric-priority list ruleset",
-    ]));
     result.is_ok_and(|result| {
         let Ok(result) = std::str::from_utf8(&result) else {
             return false;
@@ -1691,12 +1722,29 @@ fn feed(command: &mut Command, input: &str) -> io::Result<()> {
         .write_all(input.as_bytes());
     let output = child.wait_with_output()?;
     if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "{command:?}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(command_failure(command, &output));
     }
     result
+}
+
+fn command_failure(command: &Command, output: &Output) -> io::Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // GNU timeout and its child can both be killed by KILL. The verbose
+    // diagnostic distinguishes the deadline from a child killed separately.
+    if command.get_program() == "timeout"
+        && stderr
+            .lines()
+            .any(|line| line.starts_with("timeout: sending signal KILL to command "))
+    {
+        return io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{command:?} timed out after {STARTUP_COMMAND_TIMEOUT}"),
+        );
+    }
+    if stderr.trim().is_empty() {
+        return io::Error::other(format!("{command:?} failed with {}", output.status));
+    }
+    io::Error::other(format!("{command:?}: {}", stderr.trim()))
 }
 
 pub fn output(command: &mut Command) -> io::Result<Vec<u8>> {
@@ -1704,10 +1752,7 @@ pub fn output(command: &mut Command) -> io::Result<Vec<u8>> {
     if output.status.success() {
         return Ok(output.stdout);
     }
-    Err(io::Error::other(format!(
-        "{command:?}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    Err(command_failure(command, &output))
 }
 
 #[cfg(test)]
@@ -1720,6 +1765,44 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn startup_timeout_reports_the_deadline_and_retries_only_read_checks() {
+        let mut attempts = 0;
+        let result = retry_startup_check(|| {
+            attempts += 1;
+            if attempts < 3 {
+                output(startup_command("sleep").arg("30"))
+            } else {
+                output(startup_command("printf").arg("recovered"))
+            }
+        });
+        assert_eq!(result.unwrap(), b"recovered");
+        assert_eq!(attempts, 3);
+
+        let error = output(startup_command("sleep").arg("30")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("timed out after 2s"));
+    }
+
+    #[test]
+    fn startup_check_retries_are_bounded_and_skip_ordinary_errors() {
+        let mut attempts = 0;
+        let result = retry_startup_check(|| {
+            attempts += 1;
+            Err::<(), _>(io::Error::from(io::ErrorKind::TimedOut))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let result = retry_startup_check(|| {
+            attempts += 1;
+            output(startup_command("sh").args(["-c", "exit 19"]))
+        });
+        assert_eq!(attempts, 1);
+        assert!(result.unwrap_err().to_string().contains("exit status: 19"));
+    }
 
     #[test]
     fn startup_inventory_ignores_only_empty_filter_placeholders() {
