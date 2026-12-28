@@ -699,7 +699,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             sleep_cutover,
             sleep_recovery,
         } => {
-            if sleep_recovery {
+            if sleep_recovery || sleep_cutover {
+                // Installed host executors expect a capability flag. The
+                // cutover reader checks each journal's checkpoint format.
                 println!(
                     "{}",
                     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -708,13 +710,6 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                         0
                     }
                 );
-                return Ok(());
-            }
-            if sleep_cutover {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                println!("{}", pp_vmm::firecracker::SLEEP_CHECKPOINT_FORMAT);
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                println!("0");
                 return Ok(());
             }
             if retained_cutover_hold {
