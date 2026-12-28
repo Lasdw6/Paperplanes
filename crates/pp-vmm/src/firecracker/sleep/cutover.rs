@@ -672,6 +672,7 @@ mod tests {
             }),
             cold_attempts: 0,
             retry_cold_at_ms: 0,
+            resume_checkpoint: false,
             cold_boot: None,
         }
         .save(&jail)

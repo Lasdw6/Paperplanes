@@ -229,6 +229,10 @@ pub(super) struct Journal {
     cold_attempts: u8,
     #[serde(default)]
     retry_cold_at_ms: u64,
+    // The authenticated paused loader may be resumed after a node restart.
+    // Older Waking journals retain their conservative recovery behavior.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resume_checkpoint: bool,
     #[serde(default)]
     cold_boot: Option<u64>,
 }
@@ -390,6 +394,11 @@ fn decode_journal(bytes: io::Result<Vec<u8>>) -> io::Result<Option<Journal>> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+pub(super) fn reattaches_wake(directory: &Path) -> io::Result<bool> {
+    Ok(read_journal(directory)?
+        .is_some_and(|journal| journal.resumes_checkpoint() && journal.lease.is_none()))
+}
+
 pub(super) fn has_marker(directory: &Path) -> io::Result<bool> {
     Ok(read_journal(directory)?
         .is_some_and(|journal| !matches!(journal.phase, Phase::Awake | Phase::AbortingCapture)))
@@ -435,6 +444,10 @@ thread_local! {
     pub(super) static FILL_SLEEP_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_COLD_WAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static HOLD_SAVED_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_WAKE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_WAKE_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static EXIT_DURING_WAKE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_WAKE_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_WAKE_UPLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -475,6 +488,10 @@ fn probe_error(error: io::Error) -> VmmError {
 }
 
 impl Journal {
+    fn resumes_checkpoint(&self) -> bool {
+        self.phase == Phase::Waking && self.resume_checkpoint && self.memory_bytes != 0
+    }
+
     fn invalidate_backup_epoch(&mut self, now: u64) {
         self.parked_at_ms = Some(now.max(self.parked_at_ms.unwrap_or_default().saturating_add(1)));
     }
@@ -721,6 +738,15 @@ fn recover_one(
     }
     let live = survivor_populated(cgroups, physical)?;
     if live
+        && journal.resumes_checkpoint()
+        && journal.lease.is_none()
+        && journal.compatibility.boot_id == boot_id
+    {
+        // Startup still verifies process identity, network and firewall before
+        // it can finish waking. Hosted compute has a separate owner watchdog.
+        return Ok(None);
+    }
+    if live
         && matches!(journal.phase, Phase::Capturing | Phase::AbortingCapture)
         && journal.lease.is_none()
         && journal.compatibility.boot_id == boot_id
@@ -759,12 +785,22 @@ fn normalize_departed_journal(
         Some(Phase::Asleep) if journal.phase == Phase::Loading => {
             journal.phase = Phase::Asleep;
         }
+        Some(Phase::Failed)
+            if journal.resumes_checkpoint()
+                && root.join(SLEEP_MEMORY).try_exists()?
+                && root.join(SLEEP_VMSTATE).try_exists()? =>
+        {
+            // A loader cannot run with either checkpoint name present.
+            journal.phase = Phase::Asleep;
+            journal.resume_checkpoint = false;
+        }
         Some(Phase::Failed) if journal.phase != Phase::Failed => {
             discard_files(root)?;
             if journal.phase.guest_may_have_written() {
                 journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
             }
             journal.phase = Phase::Failed;
+            journal.resume_checkpoint = false;
             journal.memory_bytes = 0;
             journal.state_bytes = 0;
         }
@@ -887,7 +923,7 @@ impl Machine {
         }
     }
 
-    fn set_sleep_state(&self, state: Option<SleepState>) {
+    pub(super) fn set_sleep_state(&self, state: Option<SleepState>) {
         let value = match state {
             None | Some(SleepState::Awake) => 0,
             Some(SleepState::Sleeping) => 1,
@@ -1075,6 +1111,7 @@ fn seal_snapshot(path: &Path, created: &File, uid: u32) -> io::Result<u64> {
     Ok(actual.len())
 }
 
+#[cfg(test)]
 fn idle_for_sleep(activity: &SandboxActivity, policy: pp_profile::SleepPolicy) -> bool {
     policy.enabled && activity_refusal(activity, policy).is_none()
 }
@@ -1445,7 +1482,10 @@ impl Firecracker {
         self.check_sleep_enabled(&vm)?;
         self.check_sleep_upgrade(id)?;
         self.check_idle_capture(&vm, automatic, true)?;
-        let _lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        let _lifecycle = vm.lifecycle.try_lock().map_err(|_| {
+            tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "lifecycle_lock", "sleep refused");
+            VmmError::SleepBusy
+        })?;
         self.check_idle_capture(&vm, automatic, true)?;
         if automatic.is_some() && vm.releases_compute() {
             return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AlreadyParked));
@@ -1478,15 +1518,18 @@ impl Firecracker {
             // so a wait RPC cannot lose its signal before capture starts.
             let cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
             if automatic.is_none() && *cancelled >= started {
+                tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "request_race", "sleep refused");
                 return Err(VmmError::SleepBusy);
             }
             vm.sleep_demand.store(CAPTURING, Ordering::Release);
         }
-        if vm
-            .guest_operations
-            .compare_exchange(0, BLOCK_GUESTS, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if let Err(active) = vm.guest_operations.compare_exchange(
+            0,
+            BLOCK_GUESTS,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "guest_operation", guest_operations = active, "sleep refused");
             vm.sleep_demand.store(0, Ordering::Release);
             return Err(VmmError::SleepBusy);
         }
@@ -1521,6 +1564,7 @@ impl Firecracker {
                 return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request));
             }
         } else if vm.sleep_capture_cancelled() {
+            tracing::debug!(name: "sleep_refused", instance = %vm.record.id, reason = "request_race", "sleep refused");
             return Err(VmmError::SleepBusy);
         }
         Ok(())
@@ -1669,15 +1713,24 @@ impl Firecracker {
                 }
             })
         };
-        let check_activity = |activity: &SandboxActivity| match activity_refusal(activity, policy) {
-            Some(reason) if automatic.is_some() => Err(VmmError::IdleSleepRefused(reason)),
-            _ if !idle_for_sleep(activity, policy) => Err(VmmError::SleepBusy),
-            _ => Ok(()),
+        let check_activity = |sync_disks, timeout| {
+            let activity = probe(sync_disks, timeout)?;
+            if let Some(reason) = activity_refusal(&activity, policy) {
+                tracing::debug!(name: "sleep_refused", sandbox = %id, ?reason, sync_disks,
+                    cpu_busy_percent = ?activity.cpu_busy_percent, background_processes = ?activity.background_processes,
+                    connections = ?activity.network_may_be_active, "sleep refused");
+                return Err(if automatic.is_some() {
+                    VmmError::IdleSleepRefused(reason)
+                } else {
+                    VmmError::SleepBusy
+                });
+            }
+            Ok(())
         };
-        check_activity(&probe(false, probe_timeout)?)?;
+        check_activity(false, probe_timeout)?;
         // Flush before taking the host-wide writer so a slow probe can be bypassed.
         self.check_idle_capture(vm, automatic, true)?;
-        check_activity(&probe(true, probe_timeout)?)?;
+        check_activity(true, probe_timeout)?;
         let sampled = Instant::now();
         #[cfg(test)]
         let sampled = if STALE_IDLE_REPORT.with(std::cell::Cell::get) {
@@ -1724,6 +1777,7 @@ impl Firecracker {
             lease,
             cold_attempts: 0,
             retry_cold_at_ms: 0,
+            resume_checkpoint: false,
             cold_boot: previous.as_ref().and_then(Journal::cold_boot),
         };
         // Reserve a synced awake record before pausing. Replacing the marker
@@ -1751,7 +1805,7 @@ impl Firecracker {
                     ));
                 }
             } else {
-                check_activity(&probe(true, Duration::from_secs(5))?)?;
+                check_activity(true, Duration::from_secs(5))?;
             }
             self.check_idle_capture(vm, automatic, true)?;
             self.check_sleep_upgrade(id)?;
@@ -1982,6 +2036,7 @@ impl Firecracker {
             journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
         }
         journal.phase = Phase::Failed;
+        journal.resume_checkpoint = false;
         journal.memory_bytes = 0;
         journal.state_bytes = 0;
         journal.save(&vm.directory)?;
@@ -2011,11 +2066,17 @@ impl Firecracker {
                     journal.phase == Phase::Awake && journal.memory_bytes != 0
                 }));
         }
-        if vm.wake_ready.load(Ordering::Acquire) && vm.alive().map_err(driver_error)? {
+        if vm.sleep_state() == Some(SleepState::Waking) && vm.alive().map_err(driver_error)? {
             let mut journal = read_journal(&vm.directory)
                 .map_err(driver_error)?
                 .ok_or_else(|| VmmError::Driver("missing sleep journal".into()))?;
-            return self.finish_wake(&vm, &mut journal);
+            return self.continue_wake(&vm, &mut journal, allow_memory_loss);
+        }
+        if vm.sleep_state() == Some(SleepState::Waking) && !vm.releases_compute() {
+            let mut journal = read_journal(&vm.directory)
+                .map_err(driver_error)?
+                .ok_or_else(|| VmmError::Driver("missing sleep journal".into()))?;
+            self.fail_sleep(&vm, &mut journal).map_err(driver_error)?;
         }
         vm.wake_ready.store(false, Ordering::Release);
         if vm.sleep_state() == Some(SleepState::Sleeping) {
@@ -2083,6 +2144,8 @@ impl Firecracker {
                 Err(error) => return Err(error),
             }
         }
+        #[cfg(test)]
+        checkpoint_test_fault("wake_requested");
         let memory_restored = if now >= journal.asleep_until_ms {
             false
         } else {
@@ -2170,10 +2233,7 @@ impl Firecracker {
                 }
             }
             if memory_restored {
-                if let Err(error) = vm.checkpoint_api(CheckpointCall::LoadPaused, check) {
-                    wake_unconfirmed = true;
-                    return Err(error);
-                }
+                vm.checkpoint_api(CheckpointCall::LoadPaused, check)?;
                 #[cfg(test)]
                 checkpoint_test_fault("loaded");
                 vm.update_disk_rate_limit(vm.disk_rate_limit()?, true, check)?;
@@ -2184,50 +2244,20 @@ impl Firecracker {
                     .record
                     .network
                     .prepare_restore_probe(&self.host_network, &vm.record.config.egress)?;
-                journal.phase = Phase::Waking;
-                journal.save(&vm.directory)?;
+                let mut committing = journal.clone();
+                committing.phase = Phase::Waking;
+                committing.resume_checkpoint = true;
+                #[cfg(test)]
+                if FAIL_WAKE_COMMIT.with(std::cell::Cell::get) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                committing.save(&vm.directory)?;
+                journal = committing;
                 #[cfg(test)]
                 checkpoint_test_fault("consumed_names_present");
-                discard_files(vm.root())?;
-                #[cfg(test)]
-                checkpoint_test_fault("consumed");
+                self.start_restored_checkpoint(&vm, check)?;
                 wake_unconfirmed = true;
-                vm.checkpoint_api(CheckpointCall::ResumeConsumed, check)?;
-                #[cfg(test)]
-                checkpoint_test_fault("resumed");
-                vm.wait_guest(None, check)?;
-                let mut seed = [0; 32];
-                File::open("/dev/urandom")?.read_exact(&mut seed)?;
-                if !matches!(
-                    vm.guest(
-                        Request::Wake {
-                            unix_ns: unix_time_ns()?,
-                            seed
-                        },
-                        Duration::from_secs(3),
-                        None
-                    )?,
-                    Reply::WakeReady
-                ) {
-                    return Err(io::Error::other(
-                        "guest wake clock or entropy initialization failed",
-                    ));
-                }
-                #[cfg(test)]
-                if DROP_WAKE_ACK.with(std::cell::Cell::get) {
-                    return Err(io::Error::other("injected lost guest Wake confirmation"));
-                }
-                if let Some(probe) = probe {
-                    match probe.observe() {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            tracing::warn!(name: "wake_network_no_reply", sandbox = %id, "wake network probe did not receive a reply")
-                        }
-                        Err(error) => {
-                            tracing::warn!(sandbox = %id, %error, "wake network probe could not observe a reply")
-                        }
-                    }
-                }
+                self.confirm_restored_guest(&vm, check, probe)?;
             } else {
                 discard_files(vm.root())?;
                 journal.memory_bytes = 0;
@@ -2249,7 +2279,14 @@ impl Firecracker {
             Ok(())
         })();
         if let Err(error) = result {
-            if journal.phase == Phase::Loading && !wake_unconfirmed {
+            if journal.resumes_checkpoint()
+                && !wake_unconfirmed
+                && vm.alive().map_err(driver_error)?
+            {
+                tracing::warn!(sandbox = %id, %error, "checkpoint loader needs a wake retry");
+                return Err(VmmError::SleepBusy);
+            }
+            if journal.phase == Phase::Loading {
                 self.release_sleep_compute(&vm).map_err(driver_error)?;
                 self.leases.remove(id);
                 journal.phase = Phase::Asleep;
@@ -2281,37 +2318,194 @@ impl Firecracker {
             return Err(driver_error(error));
         }
         vm.wake_ready.store(true, Ordering::Release);
-        self.finish_wake(&vm, &mut journal)
+        self.finish_wake(&vm, &mut journal, allow_memory_loss)
     }
 
-    fn finish_wake(&self, vm: &Machine, journal: &mut Journal) -> Result<bool, VmmError> {
-        if vm.lease_expired.load(Ordering::Acquire) {
+    fn start_restored_checkpoint(&self, vm: &Machine, check: CreateCheck<'_>) -> io::Result<()> {
+        discard_files(vm.root())?;
+        #[cfg(test)]
+        if FAIL_WAKE_RESUME.with(std::cell::Cell::get) {
+            return Err(io::Error::other("injected checkpoint resume failure"));
+        }
+        #[cfg(test)]
+        checkpoint_test_fault("consumed");
+        match vm.state(check, Duration::from_secs(3))?.as_str() {
+            "Paused" => vm.checkpoint_api(CheckpointCall::ResumeConsumed, check)?,
+            "Running" => {}
+            _ => return Err(io::Error::other("invalid checkpoint loader state")),
+        }
+        #[cfg(test)]
+        checkpoint_test_fault("resumed");
+        Ok(())
+    }
+
+    fn confirm_restored_guest(
+        &self,
+        vm: &Machine,
+        check: CreateCheck<'_>,
+        probe: Option<super::network::restore_probe::RestoreProbe<'_>>,
+    ) -> io::Result<()> {
+        vm.wait_guest(None, check)?;
+        let mut seed = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut seed)?;
+        if !matches!(
+            vm.guest(
+                Request::Wake {
+                    unix_ns: unix_time_ns()?,
+                    seed
+                },
+                Duration::from_secs(3),
+                None,
+            )?,
+            Reply::WakeReady
+        ) {
+            return Err(io::Error::other(
+                "guest wake clock or entropy initialization failed",
+            ));
+        }
+        #[cfg(test)]
+        if DROP_WAKE_ACK.with(std::cell::Cell::get) {
+            return Err(io::Error::other("injected lost guest Wake confirmation"));
+        }
+        #[cfg(test)]
+        checkpoint_test_fault("wake_acknowledged");
+        if let Some(probe) = probe {
+            #[cfg(test)]
+            if EXIT_DURING_WAKE_PROBE.with(std::cell::Cell::get) {
+                vm.terminate()?;
+            }
+            match probe.observe() {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(name: "wake_network_no_reply", sandbox = %vm.record.id, "wake network probe did not receive a reply");
+                }
+                Err(error) => {
+                    tracing::warn!(sandbox = %vm.record.id, %error, "wake network probe could not observe a reply");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn continue_wake(
+        &self,
+        vm: &Machine,
+        journal: &mut Journal,
+        allow_memory_loss: bool,
+    ) -> Result<bool, VmmError> {
+        journal.refresh_lease(&vm.directory).map_err(driver_error)?;
+        if vm.lease_expired.load(Ordering::Acquire)
+            || journal
+                .lease
+                .is_some_and(|lease| lease.due(self.boot_id, journal.compatibility.boot_id))
+        {
+            return Err(VmmError::NotFound(journal.id));
+        }
+        if !vm.wake_ready.load(Ordering::Acquire) {
+            if !journal.resumes_checkpoint() {
+                return Err(VmmError::SleepBusy);
+            }
+            let check = CreateCheck::default().for_sandbox(journal.id);
+            let result = (|| {
+                vm.record
+                    .network
+                    .set_host_link_up(&self.host_network, false)?;
+                let probe = vm
+                    .record
+                    .network
+                    .prepare_restore_probe(&self.host_network, &vm.record.config.egress)?;
+                self.start_restored_checkpoint(vm, check)?;
+                self.confirm_restored_guest(vm, check, probe)
+            })();
+            if let Err(error) = result {
+                tracing::warn!(sandbox = %journal.id, %error, "checkpoint wake recovery will retry");
+                if !vm.alive().map_err(driver_error)? {
+                    return self.dead_wake(vm, journal, allow_memory_loss);
+                }
+                return Err(VmmError::SleepBusy);
+            }
+            vm.wake_ready.store(true, Ordering::Release);
+        }
+        self.finish_wake(vm, journal, allow_memory_loss)
+    }
+
+    pub(super) fn recover_waking_guests(&self) -> Result<(), VmmError> {
+        let waking: Vec<_> = self
+            .machines()?
+            .iter()
+            .filter_map(|(&id, vm)| (vm.sleep_state() == Some(SleepState::Waking)).then_some(id))
+            .collect();
+        for id in waking {
+            if let Err(error) = self.unpark(id, false, false) {
+                tracing::warn!(sandbox = %id, %error, "reattached wake needs a retry");
+            }
+        }
+        Ok(())
+    }
+
+    fn dead_wake(
+        &self,
+        vm: &Machine,
+        journal: &mut Journal,
+        allow_memory_loss: bool,
+    ) -> Result<bool, VmmError> {
+        tracing::warn!(sandbox = %journal.id, "Firecracker exited while waking");
+        self.fail_sleep(vm, journal).map_err(driver_error)?;
+        Err(if allow_memory_loss {
+            VmmError::SleepBusy
+        } else {
+            VmmError::WakeMemoryLossRequired
+        })
+    }
+
+    fn finish_wake(
+        &self,
+        vm: &Machine,
+        journal: &mut Journal,
+        allow_memory_loss: bool,
+    ) -> Result<bool, VmmError> {
+        if vm.lease_expired.load(Ordering::Acquire)
+            || journal
+                .lease
+                .is_some_and(|lease| lease.due(self.boot_id, journal.compatibility.boot_id))
+        {
             return Err(VmmError::NotFound(journal.id));
         }
         if !vm.alive().map_err(driver_error)? {
-            return Err(VmmError::NotFound(journal.id));
+            return self.dead_wake(vm, journal, allow_memory_loss);
         }
-        // Save the live state before opening the uplink. If either operation
-        // fails, a later wake can finish with this same VM instead of cold booting.
-        journal.mapped_mib = journal.storage_mib();
-        journal.phase = Phase::Awake;
-        let result = journal.save(&vm.directory).and_then(|()| {
+        let mut awake = journal.clone();
+        awake.mapped_mib = awake.storage_mib();
+        awake.phase = Phase::Awake;
+        awake.resume_checkpoint = false;
+        // Startup finds the committed loader until both the guest and its
+        // uplink are ready. No request is admitted until Awake is durable.
+        let result = (|| {
             #[cfg(test)]
             if FAIL_WAKE_UPLINK.with(std::cell::Cell::get) {
                 return Err(io::Error::other("injected wake uplink failure"));
             }
-            vm.record.network.set_host_link_up(&self.host_network, true)
-        });
+            vm.record.network.open_verified_link(&self.host_network)?;
+            #[cfg(test)]
+            checkpoint_test_fault("uplink_up");
+            #[cfg(test)]
+            if FAIL_WAKE_FINISH.with(std::cell::Cell::get) {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            awake.save(&vm.directory)
+        })();
         if let Err(error) = result {
             tracing::warn!(sandbox = %journal.id, %error, "could not finish wake; keeping the guest");
             return Err(VmmError::SleepBusy);
         }
+        #[cfg(test)]
+        checkpoint_test_fault("wake_persisted");
         vm.wake_ready.store(false, Ordering::Release);
         vm.sleep_image_mib
-            .store(journal.storage_mib(), Ordering::Release);
+            .store(awake.storage_mib(), Ordering::Release);
         vm.set_sleep_state(None);
         vm.admit_guests();
-        Ok(journal.memory_bytes != 0)
+        Ok(awake.memory_bytes != 0)
     }
 
     fn claim_wake_slot(&self) -> Result<WakeSlot<'_>, VmmError> {
@@ -2474,6 +2668,17 @@ impl Firecracker {
                 .is_ok_and(|machines| machines.values().any(|vm| vm.sleep_state().is_some()))
     }
 
+    // The delete handshake holds the lifecycle lock. Unpublish an unfinished
+    // wake before final backup so delete never has to wait for its uplink.
+    pub(super) fn stop_wake_for_delete(&self, vm: &Machine) -> Result<(), VmmError> {
+        if vm.sleep_state() == Some(SleepState::Waking)
+            && let Ok(Some(mut journal)) = read_journal(&vm.directory)
+        {
+            self.fail_sleep(vm, &mut journal).map_err(driver_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn expire_sleep(&self, vm: &Arc<Machine>) -> Result<bool, VmmError> {
         let Ok(_guard) = vm.lifecycle.try_lock() else {
             return Ok(true);
@@ -2494,8 +2699,15 @@ impl Firecracker {
             }
             return Ok(false);
         }
+        let live_wake = vm.sleep_state() == Some(SleepState::Waking)
+            && vm.alive().map_err(driver_error)?
+            && !vm.lease_expired.load(Ordering::Acquire);
         let mut journal = match read_journal(&vm.directory) {
             Ok(Some(journal)) => journal,
+            Err(error) if live_wake => return Err(driver_error(error)),
+            Ok(None) if live_wake => {
+                return Err(VmmError::Driver("missing live wake journal".into()));
+            }
             Err(error) if error.kind() != io::ErrorKind::InvalidData => {
                 return Err(driver_error(error));
             }
@@ -2512,6 +2724,27 @@ impl Firecracker {
             }
         };
         journal.refresh_lease(&vm.directory).map_err(driver_error)?;
+        if let Some(lease) = journal.lease
+            && (vm.lease_expired.load(Ordering::Acquire)
+                || lease.due(self.boot_id, journal.compatibility.boot_id))
+        {
+            self.fail_sleep(vm, &mut journal).map_err(driver_error)?;
+            retained::expire_sleeping_lease(
+                &vm.directory,
+                journal.compatibility.boot_id,
+                lease.lease,
+                lease.boot_ms,
+            )
+            .map_err(driver_error)?;
+            vm.lease_expired.store(true, Ordering::Release);
+            self.retire_locked(journal.id, vm)?;
+            return Ok(false);
+        }
+        if live_wake {
+            // The caller can retry a single bounded wake. Keep the live VM and
+            // let the independent lease watchdog enforce expiry.
+            return Ok(false);
+        }
         if vm.releases_compute() {
             normalize_departed_journal(&vm.directory, vm.root(), &mut journal)
                 .map_err(driver_error)?;
@@ -2529,21 +2762,7 @@ impl Firecracker {
                 _ => self.fail_sleep(vm, &mut journal).map_err(driver_error)?,
             }
         }
-        if let Some(lease) = journal.lease
-            && lease.due(self.boot_id, journal.compatibility.boot_id)
-        {
-            self.fail_sleep(vm, &mut journal).map_err(driver_error)?;
-            retained::expire_sleeping_lease(
-                &vm.directory,
-                journal.compatibility.boot_id,
-                lease.lease,
-                lease.boot_ms,
-            )
-            .map_err(driver_error)?;
-            vm.lease_expired.store(true, Ordering::Release);
-            self.retire_locked(journal.id, vm)?;
-        } else if journal.phase == Phase::Asleep && crate::unix_millis()? >= journal.asleep_until_ms
-        {
+        if journal.phase == Phase::Asleep && crate::unix_millis()? >= journal.asleep_until_ms {
             self.fail_sleep(vm, &mut journal).map_err(driver_error)?;
         }
         Ok(false)

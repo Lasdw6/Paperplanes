@@ -715,27 +715,44 @@ fn background_processes() -> io::Result<usize> {
 }
 
 fn cpu_busy_percent() -> io::Result<u8> {
-    fn sample() -> io::Result<(u64, u64)> {
+    fn sample() -> io::Result<([u64; 8], (u64, u64))> {
         let stat = fs::read_to_string("/proc/stat")?;
-        cpu_ticks(stat.lines().next().ok_or(io::ErrorKind::InvalidData)?)
+        let cpu = cpu_ticks(stat.lines().next().ok_or(io::ErrorKind::InvalidData)?)?;
+        let disk = disk_bytes(&fs::read_to_string("/proc/diskstats")?)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok((cpu, disk))
     }
-    let before = sample()?;
+    let (before_cpu, before_disk) = sample()?;
     std::thread::sleep(std::time::Duration::from_millis(750));
-    let after = sample()?;
-    let elapsed = after
-        .0
-        .checked_sub(before.0)
-        .filter(|elapsed| *elapsed > 0)
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let busy = after
-        .1
-        .checked_sub(before.1)
-        .filter(|busy| *busy <= elapsed)
-        .ok_or(io::ErrorKind::InvalidData)?;
-    Ok(busy.saturating_mul(100).div_ceil(elapsed) as u8)
+    let (after_cpu, after_disk) = sample()?;
+    activity_percent(before_cpu, after_cpu, before_disk, after_disk)
 }
 
-fn cpu_ticks(line: &str) -> io::Result<(u64, u64)> {
+fn activity_percent(
+    before: [u64; 8],
+    after: [u64; 8],
+    before_disk: (u64, u64),
+    after_disk: (u64, u64),
+) -> io::Result<u8> {
+    let mut ticks = after;
+    for (tick, previous) in ticks.iter_mut().zip(before) {
+        *tick = tick
+            .checked_sub(previous)
+            .ok_or(io::ErrorKind::InvalidData)?;
+    }
+    // Linux already includes guest and guest_nice in user and nice.
+    let [user, nice, system, idle, iowait, irq, softirq, steal] = ticks;
+    let busy = user + nice + system + iowait + irq + softirq;
+    let available = busy + idle;
+    // A heavily throttled guest can have too few ticks to show work reliably.
+    // Direct disk I/O also counts when the CPU spends little time waiting.
+    if available < 5 || available <= steal / 19 || before_disk != after_disk {
+        return Ok(100);
+    }
+    Ok(busy.saturating_mul(100).div_ceil(available) as u8)
+}
+
+fn cpu_ticks(line: &str) -> io::Result<[u64; 8]> {
     let mut fields = line.split_ascii_whitespace();
     if fields.next() != Some("cpu") {
         return Err(io::ErrorKind::InvalidData.into());
@@ -747,19 +764,37 @@ fn cpu_ticks(line: &str) -> io::Result<(u64, u64)> {
             .and_then(|value| value.parse().ok())
             .ok_or(io::ErrorKind::InvalidData)?;
     }
-    // user, nice, system, idle, iowait, irq, softirq, steal. Linux
-    // already includes guest and guest_nice in user and nice.
-    let [user, nice, system, _, _, irq, softirq, _] = ticks;
-    Ok((ticks.iter().sum(), user + nice + system + irq + softirq))
+    Ok(ticks)
 }
 
 #[test]
-fn cpu_sample_counts_guest_work_and_excludes_wait_and_steal() {
+fn cpu_sample_refuses_work_even_when_host_time_is_stolen() {
+    let disk = (512, 1024);
+    for (line, after_disk, percent) in [
+        ("cpu 0 0 0 75 0 0 0 0", disk, 0),
+        ("cpu 75 0 0 0 0 0 0 0", disk, 100),
+        ("cpu 31 0 44 0 0 0 0 0", disk, 100),
+        ("cpu 3 0 0 0 0 0 0 72", disk, 100),
+        ("cpu 13 0 0 39 0 0 0 248", disk, 25),
+        ("cpu 75 0 0 225 0 0 0 0", disk, 25),
+        ("cpu 0 0 0 63 12 0 0 0", disk, 16),
+        ("cpu 0 0 0 75 0 0 0 0", (512, 2048), 100),
+        ("cpu 0 0 0 2 0 0 0 73", disk, 100),
+        ("cpu 0 0 0 75 0 0 0 0", (1024, 1024), 100),
+    ] {
+        let ticks = cpu_ticks(line).unwrap();
+        assert_eq!(
+            activity_percent([0; 8], ticks, disk, after_disk).unwrap(),
+            percent,
+            "{line}"
+        );
+    }
     assert_eq!(
         cpu_ticks("cpu 5 1 3 100 200 2 4 300 5 1").unwrap(),
-        (615, 15)
+        [5, 1, 3, 100, 200, 2, 4, 300],
     );
     assert!(cpu_ticks("cpu 5 1 3 100").is_err());
+    assert!(activity_percent([1; 8], [0; 8], disk, disk).is_err());
 }
 
 fn tcp_may_be_active() -> io::Result<bool> {

@@ -45,6 +45,15 @@ impl Drop for ProbeResources<'_> {
 }
 
 impl Network {
+    pub(in crate::firecracker) fn clear_interrupted_restore_probe(
+        &self,
+        host: &HostNetwork,
+    ) -> io::Result<()> {
+        self.install_policy(host, &format!("destroy table inet {TABLE}"))?;
+        let address = format!("{PROBE_IP}/32");
+        self.ns(host, &["ip", "addr", "flush", "dev", "lo", "to", &address])
+    }
+
     pub(in crate::firecracker) fn prepare_restore_probe<'a>(
         &'a self,
         host: &'a HostNetwork,
@@ -59,7 +68,7 @@ impl Network {
             ));
         }
         let address = format!("{PROBE_IP}/32");
-        self.ns(host, &["ip", "addr", "add", &address, "dev", "lo"])?;
+        self.ns(host, &["ip", "addr", "replace", &address, "dev", "lo"])?;
         let mut probe = ProbeResources {
             network: self,
             host,
@@ -89,7 +98,8 @@ impl Network {
         // counter neither accepts traffic nor changes the egress policy.
         let tap = probe.network.tap();
         probe.network.install_policy(probe.host, &format!(
-            "table inet {TABLE} {{
+            "destroy table inet {TABLE}
+            table inet {TABLE} {{
                 counter observed {{}}
                 chain observe {{
                     type filter hook prerouting priority -310; policy accept;
@@ -109,20 +119,8 @@ impl Network {
 
 impl RestoreProbe<'_> {
     pub(in crate::firecracker) fn observe(&self) -> io::Result<bool> {
-        // Resolve the guest after Wake so the ARP request replaces any
-        // gateway MAC cached by the restored guest.
-        self.resources.network.ns(
-            self.resources.host,
-            &[
-                "ip",
-                "neigh",
-                "flush",
-                "to",
-                GUEST_IP,
-                "dev",
-                self.resources.network.tap(),
-            ],
-        )?;
+        // The first packet resolves the guest on the fresh TAP. Its ARP
+        // request advertises the replacement gateway MAC to legacy guests.
         let mut request = [0; 16];
         request[0] = 8; // Linux fills in the ICMP identifier and checksum.
         request[6..8].copy_from_slice(&self.sequence.to_be_bytes());

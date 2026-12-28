@@ -1076,16 +1076,26 @@ fn sleep_policy() -> pp_profile::SleepPolicy {
 }
 
 fn sleep_when_ready(node: &Firecracker, id: Uuid, policy: pp_profile::SleepPolicy) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match node.sleep(id, policy) {
-            Ok(()) => return,
-            Err(VmmError::SleepBusy) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(250));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match node.sleep(id, policy) {
+                Ok(()) => return,
+                Err(VmmError::SleepBusy) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Err(error) => panic!(
+                    "sleep failed for {id}: {error:?}; last guest activity: {:?}",
+                    node.sandbox_activity(id),
+                ),
             }
-            Err(error) => panic!("sleep failed for {id}: {error:?}"),
         }
-    }
+    });
 }
 
 fn sleep_enabled_fixture(fixture: &Fixture) -> Arc<Firecracker> {
@@ -1492,9 +1502,11 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
                 }
                 vmm.idle_sleep(id, sleep_policy(), attempt)
             });
-            capture_paused
-                .recv_timeout(Duration::from_secs(20))
-                .unwrap();
+            if let Err(error) = capture_paused.recv_timeout(Duration::from_secs(20)) {
+                drop(release);
+                let result = capture.join().unwrap();
+                panic!("sleep did not reach the pause gate: {error}; result: {result:?}");
+            }
             vmm.cancel_idle_sleep(id, attempt.number).unwrap();
             release.send(()).unwrap();
             assert!(matches!(
@@ -1518,7 +1530,11 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
             });
             vmm.idle_sleep(id, sleep_policy(), attempt())
         });
-        saving.recv_timeout(Duration::from_secs(20)).unwrap();
+        if let Err(error) = saving.recv_timeout(Duration::from_secs(20)) {
+            drop(release);
+            let result = capture.join().unwrap();
+            panic!("sleep did not reach the save gate: {error}; result: {result:?}");
+        }
         // Another sandbox starts waking after this capture has paused.
         vmm.wake_slots.store(1, Ordering::Release);
         release.send(()).unwrap();
@@ -1586,28 +1602,12 @@ fn sleep_wake_recovers_at_durable_boundaries() {
     if let Ok(id) = env::var("PP_SLEEP_TEST_ID") {
         let id = id.parse().unwrap();
         let vmm = sleep_enabled_fixture(&fixture);
+        let _reaper = vmm.start_exit_reaper().unwrap();
         setup_sleep_guest(&vmm, id);
         if env::var("PP_SLEEP_TEST_FAULT").as_deref() != Ok("paused") {
             vmm.install_hosted_lease(id, 180, 240).unwrap();
         }
-        let fault = env::var("PP_SLEEP_TEST_FAULT").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            eprintln!("crash {fault}: sleep attempt {attempts}");
-            match vmm.sleep(id, sleep_policy()) {
-                Ok(()) => break,
-                Err(VmmError::SleepBusy) if Instant::now() < deadline => {
-                    eprintln!("crash {fault}: sleep attempt {attempts} refused");
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Err(error) => panic!(
-                    "could not park before fault {:?}: {error}",
-                    env::var("PP_SLEEP_TEST_FAULT")
-                ),
-            }
-        }
+        sleep_when_ready(&vmm, id, sleep_policy());
         vmm.wake(id, false).unwrap();
         panic!("fault was not reached");
     }
@@ -1615,7 +1615,7 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         ("paused", pp_api::power::SleepState::Awake),
         ("saved", pp_api::power::SleepState::Asleep),
         ("loaded", pp_api::power::SleepState::Asleep),
-        ("consumed_names_present", pp_api::power::SleepState::Failed),
+        ("consumed_names_present", pp_api::power::SleepState::Asleep),
         ("consumed", pp_api::power::SleepState::Failed),
         ("resumed", pp_api::power::SleepState::Failed),
     ] {
@@ -1628,6 +1628,7 @@ fn sleep_wake_recovers_at_durable_boundaries() {
             .unwrap();
         assert_eq!(status.code(), Some(72), "{point}");
         let vmm = sleep_enabled_fixture(&fixture);
+        let _reaper = vmm.start_exit_reaper().unwrap();
         assert_eq!(vmm.sandbox_power(id).unwrap().power, power, "{point}");
         match power {
             pp_api::power::SleepState::Asleep => assert!(vmm.wake(id, false).unwrap()),
@@ -1728,6 +1729,7 @@ fn sleep_wake_controls_cannot_resume_committed_source() {
         vmm.sandbox_power(id).unwrap().power,
         pp_api::power::SleepState::Asleep
     );
+    let _reaper = vmm.start_exit_reaper().unwrap();
     let old_epoch = vmm.sandbox_power(id).unwrap().parked_at_ms.unwrap();
     crate::firecracker::sleep::FAIL_SLEEP_VERIFY.with(|fail| fail.set(true));
     assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
@@ -1891,6 +1893,7 @@ fn sleep_wake_unreadable_image_starts_from_disk() {
     use crate::firecracker::sleep::FAIL_SLEEP_VERIFY;
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     vmm.install_hosted_lease(id, 120, 180).unwrap();
@@ -1924,6 +1927,7 @@ fn sleep_wake_unreadable_image_starts_from_disk() {
 fn sleep_wake_refuses_an_incompatible_or_expired_image() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     for (field, value) in [
@@ -1953,6 +1957,7 @@ fn sleep_wake_refuses_an_incompatible_or_expired_image() {
 fn sleep_wake_after_a_host_reboot_needs_confirmation() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
     for hosted in [false, true] {
         let id = Uuid::new_v4();
         setup_sleep_guest(&vmm, id);
@@ -1988,6 +1993,7 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
 fn sleep_wake_bounds_hosted_cold_start_retries() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     vmm.install_hosted_lease(id, 120, 180).unwrap();
@@ -2322,6 +2328,7 @@ fn sleep_wake_keeps_memory_when_guest_does_not_answer_network_probe() {
 
     let fixture = Fixture::from_env();
     let node = sleep_enabled_fixture(&fixture);
+    let _reaper = node.start_exit_reaper().unwrap();
     let warnings = Arc::new(AtomicUsize::new(0));
     let _subscriber = tracing::subscriber::set_default(
         tracing_subscriber::registry().with(ProbeWarnings(Arc::clone(&warnings))),
@@ -2430,4 +2437,232 @@ fn sleep_capture_errors_leave_the_guest_awake_and_retryable() {
     assert!(node.wake(id, false).unwrap());
     exec(&node, id, "grep -qx before-sleep /dev/shm/sleep-marker");
     node.delete(id).unwrap();
+}
+
+fn configure_wake_egress(config: &mut MachineConfig, mode: &str, port: u16) {
+    config.egress.allowlist.clear();
+    config.egress.mode = match mode {
+        "internet" => pp_profile::EgressMode::Internet,
+        "allowlist" | "closed" => pp_profile::EgressMode::DenyByDefault,
+        _ => panic!("unknown test egress mode {mode}"),
+    };
+    if mode == "allowlist" {
+        config.egress.allowlist.push(pp_profile::EgressRule {
+            host: format!("{}/32", WakeTestPeer::ADDRESS),
+            port: port.try_into().unwrap(),
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_restart_keeps_the_live_loader_and_restores_egress() {
+    const CASE: &str = "firecracker::warm::metal_tests::sleep_wake_restart_keeps_the_live_loader_and_restores_egress";
+    let fixture = Fixture::from_env();
+    if let Ok(id) = env::var("PP_WAKE_RECOVERY_TEST_ID") {
+        let id = id.parse().unwrap();
+        let mode = env::var("PP_WAKE_RECOVERY_TEST_MODE").unwrap();
+        let port = env::var("PP_WAKE_RECOVERY_TEST_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let node = sleep_enabled_fixture(&fixture);
+        let _reaper = node.start_exit_reaper().unwrap();
+        let (_, mut config) = profile_and_config(&node);
+        configure_wake_egress(&mut config, &mode, port);
+        node.create(id, &config).unwrap();
+        node.start(id).unwrap();
+        exec(&node, id, "echo live-loader >/dev/shm/wake-marker");
+        sleep_when_ready(&node, id, sleep_policy());
+        node.wake(id, false).unwrap();
+        panic!("fault was not reached");
+    }
+
+    let peer = WakeTestPeer::start();
+    for mode in ["internet", "allowlist", "closed"] {
+        for point in [
+            "wake_requested",
+            "loaded",
+            "consumed_names_present",
+            "consumed",
+            "resumed",
+            "wake_acknowledged",
+            "uplink_up",
+            "wake_persisted",
+        ] {
+            let id = Uuid::new_v4();
+            let status = Command::new(env::current_exe().unwrap())
+                .args(["--ignored", "--exact", CASE, "--nocapture"])
+                .env("PP_SLEEP_TEST_FAULT", point)
+                .env("PP_WAKE_RECOVERY_TEST_ID", id.to_string())
+                .env("PP_WAKE_RECOVERY_TEST_MODE", mode)
+                .env("PP_WAKE_RECOVERY_TEST_PORT", peer.port.to_string())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(72), "{mode}, {point}");
+            let node = sleep_enabled_fixture(&fixture);
+            let _reaper = node.start_exit_reaper().unwrap();
+            assert_eq!(node.power(id).unwrap().boot, 1, "{mode}, {point}");
+            assert!(node.wake(id, false).unwrap(), "{mode}, {point}");
+            exec(&node, id, "grep -qx live-loader /dev/shm/wake-marker");
+            assert_eq!(
+                peer.can_connect(&node, id, WakeTestPeer::ADDRESS),
+                mode != "closed",
+                "{mode}, {point}"
+            );
+            assert_eq!(
+                peer.can_connect(&node, id, WakeTestPeer::SECOND_ADDRESS),
+                mode == "internet",
+                "{mode}, {point}"
+            );
+            node.delete(id).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_reaper_preserves_waking_guests_and_enforces_leases() {
+    use crate::firecracker::sleep::{
+        FAIL_WAKE_COMMIT, FAIL_WAKE_FINISH, FAIL_WAKE_RESUME, FAIL_WAKE_UPLINK,
+    };
+    use pp_api::power::SleepState;
+
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let _reaper = node.start_exit_reaper().unwrap();
+    for (fault, expire, delete) in [
+        (&FAIL_WAKE_COMMIT, false, false),
+        (&FAIL_WAKE_FINISH, false, false),
+        (&FAIL_WAKE_RESUME, false, false),
+        (&FAIL_WAKE_UPLINK, false, true),
+        (&FAIL_WAKE_UPLINK, true, false),
+    ] {
+        let id = Uuid::new_v4();
+        let (_, mut config) = profile_and_config(&node);
+        configure_wake_egress(&mut config, "closed", 0);
+        node.create(id, &config).unwrap();
+        node.start(id).unwrap();
+        let started = node.install_hosted_lease(id, 120, 240).unwrap();
+        exec(&node, id, "echo retained >/dev/shm/wake-marker");
+        sleep_when_ready(&node, id, sleep_policy());
+        let vm = node.machine(id).unwrap();
+        fault.with(|fail| fail.set(true));
+        let result = node.wake_managed(id, true);
+        if std::ptr::eq(fault, &FAIL_WAKE_COMMIT) {
+            assert!(result.is_err());
+            assert_eq!(node.power(id).unwrap().power, SleepState::Asleep);
+            assert!(vm.root().join("sleep-memory").exists());
+        } else {
+            assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+            // Multiple production reaper ticks must leave a live wake alone.
+            thread::sleep(Duration::from_millis(1_100));
+            assert!(vm.alive().unwrap());
+            assert_eq!(node.power(id).unwrap().power, SleepState::Waking);
+            assert!(node.sleep(id, sleep_policy()).is_err());
+            assert!(node.guest(id, Request::Health).is_err());
+            assert!(matches!(
+                node.wake_managed(id, true),
+                Err(VmmError::SleepBusy)
+            ));
+        }
+        fault.with(|fail| fail.set(false));
+        if expire {
+            let lease = VmLease {
+                revision: 2,
+                expires_at_ms: (started + 1).max(crate::unix_millis().unwrap() + 750),
+            };
+            assert!(node.set_hosted_lease(id, lease).unwrap());
+            wait_for(|| {
+                matches!(
+                    node.hosted_lease_status(id),
+                    Ok(LeaseStatus::Retired { expired: true, .. })
+                )
+            });
+            assert!(!vm.alive().unwrap());
+            assert!(node.release_hosted_disk(id).unwrap());
+        } else {
+            if !delete {
+                assert!(node.wake_managed(id, true).unwrap());
+                assert_eq!(node.power(id).unwrap().boot, 1);
+                exec(&node, id, "grep -qx retained /dev/shm/wake-marker");
+            }
+            if delete {
+                node.wait_idle_sleep(id, crate::create_clock_us(), true)
+                    .unwrap();
+                assert!(!vm.alive().unwrap());
+                if env::var_os("PP_SLEEP_XFS").is_some() {
+                    assert!(node.capture_disk(id).is_ok());
+                }
+            }
+            node.delete(id).unwrap();
+            assert!(!vm.alive().unwrap());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_exit_during_probe_can_retry_from_disk() {
+    use crate::firecracker::sleep::EXIT_DURING_WAKE_PROBE;
+
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let _reaper = node.start_exit_reaper().unwrap();
+    let id = Uuid::new_v4();
+    let (_, mut config) = profile_and_config(&node);
+    configure_wake_egress(&mut config, "internet", 0);
+    node.create(id, &config).unwrap();
+    node.start(id).unwrap();
+    node.install_hosted_lease(id, 120, 240).unwrap();
+    exec(&node, id, "echo retained >/dev/shm/wake-marker");
+    sleep_when_ready(&node, id, sleep_policy());
+    EXIT_DURING_WAKE_PROBE.with(|fail| fail.set(true));
+    let result = node.wake_managed(id, true);
+    EXIT_DURING_WAKE_PROBE.with(|fail| fail.set(false));
+    assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+    assert!(!node.wake_managed(id, true).unwrap());
+    assert_eq!(node.power(id).unwrap().boot, 2);
+    exec(&node, id, "test ! -e /dev/shm/wake-marker");
+    node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and a fixture with the current pp-guest"]
+fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let _reaper = node.start_exit_reaper().unwrap();
+    for (vcpu, quota, work) in [
+        (1, None, "while :; do :; done"),
+        (1, None, "while :; do /bin/true; done"),
+        (1, Some("4000 100000"), "while :; do :; done"),
+        (4, Some("18000 100000"), "while :; do :; done"),
+        (4, None, "while :; do :; done"),
+        (
+            1,
+            None,
+            "while :; do dd if=/dev/zero of=/root/activity bs=1M count=32 oflag=direct; done",
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        let (_, mut config) = profile_and_config(&node);
+        configure_wake_egress(&mut config, "closed", 0);
+        config.resources.vcpu = serde_json::from_value(serde_json::json!(vcpu)).unwrap();
+        node.create(id, &config).unwrap();
+        node.start(id).unwrap();
+        sleep_when_ready(&node, id, sleep_policy());
+        assert!(node.wake(id, false).unwrap());
+        exec(&node, id, &format!("({work}) >/dev/null 2>&1 &"));
+        if let Some(quota) = quota {
+            let group = crate::firecracker::host::cgroup_root()
+                .join(node.machine(id).unwrap().record.id.to_string());
+            fs::write(group.join("cpu.max"), quota).unwrap();
+        }
+        assert!(
+            matches!(node.sleep(id, sleep_policy()), Err(VmmError::SleepBusy)),
+            "{vcpu} {quota:?} {work}"
+        );
+        node.delete(id).unwrap();
+    }
 }

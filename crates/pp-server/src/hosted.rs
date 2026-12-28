@@ -155,9 +155,22 @@ impl IntoResponse for HostedFailure {
 impl From<HttpError> for HostedFailure {
     fn from(error: HttpError) -> Self {
         let message = error.message();
-        match error.api_error().code {
+        let error = error.api_error();
+        match error.code {
             ErrorCode::BadRequest => Self(StatusCode::BAD_REQUEST, "invalid_request", message),
             ErrorCode::NotFound => Self::hidden(),
+            ErrorCode::CapacityExceeded => Self(
+                StatusCode::CONFLICT,
+                "capacity",
+                if error
+                    .details
+                    .is_some_and(|details| details.resource.as_deref() == Some("disk"))
+                {
+                    "sandbox disk capacity reached"
+                } else {
+                    message
+                },
+            ),
             ErrorCode::Conflict => Self(
                 StatusCode::CONFLICT,
                 "conflict",

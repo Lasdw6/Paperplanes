@@ -29,8 +29,9 @@ Sleep depends only on the sandbox's own activity and works when the
 Console or manager is unavailable.
 
 A running command or file operation keeps the sandbox awake. The guest also
-checks CPU use, background processes and TCP connections. Unknown or stale
-reports keep it awake. Enable `allow_background` or `allow_connections`
+checks CPU use, disk activity, background processes and TCP connections.
+The CPU check excludes stolen host time. A guest stays awake when it has too
+little CPU time to measure, or when its activity report is missing or stale. Enable `allow_background` or `allow_connections`
 only if that work can stop while the sandbox sleeps. Guest timers and
 future UDP traffic are outside the activity report. A TCP connection may
 need to reconnect after wake.
@@ -80,8 +81,13 @@ the guest's gateway address and check an IPv4 round trip while the uplink
 is fenced. New TAPs keep the same gateway MAC. The probe stays on the
 sandbox TAP and leaves egress rules in place. A missing reply logs a
 warning and the node opens the uplink with the restored memory intact.
-If the guest cannot acknowledge wake, the runtime stops the restored VM
-before allowing a disk boot. Hosted disk boots retry up to three times
+If opening the uplink or writing the final record fails, power remains
+`waking`. Retry wake to finish with the same VM. The health sweep keeps it
+alive until a hosted lease ends or an owner deletes it. A standalone
+checkpoint loader can finish waking after a node restart on the same host.
+A hosted VM still stops if its node loses lease ownership. If the guest
+cannot acknowledge wake, the runtime stops the restored VM before allowing
+a disk boot. Hosted disk boots retry up to three times
 with growing delays. An explicit management wake can start a new attempt
 after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
@@ -98,6 +104,26 @@ the image. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or
 `PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
+
+### Recovery during wake
+
+Wake holds the sandbox lifecycle lock until an operation finishes or yields
+for a retry. During that operation the sweep skips the sandbox, another wake
+or sleep gets busy, and delete waits for the lock. The hosted lease remains
+enforced. When wake leaves a live VM for retry, the sweep keeps it alive,
+sleep stays blocked, and delete can reclaim it. An expired hosted lease
+retires the VM and retains its disk.
+
+| Point in wake | Standalone node restart | Wake retry | Host command fails | Journal write fails |
+| --- | --- | --- | --- | --- |
+| Requested or verifying | Find the saved checkpoint | Verify again | Keep the checkpoint | Keep the checkpoint |
+| Loaded, before commit | Stop the paused loader | Load the same checkpoint | Keep the checkpoint | Keep the checkpoint |
+| Committed, names still present | Reattach the paused loader | Remove the checkpoint names | Keep the loader | Retry the pending transition |
+| Names removed, loader paused | Reattach the paused loader | Resume the same loader | Keep the loader while it can still resume | Retry the pending transition |
+| Running, guest acknowledgement pending | Reattach with the uplink fenced | Repeat guest wake | An unconfirmed guest can require a disk boot | Keep the pending wake |
+| Acknowledged, uplink fenced | Reattach with the uplink fenced | Open the uplink on the same VM | Report `waking` | Keep the pending wake |
+| Uplink open, final journal write pending | Fence the link and verify policy | Finish wake on the same VM | Report `waking` | Keep the live VM |
+| Awake with network | Reattach the running VM | Return its existing boot | Normal lifecycle rules apply | Normal lifecycle rules apply |
 
 Each sleep is backed up once when backups are on. If the disk of a hosted
 sandbox has not changed, the check confirms its last backup again instead of

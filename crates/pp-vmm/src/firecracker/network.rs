@@ -2,7 +2,7 @@ mod firewall;
 mod internet;
 mod link_ioctl;
 mod pool;
-mod restore_probe;
+pub(super) mod restore_probe;
 
 pub(super) use pool::NetworkPool;
 
@@ -1057,6 +1057,7 @@ impl Network {
         host: &HostNetwork,
         egress: &Egress,
         idle_clone: bool,
+        reopen_link: bool,
         cache: &OffPolicyCache,
         fence: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<()> {
@@ -1090,6 +1091,9 @@ impl Network {
             if !rules_match_expected(&expected) {
                 return Err(io::Error::other("could not verify restored Off firewall"));
             }
+        }
+        if !reopen_link {
+            return Ok(());
         }
         let reopen = if idle_clone {
             // An idle clone is host-owned and will be handed to a customer.
@@ -1128,6 +1132,7 @@ impl Network {
         host: &HostNetwork,
         egress: &Egress,
         repair: bool,
+        reopen_link: bool,
         configure_interface: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let dev = &self.host_dev;
@@ -1142,13 +1147,20 @@ impl Network {
             host.clear_conntrack(self.namespace_ip)?;
         }
         configure_interface()?;
+        if reopen_link {
+            self.open_verified_link(host)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_verified_link(&self, host: &HostNetwork) -> io::Result<()> {
         host.ip(&[
             "link",
             "set",
             "dev",
-            dev,
+            &self.host_dev,
             "alias",
-            &runtime_link_alias(dev),
+            &runtime_link_alias(&self.host_dev),
             "up",
         ])
     }
