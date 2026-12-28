@@ -95,6 +95,16 @@ pub(in crate::firecracker) fn verify(
     if let Some((physical, sandbox)) = isolated {
         let original = instances.join(physical.to_string());
         let path = instances.join(format!("{sandbox}.held-recovery"));
+        // Reader setup and host inspection failures do not establish checkpoint damage.
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::other("invalid set-aside checkpoint directory"));
+        }
+        if survivor_populated(&check.cgroups, physical)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "sleep transition in progress",
+            ));
+        }
         let result = (|| {
             let journal = read_journal(&path)
                 .map_err(|error| named_checkpoint_error("sleep.json", error))?
@@ -106,7 +116,19 @@ pub(in crate::firecracker) fn verify(
             }
             check.sleeper(&path, physical, &journal, Some(&original))
         })();
-        let (_, proof) = result.map_err(|error| checkpoint_error(sandbox, error))?;
+        let (_, proof) = result.map_err(|error| {
+            let error = checkpoint_error(sandbox, error);
+            if is_storage_error(&error)
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Unsupported
+                )
+            {
+                error
+            } else {
+                io::Error::other(IsolatedCheckpointDamage(error))
+            }
+        })?;
         sleepers.insert(physical, proof);
         return serde_json::to_string(&sleepers).map_err(io::Error::other);
     }
@@ -121,16 +143,8 @@ pub(in crate::firecracker) fn verify(
             continue;
         }
         if filename.to_string_lossy().ends_with(".deleting") {
-            match fs::symlink_metadata(path.join(JOURNAL)) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("sleeping jail removal in progress: {}", path.display()),
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
+            check_deleting_jail(&path)?;
+            continue;
         }
         if filename.to_string_lossy().contains(".quarantined-") {
             if read_journal(&path)?.is_some_and(|journal| journal.phase != Phase::Awake) {
@@ -165,6 +179,50 @@ pub(in crate::firecracker) fn verify(
         sleepers.insert(physical, sleeper);
     }
     serde_json::to_string(&sleepers).map_err(io::Error::other)
+}
+
+fn check_deleting_jail(path: &Path) -> io::Result<()> {
+    let journal = path.join(JOURNAL);
+    match fs::symlink_metadata(&journal) {
+        Ok(metadata) if metadata.is_file() => {
+            // Startup retries deletion of tombstones without reattaching them.
+            // An awake marker contains no sleeping checkpoint to recover.
+            let data = match fs::read(&journal) {
+                Ok(data) => data,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if serde_json::from_slice::<serde_json::Value>(&data).is_ok_and(|value| {
+                value.get("phase").and_then(serde_json::Value::as_str) == Some("awake")
+            }) {
+                return Ok(());
+            }
+        }
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("sleeping jail removal in progress: {}", path.display()),
+    ))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct IsolatedCheckpointDamage(io::Error);
+
+pub(in crate::firecracker) fn is_isolated_checkpoint_damage(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<IsolatedCheckpointDamage>())
 }
 
 fn checkpoint_error(id: Uuid, error: io::Error) -> io::Error {
@@ -213,7 +271,7 @@ impl CheckpointCheck {
         if matches!(
             journal.phase,
             Phase::Capturing | Phase::AbortingCapture | Phase::Loading | Phase::Waking
-        ) || survivor_populated(&self.cgroups, physical)?
+        ) || (original.is_none() && survivor_populated(&self.cgroups, physical)?)
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -262,27 +320,38 @@ impl CheckpointCheck {
         {
             return Err(io::Error::other("checkpoint and lease marker disagree"));
         }
-        if !rebooted
-            && journal.compatibility
-                != Compatibility::current(
+        if !rebooted {
+            let cpu_model = if self.rollback {
+                host_cpu_model()
+            } else {
+                Ok(self.metadata.cpu_model.clone())
+            };
+            let compatibility = cpu_model.and_then(|cpu_model| {
+                Compatibility::current(
                     boot,
                     &SnapshotMetadata {
-                        cpu_model: if self.rollback {
-                            host_cpu_model()?
-                        } else {
-                            self.metadata.cpu_model.clone()
-                        },
+                        cpu_model,
                         ..self.metadata.clone()
                     },
                     &self.firecracker,
                     &record.root,
                     false,
                     record.config.image.agent_protocol,
-                )?
-        {
-            return Err(io::Error::other(
-                "checkpoint reader, Firecracker, CPU, boot or guest kernel differs",
-            ));
+                )
+            });
+            let compatibility = compatibility.map_err(|error| {
+                if original.is_some() && !is_storage_error(&error) {
+                    io::Error::new(io::ErrorKind::Unsupported, error)
+                } else {
+                    error
+                }
+            })?;
+            if journal.compatibility != compatibility {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "checkpoint reader, Firecracker, CPU, boot or guest kernel differs",
+                ));
+            }
         }
         if !fs::symlink_metadata(&record.root)?.is_dir() {
             return Err(io::Error::other("invalid checkpoint root directory"));
@@ -381,6 +450,55 @@ fn file_evidence(file: &Path, private: bool) -> io::Result<(FileStamp, Option<(i
 mod tests {
     use super::*;
     use std::{io::Write, num::NonZeroU32};
+
+    #[test]
+    fn deleting_jail_checkpoint_guards_match_executor() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            journal: Option<String>,
+            blocked: bool,
+        }
+
+        let cases: Vec<Case> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../install/sleep-deleting-jail-fixtures.json"
+        )))
+        .unwrap();
+        for case in cases {
+            let root = tempfile::tempdir().unwrap();
+            let firecracker = root.path().join("firecracker");
+            fs::File::create(&firecracker).unwrap();
+            let instances = root.path().join("jails/firecracker");
+            let jail = instances.join("00000000-0000-4000-8000-000000000001.deleting");
+            fs::create_dir_all(&jail).unwrap();
+            let marker = jail.join(JOURNAL);
+            if let Some(journal) = case.journal {
+                if case.name == "symlink to awake" {
+                    let source = root.path().join("journal");
+                    fs::write(&source, journal).unwrap();
+                    std::os::unix::fs::symlink(source, marker).unwrap();
+                } else {
+                    fs::write(marker, journal).unwrap();
+                }
+            }
+            let result = verify(root.path(), &firecracker, false, true, None);
+            if case.blocked {
+                let error = result.expect_err(&case.name);
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{}", case.name);
+            } else {
+                assert_eq!(result.unwrap(), "{}", "{}", case.name);
+            }
+            assert!(jail.exists());
+            assert!(
+                crate::firecracker::vm_entries(&instances)
+                    .unwrap()
+                    .is_empty()
+            );
+            crate::firecracker::cleanup_deleted_jails(&instances).unwrap();
+            assert!(!jail.exists());
+        }
+    }
 
     fn fixture_record(physical: Uuid, sandbox: Uuid, directory: &Path) -> MachineRecord {
         let profile = pp_profile::built_in_profiles().unwrap().remove(0);

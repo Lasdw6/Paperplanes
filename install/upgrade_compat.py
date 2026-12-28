@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -161,17 +162,24 @@ def sleep_checkpoint_ids(sandbox_dir: Path, *, include_isolated=False) -> set[st
                 raise ValueError(f"{sandbox}: quarantined sleeper at {jail} needs operator recovery. "
                                  "Preserve the disk, move the quarantine out of the instances directory, "
                                  "and resolve the sandbox in the control plane. See docs/hosted-runtime.md.")
-            isolated = jail.name.endswith(".deleting") or ".quarantined-" in jail.name
+            deleting = jail.name.endswith(".deleting")
+            isolated = deleting or ".quarantined-" in jail.name
             if isolated and not include_isolated:
                 continue
+            marker = jail / "sleep.json"
             try:
-                journal = json.loads((jail / "sleep.json").read_text(encoding="utf-8"))
+                if deleting and not stat.S_ISREG(marker.lstat().st_mode):
+                    journal = None
+                else:
+                    journal = json.loads(marker.read_text(encoding="utf-8"))
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except ValueError:
                 journal = None
+            # Node startup retries tombstone removal. Only an awake marker
+            # proves there is no sleeper checkpoint to preserve.
             if not isinstance(journal, dict) or journal.get("phase") != "awake":
-                if jail.name.endswith(".deleting"):
+                if deleting:
                     raise SleepCheckpointRemovalPending(f"Sleeping jail removal in progress: {jail}")
                 if isolated:
                     raise ValueError(

@@ -257,8 +257,9 @@ identity, lease, and disk charge. It names the sandbox and directory in
 the result and journal. A healthy set-aside checkpoint must be moved back
 or explicitly approved with `--allow-healthy-sleeper SANDBOX`. If the reader
 reports a storage error, a transition, or an interrupted check, retry when
-the reader can finish. The same flag explicitly approves quarantine if the
-reader still cannot establish damage. If the entire instance directory is
+the reader can finish. If an older installed reader cannot report confirmed
+damage, or the current reader still cannot establish it, use the same flag
+to explicitly approve quarantine. If the entire instance directory is
 missing, use `--missing-sleeper SANDBOX` to record the loss and keep the disk charge pending operator resolution.
 On restart, the runtime reports that sandbox as stopped or expired and
 keeps its disk charge. Automatic disk release and hosted deletion leave

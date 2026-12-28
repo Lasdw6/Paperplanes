@@ -58,6 +58,10 @@ pub fn sleep_cutover_storage_error(error: &io::Error) -> bool {
     sleep::cutover::is_storage_error(error)
 }
 
+pub fn sleep_cutover_confirmed_damage(error: &io::Error) -> bool {
+    sleep::cutover::is_isolated_checkpoint_damage(error)
+}
+
 mod socket;
 mod storage_command;
 mod upgrade_handoff;

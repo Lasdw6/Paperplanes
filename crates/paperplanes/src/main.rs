@@ -332,6 +332,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                             75
                         } else if error.kind() == io::ErrorKind::WouldBlock {
                             76
+                        } else if pp_vmm::firecracker::sleep_cutover_confirmed_damage(&error) {
+                            79
                         } else {
                             1
                         },

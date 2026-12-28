@@ -69,6 +69,27 @@ class HostOperationsTest(unittest.TestCase):
             with self.assertRaisesRegex(ops.RetainedStorageUnavailable, "mount missing"):
                 ops.check_sleep_cohort(verify_data=True, sleepers=sleeps)
 
+    def test_isolated_reader_reports_damage_only_after_opening_checkpoint(self):
+        binary = os.environ.get("PP_TEST_RUNTIME_BINARY")
+        if not binary:
+            self.skipTest("requires built paperplanes binary")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sandbox, instance = str(uuid4()), str(uuid4())
+            jail = root / "jails/firecracker" / f"{sandbox}.held-recovery"
+            jail.mkdir(parents=True)
+            with (patch.object(ops, "BIN", root),
+                  patch.object(ops, "sandbox_path", return_value=root)):
+                def check():
+                    return ops.check_sleep_cohort(verify_data=True, binary=binary,
+                                                  isolated=(instance, sandbox))
+
+                with self.assertRaisesRegex(ops.IsolatedCheckUnavailable, "reader exited 1"):
+                    check()
+                (root / "firecracker").touch()
+                with self.assertRaisesRegex(ops.ConfirmedSleeperDamage, "missing sleep.json"):
+                    check()
+
     def test_clear_damage_table_with_real_reader(self):
         writer = os.environ.get("PP_TEST_SLEEP_WRITER")
         binary = os.environ.get("PP_TEST_RUNTIME_BINARY")
@@ -175,7 +196,7 @@ class HostOperationsTest(unittest.TestCase):
                 uid = os.geteuid() + (fault == "wrong owner")
                 with (patch.object(ops, "sandbox_path", return_value=root),
                       patch.object(ops.os, "geteuid", return_value=uid),
-                      patch.object(ops, "check_sleep_cohort", side_effect=ValueError("damaged journal")),
+                      patch.object(ops, "check_sleep_cohort", side_effect=ops.ConfirmedSleeperDamage("damaged journal")),
                       patch.object(ops, "supports_sleep_cutover", return_value=fault != "capability")):
                     with self.assertRaisesRegex(ops.RetainedArchiveUncertain, reason):
                         ops.isolate_held_sleepers(OPERATION, proof, [sandbox] if fault == "missing" else [],
@@ -188,7 +209,9 @@ class HostOperationsTest(unittest.TestCase):
                  "boot_id": ops.boot_time()[0], "verify_bytes": 1024, "evidence": {}}
         reader_errors = [
             subprocess.CalledProcessError(code, "verify", stderr=detail)
-            for code, detail in ((75, "read EIO"), (76, "sleep transition"), (-9, "killed"), (101, "panic"))
+            for code, detail in ((1, "Tokio startup EIO"), (1, "old reader reported damage"),
+                                 (2, "unsupported reader option"), (75, "read EIO"),
+                                 (76, "sleep transition"), (-9, "killed"), (101, "panic"))
         ] + [subprocess.TimeoutExpired("verify", 30), None]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -210,6 +233,10 @@ class HostOperationsTest(unittest.TestCase):
                         isolated = ops.isolate_held_sleepers(OPERATION, {instance: proof}, [], [sandbox])
                         self.assertIn("explicit operator approval", isolated[instance][1]["finding"])
                         self.assertEqual(receipt.read_bytes(), previous)
+                run.side_effect = subprocess.CalledProcessError(79, "verify", stderr="checkpoint damaged")
+                isolated = ops.isolate_held_sleepers(OPERATION, {instance: proof}, [], [])
+                self.assertEqual(isolated[instance][1]["finding"], "checkpoint damaged")
+                run.side_effect = None
                 run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps({instance: proof}))
                 with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "sleeper is healthy"):
                     ops.isolate_held_sleepers(OPERATION, {instance: proof}, [], [])
@@ -1187,13 +1214,24 @@ class CutoverTest(unittest.TestCase):
         self.systemctl.assert_not_called()
 
     def test_three_killed_drain_reads_reopen_admission(self):
-        work = self.state / "work" / OPERATION
-        attempt = work / "drain-probe-failures"
-
         def interrupt():
             os.kill(os.getpid(), signal.SIGKILL)
 
-        with patch.object(ops, "read_sleep_inventory", side_effect=interrupt):
+        self.assert_three_drain_interruptions_reopen(
+            patch.object(ops, "read_sleep_inventory", side_effect=interrupt))
+
+    def test_three_kills_after_cordon_commits_reopen_admission(self):
+        def drain(operation, draining):
+            self.set_drain(operation, draining)
+            if draining:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        self.assert_three_drain_interruptions_reopen(patch.object(self.cordon, "side_effect", drain))
+
+    def assert_three_drain_interruptions_reopen(self, fault):
+        work = self.state / "work" / OPERATION
+        attempt = work / "drain-probe-failures"
+        with fault:
             for count in range(1, 4):
                 pid = os.fork()
                 if pid == 0:
@@ -1203,7 +1241,7 @@ class CutoverTest(unittest.TestCase):
                         os._exit(1)
                 _, status = os.waitpid(pid, 0)
                 self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
-                self.assertTrue(attempt.is_file(), "record the attempt before reading storage")
+                self.assertTrue(attempt.is_file(), "record the attempt before closing admission")
                 self.assertEqual(json.loads(attempt.read_text()), count)
                 self.assertTrue(ops.already_draining())
         with patch.object(ops, "read_sleep_inventory") as read:
@@ -1341,6 +1379,32 @@ class CutoverTest(unittest.TestCase):
             self.execute()
             self.assertEqual(self.phase(), "succeeded")
             stage.assert_called_once()
+
+    def test_slow_successful_drain_probe_gives_seven_gib_cohort_a_fresh_tick(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        next(iter(proof.values()))["verify_bytes"] = 7 << 30
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        tick = 0
+        read = ops.read_sleep_inventory
+
+        def read_inventory():
+            nonlocal tick
+            result = read()
+            tick = 33
+            return result
+
+        with (patch.object(ops.time, "monotonic", side_effect=lambda: tick),
+              patch.object(ops, "read_sleep_inventory", side_effect=read_inventory) as read_probe):
+            self.execute()
+            self.assertEqual(self.phase(), "draining")
+            self.assertIn("verification will resume", self.result.read_text())
+            self.assertFalse((self.state / "work" / OPERATION / "drain-probe-failures").exists())
+            self.assertTrue(ops.already_draining())
+            self.systemctl.assert_not_called()
+            self.assertFalse(any(call.kwargs["verify_data"] for call in ops.check_sleep_cohort.call_args_list))
+            self.execute()
+            self.assertEqual(self.phase(), "succeeded")
+            self.assertEqual(read_probe.call_count, 2)
 
     def test_shared_base_is_budgeted_once(self):
         base = {"dev": 1, "inode": 5, "size": 512 << 20}
@@ -2308,7 +2372,7 @@ class CutoverTest(unittest.TestCase):
             self.assertEqual(ops.retained_hold_owner(), operation)
             clear(operation)
 
-        ops.check_sleep_cohort.side_effect = ValueError("damaged checkpoint")
+        ops.check_sleep_cohort.side_effect = ops.ConfirmedSleeperDamage("damaged checkpoint")
         with (patch.object(ops, "check_held_storage") as check,
               patch.object(ops, "clear_retained_hold", side_effect=clear_with_receipt)):
             ops.clear_orphaned_retained_hold(OPERATION)

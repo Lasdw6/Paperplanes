@@ -116,8 +116,9 @@ hosted disk on that node can be confirmed missing, so quota stays held and a
 drained upgrade is refused. The error names the directory. Copy the disk you
 need from its `root` directory, move the quarantined directory out of the
 instances directory, then retry. Apply the same procedure to an isolated
-`<id>.deleting` directory named by the upgrade check. The next check runs
-without a restart. Resolve any quarantined sleeper with the current runtime
+`<id>.deleting` directory named by the upgrade check. A deletion directory
+with a readable `awake` marker can pass because startup retries its removal
+outside the live inventory. The next check runs without a restart. Resolve any quarantined sleeper with the current runtime
 before manually reinstalling an older binary. Older runtimes can treat its
 disk as missing and release the disk charge.
 

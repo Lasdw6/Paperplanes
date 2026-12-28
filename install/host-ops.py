@@ -803,15 +803,13 @@ def isolate_held_sleepers(operation, sleepers, missing_sleepers, allow_healthy):
             try:
                 current = check_sleep_cohort(verify_data=True, sleepers={instance: proof},
                                              isolated=(instance, sandbox))
-            except UnsupportedSleeperCheck as error:
-                raise RetainedArchiveUncertain(f"{sandbox}: {error}") from error
             except (RetainedStorageUnavailable, SleepTransition, IsolatedCheckUnavailable) as error:
                 if not force:
                     raise RetainedArchiveUncertain(
                         f"{sandbox}: could not establish damage: {error}. Retry or use "
                         f"--allow-healthy-sleeper {sandbox} to approve quarantine") from error
                 finding = f"unverified sleeper set aside with explicit operator approval: {error}"
-            except ValueError as error:
+            except ConfirmedSleeperDamage as error:
                 finding = str(error)
             else:
                 rebooted = proof["boot_id"] != boot_time()[0]
@@ -909,7 +907,7 @@ def check_sleep_budget(sleepers, started, *, passes):
         raise SleepTickBudgetExhausted(excess)
 
 
-class UnsupportedSleeperCheck(RuntimeError):
+class ConfirmedSleeperDamage(ValueError):
     pass
 
 
@@ -934,17 +932,17 @@ def check_sleep_cohort(*, verify_data, sleepers=None, binary=None, rollback=Fals
         # is the CLI diagnostic, including the sandbox when available.
         lines = (error.stderr or "").strip().splitlines()
         detail = lines[-1] if lines else str(error)
-        if isolated:
-            if error.returncode == 2:
-                raise UnsupportedSleeperCheck("the installed runtime cannot verify a set-aside sleeper") from error
-            if error.returncode not in (1, 75, 76):
-                raise IsolatedCheckUnavailable(f"checkpoint reader exited {error.returncode}: {detail}") from error
         if error.returncode == 75:
             raise RetainedStorageUnavailable(detail) from error
         if error.returncode == 76:
             if not isolated and "hosted lease update in progress" in detail:
                 raise DrainProbeFailed(detail) from error
             raise SleepTransition(detail) from error
+        if isolated:
+            # Exit 1 also covers startup failures and readings by older binaries.
+            if error.returncode == 79:
+                raise ConfirmedSleeperDamage(detail) from error
+            raise IsolatedCheckUnavailable(f"checkpoint reader exited {error.returncode}: {detail}") from error
         raise ValueError(detail) from error
     try:
         current = json.loads(output.stdout)
@@ -1842,6 +1840,14 @@ def execute(request, *, accepted_deadline=None):
         drain_failures.unlink(missing_ok=True)
         sync_directory(work)
 
+    def defer_sleep_verification(reason):
+        clear_drain_attempt()
+        if approved:
+            save(status.with_suffix(".result.json"),
+                 {"phase": "draining", "admission": "drained",
+                  "blockers": {"active": 1, "retained": 0, "untracked": None},
+                  "reason": f"{reason} Checkpoint verification will resume on the next tick."}, 0o644)
+
     def progress(phase):
         if (request.get("protocol") != PROTOCOL and phase in {"applying", "verifying"}
                 and "runtime" not in releases):
@@ -2164,6 +2170,13 @@ def execute(request, *, accepted_deadline=None):
                 if already_draining():
                     raise RuntimeError("The runtime is already drained or has no hosted enrollment")
                 save(marker, time.time())
+            # Count the attempt before changing admission. Even if the cordon
+            # commits just before the executor dies, the next tick sees it.
+            failures = json.loads(drain_failures.read_text()) if drain_failures.exists() else 0
+            if failures >= MAX_DRAIN_PROBE_FAILURES:
+                finish("failed", "Three drain checks failed or were interrupted")
+                return
+            save(drain_failures, failures + 1)
             progress("draining")
             cordon(operation, True)
             if not already_draining():
@@ -2171,13 +2184,6 @@ def execute(request, *, accepted_deadline=None):
             if expired():
                 cancel()
                 return
-            # Count the attempt durably before probing. If the executor dies
-            # during a read, the next tick still sees the interrupted attempt.
-            failures = json.loads(drain_failures.read_text()) if drain_failures.exists() else 0
-            if failures >= MAX_DRAIN_PROBE_FAILURES:
-                finish("failed", "Three drain checks failed or were interrupted")
-                return
-            save(drain_failures, failures + 1)
             # Take the only inventory of this drain tick after cordoning.
             reasons = []
             try:
@@ -2190,7 +2196,11 @@ def execute(request, *, accepted_deadline=None):
                 if archive_errors:
                     raise DrainProbeFailed(summarize_archive_blockers(archive_errors), counts)
                 if planned_sleepers and not any(counts.values()):
-                    check_sleep_budget(planned_sleepers, started, passes=4)
+                    try:
+                        check_sleep_budget(planned_sleepers, started, passes=4)
+                    except SleepTickBudgetExhausted:
+                        defer_sleep_verification("Preparation and drain checks used this tick.")
+                        return
                     try:
                         check_candidate_sleepers(work, planned_sleepers, verify_data=True)
                     except ValueError as error:
@@ -2247,13 +2257,7 @@ def execute(request, *, accepted_deadline=None):
         if interrupted_cutover():
             begin_rollback(str(error))
         elif isinstance(error, SleepTickBudgetExhausted) and staging_seconds >= error.excess_seconds:
-            clear_drain_attempt()
-            if approved:
-                save(status.with_suffix(".result.json"),
-                     {"phase": "draining", "admission": "drained",
-                      "blockers": {"active": 1, "retained": 0, "untracked": None},
-                      "reason": "Staging used this tick. Checkpoint verification will resume on the next tick."},
-                     0o644)
+            defer_sleep_verification("Staging used this tick.")
         else:
             finish("failed", str(error))
     except RetainedArchiveUncertain as error:
