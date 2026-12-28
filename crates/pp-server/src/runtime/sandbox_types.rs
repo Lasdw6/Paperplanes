@@ -1,5 +1,3 @@
-#![allow(dead_code)] // The management routes are added in the next change.
-
 use super::{Runtime, RuntimeError, hosted::HostedEnrollment};
 use pp_api::hosted::LeasePolicy;
 use pp_profile::{Egress, EgressMode, Lifecycle, Profile, Resources, StartMode};
@@ -62,6 +60,8 @@ pub enum TypeError {
     LimitExceeded,
     #[error("this server's internet switch is off")]
     InternetDisabled,
+    #[error("could not check this server's internet switch")]
+    InternetCheckFailed,
     #[error("owner passkey approval is required")]
     ApprovalRequired,
     #[error("owner passkey approval is invalid")]
@@ -91,6 +91,9 @@ impl TypeSpec {
             || self.base != "agent"
         {
             return Err(TypeError::Invalid);
+        }
+        if self.lease.maximum_seconds > 86_400 {
+            return Err(TypeError::LimitExceeded);
         }
         Ok(canonical)
     }
@@ -139,15 +142,15 @@ impl TypeSpec {
         profile.start = StartMode::Cold;
         profile.lifecycle = Lifecycle::Delete;
         profile.sleep = None;
-        profile.admission.max_per_node = self.max_per_server.unwrap_or(limit);
+        // Public type admission applies max_per_server across all revisions.
+        // The node's disk share uses the server density, independent of this cap.
+        profile.admission.max_per_node = limit;
         profile.validate().map_err(|_| TypeError::Invalid)?;
         Ok(profile)
     }
 
     fn check_limits(&self, limit: NonZeroU32) -> Result<(), TypeError> {
-        if self.max_per_server.is_some_and(|maximum| maximum > limit)
-            || self.lease.maximum_seconds > 86_400
-        {
+        if self.max_per_server.is_some_and(|maximum| maximum > limit) {
             return Err(TypeError::LimitExceeded);
         }
         Ok(())
@@ -244,6 +247,23 @@ impl Runtime {
         }))
     }
 
+    pub(super) fn is_current_restore_revision(
+        &self,
+        store: &Store,
+        enrollment: &HostedEnrollment,
+        type_id: &str,
+        revision: &str,
+    ) -> Result<bool, RuntimeError> {
+        if let Some(current) = store.hosted_type(&enrollment.account_id, type_id)? {
+            return Ok(current.revision == revision);
+        }
+        Ok(type_id == "agent"
+            && enrollment
+                .profiles
+                .get(type_id)
+                .is_some_and(|profile| profile.revision == revision))
+    }
+
     pub(super) fn hosted_type_restore_limit(
         &self,
         store: &Store,
@@ -306,7 +326,6 @@ impl Runtime {
         &self,
         enrollment: &HostedEnrollment,
         request: TypePut,
-        check_host: impl FnOnce(&Profile, bool) -> Result<(), RuntimeError>,
         check_approval: impl FnOnce(Option<&serde_json::Value>, u64) -> Result<u64, TypeError>,
     ) -> Result<TypePutResult, RuntimeError> {
         self.storage.require_available()?;
@@ -384,21 +403,21 @@ impl Runtime {
             )?),
             None => None,
         };
-        // Only concurrent type writes wait on the probe. Creates can still
-        // reserve the previous version while validation is in progress.
+        let stopping = !request.active && !request.retain_only;
+        // A server must be able to stop offering a type even after its limits
+        // change. Only a put that can enable creation or restore needs a probe.
         if let (Some(spec), Some(profile)) = (&request.spec, &compiled) {
-            if profile.resources.disk_mb > enrollment.retained_disk_limit_mib {
-                return Err(TypeError::TooLarge {
-                    resource: "disk_mb",
-                    limit: enrollment.retained_disk_limit_mib.get().into(),
+            if !stopping {
+                if profile.resources.disk_mb > enrollment.retained_disk_limit_mib {
+                    return Err(TypeError::TooLarge {
+                        resource: "disk_mb",
+                        limit: enrollment.retained_disk_limit_mib.get().into(),
+                    }
+                    .into());
                 }
-                .into());
+                self.check_hosted_type_profile(profile, spec.internet == Internet::Open)?;
+                spec.check_limits(self.max_sandboxes)?;
             }
-            check_host(
-                profile,
-                spec.internet == Internet::Open && (request.active || request.retain_only),
-            )?;
-            spec.check_limits(self.max_sandboxes)?;
             if spec.sleep.is_some() {
                 return Err(TypeError::SleepUnavailable.into());
             }
@@ -464,14 +483,14 @@ impl Runtime {
                     && current.as_ref().is_none_or(|row| row.baseline)
                     && base.egress.mode == EgressMode::Internet
                     && enrollment.profiles.contains_key("agent");
-                if existing > closed {
+                if stopping || existing > closed {
+                    // A stop keeps any existing authorization for this revision.
+                    // It cannot authorize a new Open revision.
                     existing
                 } else if !request.retain_only && previous > closed {
                     previous
                 } else if !request.retain_only && installed_open {
                     request.version
-                } else if !request.retain_only && !request.active && current.is_some() {
-                    0
                 } else {
                     check_approval(request.approval.as_ref(), closed)?
                 }
@@ -535,6 +554,130 @@ impl Runtime {
                 "unchanged"
             },
         })
+    }
+}
+
+impl Runtime {
+    pub(crate) fn check_hosted_type_profile(
+        &self,
+        profile: &Profile,
+        check_internet: bool,
+    ) -> Result<(), RuntimeError> {
+        use crate::node::{NodeReply, NodeRequest, TypeProfileRejection::*};
+
+        let NodeReply::TypeProfileCheck(rejection) =
+            self.backend.call(NodeRequest::CheckTypeProfile {
+                profile: Box::new(profile.clone()),
+                check_internet,
+            })?
+        else {
+            return Err(RuntimeError::StorageUnavailable);
+        };
+        let (resource, limit) = match rejection {
+            None => return Ok(()),
+            Some(ImageMissing) => return Err(TypeError::ImageMissing.into()),
+            Some(DiskBelowImage) => return Err(TypeError::Invalid.into()),
+            Some(InternetDisabled) => return Err(TypeError::InternetDisabled.into()),
+            Some(InternetCheckFailed) => return Err(TypeError::InternetCheckFailed.into()),
+            Some(Vcpu(limit)) => ("vcpu", limit),
+            Some(Memory(limit)) => ("memory_mb", limit),
+            Some(Disk(limit)) => ("disk_mb", limit),
+        };
+        Err(TypeError::TooLarge { resource, limit }.into())
+    }
+
+    pub(crate) fn verify_hosted_type_approval(&self, approval: &serde_json::Value) -> bool {
+        // The privileged node reads the same current root-owned pins as host
+        // operations. This works on upgrades that replace only the binaries.
+        matches!(
+            self.backend
+                .call(crate::node::NodeRequest::VerifyTypeApproval {
+                    approval: approval.clone()
+                }),
+            Ok(crate::node::NodeReply::TypeApprovalVerified(true))
+        )
+    }
+
+    pub(crate) fn list_hosted_types(
+        &self,
+        account: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        use serde_json::{Value, json};
+        let store = self.store()?;
+        let versions = store.hosted_type_versions(account)?;
+        let types: Vec<_> = store
+            .hosted_types(account)?
+            .into_iter()
+            .map(|current| {
+                let mut value = json!({
+                    "type_id": current.type_id,
+                    "version": current.version,
+                    "revision": current.revision,
+                    "active": current.active,
+                    "internet_closed_version": current.internet_closed_version,
+                });
+                if current.baseline {
+                    value["baseline"] = json!(true);
+                } else {
+                    let retained = versions
+                        .iter()
+                        .find(|version| {
+                            version.type_id == current.type_id
+                                && version.revision == current.revision
+                        })
+                        .ok_or(RuntimeError::StorageUnavailable)?;
+                    value["spec"] =
+                        serde_json::from_str(&retained.spec).map_err(StoreError::from)?;
+                    if let Some(profile) = self.profile(&retained.catalog_id)?
+                        && let StartMode::Warm {
+                            pool_size: Some(size),
+                            ..
+                        } = profile.start
+                    {
+                        value["warm_slots"] = json!(size);
+                    }
+                }
+                Ok(value)
+            })
+            .collect::<Result<_, RuntimeError>>()?;
+        let versions: Vec<_> = versions
+            .into_iter()
+            .map(|version| {
+                Ok(json!({
+                    "type_id": version.type_id,
+                    "revision": version.revision,
+                    "spec": serde_json::from_str::<Value>(&version.spec).map_err(StoreError::from)?,
+                }))
+            })
+            .collect::<Result<_, RuntimeError>>()?;
+        Ok(json!({ "types": types, "versions": versions }))
+    }
+}
+
+impl Runtime {
+    pub(crate) fn set_hosted_baseline_sleep_policy(
+        &self,
+        account: &str,
+        profile: &str,
+        policy: pp_profile::SleepPolicy,
+    ) -> Result<(), RuntimeError> {
+        let _update = self
+            .hosted_type_updates
+            .lock()
+            .map_err(|_| RuntimeError::Poisoned)?;
+        let mut store = self.store()?;
+        if store
+            .hosted_type(account, profile)?
+            .is_some_and(|state| !state.baseline)
+        {
+            return Err(RuntimeError::Conflict(
+                "sleep policy is managed by the sandbox type",
+            ));
+        }
+        if !store.set_profile_sleep_policy(profile, policy)? {
+            return Err(RuntimeError::NotFound("profile not found"));
+        }
+        Ok(())
     }
 }
 

@@ -218,6 +218,8 @@ pub(crate) enum Request {
     },
     Capture {
         sandbox: Sandbox,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox_type: Option<SnapshotType>,
         guest: Guest,
         report_busy: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -260,12 +262,39 @@ pub(crate) struct CapturePlacement {
     pub host_id: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotType {
+    pub id: String,
+    pub revision: String,
+}
+
+impl SnapshotType {
+    fn public_source(&self, mut sandbox: Sandbox) -> Sandbox {
+        sandbox.profile_id.clone_from(&self.id);
+        sandbox.template_id.clone_from(&self.id);
+        sandbox
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreRevision {
+    pub saved_revision: String,
+    pub current: SnapshotType,
+    pub enrolled_revision: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct HostedSource {
     pub account_id: String,
     pub sandbox_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_type: Option<SnapshotType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_switch: Option<RestoreRevision>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -308,6 +337,8 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_id: Option<String>,
     source: Sandbox,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_type: Option<SnapshotType>,
     guest: Guest,
     captured_at_ms: u64,
     disk: DiskLayout,
@@ -349,10 +380,14 @@ impl Manifest {
     }
 
     fn summary(self) -> StateSnapshot {
+        let source = match self.sandbox_type {
+            Some(sandbox_type) => sandbox_type.public_source(self.source),
+            None => self.source,
+        };
         StateSnapshot {
             id: self.id,
             status: BackupStatus::Complete,
-            source: self.source,
+            source,
             captured_at_ms: self.captured_at_ms,
             checked_at_ms: None,
             uploaded_bytes: Some(self.uploaded_bytes),
@@ -381,6 +416,7 @@ struct Recovery {
 }
 
 struct CaptureOptions {
+    sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
     distinguish_busy: bool,
 }
@@ -689,6 +725,7 @@ impl BackupService {
             )),
             Request::Capture {
                 sandbox,
+                sandbox_type,
                 guest,
                 report_busy,
                 distinguish_capture_busy,
@@ -704,6 +741,7 @@ impl BackupService {
                         account,
                         placement,
                         CaptureOptions {
+                            sandbox_type,
                             reuse_unchanged,
                             distinguish_busy: distinguish_capture_busy,
                         },
@@ -810,7 +848,10 @@ impl BackupService {
         let summary = StateSnapshot {
             id,
             status: BackupStatus::Pending,
-            source,
+            source: options.sandbox_type.as_ref().map_or_else(
+                || source.clone(),
+                |sandbox_type| sandbox_type.public_source(source.clone()),
+            ),
             captured_at_ms,
             checked_at_ms: None,
             uploaded_bytes: None,
@@ -825,7 +866,8 @@ impl BackupService {
             version: 1,
             id,
             account_id: account,
-            source: summary.source.clone(),
+            source,
+            sandbox_type: options.sandbox_type,
             guest,
             captured_at_ms,
             disk: layout,
@@ -1276,11 +1318,49 @@ impl BackupService {
         let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = handle.block_on(store.manifest(snapshot, source))?;
-            if manifest.source.profile_id != profile.id
-                || manifest.guest != profile.guest
-                || manifest.disk.bytes != u64::from(profile.resources.disk_mb.get()) * MIB
-            {
+            let compatible_type = match hosted {
+                Some(host) if let Some(revision) = &host.revision_switch => {
+                    let target_matches = host.sandbox_type.as_ref().map_or_else(
+                        || {
+                            profile.id == revision.current.id
+                                && revision.enrolled_revision.as_ref()
+                                    == Some(&revision.current.revision)
+                        },
+                        |target| target == &revision.current,
+                    );
+                    target_matches
+                        && match &manifest.sandbox_type {
+                            Some(saved) => {
+                                saved.id == revision.current.id
+                                    && saved.revision == revision.saved_revision
+                            }
+                            None => {
+                                manifest.source.profile_id == revision.current.id
+                                    && revision.enrolled_revision.as_ref()
+                                        == Some(&revision.saved_revision)
+                            }
+                        }
+                }
+                host => match (
+                    &manifest.sandbox_type,
+                    host.and_then(|host| host.sandbox_type.as_ref()),
+                ) {
+                    (Some(source), Some(target)) => source == target,
+                    (None, None) => manifest.source.profile_id == profile.id,
+                    _ => false,
+                },
+            };
+            if !compatible_type || manifest.guest != profile.guest {
                 return Err(BackupError::Incompatible.into());
+            }
+            if manifest.disk.bytes != u64::from(profile.resources.disk_mb.get()) * MIB {
+                return Err(
+                    if hosted.is_some_and(|source| source.revision_switch.is_some()) {
+                        RestoreError::DiskSizeMismatch
+                    } else {
+                        BackupError::Incompatible.into()
+                    },
+                );
             }
             let config = crate::node::machine_config(vmm, &profile)?;
             check.check()?;
@@ -1420,6 +1500,7 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
 }
 
 pub(crate) enum RestoreError {
+    DiskSizeMismatch,
     Backup(BackupError),
     Driver(VmmError),
 }
@@ -1733,6 +1814,7 @@ mod tests {
         Manifest {
             version: 1,
             account_id: None,
+            sandbox_type: None,
             id: Uuid::new_v4(),
             source: Sandbox {
                 id: Uuid::new_v4(),

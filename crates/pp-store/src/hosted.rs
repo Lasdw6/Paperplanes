@@ -1072,17 +1072,34 @@ fn hosted_type_count(
     node: &str,
     sandbox_type: &HostedTypeAdmission<'_>,
 ) -> Result<u32, StoreError> {
+    let parked = if sandbox_type.parked.is_empty() {
+        None
+    } else {
+        let ids: Vec<_> = sandbox_type
+            .parked
+            .iter()
+            .map(|id| id.simple().to_string())
+            .collect();
+        Some(serde_json::to_string(&ids)?)
+    };
     Ok(db
         .prepare_cached(
             "SELECT count(*) FROM sandboxes s
          LEFT JOIN hosted_sandbox_types t ON t.account_id = s.account_id AND t.sandbox_id = s.id
          WHERE s.account_id = ?1 AND s.node_id = ?2 AND s.deleted = 0 AND s.dead = 0
+           AND (?5 IS NULL OR lower(hex(s.id)) NOT IN (SELECT value FROM json_each(?5)))
            AND (t.type_id = ?3 OR (?3 = 'agent' AND t.type_id IS NULL AND s.profile_id = 'agent'
                AND (?4 = 0 OR EXISTS (SELECT 1 FROM hosted_attempts a
                    WHERE a.runtime_account_id = s.account_id AND a.sandbox_id = s.id))))",
         )?
         .query_row(
-            params![account, node, sandbox_type.type_id, sandbox_type.versioned],
+            params![
+                account,
+                node,
+                sandbox_type.type_id,
+                sandbox_type.versioned,
+                parked
+            ],
             |row| row.get(0),
         )?)
 }

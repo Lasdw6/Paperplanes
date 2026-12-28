@@ -109,7 +109,6 @@ pub(crate) struct Runtime {
     reader: Option<Mutex<Store>>,
     profiles: RwLock<HashMap<String, Arc<Profile>>>,
     installed_profiles: HashSet<String>,
-    #[allow(dead_code)] // Used by the sandbox types management routes.
     hosted_type_updates: Mutex<()>,
     backend: Backend,
     max_sandboxes: NonZeroU32,
@@ -1013,6 +1012,8 @@ impl Runtime {
         {
             sandbox.state = SandboxState::Dead;
         }
+        let store = self.read_store()?;
+        self.public_sandbox(&mut sandbox, &store)?;
         Ok(sandbox)
     }
 
@@ -1026,7 +1027,19 @@ impl Runtime {
                     || live.contains(&sandbox.id)
             });
         }
+        let store = self.read_store()?;
+        for sandbox in &mut sandboxes {
+            self.public_sandbox(sandbox, &store)?;
+        }
         Ok(sandboxes)
+    }
+
+    fn public_sandbox(&self, sandbox: &mut Sandbox, store: &Store) -> Result<(), RuntimeError> {
+        if let Some((type_id, _)) = store.hosted_sandbox_type(sandbox.id)? {
+            sandbox.template_id.clone_from(&type_id);
+            sandbox.profile_id = type_id;
+        }
+        Ok(())
     }
 
     fn live_inventory(&self) -> Result<Vec<Uuid>, RuntimeError> {
@@ -1234,8 +1247,18 @@ impl Runtime {
     }
 
     fn sleeping_slot_credit(&self, profile: &str) -> Result<(u32, u32, u32), RuntimeError> {
+        let (parked, reserve) = self.sleeping_slots()?;
+        let same = parked
+            .iter()
+            .filter(|sandbox| sandbox.profile_id == profile)
+            .count();
+        let total = parked.len() as u32;
+        Ok((total, same as u32, total.min(reserve)))
+    }
+
+    fn sleeping_slots(&self) -> Result<(Vec<Sandbox>, u32), RuntimeError> {
         if !self.sleep_enabled() {
-            return Ok((0, 0, 0));
+            return Ok((Vec::new(), 0));
         }
         let NodeReply::Inventory {
             sleeping,
@@ -1246,25 +1269,17 @@ impl Runtime {
             return Err(VmmError::Driver("unexpected sleep inventory response".into()).into());
         };
         let store = self.read_store()?;
-        let mut total = 0;
-        let mut same = 0;
+        let mut parked = Vec::new();
         for (id, state) in sleeping {
-            if matches!(
-                state,
-                pp_api::power::SleepState::Asleep | pp_api::power::SleepState::Failed
-            ) && let Some((sandbox, false)) = store.sandbox(id)?
+            if is_parked(state)
+                && let Some((sandbox, false)) = store.sandbox(id)?
                 && sandbox.state == SandboxState::Running
                 && sandbox.node_id == self.backend.id()
             {
-                total += 1;
-                same += u32::from(sandbox.profile_id == profile);
+                parked.push(sandbox);
             }
         }
-        Ok((
-            total,
-            same,
-            total.min(wake_reserve_slots.unwrap_or_default()),
-        ))
+        Ok((parked, wake_reserve_slots.unwrap_or_default()))
     }
 
     fn parked_ids(&self) -> Result<HashSet<Uuid>, RuntimeError> {

@@ -18,6 +18,18 @@ use uuid::Uuid;
 pub(crate) struct SnapshotSource {
     pub sandbox_id: Uuid,
     pub snapshot_id: Uuid,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_revision"
+    )]
+    pub profile_revision: Option<String>,
+}
+
+fn present_revision<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -305,6 +317,8 @@ impl Runtime {
                 Some(HostedSource {
                     account_id: target.account_id,
                     sandbox_id: id,
+                    revision_switch: None,
+                    sandbox_type: None,
                     host_id: Some(target.host_id),
                 })
             } else {
@@ -442,25 +456,32 @@ impl Runtime {
             .ok_or(RuntimeError::NotFound("profile not found"))?
             .guest
             .clone();
-        let placement = if let Some(account) = &account {
-            let target = self
-                .read_store()?
+        let (placement, sandbox_type) = if let Some(account) = &account {
+            let store = self.read_store()?;
+            let target = store
                 .hosted_target(sandbox.id)?
                 .filter(|target| &target.account_id == account)
                 .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-            Some(CapturePlacement {
-                generation: target
-                    .generation
-                    .try_into()
-                    .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?,
-                host_id: target.host_id,
-            })
+            let sandbox_type = store
+                .hosted_sandbox_type(sandbox.id)?
+                .map(|(id, revision)| crate::backup::SnapshotType { id, revision });
+            (
+                Some(CapturePlacement {
+                    generation: target
+                        .generation
+                        .try_into()
+                        .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?,
+                    host_id: target.host_id,
+                }),
+                sandbox_type,
+            )
         } else {
-            None
+            (None, None)
         };
         match self.backup_call_until(
             Request::Capture {
                 sandbox,
+                sandbox_type,
                 guest,
                 report_busy,
                 distinguish_capture_busy,

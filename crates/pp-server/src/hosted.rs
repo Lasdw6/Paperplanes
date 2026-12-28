@@ -1,4 +1,5 @@
 mod data;
+mod types;
 pub use data::{DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers};
 
 use super::*;
@@ -84,6 +85,10 @@ fn management_router(state: HostedState) -> Router {
         .route("/hosted/v1/create-status", post(status))
         .route("/hosted/v1/capacity", get(capacity))
         .route("/hosted/v1/features", get(features))
+        .route(
+            "/hosted/v1/types",
+            get(types::list_types).put(types::put_type),
+        )
         .route("/hosted/v1/backup-self-test", post(hosted_backup_self_test))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
@@ -310,6 +315,8 @@ impl SnapshotQuery {
         Ok(crate::backup::HostedSource {
             account_id: state.enrollment.account_id.clone(),
             sandbox_id: self.sandbox_id,
+            revision_switch: None,
+            sandbox_type: None,
             host_id: None,
         })
     }
@@ -445,6 +452,12 @@ async fn get_sandbox(
 #[derive(serde::Serialize)]
 struct Features {
     capabilities: &'static [&'static str],
+    sandbox_types: SandboxTypeFeatures,
+}
+
+#[derive(serde::Serialize)]
+struct SandboxTypeFeatures {
+    restore_source_revision: bool,
 }
 
 async fn features(
@@ -457,9 +470,12 @@ async fn features(
     let supported = state.app.run(|runtime| Ok(runtime.sleep_enabled())).await?;
     Ok(Json(Features {
         capabilities: if supported {
-            &["backup_self_test", "sandbox_sleep_wake"]
+            &["backup_self_test", "sandbox_sleep_wake", "sandbox_types"]
         } else {
-            &["backup_self_test"]
+            &["backup_self_test", "sandbox_types"]
+        },
+        sandbox_types: SandboxTypeFeatures {
+            restore_source_revision: true,
         },
     }))
 }
@@ -491,12 +507,11 @@ async fn set_sleep_policy(
                 if !runtime.sleep_enabled() {
                     return Err(pp_vmm::VmmError::SleepUnavailable.into());
                 }
-                if !runtime
-                    .store()?
-                    .set_profile_sleep_policy(&request.profile_id, request.policy)?
-                {
-                    return Err(RuntimeError::NotFound("profile not found"));
-                }
+                runtime.set_hosted_baseline_sleep_policy(
+                    &request.account_id,
+                    &request.profile_id,
+                    request.policy,
+                )?;
                 Ok(request.policy)
             })
             .await?,

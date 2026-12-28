@@ -31,7 +31,7 @@ async fn features_require_lifecycle_credentials_and_advertise_only_supported_rou
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"capabilities": ["backup_self_test"]})
+        json!({"capabilities": ["backup_self_test", "sandbox_types"], "sandbox_types":{"restore_source_revision":true}})
     );
     let denied = request(&app.management, "GET", path, DELETE, ()).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -2308,4 +2308,174 @@ async fn check_stop_disk_case(case: StopDiskCase) {
         );
     }
     server.abort();
+}
+
+fn type_fixtures() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/sandbox-types/v1/hosted-types.fixtures.json"
+    ))
+    .unwrap()
+}
+
+fn local_type_put(mut body: Value) -> Value {
+    body["account_id"] = json!("acme");
+    body["host_id"] = json!("host-1");
+    body
+}
+
+fn type_rehash(body: &mut Value) {
+    let canonical = serde_json::to_string(&body["spec"]).unwrap();
+    body["revision"] = json!(format!("sha256-{:x}", Sha256::digest(canonical)));
+}
+
+async fn put_type(app: &HostedLifecycle, body: Value) -> (StatusCode, Value) {
+    let response = request(&app.management, "PUT", "/hosted/v1/types", MANAGEMENT, body).await;
+    let status = response.status();
+    let reply =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    (status, reply)
+}
+
+#[tokio::test]
+async fn management_types_refuse_mismatched_identity_bounds_and_unapproved_access() {
+    let fixture = type_fixtures();
+    let body = local_type_put(fixture["runtime_put"].clone());
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 2).await;
+    let denied = request(
+        &app.management,
+        "PUT",
+        "/hosted/v1/types",
+        STANDALONE,
+        &body,
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let mut wrong = body.clone();
+    wrong["host_id"] = json!("not-enrolled");
+    assert_eq!(put_type(&app, wrong).await.1["code"], "not_found");
+    let mut wrong = body.clone();
+    wrong["revision"] = json!(format!("sha256-{}", "0".repeat(64)));
+    assert_eq!(put_type(&app, wrong).await.1["code"], "type_invalid");
+    let mut wrong = body.clone();
+    wrong["spec"]["max_per_server"] = json!(3);
+    type_rehash(&mut wrong);
+    assert_eq!(put_type(&app, wrong).await.1["code"], "type_limit_exceeded");
+    let mut wrong = body.clone();
+    wrong["spec"]["lease"]["maximum_seconds"] = json!(86_401);
+    type_rehash(&mut wrong);
+    assert_eq!(put_type(&app, wrong).await.1["code"], "type_limit_exceeded");
+    let mut wrong = body.clone();
+    wrong["spec"]["sleep"] = json!({"mode": "never"});
+    assert_eq!(
+        put_type(&app, wrong).await.1["code"],
+        "type_sleep_unavailable"
+    );
+    let mut wrong = body.clone();
+    wrong["spec"]["resources"]["disk_mb"] = json!(600 * 1024);
+    type_rehash(&mut wrong);
+    let refusal = put_type(&app, wrong).await.1;
+    assert_eq!(refusal["code"], "type_too_large");
+    assert_eq!(refusal["resource"], "disk_mb");
+    assert_eq!(refusal["limit"], 500 * 1024);
+
+    assert_eq!(put_type(&app, body.clone()).await.1["result"], "applied");
+    assert_eq!(put_type(&app, body.clone()).await.1["result"], "unchanged");
+    let mut changed = body.clone();
+    changed["active"] = json!(false);
+    assert_eq!(
+        put_type(&app, changed).await.1["code"],
+        "type_version_stale"
+    );
+    let mut widening = local_type_put(fixture["runtime_put_open"].clone());
+    widening.as_object_mut().unwrap().remove("approval");
+    assert_eq!(
+        put_type(&app, widening.clone()).await.1["code"],
+        "type_approval_required"
+    );
+    widening["approval"] = fixture["internet_approval"]["proof"].clone();
+    widening["approval"]["manifest"] = json!("{invalid}");
+    assert_eq!(
+        put_type(&app, widening).await.1["code"],
+        "type_approval_invalid"
+    );
+}
+
+#[tokio::test]
+async fn baseline_stop_survives_restart_without_fencing_standalone_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runtime.sqlite");
+    let fixture = type_fixtures();
+    let app = open(&path, 4).await;
+    let baseline = |name: &str| {
+        let mut body = local_type_put(fixture["baseline"][name].clone());
+        body["revision"] = json!("rev-1");
+        body
+    };
+    let wrong = local_type_put(fixture["baseline"]["mismatched_revision"].clone());
+    assert_eq!(put_type(&app, wrong).await.1["code"], "type_invalid");
+    let wrong = local_type_put(fixture["baseline"]["opaque_revision_with_spec"].clone());
+    assert_eq!(put_type(&app, wrong).await.1["code"], "type_invalid");
+    assert_eq!(put_type(&app, baseline("stop")).await.1["baseline"], true);
+    drop(app);
+
+    let app = open(&path, 4).await;
+    let outcome: CreateOutcome = posted(
+        &app.management,
+        CREATE_PATH,
+        MANAGEMENT,
+        unique_create(11, 60),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        CreateOutcome::Rejected {
+            reason: RejectionReason::ProfileUnavailable,
+            ..
+        }
+    ));
+    let canary = request(
+        &app.standalone,
+        "POST",
+        "/v0/sandboxes",
+        STANDALONE,
+        json!({"profile_id": "agent"}),
+    )
+    .await;
+    assert!(canary.status().is_success(), "{}", canary.status());
+    assert_eq!(
+        put_type(&app, baseline("offer")).await.1["result"],
+        "applied"
+    );
+    let outcome: CreateOutcome = posted(
+        &app.management,
+        CREATE_PATH,
+        MANAGEMENT,
+        unique_create(12, 60),
+    )
+    .await;
+    assert_eq!(ready(outcome).profile_revision, "rev-1");
+}
+
+#[tokio::test]
+async fn public_hosted_and_standalone_summary_never_report_internal_catalog_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 4).await;
+    let put = local_type_put(type_fixtures()["runtime_put"].clone());
+    assert_eq!(put_type(&app, put.clone()).await.0, StatusCode::OK);
+    let mut create = unique_create(17, 60);
+    create.profile_id = "browser".into();
+    create.profile_revision = put["revision"].as_str().unwrap().into();
+    let outcome: CreateOutcome = posted(&app.management, CREATE_PATH, MANAGEMENT, create).await;
+    let sandbox = ready(outcome);
+    assert_eq!(sandbox.profile_id, "browser");
+    assert_eq!(sandbox.profile_revision, put["revision"]);
+    let snapshot = request(&app.standalone, "GET", "/v0/sandboxes", STANDALONE, ()).await;
+    let items = to_bytes(snapshot.into_body(), 65536).await.unwrap();
+    let items = std::str::from_utf8(&items).unwrap();
+    assert!(items.contains("browser"));
+    assert!(!items.contains("tv-"));
+    let profiles = request(&app.standalone, "GET", "/v0/profiles", STANDALONE, ()).await;
+    let profiles = to_bytes(profiles.into_body(), 65536).await.unwrap();
+    assert!(!std::str::from_utf8(&profiles).unwrap().contains("tv-"));
 }
