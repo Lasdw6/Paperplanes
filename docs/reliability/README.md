@@ -13,6 +13,16 @@ for a predecessor without matching live compatibility. Schedule the
 when both artifacts publish matching compatibility. The release gate scores
 any scheduled live upgrade using its rollback and VM continuity evidence.
 
+### Upgrading from runtime v0.1.0-alpha.23 to v0.1.0-alpha.24
+
+Alpha.24 keeps retained disks through compatible same-schema upgrades, supports
+sandbox types, and retries owed backups. Sandbox sleep support is off by default.
+Alpha.23 uses SQLite schema 9 and alpha.24 uses schema 14. This upgrade requires
+a drained server. Record a schema-9 database backup and verify rollback restores
+it before the alpha.23 runtime starts. A newer executor can keep verified
+retained disks in a drained upgrade, but the shipped alpha.23 executor runs
+the first upgrade and requires its retained-disk blockers to clear.
+
 ## Reboot preflight
 
 Before installing on a new EC2 bare-metal fixture, record its AMI, kernel,
