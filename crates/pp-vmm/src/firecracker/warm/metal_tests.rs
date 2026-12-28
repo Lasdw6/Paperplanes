@@ -1757,9 +1757,14 @@ fn sleep_wake_controls_cannot_resume_committed_source() {
     );
     assert!(vm.root().join("sleep-memory").exists());
     crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(true));
-    let wake = vmm.wake(id, false);
+    assert!(matches!(vmm.wake(id, false), Err(VmmError::SleepBusy)));
     crate::firecracker::sleep::DROP_WAKE_ACK.with(|drop| drop.set(false));
-    assert!(matches!(wake, Err(VmmError::WakeMemoryLossRequired)));
+    assert!(vm.alive().unwrap());
+    vm.terminate().unwrap();
+    assert!(matches!(
+        vmm.wake(id, false),
+        Err(VmmError::WakeMemoryLossRequired)
+    ));
     assert!(vmm.sandbox_power(id).unwrap().parked_at_ms.unwrap() > old_epoch);
     assert!(!vm.alive().unwrap());
     assert!(!vm.root().join("sleep-memory").exists());
@@ -2474,7 +2479,7 @@ fn configure_wake_egress(config: &mut MachineConfig, mode: &str, port: u16) {
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_restart_keeps_the_live_loader_and_restores_egress() {
-    use crate::firecracker::sleep::FAIL_WAKE_NETWORK;
+    use crate::firecracker::{network::LOW_INTERNET_CAPACITY, sleep::FAIL_WAKE_NETWORK};
     use pp_api::power::SleepState;
 
     const CASE: &str = "firecracker::warm::metal_tests::sleep_wake_restart_keeps_the_live_loader_and_restores_egress";
@@ -2525,13 +2530,18 @@ fn sleep_wake_restart_keeps_the_live_loader_and_restores_egress() {
             if committed && point != "wake_persisted" {
                 // Startup must not touch the loader or its link until the
                 // host network is ready, and host failures are free to retry.
-                FAIL_WAKE_NETWORK.with(|fail| fail.set(true));
+                let fault = if mode == "internet" {
+                    &LOW_INTERNET_CAPACITY
+                } else {
+                    &FAIL_WAKE_NETWORK
+                };
+                fault.with(|fail| fail.set(true));
                 let node = sleep_enabled_fixture(&fixture);
                 let vm = node.machine(id).unwrap();
                 for _ in 0..5 {
                     assert!(matches!(node.wake(id, false), Err(VmmError::SleepBusy)));
                 }
-                FAIL_WAKE_NETWORK.with(|fail| fail.set(false));
+                fault.with(|fail| fail.set(false));
                 assert_eq!(node.power(id).unwrap().power, SleepState::Waking);
                 let link = &vm.record.network.identity().host_dev;
                 let flags = fs::read_to_string(format!("/sys/class/net/{link}/flags")).unwrap();
@@ -2820,7 +2830,13 @@ fn sleep_wake_unconfirmed_guest_has_a_bounded_retry() {
     let fixture = Fixture::from_env();
     let node = sleep_enabled_fixture(&fixture);
     let _reaper = node.start_exit_reaper().unwrap();
-    for (hosted, consent) in [(true, true), (false, false), (false, true)] {
+    for (hosted, consent, first) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
         let id = Uuid::new_v4();
         let (_, mut config) = profile_and_config(&node);
         configure_wake_egress(&mut config, "closed", 0);
@@ -2836,9 +2852,12 @@ fn sleep_wake_unconfirmed_guest_has_a_bounded_retry() {
         );
         sleep_when_ready(&node, id, sleep_policy());
         let vm = node.machine(id).unwrap();
-        FAIL_WAKE_RESUME.with(|fail| fail.set(true));
-        assert!(matches!(node.wake(id, false), Err(VmmError::SleepBusy)));
-        FAIL_WAKE_RESUME.with(|fail| fail.set(false));
+        if !first {
+            FAIL_WAKE_RESUME.with(|fail| fail.set(true));
+            assert!(matches!(node.wake(id, false), Err(VmmError::SleepBusy)));
+            FAIL_WAKE_RESUME.with(|fail| fail.set(false));
+        }
+        // An unconfirmed guest gets the same tries from its very first wake.
         DROP_WAKE_ACK.with(|fail| fail.set(true));
         for _ in 0..2 {
             assert!(matches!(node.wake(id, consent), Err(VmmError::SleepBusy)));

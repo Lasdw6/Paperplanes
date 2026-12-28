@@ -1,5 +1,7 @@
 mod firewall;
 mod internet;
+#[cfg(test)]
+pub(super) use internet::LOW_INTERNET_CAPACITY;
 mod link_ioctl;
 mod pool;
 pub(super) mod restore_probe;

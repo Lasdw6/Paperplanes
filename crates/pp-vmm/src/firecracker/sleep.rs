@@ -1411,6 +1411,7 @@ impl Firecracker {
             let result = (|| {
                 if vm.reattached_paused.load(Ordering::Acquire) {
                     self.resume(id)?;
+                    vm.settle_guest_connections();
                 }
                 journal.phase = Phase::Awake;
                 journal.save(&vm.directory).map_err(driver_error)
@@ -2385,10 +2386,14 @@ impl Firecracker {
             Ok(())
         })();
         if let Err(error) = result {
-            if journal.resumes_checkpoint()
-                && !wake_unconfirmed
-                && vm.alive().map_err(driver_error)?
-            {
+            if journal.resumes_checkpoint() && vm.alive().map_err(driver_error)? {
+                if wake_unconfirmed {
+                    // The guest ran, so this was the first of its bounded tries.
+                    journal.guest_wake_attempts = 1;
+                    if let Err(error) = journal.save(&vm.directory) {
+                        tracing::warn!(sandbox = %id, %error, "could not record guest wake attempt");
+                    }
+                }
                 tracing::warn!(sandbox = %id, %error, "checkpoint loader needs a wake retry");
                 return Err(VmmError::SleepBusy);
             }
@@ -3287,6 +3292,57 @@ mod tests {
                 .inode,
             original
         );
+    }
+
+    #[test]
+    #[ignore = "requires a root-owned sleep journal"]
+    fn recovery_cleanup_never_removes_an_offered_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let mut journal: Journal =
+            serde_json::from_str(include_str!("sleep/format-1.json")).unwrap();
+        journal.memory_bytes = 6;
+        let names = [root.join(SLEEP_MEMORY), root.join(SLEEP_VMSTATE)];
+        for (phase, resumable, incomplete, consume) in [
+            (Phase::Asleep, false, false, false),
+            (Phase::Loading, false, false, false),
+            (Phase::Waking, true, false, true),
+            (Phase::Waking, false, true, false),
+            (Phase::Failed, false, true, false),
+            (Phase::Capturing, false, true, false),
+        ] {
+            journal.phase = phase;
+            journal.resume_checkpoint = resumable;
+            journal.save(directory.path()).unwrap();
+            for (reason, permitted) in [
+                (RemoveCheckpoint::Incomplete, incomplete),
+                (RemoveCheckpoint::Consume, consume),
+                (RemoveCheckpoint::Authorized, true),
+            ] {
+                for name in &names {
+                    fs::write(name, b"memory").unwrap();
+                }
+                assert_eq!(discard_files(&root, reason).is_ok(), permitted, "{phase:?}");
+                for name in &names {
+                    assert_eq!(name.exists(), !permitted, "{phase:?}");
+                }
+            }
+        }
+        // A damaged or missing record cannot prove that the image is unwanted.
+        for damaged in [true, false] {
+            if damaged {
+                fs::write(directory.path().join(JOURNAL), b"{").unwrap();
+            } else {
+                fs::remove_file(directory.path().join(JOURNAL)).unwrap();
+            }
+            for name in &names {
+                fs::write(name, b"memory").unwrap();
+            }
+            assert!(discard_files(&root, RemoveCheckpoint::Incomplete).is_err());
+            assert!(discard_files(&root, RemoveCheckpoint::Consume).is_err());
+            assert!(names.iter().all(|name| name.exists()));
+        }
     }
 
     // Run as root, or in a user namespace, to cover trusted jails as well.

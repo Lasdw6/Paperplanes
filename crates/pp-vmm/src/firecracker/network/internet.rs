@@ -41,6 +41,11 @@ impl InternetCapacity {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::firecracker) static LOW_INTERNET_CAPACITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) struct InternetBudget {
     max_sandboxes: u32,
     connections: OnceLock<u32>,
@@ -57,6 +62,10 @@ impl InternetBudget {
     }
 
     pub(super) fn connections(&self) -> io::Result<u32> {
+        #[cfg(test)]
+        if LOW_INTERNET_CAPACITY.with(std::cell::Cell::get) {
+            return Ok(MIN_CONNECTIONS - 1);
+        }
         if let Some(connections) = self.connections.get() {
             return Ok(*connections);
         }

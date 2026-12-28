@@ -1304,6 +1304,21 @@ mod tests {
     }
 
     #[test]
+    fn slow_checkpoint_storage_reaches_the_client_as_retryable() {
+        let reply = Envelope::new(reply_for(Err(VmmError::SleepStorageBusy)));
+        let wire = serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+        let Err(error) = NodeClient::decode_reply(wire) else {
+            panic!("storage pressure was accepted");
+        };
+        assert!(matches!(error, VmmError::SleepStorageBusy));
+        let response = axum::response::IntoResponse::into_response(
+            crate::http_error::HttpError::from(crate::runtime::RuntimeError::Driver(error)),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("retry-after"));
+    }
+
+    #[test]
     fn node_capacity_reply_decodes_the_reported_resource() {
         let reply = serde_json::from_value::<NodeReply>(serde_json::json!({
             "result": "host_capacity",

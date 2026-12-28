@@ -86,8 +86,9 @@ If opening the uplink or writing the final record fails, power remains
 alive until a hosted lease ends or an owner deletes it. A standalone
 checkpoint loader can finish waking after a node restart on the same host.
 A hosted VM still stops if its node loses lease ownership. If the guest
-cannot acknowledge wake, the runtime stops the restored VM before allowing
-a disk boot. Hosted disk boots retry up to three times
+does not acknowledge wake, the runtime keeps the restored VM and retries.
+After three tries, a caller that accepts memory loss gets a disk boot. Without
+that consent, the VM stays and later wakes keep trying. Hosted disk boots retry up to three times
 with growing delays. An explicit management wake can start a new attempt
 after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
