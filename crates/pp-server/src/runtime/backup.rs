@@ -438,8 +438,7 @@ impl Runtime {
         distinguish_capture_busy: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let guest = self
-            .profiles
-            .get(&sandbox.profile_id)
+            .profile(&sandbox.profile_id)?
             .ok_or(RuntimeError::NotFound("profile not found"))?
             .guest
             .clone();

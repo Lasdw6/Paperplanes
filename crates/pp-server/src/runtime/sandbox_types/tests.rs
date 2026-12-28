@@ -1,0 +1,397 @@
+use super::*;
+use crate::runtime::hosted::HostedProfile;
+use pp_api::hosted::{Attempt, Budget, Create, CreateOutcome, RejectionReason};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::Barrier,
+    time::{Duration, Instant},
+};
+
+const MAX: NonZeroU32 = NonZeroU32::new(240).unwrap();
+
+fn fixtures() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../../../contracts/runtime-api/sandbox-types/v1/hosted-types.fixtures.json"
+    ))
+    .unwrap()
+}
+
+fn enrollment() -> HostedEnrollment {
+    HostedEnrollment {
+        account_id: "test-account".into(),
+        host_id: "test-host".into(),
+        data_origin: "https://sandbox.example.test".into(),
+        trust_root_id: "test-root".into(),
+        profiles: BTreeMap::from([(
+            "agent".into(),
+            HostedProfile {
+                revision: "enrolled-agent-r1".into(),
+                lease: LeasePolicy {
+                    default_seconds: 1800,
+                    maximum_seconds: 86400,
+                },
+            },
+        )]),
+        retained_disk_limit_mib: NonZeroU32::new(4 * 1024 * 1024).unwrap(),
+        release_finished_disks: false,
+    }
+}
+
+fn runtime(store: Store, enrollment: &HostedEnrollment) -> Runtime {
+    let runtime =
+        Runtime::new(store, &pp_profile::built_in_profiles().unwrap(), None, MAX).unwrap();
+    runtime.pin_hosted(enrollment).unwrap();
+    runtime
+}
+
+fn put(
+    runtime: &Runtime,
+    enrollment: &HostedEnrollment,
+    request: Value,
+) -> Result<TypePutResult, RuntimeError> {
+    runtime.put_hosted_type(
+        enrollment,
+        serde_json::from_value(request).unwrap(),
+        |_, _| Ok(()),
+        |_, _| Err(TypeError::ApprovalRequired),
+    )
+}
+
+fn type_request(spec: Value, id: &str, version: u64) -> Value {
+    let spec_value: TypeSpec = serde_json::from_value(spec.clone()).unwrap();
+    let revision = format!(
+        "sha256-{:x}",
+        Sha256::digest(spec_value.canonical().unwrap())
+    );
+    json!({
+        "account_id": "test-account", "host_id": "test-host",
+        "type_id": id, "version": version, "revision": revision, "spec": spec,
+        "active": true, "retain_only": false,
+    })
+}
+
+fn create(
+    runtime: &Runtime,
+    enrollment: &HostedEnrollment,
+    id: &str,
+    revision: &str,
+    index: usize,
+) -> CreateOutcome {
+    runtime
+        .hosted_create(
+            enrollment,
+            Create {
+                attempt: Attempt {
+                    account_id: enrollment.account_id.clone(),
+                    host_id: enrollment.host_id.clone(),
+                    attempt_key: format!("attempt-{index}"),
+                    operation_id: format!("operation-{index}"),
+                },
+                profile_id: id.into(),
+                profile_revision: revision.into(),
+                timeout_seconds: None,
+                metadata: BTreeMap::new(),
+                binding: None,
+                budget: Budget {
+                    deadline_ms: 0,
+                    remaining_ms: 0,
+                },
+            },
+            None,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap()
+}
+
+#[test]
+fn canonical_preset_fixtures_compile_with_the_expected_warm_and_cold_profiles() {
+    let fixture = fixtures();
+    let base = pp_profile::built_in_profiles().unwrap().remove(0);
+    for (name, expected) in fixture["presets"].as_object().unwrap() {
+        let spec: TypeSpec = serde_json::from_value(expected["spec"].clone()).unwrap();
+        let revision = expected["revision"].as_str().unwrap();
+        assert_eq!(spec.verify(revision).unwrap(), expected["canonical"]);
+        let profile = spec.compile(name, revision, &base, MAX).unwrap();
+        assert_eq!(profile.resources.vcpu.get(), spec.resources.vcpu.get());
+        assert_eq!(profile.resources.memory_mb, spec.resources.memory_mb);
+        assert_eq!(profile.resources.disk_mb, spec.resources.disk_mb);
+        assert_eq!(profile.resources.shm_mb, spec.resources.shm_mb);
+        assert_eq!(profile.egress.mode, EgressMode::DenyByDefault);
+        if name == "agent" {
+            assert_eq!(profile, base);
+        } else {
+            assert_eq!(profile.start, StartMode::Cold);
+            assert!(profile.id.starts_with("tv-"));
+        }
+    }
+}
+
+#[test]
+fn type_admission_counts_across_edits_and_does_not_count_other_warm_aliases() {
+    let enrollment = enrollment();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrollment);
+    let mut spec = fixtures()["presets"]["agent"]["spec"].clone();
+    spec["max_per_server"] = json!(2);
+    let first = type_request(spec.clone(), "agent", 2);
+    let first_revision = first["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrollment, first).unwrap();
+    let alias = type_request(spec.clone(), "extra", 1);
+    let alias_revision = alias["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrollment, alias).unwrap();
+    let first = create(&runtime, &enrollment, "agent", &first_revision, 1);
+    assert!(matches!(first, CreateOutcome::Ready { .. }), "{first:?}");
+    spec["lease"]["default_seconds"] = json!(120);
+    let second = type_request(spec.clone(), "agent", 3);
+    let second_revision = second["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrollment, second).unwrap();
+    let second = create(&runtime, &enrollment, "agent", &second_revision, 2);
+    assert!(matches!(second, CreateOutcome::Ready { .. }), "{second:?}");
+    spec["lease"]["default_seconds"] = json!(240);
+    let third = type_request(spec, "agent", 4);
+    let third_revision = third["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrollment, third).unwrap();
+    let third = create(&runtime, &enrollment, "agent", &third_revision, 3);
+    assert!(
+        matches!(
+            third,
+            CreateOutcome::Rejected {
+                reason: RejectionReason::Capacity,
+                ..
+            }
+        ),
+        "{third:?}"
+    );
+    for index in 4..=5 {
+        let alias = create(&runtime, &enrollment, "extra", &alias_revision, index);
+        assert!(matches!(alias, CreateOutcome::Ready { .. }), "{alias:?}");
+    }
+    let store = runtime.read_store().unwrap();
+    let versions = store.hosted_type_versions(&enrollment.account_id).unwrap();
+    assert!(versions.iter().all(|version| version.catalog_id == "agent"));
+    assert!(matches!(
+        runtime.profile("agent").unwrap().unwrap().start,
+        StartMode::Warm { .. }
+    ));
+}
+
+#[test]
+fn one_hundred_creates_racing_an_edit_use_one_complete_revision() {
+    let enrollment = enrollment();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrollment);
+    let mut spec = fixtures()["presets"]["browser"]["spec"].clone();
+    let first = type_request(spec.clone(), "browser", 1);
+    let revision_one = first["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrollment, first).unwrap();
+    spec["resources"]["memory_mb"] = json!(4096);
+    spec["lease"]["default_seconds"] = json!(120);
+    let second = type_request(spec, "browser", 2);
+    let revision_two = second["revision"].as_str().unwrap().to_owned();
+    let barrier = Barrier::new(11);
+    let results = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..10)
+            .map(|worker| {
+                let barrier = &barrier;
+                let runtime = &runtime;
+                let enrollment = &enrollment;
+                let revision_one = &revision_one;
+                let revision_two = &revision_two;
+                scope.spawn(move || {
+                    barrier.wait();
+                    (0..10)
+                        .map(|offset| {
+                            let revision = if offset % 2 == 0 {
+                                revision_one
+                            } else {
+                                revision_two
+                            };
+                            create(
+                                runtime,
+                                enrollment,
+                                "browser",
+                                revision,
+                                worker * 10 + offset,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        barrier.wait();
+        put(&runtime, &enrollment, second).unwrap();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.len(), 100);
+    let mut ready = 0;
+    let store = runtime.read_store().unwrap();
+    for result in results {
+        match result {
+            CreateOutcome::Ready { sandbox, .. } => {
+                ready += 1;
+                assert_eq!(sandbox.profile_id, "browser");
+                let (type_id, revision) = store
+                    .hosted_sandbox_type(sandbox.target.sandbox_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(type_id, "browser");
+                assert_eq!(revision, sandbox.profile_revision);
+                let local = store.sandbox(sandbox.target.sandbox_id).unwrap().unwrap().0;
+                let definition = runtime.profile(&local.profile_id).unwrap().unwrap();
+                let seconds = super::super::hosted::parse_ms(&sandbox.lease.expires_at).unwrap()
+                    - super::super::hosted::parse_ms(&sandbox.lease.ready_at).unwrap();
+                if revision == revision_one {
+                    assert_eq!(definition.resources.memory_mb.get(), 2048);
+                    assert_eq!(seconds, 3_600_000);
+                } else {
+                    assert_eq!(revision, revision_two);
+                    assert_eq!(definition.resources.memory_mb.get(), 4096);
+                    assert_eq!(seconds, 120_000);
+                }
+            }
+            CreateOutcome::Rejected {
+                reason: RejectionReason::ProfileUnavailable,
+                ..
+            } => {}
+            unexpected => panic!("{unexpected:?}"),
+        }
+    }
+    assert!(ready >= 50);
+}
+
+#[test]
+fn restart_recovers_a_commit_before_the_api_updates_its_profiles() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let enrollment = enrollment();
+    let original = runtime(Store::open(&database, "local").unwrap(), &enrollment);
+    let spec: TypeSpec =
+        serde_json::from_value(fixtures()["presets"]["browser"]["spec"].clone()).unwrap();
+    let canonical = spec.canonical().unwrap();
+    let revision = format!("sha256-{:x}", Sha256::digest(&canonical));
+    let base = original.profile("agent").unwrap().unwrap();
+    let profile = spec.compile("browser", &revision, &base, MAX).unwrap();
+    original
+        .store()
+        .unwrap()
+        .update_hosted_type(HostedTypeUpdate {
+            account: &enrollment.account_id,
+            current: Some(&HostedTypeState {
+                type_id: "browser".into(),
+                revision: revision.clone(),
+                version: 1,
+                active: true,
+                baseline: false,
+                internet_closed_version: 1,
+            }),
+            retained: Some(&HostedTypeVersion {
+                type_id: "browser".into(),
+                revision: revision.clone(),
+                catalog_id: profile.id.clone(),
+                spec: canonical,
+                internet_authorized_version: 0,
+            }),
+            profile: Some(&profile),
+            now_ms: 1,
+            enrolled_agent: true,
+        })
+        .unwrap();
+    assert!(original.profile(&profile.id).unwrap().is_none());
+    drop(original);
+    let reopened = runtime(Store::open(&database, "local").unwrap(), &enrollment);
+    let recovered = create(&reopened, &enrollment, "browser", &revision, 1);
+    assert!(
+        matches!(recovered, CreateOutcome::Ready { .. }),
+        "{recovered:?}"
+    );
+}
+
+#[test]
+fn retained_revision_resolves_for_restore_on_both_hosts_without_accepting_new_creates() {
+    let mut enrolled = enrollment();
+    let source = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let mut spec = fixtures()["presets"]["browser"]["spec"].clone();
+    let original = type_request(spec.clone(), "browser", 1);
+    let revision = original["revision"].as_str().unwrap().to_owned();
+    put(&source, &enrolled, original.clone()).unwrap();
+    spec["resources"]["memory_mb"] = json!(4096);
+    put(&source, &enrolled, type_request(spec, "browser", 2)).unwrap();
+    let old_catalog = {
+        let store = source.read_store().unwrap();
+        let selected = source
+            .select_hosted_type(&store, &enrolled, "browser", &revision, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.profile.resources.memory_mb.get(), 2048);
+        assert!(
+            source
+                .select_hosted_type(&store, &enrolled, "browser", &revision, false)
+                .unwrap()
+                .is_none()
+        );
+        selected.profile.id.clone()
+    };
+
+    enrolled.host_id = "replacement-host".into();
+    let replacement = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let mut install = original;
+    install["host_id"] = json!("replacement-host");
+    install["retain_only"] = json!(true);
+    put(&replacement, &enrolled, install).unwrap();
+    let store = replacement.read_store().unwrap();
+    let selected = replacement
+        .select_hosted_type(&store, &enrolled, "browser", &revision, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.profile.id, old_catalog);
+    assert!(
+        replacement
+            .select_hosted_type(&store, &enrolled, "browser", &revision, false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn excess_active_types_fail_atomically_without_replacing_the_implicit_agent() {
+    let enrolled = enrollment();
+    let runtime = runtime(Store::in_memory("local").unwrap(), &enrolled);
+    let spec = fixtures()["presets"]["agent"]["spec"].clone();
+    for index in 0..49 {
+        put(
+            &runtime,
+            &enrolled,
+            type_request(spec.clone(), &format!("type-{index}"), 1),
+        )
+        .unwrap();
+    }
+    let error = put(&runtime, &enrolled, type_request(spec, "overflow", 1))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, RuntimeError::SandboxType(TypeError::TooMany)),
+        "{error}"
+    );
+    let store = runtime.read_store().unwrap();
+    assert_eq!(
+        store
+            .hosted_type_versions(&enrolled.account_id)
+            .unwrap()
+            .len(),
+        49
+    );
+    assert!(
+        store
+            .hosted_type(&enrolled.account_id, "agent")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .hosted_type(&enrolled.account_id, "overflow")
+            .unwrap()
+            .is_none()
+    );
+}
