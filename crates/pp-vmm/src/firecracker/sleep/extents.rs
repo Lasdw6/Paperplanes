@@ -236,7 +236,7 @@ mod tests {
         let mut expected = vec![0; len];
         // More than one FIEMAP batch after punching. Include leading,
         // interior and trailing holes and zero runs across read buffers.
-        for (i, block) in expected.chunks_exact_mut(BLOCK).enumerate() {
+        for (i, block) in expected.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
             if i < 145 && i % 2 == 1 {
                 for (j, byte) in block.iter_mut().enumerate() {
                     *byte = (73 * i + 127 * j) as u8;
