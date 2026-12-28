@@ -117,7 +117,9 @@ drained upgrade is refused. The error names the directory. Copy the disk you
 need from its `root` directory, move the quarantined directory out of the
 instances directory, then retry. Apply the same procedure to an isolated
 `<id>.deleting` directory named by the upgrade check. The next check runs
-without a restart.
+without a restart. Resolve any quarantined sleeper with the current runtime
+before manually reinstalling an older binary. Older runtimes can treat its
+disk as missing and release the disk charge.
 
 Changing the `sleep` section in a profile file after the profile was first
 registered does not change the stored policy, including turning sleep off.

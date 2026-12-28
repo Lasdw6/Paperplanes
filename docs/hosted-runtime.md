@@ -255,9 +255,11 @@ Follow the operation-record and service steps below and use
 set-aside sleeper, it records what the reader found and uses the hold's
 identity, lease, and disk charge. It names the sandbox and directory in
 the result and journal. A healthy set-aside checkpoint must be moved back
-or explicitly approved with `--allow-healthy-sleeper SANDBOX`. If the
-entire instance directory is missing, use `--missing-sleeper SANDBOX` to
-record the loss and keep the disk charge pending operator resolution.
+or explicitly approved with `--allow-healthy-sleeper SANDBOX`. If the reader
+reports a storage error, a transition, or an interrupted check, retry when
+the reader can finish. The same flag explicitly approves quarantine if the
+reader still cannot establish damage. If the entire instance directory is
+missing, use `--missing-sleeper SANDBOX` to record the loss and keep the disk charge pending operator resolution.
 On restart, the runtime reports that sandbox as stopped or expired and
 keeps its disk charge. Automatic disk release and hosted deletion leave
 the quarantine intact. The next upgrade reports it as an explicit

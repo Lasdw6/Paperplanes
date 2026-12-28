@@ -1912,6 +1912,7 @@ enum StopDiskCase {
     TimedOut,
     OlderNode,
     OwnerlessJail,
+    QuarantinedSleeper,
     ArchiveAcrossRestart,
 }
 
@@ -1937,6 +1938,12 @@ async fn a_failed_running_capture_on_release_leaves_a_stopped_capture_owed() {
 #[tokio::test]
 async fn a_missing_disk_without_a_capture_stops_charging_retained_quota() {
     check_stop_disk_case(StopDiskCase::NoCapture).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_quarantined_sleeper_is_stopped_and_keeps_its_disk_charge() {
+    check_stop_disk_case(StopDiskCase::QuarantinedSleeper).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -2101,7 +2108,8 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":!matches!(case, FailedRunningRelease | ArchiveAcrossRestart),"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "hosted_lease_status" => match case {
-                        OwnerlessJail | ArchiveAcrossRestart if first_create.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
+                        OwnerlessJail | ArchiveAcrossRestart | QuarantinedSleeper if first_create.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
+                        QuarantinedSleeper => json!({"result":"lease_status","value":{"Quarantined":{"expired":false}}}),
                         CompletedRunningCapture | NoCapture | OlderNode | OwnerlessJail | TimedOut | UncertainDisk => json!({"result":"lease_status","value":"Missing"}),
                         FailedRunningRelease if !retry.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),
                         _ => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
@@ -2157,12 +2165,10 @@ async fn check_stop_disk_case(case: StopDiskCase) {
     drop(app);
     let mut store = open_store(&db).await;
     let mut source = store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0;
-    if case == OwnerlessJail {
-        first_create.store(false, Ordering::SeqCst);
-    } else {
+    if !matches!(case, OwnerlessJail | QuarantinedSleeper) {
         store.finish_hosted_expiry(ready.target.sandbox_id).unwrap();
-        first_create.store(false, Ordering::SeqCst);
     }
+    first_create.store(false, Ordering::SeqCst);
     let capture = uuid::Uuid::new_v4();
     let (disk, status) = match case {
         CompletedRunningCapture => {
@@ -2189,13 +2195,30 @@ async fn check_stop_disk_case(case: StopDiskCase) {
         .await
         .unwrap();
     let lost = matches!(case, CompletedRunningCapture | NoCapture);
+    if case == QuarantinedSleeper {
+        let inventory = tokio::time::timeout(std::time::Duration::from_secs(35), async {
+            loop {
+                let inventory = disk_inventory(&app, true).await;
+                if inventory["items"][0]["state"] == "stopped" {
+                    break inventory;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the runtime reports the quarantined sleeper as stopped");
+        assert_eq!(inventory["items"][0]["target"], json!(ready.target));
+        assert!(inventory["items"][0]["disk_released"].is_null());
+    }
     drop(app);
     let store = open_store(&db).await;
     let expected = match case {
         CompletedRunningCapture | NoCapture => HostedDisk::Lost,
         WrongSandboxCapture | FailedRunningRelease => HostedDisk::Capture(None),
         ArchiveAcrossRestart => HostedDisk::Capture(Some(capture)),
-        UncertainDisk | TimedOut | OlderNode | OwnerlessJail => HostedDisk::Retained,
+        UncertainDisk | TimedOut | OlderNode | OwnerlessJail | QuarantinedSleeper => {
+            HostedDisk::Retained
+        }
     };
     assert_eq!(store.hosted_disk(&ready.target).unwrap(), expected);
     assert_eq!(

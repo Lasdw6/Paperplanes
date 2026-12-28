@@ -156,7 +156,11 @@ class HostOperationsTest(unittest.TestCase):
                             "boot_id": ops.boot_time()[0]}}
         for fault, reason in (("duplicate", "original held jail still exists"),
                               ("other hold", "belongs to a different hold"),
-                              ("capability", "install a runtime with held sleeper recovery")):
+                              ("capability", "install a runtime with held sleeper recovery"),
+                              ("unsafe", "unsafe held sleeper quarantine"),
+                              ("wrong owner", "unsafe held sleeper quarantine"),
+                              ("missing", "a set-aside directory exists"),
+                              ("unmatched", "No matching set-aside or missing sleeper")):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 jail = root / "jails/firecracker" / f"{sandbox}.held-recovery"
@@ -166,11 +170,50 @@ class HostOperationsTest(unittest.TestCase):
                 if fault == "other hold":
                     ops.save(jail / "held-recovery.json", {"sandbox_id": sandbox, "lease": lease,
                                                           "operation": str(uuid4())})
+                if fault == "unsafe":
+                    jail.chmod(0o777)
+                uid = os.geteuid() + (fault == "wrong owner")
                 with (patch.object(ops, "sandbox_path", return_value=root),
-                      patch.object(ops, "check_sleep_cohort", return_value={}),
+                      patch.object(ops.os, "geteuid", return_value=uid),
+                      patch.object(ops, "check_sleep_cohort", side_effect=ValueError("damaged journal")),
                       patch.object(ops, "supports_sleep_cutover", return_value=fault != "capability")):
                     with self.assertRaisesRegex(ops.RetainedArchiveUncertain, reason):
-                        ops.isolate_held_sleepers(OPERATION, proof, [], [])
+                        ops.isolate_held_sleepers(OPERATION, proof, [sandbox] if fault == "missing" else [],
+                                                  [str(uuid4())] if fault == "unmatched" else [])
+
+    def test_clear_rechecks_a_recorded_finding_and_requires_approval_for_uncertain_reads(self):
+        sandbox, instance = str(uuid4()), str(uuid4())
+        lease = {"revision": 1, "expires_at_ms": 4_000_000_000_000}
+        proof = {"sandbox_id": sandbox, "lease": lease, "disk_mib": 12,
+                 "boot_id": ops.boot_time()[0], "verify_bytes": 1024, "evidence": {}}
+        reader_errors = [
+            subprocess.CalledProcessError(code, "verify", stderr=detail)
+            for code, detail in ((75, "read EIO"), (76, "sleep transition"), (-9, "killed"), (101, "panic"))
+        ] + [subprocess.TimeoutExpired("verify", 30), None]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jail = root / "jails/firecracker" / f"{sandbox}.held-recovery"
+            jail.mkdir(parents=True)
+            receipt = jail / "held-recovery.json"
+            ops.save(receipt, {"operation": OPERATION, "sandbox_id": sandbox, "lease": lease,
+                               "disk_mib": 12, "finding": "old damage report"})
+            previous = receipt.read_bytes()
+            with (patch.object(ops, "sandbox_path", return_value=root),
+                  patch.object(ops, "supports_sleep_cutover", return_value=True),
+                  patch.object(ops, "run") as run):
+                for failure in reader_errors:
+                    with self.subTest(failure=failure):
+                        run.side_effect = failure
+                        run.return_value = subprocess.CompletedProcess([], 0, stdout="{}")
+                        with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "Retry or use --allow-healthy-sleeper"):
+                            ops.isolate_held_sleepers(OPERATION, {instance: proof}, [], [])
+                        isolated = ops.isolate_held_sleepers(OPERATION, {instance: proof}, [], [sandbox])
+                        self.assertIn("explicit operator approval", isolated[instance][1]["finding"])
+                        self.assertEqual(receipt.read_bytes(), previous)
+                run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps({instance: proof}))
+                with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "sleeper is healthy"):
+                    ops.isolate_held_sleepers(OPERATION, {instance: proof}, [], [])
+                self.assertEqual(receipt.read_bytes(), previous)
 
     def test_sleep_cutover_requires_recovery_capability(self):
         def command(_binary, _verb, capability, **_kwargs):
@@ -923,6 +966,41 @@ class CutoverTest(unittest.TestCase):
             tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         self.assertEqual(tables, AUTHORIZATION_TABLES | CATALOG_TABLES)
 
+    def test_schema_rollback_keeps_sandbox_type_approval_and_closure(self):
+        self.set_drain(OPERATION, True)
+        original = self.state / "backup.sqlite3"
+        rehearsal = self.state / "migrated-runtime.sqlite3"
+        same_schema = self.state / "same-schema.sqlite3"
+        ops.backup_database(original)
+        with ops.open_db(original, "rw") as db, db:
+            db.executescript("""
+                DROP TABLE hosted_type_restores;
+                DROP TABLE hosted_type_profiles;
+                DROP TABLE hosted_sandbox_types;
+                DROP TABLE hosted_types;
+                DROP TABLE hosted_type_versions;
+                PRAGMA user_version=13;
+            """)
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.executescript("""
+                INSERT INTO hosted_type_versions VALUES ('a','agent','r1','agent','{}',0,0);
+                INSERT INTO hosted_types VALUES ('a','agent',1,'r1',1,1,0);
+                PRAGMA user_version=14;
+            """)
+        ops.backup_database(rehearsal)
+        ops.backup_database(same_schema)
+        for table, column in (("hosted_type_versions", "internet_authorized_version"),
+                              ("hosted_types", "internet_closed_version")):
+            with self.subTest(table=table):
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    db.execute(f"UPDATE {table} SET {column}=1")
+                ops.restore_database(same_schema)
+                with self.assertRaisesRegex(RuntimeError, f"Cannot preserve changed {table}"):
+                    ops.restore_database(original)
+                with ops.open_db(ops.DATABASE, "rw") as db, db:
+                    self.assertEqual(db.execute(f"SELECT {column} FROM {table}").fetchone(), (1,))
+                    db.execute(f"UPDATE {table} SET {column}=0")
+
     def stage_executor(self, work, releases):
         self.stage(work, releases)
         (work / "executor").mkdir()
@@ -1075,9 +1153,106 @@ class CutoverTest(unittest.TestCase):
                 self.assertIn(str(isolated), str(error.exception))
                 if suffix == ".deleting":
                     self.execute()
-                    self.assertEqual(self.phase(), "draining")
+                    self.assertEqual(self.phase(), "failed")
+                    self.cordon.assert_not_called()
                     self.systemctl.assert_not_called()
                 isolated.rename(jail)
+
+    def test_checkpoint_removal_arriving_after_cordon_reopens_admission(self):
+        _, jail, _ = self.seed_sleeping_sandbox()
+
+        def drain(operation, draining):
+            self.set_drain(operation, draining)
+            if draining and jail.exists():
+                jail.rename(jail.with_suffix(".deleting"))
+
+        self.cordon.side_effect = drain
+        for phase in ("draining", "draining", "failed"):
+            self.execute()
+            self.assertEqual(self.phase(), phase)
+        self.assertFalse(ops.already_draining())
+        self.systemctl.assert_not_called()
+
+    def test_stopped_catalog_with_reported_sleeper_reopens_admission(self):
+        sandbox, _, _ = self.seed_sleeping_sandbox()
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("UPDATE sandboxes SET dead=1 WHERE id=?", (sandbox.bytes,))
+            db.execute("UPDATE hosted_sandboxes SET summary=json_set(summary,'$.state','stopped')")
+        for phase in ("draining", "draining", "failed"):
+            self.execute()
+            self.assertEqual(self.phase(), phase)
+            self.assertEqual(ops.already_draining(), phase == "draining")
+        self.assertIn(str(sandbox), self.result.read_text())
+        self.systemctl.assert_not_called()
+
+    def test_three_killed_drain_reads_reopen_admission(self):
+        work = self.state / "work" / OPERATION
+        attempt = work / "drain-probe-failures"
+
+        def interrupt():
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        with patch.object(ops, "read_sleep_inventory", side_effect=interrupt):
+            for count in range(1, 4):
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        self.execute()
+                    finally:
+                        os._exit(1)
+                _, status = os.waitpid(pid, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                self.assertTrue(attempt.is_file(), "record the attempt before reading storage")
+                self.assertEqual(json.loads(attempt.read_text()), count)
+                self.assertTrue(ops.already_draining())
+        with patch.object(ops, "read_sleep_inventory") as read:
+            self.execute()
+            read.assert_not_called()
+        self.assertEqual(self.phase(), "failed")
+        self.assertFalse(ops.already_draining())
+
+    def test_one_unreadable_archive_prevents_cordon(self):
+        _, archive = self.seed_retained_disk()
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        read = ops.read_archive_record
+
+        def fail(path):
+            if path == archive / "retain.json":
+                raise OSError(errno.EIO, "archive marker EIO")
+            return read(path)
+
+        with patch.object(ops, "read_archive_record", side_effect=fail):
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertIn("archive marker EIO", self.result.read_text())
+        self.cordon.assert_not_called()
+
+    def test_online_apply_probe_errors_count_toward_reopening_admission(self):
+        read = ops.upgrade_inventory
+
+        def fail_after_stop():
+            if (self.state / "runtime-offline").exists():
+                raise OSError(errno.EIO, "online probe EIO")
+            return read()
+
+        with patch.object(ops, "upgrade_inventory", side_effect=fail_after_stop):
+            self.assert_apply_probe_failure("online probe EIO")
+
+    def test_offline_apply_probe_errors_count_toward_reopening_admission(self):
+        with patch.object(ops, "check_offline_archives",
+                          side_effect=ops.RetainedStorageUnavailable("offline probe EIO")):
+            self.assert_apply_probe_failure("offline probe EIO")
+
+    def assert_apply_probe_failure(self, reason):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        for phase in ("draining", "draining", "failed"):
+            self.execute()
+            self.assertEqual(self.phase(), phase)
+            self.assertEqual(ops.already_draining(), phase == "draining")
+            self.assertFalse((self.state / "runtime-offline").exists())
+            self.assertIn(reason, self.result.read_text())
+        self.assertEqual(self.runtime.read_bytes(), OLD)
 
     def test_broken_node_fails_before_closing_admission(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
@@ -1144,6 +1319,28 @@ class CutoverTest(unittest.TestCase):
         self.assertFalse(ops.already_draining())
         self.assertIn("no longer fit", json.loads(self.result.read_text())["reason"])
         self.systemctl.assert_not_called()
+
+    def test_slow_staging_gives_checkpoint_verification_a_fresh_tick(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        next(iter(proof.values()))["verify_bytes"] = 13 << 29
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        tick = 0
+
+        def slow_stage(work, releases):
+            nonlocal tick
+            self.stage(work, releases)
+            tick += 100
+
+        with (patch.object(ops.time, "monotonic", side_effect=lambda: tick),
+              patch.object(ops, "stage", side_effect=slow_stage) as stage):
+            self.execute()
+            self.assertEqual(self.phase(), "draining")
+            self.assertIn("verification will resume", self.result.read_text())
+            self.systemctl.assert_not_called()
+            self.assertFalse(any(call.kwargs["verify_data"] for call in ops.check_sleep_cohort.call_args_list))
+            self.execute()
+            self.assertEqual(self.phase(), "succeeded")
+            stage.assert_called_once()
 
     def test_shared_base_is_budgeted_once(self):
         base = {"dev": 1, "inode": 5, "size": 512 << 20}
@@ -2057,6 +2254,67 @@ class CutoverTest(unittest.TestCase):
                 self.assertFalse((work / "retry-retained-rollback").exists())
                 self.assertEqual(ops.retained_hold_owner(), owner)
 
+    def test_clear_sleeper_hold_refuses_units_with_live_processes(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": proof})
+
+        def unit_state(*args, **_):
+            key = args[2]
+            value = ("inactive" if key == "--property=ActiveState" else
+                     "" if key == "--property=ControlGroup" else "0")
+            if args[-1] == unit:
+                value = properties.get(key, value)
+            return subprocess.CompletedProcess(args, 0, stdout=value + "\n")
+
+        self.systemctl.side_effect = unit_state
+        active = {"--property=ActiveState": "active"}
+        for unit, properties in (
+            (ops.SERVER, active),
+            (ops.SOCKET, active),
+            (ops.NODE, active),
+            (ops.NODE, {"--property=ActiveState": "failed", "--property=MainPID": "42"}),
+            (ops.NODE, {"--property=ActiveState": "failed", "--property=ControlPID": "42"}),
+            (ops.NODE, {"--property=ActiveState": "failed", "--property=ControlGroup": "/fixture"}),
+        ):
+            with self.subTest(unit=unit, properties=properties):
+                read_text = Path.read_text
+
+                def read(path, *args, **kwargs):
+                    if path.name == "cgroup.events":
+                        return "populated 1\n"
+                    return read_text(path, *args, **kwargs)
+
+                with patch.object(Path, "read_text", read):
+                    with self.assertRaisesRegex(RuntimeError, f"Stop {unit}"):
+                        ops.clear_orphaned_retained_hold(OPERATION)
+                self.assertEqual(ops.retained_hold_owner(), OPERATION)
+
+    def test_clear_sleeper_hold_records_disk_recovery_before_unfencing(self):
+        sandbox, jail, proof = self.seed_sleeping_sandbox()
+        quarantine = jail.with_name(f"{sandbox}.held-recovery")
+        jail.rename(quarantine)
+        ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": proof})
+        instance, entry = next(iter(proof.items()))
+        self.systemctl.return_value = subprocess.CompletedProcess([], 0, stdout="inactive")
+        clear = ops.clear_retained_hold
+
+        def clear_with_receipt(operation):
+            receipt = quarantine / "held-recovery.json"
+            self.assertTrue(receipt.is_file(), "write the recovery receipt before clearing the hold")
+            marker = json.loads(receipt.read_text())
+            self.assertEqual(marker["operation"], operation)
+            self.assertEqual(marker["lease"], entry["lease"])
+            self.assertEqual(marker["disk_mib"], entry["disk_mib"])
+            self.assertEqual(ops.retained_hold_owner(), operation)
+            clear(operation)
+
+        ops.check_sleep_cohort.side_effect = ValueError("damaged checkpoint")
+        with (patch.object(ops, "check_held_storage") as check,
+              patch.object(ops, "clear_retained_hold", side_effect=clear_with_receipt)):
+            ops.clear_orphaned_retained_hold(OPERATION)
+        self.assertEqual(check.call_args.kwargs["isolated"], {instance: quarantine})
+        self.assertFalse(ops.retained_hold_path().exists())
+
     def test_clear_hold_rechecks_every_archive_after_quarantine(self):
         archives = sorted(self.seed_retained_disk()[1] for _ in range(5))
         for archive in archives:
@@ -2237,10 +2495,12 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'account_key','key','later');
                 INSERT INTO hosted_attempts VALUES ('a','h','attempt','op',X'01','a',NULL,0,'{"state":"fenced_no_effect"}');
                 INSERT INTO hosted_mutations VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
-                INSERT INTO hosted_type_versions (account_id, type_id, revision, catalog_id, spec, created_at_ms)
-                    VALUES ('a','alias','revision','catalog-alias','{}',1);
-                INSERT INTO hosted_types (account_id, type_id, version, revision, active, baseline)
-                    VALUES ('a','alias',1,'revision',1,0);
+                INSERT INTO hosted_type_versions (
+                    account_id, type_id, revision, catalog_id, spec, created_at_ms, internet_authorized_version)
+                    VALUES ('a','alias','revision','catalog-alias','{}',1,1);
+                INSERT INTO hosted_types (
+                    account_id, type_id, version, revision, active, baseline, internet_closed_version)
+                    VALUES ('a','alias',1,'revision',1,0,1);
                 INSERT INTO hosted_sandbox_types VALUES ('a',CAST('sandbox' AS BLOB),'alias','revision');
                 INSERT INTO hosted_type_restores VALUES ('a',CAST('sandbox' AS BLOB),X'01',
                     'alias','revision','revision');
