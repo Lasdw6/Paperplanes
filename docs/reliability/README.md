@@ -23,6 +23,14 @@ it before the alpha.23 runtime starts. A newer executor can keep verified
 retained disks in a drained upgrade, but the shipped alpha.23 executor runs
 the first upgrade and requires its retained-disk blockers to clear.
 
+### Upgrading from runtime v0.1.0-alpha.24 to v0.1.0-alpha.25
+
+Alpha.25 fixes networking and saved memory after a sandbox wakes, and can
+restore a sandbox under its own ID. Sandbox sleep support stays off by default.
+Alpha.24 uses SQLite schema 14 and alpha.25 uses schema 15, so this upgrade
+requires a drained server. Upgrade every server and the backup cleanup tool
+that share a bucket before restoring a sandbox under its own ID.
+
 ## Reboot preflight
 
 Before installing on a new EC2 bare-metal fixture, record its AMI, kernel,
