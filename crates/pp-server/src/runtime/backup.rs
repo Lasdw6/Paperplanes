@@ -343,25 +343,27 @@ impl Runtime {
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
-        let _ = self.capture_lifecycle_disk(sandbox, None);
+        let _ = self.capture_lifecycle_disk(sandbox, None, false);
     }
 
     pub(super) fn capture_before_stop(
         &self,
         sandbox: &Sandbox,
         deadline: Instant,
+        owed: bool,
     ) -> Result<(), RuntimeError> {
-        self.capture_lifecycle_disk(sandbox, Some(deadline))
+        self.capture_lifecycle_disk(sandbox, Some(deadline), owed)
     }
 
     fn capture_lifecycle_disk(
         &self,
         sandbox: &Sandbox,
         deadline: Option<Instant>,
+        owed: bool,
     ) -> Result<(), RuntimeError> {
         let result = (|| {
             let account = self.read_store()?.hosted_backup_account(sandbox.id)?;
-            if account.is_some() != self.backup_policy().hosted {
+            if !owed && account.is_some() != self.backup_policy().hosted {
                 return Ok(());
             }
             if ensure_unprotected(sandbox).is_err() {
@@ -403,7 +405,7 @@ impl Runtime {
             match self.submit_capture_request(
                 sandbox.clone(),
                 account.clone(),
-                false,
+                true,
                 true,
                 None,
                 true,

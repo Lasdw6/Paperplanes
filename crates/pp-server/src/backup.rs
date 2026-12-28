@@ -418,7 +418,6 @@ struct Recovery {
 struct CaptureOptions {
     sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
-    distinguish_busy: bool,
 }
 
 pub struct BackupService {
@@ -661,7 +660,7 @@ impl BackupService {
             let now = Instant::now();
             let grace = Duration::from_secs(5);
             let (since, last) = recovery.busy.get_or_insert((now, now));
-            if now.duration_since(*last) > grace {
+            if now.duration_since(*last) > grace * 2 {
                 *since = now;
             }
             *last = now;
@@ -686,6 +685,18 @@ impl BackupService {
                 tracing::warn!(?error, "state backup operation failed");
             }
         }
+    }
+
+    fn record_missed_final_capture(&self) {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        recovery.operations.record_failure(
+            BackupStatus::Failed,
+            RecoveryErrorClass::Capacity,
+            NonZeroU32::MIN,
+        );
     }
 
     async fn register_upload<'a>(
@@ -743,14 +754,21 @@ impl BackupService {
                         CaptureOptions {
                             sandbox_type,
                             reuse_unchanged,
-                            distinguish_busy: distinguish_capture_busy,
                         },
                     )
                 });
-                if report_busy && matches!(result, Err(BackupError::Busy)) {
-                    self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+                match result {
+                    Ok(Reply::CaptureBusy) if !distinguish_capture_busy => Err(BackupError::Busy),
+                    Err(BackupError::Busy) if report_busy => {
+                        if distinguish_capture_busy {
+                            self.record_missed_final_capture();
+                        } else {
+                            self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+                        }
+                        Err(BackupError::Busy)
+                    }
+                    result => result,
                 }
-                result
             }
             Request::StandaloneChecked {
                 sandbox_id,
@@ -821,7 +839,7 @@ impl BackupService {
                     *owner = Some(source.id);
                     permit
                 }
-                Err(_) if options.distinguish_busy && *owner == Some(source.id) => {
+                Err(_) if *owner == Some(source.id) => {
                     return Ok(Reply::CaptureBusy);
                 }
                 Err(_) => return Err(BackupError::Busy),
@@ -832,8 +850,7 @@ impl BackupService {
         *owner() = None;
         let (mut disk, layout, captured_at_ms) = match captured {
             Ok(disk) => disk,
-            Err(VmmError::SleepBusy) if options.distinguish_busy => return Ok(Reply::CaptureBusy),
-            Err(VmmError::SleepBusy) => return Err(BackupError::Busy),
+            Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
                 tracing::warn!(sandbox = %source.id, %error, "could not capture sandbox disk");
                 self.record(Err(BackupError::Capture), RecoveryErrorClass::Node);
@@ -1761,6 +1778,27 @@ mod tests {
         assert_eq!(health.check.status, BackupStatus::Complete);
         assert!(!health.check.degraded);
         assert_eq!(health.check.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn a_final_capture_skipped_for_upload_contention_reports_one_failure() {
+        let service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        service.record_missed_final_capture();
+        let (_, health) = service.status(false);
+        assert_eq!(health.check.status, BackupStatus::Failed);
+        assert_eq!(
+            health.check.last_error_class,
+            Some(RecoveryErrorClass::Capacity)
+        );
+        assert_eq!(health.check.consecutive_failures, 1);
     }
 
     #[test]

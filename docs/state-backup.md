@@ -150,14 +150,20 @@ through completion and check the sandbox inventory if a response is lost.
   I/O priority where supported and spend no launch burst credits. Throughput
   may be lower than the target due to object-store latency or disk flushes.
   Cold boot then uses the normal sandbox I/O policy.
-- Automatic exports are best effort. Pause and deletion proceed if
-  capture fails or a transfer is already active. A scheduled attempt
-  defers while the worker is busy. Watch <code>recovery.backup</code> and
-  <code>recovery.degraded</code> in <code>/v0/healthz</code> for failures.
-  An S3 outage leaves the runtime health HTTP status governed by local
-  runtime availability. Pending and failed exports are local and
-  temporary. The age of the last committed snapshot determines the
-  recoverable point.
+- Scheduled backups defer while the upload worker is busy. Watch
+  <code>recovery.backup</code> and <code>recovery.degraded</code> in
+  <code>/v0/healthz</code> for failures. Pending and failed exports are local
+  and temporary. The last committed snapshot determines the recoverable point.
+
+| Teardown | Final backup and disk behavior |
+| --- | --- |
+| Customer delete | Tries the configured final backup, including an owed backup on an expired sandbox. If another upload is busy or capture fails, delete proceeds and the missed backup is reported. A transition on the same sandbox gets up to 30 seconds to clear. An unconfirmed capture leaves the disk for a retry. |
+| Hosted stop, lease or lifetime expiry | The node stops the VM on time. A final backup stays owed until the upload is confirmed, including when sleep or automatic disk release is disabled. The sweep keeps the disk while retrying. A busy worker can be retried on the next sweep. An unconfirmed capture keeps its 30-second retry delay. |
+| Failed create | Cleans up the unpublished sandbox. No final backup is required. |
+| Drain and upgrade | Keep the existing admission fences and retained disk cutover hold. An active hold defers automatic disk cleanup. |
+
+An object-store outage does not prevent the VM from stopping. An owed backup
+can retry when the store recovers.
 
 ### Restore and object-store outages
 

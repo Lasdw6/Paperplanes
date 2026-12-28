@@ -639,7 +639,7 @@ impl Runtime {
             NodeReply::LeaseStatus(LeaseStatus::Live) => Ok(()),
             NodeReply::LeaseStatus(LeaseStatus::Retired { expired, .. }) => {
                 let capture = if !self.release_hosted_disks.load(Ordering::Acquire) {
-                    self.capture_on_hosted_stop(id, None)
+                    self.capture_on_hosted_stop(id)
                 } else {
                     Ok(())
                 };
@@ -662,9 +662,7 @@ impl Runtime {
 
     pub(crate) fn release_finished_hosted_disks(&self) -> Result<usize, RuntimeError> {
         let release = self.release_hosted_disks.load(Ordering::Acquire);
-        if pp_vmm::retained_cutover_held()
-            || (!release && (!self.idle_sleep.enabled() || !self.backup_policy().hosted))
-        {
+        if pp_vmm::retained_cutover_held() || (!release && !self.has_hosted()) {
             return Ok(0);
         }
         let Ok(mut cursor) = self.release_cursor.try_lock() else {
@@ -802,7 +800,7 @@ impl Runtime {
             }
             (sandbox, store.hosted_disk(target)?)
         };
-        if disk.is_released() || (!release && disk != HostedDisk::Capture(None)) {
+        if disk.is_released() || (!release && !matches!(disk, HostedDisk::Capture(_))) {
             return Ok(false);
         }
         let final_backup_deadline =
@@ -834,6 +832,10 @@ impl Runtime {
                 Ok(Reply::Snapshot(snapshot))
                     if snapshot.status == BackupStatus::Complete && stopped_capture(&snapshot) =>
                 {
+                    if !release {
+                        self.store()?.confirm_hosted_disk_backup(target, capture)?;
+                        return Ok(false);
+                    }
                     true
                 }
                 Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Pending => {
@@ -888,30 +890,7 @@ impl Runtime {
                     return Ok(false);
                 }
             }
-            if policy.hosted && self.take_stop_retry(id) {
-                self.store()?
-                    .set_hosted_disk(target, HostedDisk::Capture(None))?;
-                // A busy capture stays pending for the next release sweep.
-                let snapshot = match self.submit_capture(
-                    sandbox,
-                    Some(target.account_id.clone()),
-                    false,
-                    true,
-                    Some(final_backup_deadline),
-                ) {
-                    Ok(snapshot) => snapshot,
-                    Err(
-                        RuntimeError::Backup(BackupError::Busy)
-                        | RuntimeError::Driver(VmmError::CaptureUnconfirmed),
-                    ) => {
-                        self.retry_stop_next_sweep(id);
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(error),
-                };
-                self.store()?
-                    .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
-            }
+            self.submit_stopped_capture(target, sandbox, final_backup_deadline)?;
             return Ok(false);
         }
         if !release {
@@ -945,58 +924,61 @@ impl Runtime {
         }
     }
 
-    fn capture_on_hosted_stop(
-        &self,
-        id: Uuid,
-        deadline: Option<Instant>,
-    ) -> Result<(), RuntimeError> {
+    fn capture_on_hosted_stop(&self, id: Uuid) -> Result<(), RuntimeError> {
         if pp_vmm::retained_cutover_held() {
             return Ok(());
         }
         let policy = self.backup_policy();
-        if policy.hosted
-            && policy.on_stop
-            && let Ok(Some((sandbox, false))) =
-                self.read_store().and_then(|store| Ok(store.sandbox(id)?))
-            && sandbox.state != SandboxState::Dead
-        {
-            if let Some(deadline) = deadline {
-                self.capture_before_stop(&sandbox, deadline)?;
-            } else if self.idle_sleep.enabled() {
-                use pp_api::BackupError;
-                let target = self
-                    .read_store()?
-                    .hosted_target(id)?
-                    .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-                self.store()?
-                    .set_hosted_disk(&target, HostedDisk::Capture(None))?;
-                self.wait_for_idle_sleep(
-                    id,
-                    Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP,
-                )?;
-                // The node has already retired the VM. Capture once and leave
-                // an owed backup for the disk sweep if the worker is occupied.
-                let mut stopped = sandbox;
-                stopped.state = SandboxState::Dead;
-                match self.submit_capture(
-                    stopped,
-                    Some(target.account_id.clone()),
-                    false,
-                    true,
-                    Some(Instant::now() + DISK_NODE_TIMEOUT),
-                ) {
-                    Ok(snapshot) => self
-                        .store()?
-                        .set_hosted_disk(&target, HostedDisk::Capture(Some(snapshot.id)))?,
-                    Err(
-                        RuntimeError::Backup(BackupError::Busy)
-                        | RuntimeError::Driver(VmmError::CaptureUnconfirmed),
-                    ) => {}
-                    Err(error) => tracing::warn!(sandbox = %id, %error, "final backup will retry"),
-                }
-            } else {
-                self.capture_on_transition(&sandbox);
+        if !policy.hosted || !policy.on_stop {
+            return Ok(());
+        }
+        let store = self.read_store()?;
+        let Some((mut sandbox, false)) = store.sandbox(id)? else {
+            return Ok(());
+        };
+        if sandbox.state == SandboxState::Dead || ensure_unprotected(&sandbox).is_err() {
+            return Ok(());
+        }
+        let target = store
+            .hosted_target(id)?
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        drop(store);
+        self.store()?
+            .set_hosted_disk(&target, HostedDisk::Capture(None))?;
+        self.wait_for_idle_sleep(id, Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
+        // The node has already retired the sandbox. The receipt remains owed until upload succeeds.
+        sandbox.state = SandboxState::Dead;
+        self.submit_stopped_capture(&target, sandbox, Instant::now() + DISK_NODE_TIMEOUT)
+    }
+
+    fn submit_stopped_capture(
+        &self,
+        target: &wire::Target,
+        sandbox: pp_api::Sandbox,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        use pp_api::BackupError;
+        let id = sandbox.id;
+        if !self.take_stop_retry(id) {
+            return Ok(());
+        }
+        self.store()?
+            .set_hosted_disk(target, HostedDisk::Capture(None))?;
+        match self.submit_capture(
+            sandbox,
+            Some(target.account_id.clone()),
+            true,
+            true,
+            Some(deadline),
+        ) {
+            Ok(snapshot) => self
+                .store()?
+                .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?,
+            Err(RuntimeError::Backup(BackupError::Busy)) => self.retry_stop_next_sweep(id),
+            Err(RuntimeError::Driver(VmmError::CaptureUnconfirmed)) => {
+                tracing::warn!(sandbox = %id, "final hosted backup capture is unconfirmed; will retry");
             }
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -1239,7 +1221,17 @@ impl Runtime {
         if Instant::now() >= deadline {
             return Ok(reject("deadline_exceeded"));
         }
-        let released = store.hosted_disk(&request.target)?.is_released();
+        let disk = store.hosted_disk(&request.target)?;
+        let policy = self.backup_policy();
+        let owed = matches!(disk, HostedDisk::Capture(_));
+        let backup_due = !disk.is_released()
+            && (owed || (policy.hosted && policy.on_stop))
+            && !store.hosted_disk_backup_confirmed(&request.target, disk)?;
+        let sandbox = if backup_due {
+            store.sandbox(id)?.map(|(sandbox, _)| sandbox)
+        } else {
+            None
+        };
         drop(store);
         let deleting = record.sandbox.state != wire::SandboxState::Deleted;
         if deleting {
@@ -1255,8 +1247,8 @@ impl Runtime {
             return Ok(reject("operation_conflict"));
         }
         if deleting {
-            if !released {
-                self.capture_on_hosted_stop(id, Some(wait_deadline))?;
+            if let Some(sandbox) = sandbox {
+                self.capture_before_stop(&sandbox, wait_deadline, owed)?;
             }
             ensure_hosted_delete_unheld()?;
             self.backend.delete(id)?;
