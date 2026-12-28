@@ -178,8 +178,12 @@ AUTHORIZATION_TABLES = {
     "hosted_mutations", "hosted_lease_changes", "hosted_data_pins", "hosted_signers",
     "hosted_signer_set_receipts", "hosted_proofs", "hosted_challenges",
     "hosted_revocations", "hosted_revocation_receipts", "admission_control", "backup_retirements",
+    "hosted_type_versions", "hosted_types", "hosted_sandbox_types", "hosted_type_restores",
 }
-CATALOG_TABLES = {"templates", "profiles", "nodes", "profile_sleep_policies", "sandbox_sleep_policies"}
+CATALOG_TABLES = {
+    "templates", "profiles", "nodes", "profile_sleep_policies", "sandbox_sleep_policies",
+    "hosted_type_profiles",
+}
 
 
 class CutoverTest(unittest.TestCase):
@@ -1781,6 +1785,14 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'account_key','key','later');
                 INSERT INTO hosted_attempts VALUES ('a','h','attempt','op',X'01','a',NULL,0,'{"state":"fenced_no_effect"}');
                 INSERT INTO hosted_mutations VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
+                INSERT INTO hosted_type_versions (account_id, type_id, revision, catalog_id, spec, created_at_ms)
+                    VALUES ('a','alias','revision','catalog-alias','{}',1);
+                INSERT INTO hosted_types (account_id, type_id, version, revision, active, baseline)
+                    VALUES ('a','alias',1,'revision',1,0);
+                INSERT INTO hosted_sandbox_types VALUES ('a',CAST('sandbox' AS BLOB),'alias','revision');
+                INSERT INTO hosted_type_restores VALUES ('a',CAST('sandbox' AS BLOB),X'01',
+                    'alias','revision','revision');
+
                 UPDATE sandboxes SET dead=1, deleted=1 WHERE id=CAST('sandbox' AS BLOB);
                 UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,
                     summary=json_set(summary,'$.target.generation',2) WHERE sandbox_id=CAST('sandbox' AS BLOB);

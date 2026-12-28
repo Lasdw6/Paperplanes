@@ -47,7 +47,7 @@ const DEFAULT_COORDINATION_STALE_SECONDS: NonZeroU32 = NonZeroU32::new(6 * 60 * 
 const DEFAULT_FULL_VERIFY: Duration = Duration::from_secs(3600);
 pub(crate) const RESTORE_WINDOW: Duration = Duration::from_secs(1800);
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Policy {
     pub schedule_seconds: Option<NonZeroU32>,
     pub on_pause: bool,
@@ -56,6 +56,8 @@ pub(crate) struct Policy {
     pub hosted: bool,
     #[serde(default)]
     pub retention_days: Option<NonZeroU16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_revision: Option<u64>,
 }
 
 struct Config {
@@ -168,6 +170,7 @@ impl Config {
                 on_pause: boolean("PP_BACKUP_ON_PAUSE", true)?,
                 on_stop: boolean("PP_BACKUP_ON_STOP", true)?,
                 hosted: account.is_some(),
+                destination_revision: None,
                 retention_days: Some(
                     NonZeroU16::new(
                         number("PP_BACKUP_RETENTION_DAYS", 7)?
@@ -379,10 +382,10 @@ impl Manifest {
         Ok(())
     }
 
-    fn summary(self) -> StateSnapshot {
-        let source = match self.sandbox_type {
-            Some(sandbox_type) => sandbox_type.public_source(self.source),
-            None => self.source,
+    fn summary(&self) -> StateSnapshot {
+        let source = match &self.sandbox_type {
+            Some(sandbox_type) => sandbox_type.public_source(self.source.clone()),
+            None => self.source.clone(),
         };
         StateSnapshot {
             id: self.id,
@@ -418,7 +421,31 @@ struct Recovery {
 struct CaptureOptions {
     sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
-    distinguish_busy: bool,
+}
+
+#[derive(Default)]
+struct DiskAccess {
+    capture: Option<Uuid>,
+    deleting: std::collections::HashSet<Uuid>,
+}
+
+struct DiskAccessGuard<'a> {
+    access: &'a Mutex<DiskAccess>,
+    deleting: Option<Uuid>,
+}
+
+impl Drop for DiskAccessGuard<'_> {
+    fn drop(&mut self) {
+        let mut access = self
+            .access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(id) = self.deleting {
+            access.deleting.remove(&id);
+        } else {
+            access.capture = None;
+        }
+    }
 }
 
 pub struct BackupService {
@@ -428,7 +455,7 @@ pub struct BackupService {
     restore_rate: u64,
     full_verify: Duration,
     transfer: Arc<Semaphore>,
-    capture_owner: Mutex<Option<Uuid>>,
+    disk_access: Mutex<DiskAccess>,
     bases: Mutex<Bases>,
     reads: Semaphore,
     self_test: Semaphore,
@@ -465,7 +492,24 @@ impl BackupService {
                     let rate = (u64::from(config.rate.get()) * MIB).min(host_rate);
                     let restore_rate =
                         (u64::from(config.restore_rate.get()) * MIB).min(host_restore_rate);
-                    let policy = config.policy;
+                    let mut policy = config.policy;
+                    // The API can invalidate retry delays without learning the bucket name.
+                    let mut destination = Sha256::new();
+                    for part in [
+                        config.bucket.as_str(),
+                        config.region.as_str(),
+                        config.endpoint.as_deref().unwrap_or_default(),
+                        config.prefix.as_str(),
+                        config.account.as_deref().unwrap_or_default(),
+                    ] {
+                        destination.update((part.len() as u64).to_be_bytes());
+                        destination.update(part.as_bytes());
+                    }
+                    policy.destination_revision = Some(u64::from_be_bytes(
+                        destination.finalize()[..8]
+                            .try_into()
+                            .expect("eight digest bytes"),
+                    ));
                     let stale_seconds = config.coordination_stale_seconds;
                     let full_verify = config.full_verify;
                     (
@@ -530,7 +574,7 @@ impl BackupService {
             restore_rate,
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
-            capture_owner: Mutex::new(None),
+            disk_access: Mutex::default(),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
@@ -661,7 +705,7 @@ impl BackupService {
             let now = Instant::now();
             let grace = Duration::from_secs(5);
             let (since, last) = recovery.busy.get_or_insert((now, now));
-            if now.duration_since(*last) > grace {
+            if now.duration_since(*last) > grace * 2 {
                 *since = now;
             }
             *last = now;
@@ -686,6 +730,18 @@ impl BackupService {
                 tracing::warn!(?error, "state backup operation failed");
             }
         }
+    }
+
+    fn record_missed_final_capture(&self) {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        recovery.operations.record_failure(
+            BackupStatus::Failed,
+            RecoveryErrorClass::Capacity,
+            NonZeroU32::MIN,
+        );
     }
 
     async fn register_upload<'a>(
@@ -743,14 +799,21 @@ impl BackupService {
                         CaptureOptions {
                             sandbox_type,
                             reuse_unchanged,
-                            distinguish_busy: distinguish_capture_busy,
                         },
                     )
                 });
-                if report_busy && matches!(result, Err(BackupError::Busy)) {
-                    self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+                match result {
+                    Ok(Reply::CaptureBusy) if !distinguish_capture_busy => Err(BackupError::Busy),
+                    Err(BackupError::Busy) if report_busy => {
+                        if distinguish_capture_busy {
+                            self.record_missed_final_capture();
+                        } else {
+                            tracing::debug!("backup deferred while the upload worker is occupied");
+                        }
+                        Err(BackupError::Busy)
+                    }
+                    result => result,
                 }
-                result
             }
             Request::StandaloneChecked {
                 sandbox_id,
@@ -809,31 +872,29 @@ impl BackupService {
         options: CaptureOptions,
     ) -> Result<Reply, BackupError> {
         self.store()?;
-        let owner = || {
-            self.capture_owner
+        let (permit, reading) = {
+            let mut access = self
+                .disk_access
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        };
-        let permit = {
-            let mut owner = owner();
-            match Arc::clone(&self.transfer).try_acquire_owned() {
-                Ok(permit) => {
-                    *owner = Some(source.id);
-                    permit
-                }
-                Err(_) if options.distinguish_busy && *owner == Some(source.id) => {
-                    return Ok(Reply::CaptureBusy);
-                }
-                Err(_) => return Err(BackupError::Busy),
+                .unwrap_or_else(|error| error.into_inner());
+            if access.deleting.contains(&source.id) || access.capture == Some(source.id) {
+                return Ok(Reply::CaptureBusy);
             }
+            let permit = Arc::clone(&self.transfer)
+                .try_acquire_owned()
+                .map_err(|_| BackupError::Busy)?;
+            access.capture = Some(source.id);
+            (
+                permit,
+                DiskAccessGuard {
+                    access: &self.disk_access,
+                    deleting: None,
+                },
+            )
         };
-        // Upload uses the staged file and can continue after this sandbox is deleted.
-        let captured = vmm.capture_disk(source.id);
-        *owner() = None;
-        let (mut disk, layout, captured_at_ms) = match captured {
+        let (mut disk, layout, captured_at_ms) = match vmm.capture_disk(source.id) {
             Ok(disk) => disk,
-            Err(VmmError::SleepBusy) if options.distinguish_busy => return Ok(Reply::CaptureBusy),
-            Err(VmmError::SleepBusy) => return Err(BackupError::Busy),
+            Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
                 tracing::warn!(sandbox = %source.id, %error, "could not capture sandbox disk");
                 self.record(Err(BackupError::Capture), RecoveryErrorClass::Node);
@@ -861,6 +922,8 @@ impl BackupService {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push_front(summary.clone());
+        // Publication uses the staged file. A delete can now remove the original disk.
+        drop(reading);
         let service = Arc::clone(self);
         let mut manifest = Manifest {
             version: 1,
@@ -915,12 +978,46 @@ impl BackupService {
         Ok(Reply::Snapshot(summary))
     }
 
+    pub(crate) fn capturing_disk(&self, id: Uuid) -> bool {
+        self.disk_access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .capture
+            == Some(id)
+    }
+
+    pub(crate) fn with_disk_delete<T>(
+        &self,
+        id: Uuid,
+        delete: impl FnOnce() -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        {
+            let mut access = self
+                .disk_access
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if access.capture == Some(id) || !access.deleting.insert(id) {
+                return Err(VmmError::SleepBusy);
+            }
+        }
+        let _guard = DiskAccessGuard {
+            access: &self.disk_access,
+            deleting: Some(id),
+        };
+        delete()
+    }
+
     pub(crate) fn requires_stop_capture(&self) -> bool {
         self.policy.hosted && self.policy.on_stop
     }
 
-    pub(crate) fn unfinished_disk_capture(&self, id: Uuid) -> Option<StateSnapshot> {
-        self.jobs
+    pub(crate) fn disk_capture_for_release(
+        &self,
+        id: Uuid,
+        probe_only: bool,
+    ) -> Option<StateSnapshot> {
+        let unfinished = self
+            .jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
@@ -928,7 +1025,14 @@ impl BackupService {
                 job.source.id == id
                     && (job.status == BackupStatus::Pending || job.status == BackupStatus::Failed)
             })
-            .cloned()
+            .cloned();
+        // A probe must be able to find a completed stopped capture whose
+        // acknowledgement was lost, even after the node has restarted.
+        unfinished.or_else(|| {
+            probe_only
+                .then(|| self.checked(id)?.stopped_snapshot)
+                .flatten()
+        })
     }
 
     fn checked(&self, sandbox: Uuid) -> Option<Checked> {
@@ -1776,7 +1880,9 @@ mod tests {
         service.record(Ok(()), RecoveryErrorClass::Backup);
         service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
         let now = Instant::now();
-        service.recovery.lock().unwrap().busy = Some((now - Duration::from_secs(6), now));
+        // Two remote contention reports six seconds apart are one streak.
+        service.recovery.lock().unwrap().busy =
+            Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
         service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
         let (_, health) = service.status(false);
         assert_eq!(health.check.status, BackupStatus::Failed);
@@ -1834,6 +1940,38 @@ mod tests {
             chunks: Vec::new(),
             uploaded_bytes: 0,
         }
+    }
+
+    #[test]
+    fn release_probe_can_find_a_stopped_upload_after_its_acknowledgement_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.checks_dir = Some(dir.path().to_owned());
+        let mut backup = manifest();
+        backup.account_id = Some("test-account".into());
+        backup.sandbox_type = Some(SnapshotType {
+            id: "backup-alias".into(),
+            revision: format!("sha256:{}", "a".repeat(64)),
+        });
+        let id = backup.source.id;
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, 3, 2).unwrap();
+        assert!(service.disk_capture_for_release(id, true).is_none());
+
+        backup.source.state = pp_api::SandboxState::Dead;
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, 4, 3).unwrap();
+        assert!(service.disk_capture_for_release(id, false).is_none());
+        let completed = service.disk_capture_for_release(id, true).unwrap();
+        assert_eq!(completed.id, backup.id);
+        assert_eq!(completed.status, BackupStatus::Complete);
+        assert_eq!(completed.source.profile_id, "backup-alias");
+        assert_eq!(completed.source.template_id, "backup-alias");
     }
 
     #[test]

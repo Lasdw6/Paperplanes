@@ -1700,6 +1700,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn node_delete_refuses_to_remove_a_disk_while_it_is_being_read() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let service = Arc::new(BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        ));
+        let held = Uuid::new_v4();
+        service.disk_access.lock().unwrap().capture = Some(held);
+        let auth = "fixture-node-authorization-token";
+        let app = crate::node::node_router_with_backup(
+            Arc::new(pp_vmm::FakeVmm::default()),
+            crate::RuntimeToken::new(auth).unwrap(),
+            Some(service.clone()),
+        );
+        let node = |message: serde_json::Value| {
+            let request = axum::http::Request::post("/node")
+                .header("authorization", format!("Bearer {auth}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                    "message":message})
+                    .to_string(),
+                ))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let body = to_bytes(app.oneshot(request).await.unwrap().into_body(), 4096)
+                    .await
+                    .unwrap();
+                let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                response["message"]["result"].clone()
+            }
+        };
+        assert_eq!(node(json!({"operation":"release_hosted_disk","id":held,"captured":false,"probe_only":true})).await, "sleep_busy");
+        assert_eq!(
+            node(json!({"operation":"delete","id":held})).await,
+            "sleep_busy"
+        );
+        assert_eq!(
+            node(json!({"operation":"delete","id":Uuid::new_v4()})).await,
+            "ok"
+        );
+        service.disk_access.lock().unwrap().capture = None;
+        assert_eq!(node(json!({"operation":"delete","id":held})).await, "ok");
+    }
+
+    #[tokio::test]
+    async fn queued_captures_stay_healthy_and_a_skipped_final_capture_reports_once() {
+        use super::super::{Reply, Request};
+        use std::time::Instant;
+        let service = Arc::new(BackupService::new(
+            Some(test_store("127.0.0.1:0".parse().unwrap())),
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        ));
+        let _upload = service.transfer.try_acquire().unwrap();
+        let vmm = pp_vmm::FakeVmm::default();
+        let capture = |distinguish_capture_busy| {
+            let sample = manifest();
+            service.call(
+                &vmm,
+                Request::Capture {
+                    sandbox: sample.source,
+                    sandbox_type: None,
+                    guest: sample.guest,
+                    report_busy: true,
+                    distinguish_capture_busy,
+                    account: None,
+                    placement: None,
+                    reuse_unchanged: true,
+                },
+            )
+        };
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        let now = Instant::now();
+        service.recovery.lock().unwrap().busy =
+            Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
+        assert!(matches!(capture(false), Reply::Error(BackupError::Busy)));
+        let (_, healthy) = service.status(false);
+        assert_eq!(healthy.check.status, BackupStatus::Complete);
+        assert!(!healthy.check.degraded);
+        assert_eq!(healthy.check.consecutive_failures, 0);
+        assert!(matches!(capture(true), Reply::Error(BackupError::Busy)));
+        let (_, missed) = service.status(false);
+        assert_eq!(missed.check.status, BackupStatus::Failed);
+        assert_eq!(
+            missed.check.last_error_class,
+            Some(RecoveryErrorClass::Capacity)
+        );
+        assert_eq!(missed.check.consecutive_failures, 1);
+    }
+
+    #[tokio::test]
     async fn restore_downloads_concurrently_and_writes_at_manifest_offsets() {
         let first = vec![41; CHUNK as usize];
         let last = vec![73; MIB as usize];

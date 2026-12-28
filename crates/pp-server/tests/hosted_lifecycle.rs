@@ -1446,7 +1446,12 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                         assert_eq!(input["request"]["id"], saved["id"]);
                         saved["status"] = json!(match (during_export, step) {
                             (false, 0 | 1) => "pending",
-                            (false, 2) => "failed",
+                            // The failed capture is no longer in the node's latest index
+                            // after restart. Retrying a known failure is covered with a clock.
+                            (false, 2) => return Json(json!({
+                                "node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                                "message":{"result":"backup","value":{"kind":"error","value":"missing"}}
+                            })),
                             (true, 0 | 1) => "pending",
                             _ => "complete",
                         });
@@ -2091,7 +2096,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                 }});
                 let result = match input["operation"].as_str().unwrap() {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
-                    "sleep_supported" => json!({"result":"sleep_supported","value":false}),
+                    "begin_idle_sleep" | "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":!matches!(case, FailedRunningRelease | ArchiveAcrossRestart),"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),

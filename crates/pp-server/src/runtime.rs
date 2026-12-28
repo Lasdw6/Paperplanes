@@ -1430,7 +1430,7 @@ impl Runtime {
         }
         self.quiesce_for_delete(id, deadline)?;
         if sandbox.state != SandboxState::Dead && self.backup_policy().on_stop {
-            self.capture_before_stop(&sandbox, deadline)?;
+            self.capture_before_stop(&sandbox, deadline, false)?;
         }
         self.backend.delete(id)?;
         match self.store()?.mark_sandbox_deleted(id) {

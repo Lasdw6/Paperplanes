@@ -150,14 +150,26 @@ through completion and check the sandbox inventory if a response is lost.
   I/O priority where supported and spend no launch burst credits. Throughput
   may be lower than the target due to object-store latency or disk flushes.
   Cold boot then uses the normal sandbox I/O policy.
-- Automatic exports are best effort. Pause and deletion proceed if
-  capture fails or a transfer is already active. A scheduled attempt
-  defers while the worker is busy. Watch <code>recovery.backup</code> and
-  <code>recovery.degraded</code> in <code>/v0/healthz</code> for failures.
-  An S3 outage leaves the runtime health HTTP status governed by local
-  runtime availability. Pending and failed exports are local and
-  temporary. The age of the last committed snapshot determines the
-  recoverable point.
+- Scheduled backups defer while the upload worker is busy. Watch
+  <code>recovery.backup</code> and <code>recovery.degraded</code> in
+  <code>/v0/healthz</code> for failures. Pending and failed exports are local
+  and temporary. The last committed snapshot determines the recoverable point.
+
+| Teardown | Final backup and disk behavior |
+| --- | --- |
+| Customer delete | The final backup is best effort. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
+| Hosted stop, lease or lifetime expiry | The node stops the VM on time. The runtime keeps undecided disks until the first sweep that can read backup policy. If stop backups are off at that sweep, nothing is owed. An already recorded final backup stays owed until upload is confirmed. A busy worker can be retried on the next sweep. A failed or unconfirmed attempt increases the retry delay up to five minutes. Success or a policy change resets the delay. |
+| Failed create | Cleans up the unpublished sandbox. No final backup is required. |
+| Drain and upgrade | Retains admission fences. During the cutover hold, an expired sleeper stays parked and automatic disk cleanup waits. The runtime records the undecided disk for the sweep after the hold. |
+
+After an upgrade, hosts with automatic disk release enabled continue to
+process their existing retained disks. With disk release off, recorded
+final-backup obligations still retry. Legacy capture receipts are picked up
+only when stop backups are enabled. With both options off, an older live
+export does not cause a new final capture.
+
+An object-store outage does not prevent the VM from stopping. An owed backup
+can retry when the store recovers.
 
 ### Restore and object-store outages
 
