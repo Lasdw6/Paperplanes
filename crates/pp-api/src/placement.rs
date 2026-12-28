@@ -38,6 +38,8 @@ pub struct Place {
     pub source: Source,
     pub predecessor: Target,
     pub fence: Fence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<SnapshotFallback>,
     pub revision_floor: u64,
     pub lease_expires_at: String,
     pub lease_maximum_at: String,
@@ -50,6 +52,23 @@ pub struct Place {
 pub enum Source {
     Snapshot { snapshot_id: Uuid, generation: u64 },
     RetainedDisk,
+}
+
+/// A fresh attestation for the exact inherited snapshot. The placement authority
+/// must fence each intervening placement before observing the backup inventory.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotFallback {
+    pub latest_confirmed_snapshot_id: Uuid,
+    pub superseded: Vec<SupersededSource>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupersededSource {
+    pub target: Target,
+    pub started_from: Uuid,
+    pub fence: Fence,
 }
 
 /// Evidence was recorded by the placement authority. The runtime does not stop
@@ -79,4 +98,16 @@ pub struct Supersede {
 pub struct Acknowledged {
     pub target: Target,
     pub boot_id: Uuid,
+}
+
+impl Fence {
+    pub fn remote_evidence(&self) -> Option<&str> {
+        match self {
+            Self::InstanceStopped { evidence_id }
+            | Self::InstanceTerminated { evidence_id }
+            | Self::RuntimeReleased { evidence_id }
+            | Self::OwnerDestroyed { evidence_id } => Some(evidence_id),
+            Self::LocalRetainedDisk => None,
+        }
+    }
 }

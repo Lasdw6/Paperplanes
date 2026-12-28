@@ -1,4 +1,5 @@
 use super::*;
+use crate::firecracker::{disk_mib, host};
 use crate::{PlacementLease, PlacementPreparation};
 
 fn order(vmm: &Firecracker, id: Uuid, generation: u64) -> PlacementLease {
@@ -51,7 +52,7 @@ fn start_retained(
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn same_id_survives_retained_and_portable_placement() {
     let fixture = Fixture::from_env();
-    let vmm = fixture.open();
+    let mut vmm = fixture.open();
     let id = Uuid::new_v4();
     let config = original(&vmm, id);
     let lease = order(&vmm, id, 2);
@@ -59,6 +60,14 @@ fn same_id_survives_retained_and_portable_placement() {
     fs::create_dir(&uncertain_jail).unwrap();
     assert!(vmm.prepare_placement(id, lease, true).is_err());
     fs::remove_dir(uncertain_jail).unwrap();
+    let disk_budget = disk_mib(&config.resources);
+    let free = host::available_disk_mib(&vmm.jails, 0, 0).unwrap();
+    Arc::get_mut(&mut vmm).unwrap().limits.disk_reserve_mib = free.saturating_sub(disk_budget + 2);
+    let bytes = u64::from(config.resources.disk_mb.get()) * host::MIB;
+    assert!(matches!(
+        vmm.stage_backup_disk(bytes),
+        Err(VmmError::HostCapacity { .. })
+    ));
     let ready = start_retained(&vmm, id, &config, lease);
     assert_eq!(exec(&vmm, id, "cat /root/placement-file"), "original");
     assert!(
@@ -66,6 +75,7 @@ fn same_id_survives_retained_and_portable_placement() {
     );
     assert!(vmm.check_placement_guest(id, 1).is_err());
     assert!(vmm.check_placement_guest(id, 2).is_ok());
+    Arc::get_mut(&mut vmm).unwrap().limits.disk_reserve_mib = 0;
     vmm.retire(id).unwrap();
     let (disk, layout, _) = vmm.capture_retained_backup(id).unwrap();
     // A separate host has the verified portable bytes and no local copy.
@@ -81,6 +91,19 @@ fn same_id_survives_retained_and_portable_placement() {
     assert_eq!(exec(&vmm, id, "cat /root/placement-file"), "original");
     assert_eq!(vmm.machines().unwrap().len(), 1);
     vmm.delete(id).unwrap();
+
+    let retry_id = Uuid::new_v4();
+    let retry = order(&vmm, retry_id, 2);
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::New
+    ));
+    vmm.retry_placement(retry_id, retry.generation).unwrap();
+    vmm.fence_placement(retry_id, retry.generation).unwrap();
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false),
+        Err(VmmError::NotFound(id)) if id == retry_id
+    ));
 }
 
 #[test]

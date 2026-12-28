@@ -276,13 +276,13 @@ struct SnapshotRecord {
 enum SnapshotFiles<'a> {
     Manual(&'a Path, Option<DiskRateLimit>),
     Template(&'a Path, &'a str),
-    PortableDisk(&'a Path),
+    PortableDisk(&'a Path, u64),
 }
 
 impl<'a> SnapshotFiles<'a> {
     fn directory(self) -> &'a Path {
         match self {
-            Self::Manual(path, _) | Self::Template(path, _) | Self::PortableDisk(path) => path,
+            Self::Manual(path, _) | Self::Template(path, _) | Self::PortableDisk(path, _) => path,
         }
     }
 }
@@ -547,6 +547,7 @@ impl Firecracker {
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
         let numa = numa::Topology::open(&host::cgroup_root(), limits.memory_reserve_mib)?;
         let boot_id = crate::machine_boot_id()?;
+        placement::prune_deleted_journals(&state, boot_id)?;
         let logical_cpus = thread::available_parallelism()?.get() as u64;
         let host_network = Arc::new(HostNetwork::lock(limits.max_sandboxes.get())?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
@@ -907,7 +908,13 @@ impl Firecracker {
             if policy.memory > 1 {
                 memory.refresh_swap().map_err(driver_error)?;
             }
-            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
+            let disk_to_reserve = match snapshot {
+                Some(SnapshotFiles::PortableDisk(_, credit)) => {
+                    requested_disk.saturating_sub(credit)
+                }
+                _ => requested_disk,
+            };
+            let claimed = self.claim_slot(&machines, id, config, &memory, disk_to_reserve);
             match claimed {
                 Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
                 Err(error) => {
@@ -1853,6 +1860,23 @@ impl Vmm for Firecracker {
         self.allocate_portable_disk(id, config, disk, layout, check, Some(order))
     }
 
+    fn retry_placement(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.mark_placement_retryable(id, generation)
+    }
+
+    fn pending_placement_prunes(&self) -> Result<Vec<(Uuid, u64)>, VmmError> {
+        placement::pending_prunes(&self.upgrade_state).map_err(driver_error)
+    }
+
+    fn prune_placement_journal(&self, id: Uuid) -> Result<(), VmmError> {
+        placement::prune_deleted_journal(&self.placement_path(id), self.boot_id)
+            .map_err(driver_error)
+    }
+
+    fn placement_deleted(&self, id: Uuid, generation: u64, after_us: u64) -> Result<(), VmmError> {
+        self.schedule_placement_cleanup(id, generation, after_us)
+    }
+
     fn finish_placement(&self, id: Uuid, ready: bool) -> Result<u64, VmmError> {
         self.complete_placement(id, ready)
     }
@@ -2783,7 +2807,7 @@ impl Machine {
         let run = File::open(root.join("run"))?;
         run.set_permissions(fs::Permissions::from_mode(0o700))?;
         fchown(&run, Some(self.uid()), Some(self.uid()))?;
-        let cloned = if let Some(SnapshotFiles::PortableDisk(path)) = snapshot {
+        let cloned = if let Some(SnapshotFiles::PortableDisk(path, _)) = snapshot {
             rootfs::stage_portable(root, &self.record.config, path, self.uid(), bases, check)?;
             true
         } else {

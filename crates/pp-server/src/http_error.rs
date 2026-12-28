@@ -46,6 +46,10 @@ impl HttpError {
         self.message
     }
 
+    pub(crate) fn code(&self) -> &ErrorCode {
+        &self.code
+    }
+
     pub(crate) fn create_queue_full() -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,

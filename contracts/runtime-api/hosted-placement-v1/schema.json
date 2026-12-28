@@ -241,6 +241,16 @@
               "type": "null"
             }
           ]
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -408,6 +418,49 @@
       "required": [
         "target",
         "boot_id"
+      ],
+      "additionalProperties": false
+    },
+    "SnapshotFallback": {
+      "type": "object",
+      "properties": {
+        "latest_confirmed_snapshot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "superseded": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/SupersededSource"
+          }
+        }
+      },
+      "required": [
+        "latest_confirmed_snapshot_id",
+        "superseded"
+      ],
+      "additionalProperties": false
+    },
+    "SupersededSource": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "started_from": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        }
+      },
+      "required": [
+        "target",
+        "started_from",
+        "fence"
       ],
       "additionalProperties": false
     }

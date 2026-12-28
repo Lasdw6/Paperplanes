@@ -1,0 +1,561 @@
+use super::*;
+use crate::node::NodeReply;
+use pp_api::placement as wire_placement;
+use pp_vmm::Vmm as _;
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const PLACE: &str = "/hosted/v1/placements";
+const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
+const CONFIRM: &str = "/hosted/v1/placements/confirm";
+
+#[derive(Default)]
+struct NodeFixture {
+    probes: AtomicBool,
+    starts: AtomicUsize,
+    restore_busy: AtomicBool,
+    deletes: AtomicUsize,
+}
+
+async fn placement_fixture() -> (
+    HostedRouters,
+    jws::SessionSigner,
+    Arc<NodeFixture>,
+    tempfile::TempDir,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("node");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let node = Arc::new(NodeFixture::default());
+    tokio::spawn({
+        let node = Arc::clone(&node);
+        async move {
+            let app = Router::new().route("/node", post(move |Json(request): Json<Value>| {
+                let node = Arc::clone(&node);
+                async move {
+                    let reply = match request["message"]["operation"].as_str().unwrap() {
+                        "describe" => NodeReply::Capabilities(pp_vmm::FakeVmm::default().capabilities()),
+                        "placement_boot" => NodeReply::PlacementBoot(
+                            node.probes.load(Ordering::SeqCst).then(|| crate::machine_boot_id().unwrap())
+                        ),
+                        "inventory" => NodeReply::Inventory {
+                            machines: Vec::new(), sleeping: Default::default(), wake_reserve_slots: None,
+                            untracked_jails: Vec::new(), reattached_paused: Vec::new(),
+                            warm_pools: Default::default(), backup: None,
+                        },
+                        "sleep_support" => NodeReply::SleepSupported(false),
+                        "start_placement" => {
+                            node.starts.fetch_add(1, Ordering::SeqCst);
+                            if node.restore_busy.load(Ordering::SeqCst) {
+                                NodeReply::SleepBusy
+                            } else {
+                                NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() }
+                            }
+                        }
+                        "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
+                        "supersede_placement" => NodeReply::Ok,
+                        "delete_placement" => {
+                            node.deletes.fetch_add(1, Ordering::SeqCst);
+                            NodeReply::Ok
+                        }
+                        _ => NodeReply::Error("fixture has no reply for operation".into()),
+                    };
+                    Json(json!({"node_protocol_version": pp_api::NODE_PROTOCOL_VERSION, "message": reply}))
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        }
+    });
+    let (_, signer, jwk) = new_key();
+    let hosted = tokio::task::spawn_blocking(move || {
+        let set = wire::SignerSetClaims {
+            account_id: "fixture".into(), root_id: "root-1".into(), version: 1,
+            signers: ["key", "!bad"].into_iter().map(|kid| wire::Signer {
+                kid: kid.into(), public_jwk: jwk.clone(),
+            }).collect(),
+        };
+        let root = new_key().2;
+        let mut store = Store::in_memory("local").unwrap();
+        store.pin_hosted_enrollment("fixture", "destination", ORIGIN).unwrap();
+        let trust = trust(root);
+        let fingerprint = runtime::hosted::fingerprint(&(
+            &set.root_id, &trust.bootstrap_issuer, jws::digest(jws::point(&trust.root).unwrap()),
+        )).unwrap();
+        store.pin_hosted_data("fixture", "destination", &fingerprint).unwrap();
+        store.install_hosted_signers("destination", &set, b"fixture", "fixture").unwrap();
+        hosted_routers(
+            store, RuntimeToken::new("standalone").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(), Some(NodeClient::new(path, uid, "fixture".into()).unwrap()),
+            NonZeroU32::new(64).unwrap(), HostedOptions {
+                enrollment: serde_json::from_value(json!({
+                    "account_id":"fixture", "host_id":"destination", "data_origin":ORIGIN, "trust_root_id":"root-1",
+                    "profiles":{"agent":{"revision":"rev-1","lease":{"default_seconds":120,"maximum_seconds":300}}}
+                })).unwrap(),
+                management: HostedManagementCredentials {
+                    lifecycle: RuntimeToken::new("lifecycle").unwrap(),
+                    customer_delete: RuntimeToken::new("delete").unwrap(),
+                },
+                data: HostedDataCredentials {
+                    trust_admin: RuntimeToken::new("signers").unwrap(),
+                    local_operator: RuntimeToken::new("operator").unwrap(),
+                },
+                trust,
+            }
+        ).unwrap()
+    }).await.unwrap();
+    (hosted, signer, node, directory)
+}
+
+fn target(generation: u64) -> wire::Target {
+    wire::Target {
+        account_id: "fixture".into(),
+        host_id: "destination".into(),
+        sandbox_id: Uuid::new_v4(),
+        generation,
+    }
+}
+
+fn claims(target: &wire::Target, body: Value) -> Value {
+    let now = now_ms().unwrap() / 1000;
+    json!({"iss":"https://paperplanes.sh","aud":wire_placement::AUDIENCE,
+        "iat":now,"exp":now+240,"boot_id": crate::machine_boot_id().unwrap(),
+        "target":target,"order":body})
+}
+
+fn place(target: &wire::Target) -> Value {
+    let now = now_ms().unwrap();
+    claims(
+        target,
+        json!({
+            "operation_id": format!("place-{}", target.sandbox_id), "profile_id":"agent", "profile_revision":"rev-1",
+            "source":{"kind":"snapshot","snapshot_id":Uuid::new_v4(),"generation":target.generation-1},
+            "predecessor":{"account_id":target.account_id, "host_id":"source", "sandbox_id":target.sandbox_id,
+                "generation":target.generation-1},
+            "fence":{"kind":"runtime_released","evidence_id":"evidence"},
+            "revision_floor":3,"lease_expires_at":from_ms(now+120_000).unwrap(),
+            "lease_maximum_at":from_ms(now+240_000).unwrap(),"metadata":{}
+        }),
+    )
+}
+
+fn header(kind: &str) -> Value {
+    json!({"alg":"ES256","typ":kind,"kid":"key"})
+}
+
+async fn post_json(app: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post(path)
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn signed(
+    app: &Router,
+    signer: &jws::SessionSigner,
+    path: &str,
+    header: &Value,
+    claims: &Value,
+) -> (StatusCode, Value) {
+    let order = signer.sign(header, claims).unwrap();
+    post_json(
+        app,
+        path,
+        "lifecycle",
+        json!({"signed_order":order,
+            "budget":{"deadline_ms":now_ms().unwrap()+10_000,"remaining_ms":10_000}
+        }),
+    )
+    .await
+}
+
+async fn features(app: &Router) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/hosted/v1/features")
+                .header("authorization", "Bearer lifecycle")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_http_rejects_each_untrusted_order_field() {
+    let (routers, signer, node, _directory) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    let target = target(2);
+    let order = place(&target);
+    for (field, value) in [
+        ("alg", "none"),
+        ("typ", wire_placement::CONFIRM),
+        ("kid", "!bad"),
+        ("kid", "unknown"),
+    ] {
+        let mut modified = header(wire_placement::PLACE);
+        modified[field] = json!(value);
+        assert_eq!(
+            signed(app, &signer, PLACE, &modified, &order).await.0,
+            StatusCode::FORBIDDEN,
+            "header {field}={value}"
+        );
+    }
+    let now = now_ms().unwrap() / 1000;
+    for (path, value) in [
+        ("/iss", json!("https://foreign.example")),
+        ("/aud", json!("different-service")),
+        ("/target/host_id", json!("other-host")),
+        ("/target/account_id", json!("other-tenant")),
+        ("/target/generation", json!(0)),
+        ("/target/generation", json!(9_007_199_254_740_992u64)),
+        ("/target/sandbox_id", json!(Uuid::nil())),
+        ("/exp", json!(now)),
+        ("/exp", json!(now + 301)),
+        ("/iat", json!(now + 90)),
+    ] {
+        let mut modified = order.clone();
+        if path == "/exp" && value == json!(now) {
+            modified["iat"] = json!(now - 60);
+        }
+        *modified.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            signed(
+                app,
+                &signer,
+                PLACE,
+                &header(wire_placement::PLACE),
+                &modified
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+            "claims {path}={}",
+            modified.pointer(path).unwrap()
+        );
+    }
+    let forged = new_key().1;
+    assert_eq!(
+        signed(app, &forged, PLACE, &header(wire_placement::PLACE), &order)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut successor = target.clone();
+    successor.generation += 1;
+    let mut command = claims(&target, json!({"successor":successor}));
+    command["boot_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            SUPERSEDE,
+            &header(wire_placement::SUPERSEDE),
+            &command
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(node.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order)
+            .await
+            .1["state"],
+        "ready"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_http_requires_source_proof_and_replays_the_exact_attempt() {
+    let (routers, signer, node, _directory) = placement_fixture().await;
+    let app = &routers.management;
+    assert!(features(app).await.get("boot_id").is_none());
+    node.probes.store(true, Ordering::SeqCst);
+    assert_eq!(
+        features(app).await["boot_id"],
+        json!(crate::machine_boot_id().unwrap())
+    );
+    let target = target(4);
+    let order = place(&target);
+    for (path, value) in [
+        ("/order/predecessor/account_id", json!("other-tenant")),
+        ("/order/predecessor/host_id", json!(&target.host_id)),
+        ("/order/predecessor/sandbox_id", json!(Uuid::new_v4())),
+        ("/order/predecessor/generation", json!(2)),
+        ("/order/source/generation", json!(2)),
+        ("/order/fence", json!({"kind":"local_retained_disk"})),
+    ] {
+        let mut modified = order.clone();
+        *modified.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            signed(
+                app,
+                &signer,
+                PLACE,
+                &header(wire_placement::PLACE),
+                &modified
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST,
+            "source {path}"
+        );
+    }
+    let mut fallback = order.clone();
+    fallback["order"]["source"]["generation"] = json!(2);
+    let snapshot = fallback["order"]["source"]["snapshot_id"].clone();
+    fallback["order"]["fallback"] = json!({"latest_confirmed_snapshot_id":snapshot,
+        "superseded":[{"target":fallback["order"]["predecessor"],"started_from":snapshot,"fence":fallback["order"]["fence"]}]
+    });
+    for (path, value) in [
+        (
+            "/order/fallback/latest_confirmed_snapshot_id",
+            json!(Uuid::new_v4()),
+        ),
+        ("/order/fallback/superseded", json!([])),
+        (
+            "/order/fallback/superseded/0/started_from",
+            json!(Uuid::new_v4()),
+        ),
+        ("/order/fallback/superseded/0/target/generation", json!(2)),
+        (
+            "/order/fallback/superseded/0/fence",
+            json!({"kind":"local_retained_disk"}),
+        ),
+    ] {
+        let mut modified = fallback.clone();
+        *modified.pointer_mut(path).unwrap() = value;
+        assert_eq!(
+            signed(
+                app,
+                &signer,
+                PLACE,
+                &header(wire_placement::PLACE),
+                &modified
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST,
+            "fallback {path}"
+        );
+    }
+    let (status, ready) = signed(
+        app,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &fallback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &fallback
+        )
+        .await
+        .1,
+        ready
+    );
+    assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+    let mut conflicting = fallback;
+    conflicting["order"]["metadata"]["label"] = json!("changed");
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &conflicting
+        )
+        .await
+        .1["reason"],
+        "idempotency_conflict"
+    );
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            CONFIRM,
+            &header(wire_placement::CONFIRM),
+            &claims(&target, json!({}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_http_delete_and_unseen_supersede_fence_late_orders() {
+    let (routers, signer, node, _directory) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    let deleted = target(2);
+    let (status, body) = post_json(
+        app,
+        "/hosted/v1/sandboxes/delete",
+        "delete",
+        json!({
+            "target":deleted,"operation_id":"delete-delayed","originating_key_id":"key",
+            "budget":{"deadline_ms":now_ms().unwrap()+10_000,"remaining_ms":10_000}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "absent");
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &place(&deleted)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let later = wire::Target {
+        generation: 3,
+        ..deleted
+    };
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &place(&later)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let old = target(2);
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "other-host".into(),
+        ..old.clone()
+    };
+    let supersede = claims(&old, json!({"successor":successor}));
+    for (field, value) in [
+        ("account_id", json!("other-tenant")),
+        ("sandbox_id", json!(Uuid::new_v4())),
+        ("generation", json!(4)),
+    ] {
+        let mut modified = supersede.clone();
+        modified["order"]["successor"][field] = value;
+        assert_eq!(
+            signed(
+                app,
+                &signer,
+                SUPERSEDE,
+                &header(wire_placement::SUPERSEDE),
+                &modified
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST,
+            "successor {field}"
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            signed(
+                app,
+                &signer,
+                SUPERSEDE,
+                &header(wire_placement::SUPERSEDE),
+                &supersede
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &place(&old)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(node.starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_http_delete_cancels_a_pending_restore_and_replays_absence() {
+    let (routers, signer, node, _directory) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.restore_busy.store(true, Ordering::SeqCst);
+    let target = target(2);
+    let order = place(&target);
+    assert_eq!(
+        signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order)
+            .await
+            .1["state"],
+        "pending"
+    );
+    let request = json!({
+        "target": target, "operation_id": "delete-while-restoring", "originating_key_id": "key",
+        "budget": {"deadline_ms": now_ms().unwrap()+10_000, "remaining_ms": 10_000}
+    });
+    let (status, receipt) = post_json(
+        app,
+        "/hosted/v1/sandboxes/delete",
+        "delete",
+        request.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["state"], "absent");
+    assert_eq!(
+        post_json(app, "/hosted/v1/sandboxes/delete", "delete", request).await,
+        (status, receipt)
+    );
+    node.restore_busy.store(false, Ordering::SeqCst);
+    assert_eq!(
+        signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(node.deletes.load(Ordering::SeqCst), 1);
+}

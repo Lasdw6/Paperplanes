@@ -566,6 +566,27 @@ pub trait Vmm: Send + Sync {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }
 
+    fn retry_placement(&self, _id: Uuid, _generation: u64) -> Result<(), VmmError> {
+        Err(VmmError::GuestUnavailable)
+    }
+
+    fn pending_placement_prunes(&self) -> Result<Vec<(Uuid, u64)>, VmmError> {
+        Ok(Vec::new())
+    }
+
+    fn prune_placement_journal(&self, _id: Uuid) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    fn placement_deleted(
+        &self,
+        _id: Uuid,
+        _generation: u64,
+        _after_us: u64,
+    ) -> Result<(), VmmError> {
+        Ok(())
+    }
+
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }

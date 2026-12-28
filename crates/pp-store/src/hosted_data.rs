@@ -196,13 +196,20 @@ impl Store {
         nonce: &str,
         expires: i64,
     ) -> Result<(String, i64), StoreError> {
-        let bindings = params![target.account_id, target.host_id, target.sandbox_id];
         let previous: Option<(String, i64)> = self
             .db
             .query_row(
                 "SELECT nonce, expires_at FROM hosted_challenges
-             WHERE account_id = ?1 AND host_id = ?2 AND sandbox_id = ?3",
-                bindings,
+                 WHERE account_id=?1 AND host_id=?2 AND sandbox_id=?3 AND generation=?4
+                   AND grant_id=?5 AND jkt=?6",
+                params![
+                    target.account_id,
+                    target.host_id,
+                    target.sandbox_id,
+                    target.generation as i64,
+                    grant.grant_id,
+                    grant.client_key_thumbprint
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -216,7 +223,8 @@ impl Store {
             "INSERT INTO hosted_challenges
             (account_id, host_id, sandbox_id, generation, grant_id, jkt, nonce, expires_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT DO UPDATE SET nonce = excluded.nonce, expires_at = excluded.expires_at",
+            ON CONFLICT DO UPDATE SET generation=excluded.generation, grant_id=excluded.grant_id,
+                jkt=excluded.jkt, nonce=excluded.nonce, expires_at=excluded.expires_at",
             params![
                 target.account_id,
                 target.host_id,
@@ -293,4 +301,26 @@ fn revoked(
         WHERE account_id = ?1 AND host_id = ?2 AND kind = ?3 AND subject_id = ?4)",
         )?
         .query_row(params![account, host, kind, subject], |row| row.get(0))?)
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    #[test]
+    fn maintenance_prunes_only_expired_hosted_challenges() {
+        let store = Store::in_memory("local").unwrap();
+        store.db.execute_batch("PRAGMA foreign_keys=OFF;
+            INSERT INTO hosted_challenges VALUES ('fixture','host',X'01',1,'grant','key','old',5);
+            INSERT INTO hosted_challenges VALUES ('fixture','host',X'02',1,'grant','key','valid',7);").unwrap();
+        store.purge_expired_keys(5_000).unwrap();
+        let nonces: Vec<String> = store
+            .db
+            .prepare("SELECT nonce FROM hosted_challenges")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(nonces, ["valid"]);
+    }
 }

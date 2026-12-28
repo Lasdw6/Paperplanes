@@ -143,6 +143,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
     let path = directory.join("node.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
+    let busy = service.transfer.clone().try_acquire_owned().unwrap();
     let router = crate::node::node_router_with_backup(
         vmm.clone(),
         RuntimeToken::new("node-fixture").unwrap(),
@@ -183,10 +184,18 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             account_id: ACCOUNT.into(),
             host_id: "replacement".into(),
             sandbox_id: id,
-            generation: 3,
+            generation: 4,
         };
         let now = crate::runtime::now_ms().unwrap();
         let timestamp = crate::runtime::hosted::from_ms;
+        let predecessor = wire::Target {
+            host_id: DEAD_HOST.into(),
+            generation: 3,
+            ..target.clone()
+        };
+        let evidence = order::Fence::RuntimeReleased {
+            evidence_id: "retired-receipt".into(),
+        };
         let claims = order::Claims {
             iss: "https://authority.example".into(),
             aud: order::AUDIENCE.into(),
@@ -202,14 +211,16 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     snapshot_id: snapshot,
                     generation: 2,
                 },
-                predecessor: wire::Target {
-                    host_id: DEAD_HOST.into(),
-                    generation: 2,
-                    ..target.clone()
-                },
-                fence: order::Fence::RuntimeReleased {
-                    evidence_id: "retired-receipt".into(),
-                },
+                predecessor: predecessor.clone(),
+                fence: evidence.clone(),
+                fallback: Some(order::SnapshotFallback {
+                    latest_confirmed_snapshot_id: snapshot,
+                    superseded: vec![order::SupersededSource {
+                        target: predecessor,
+                        started_from: snapshot,
+                        fence: evidence,
+                    }],
+                }),
                 revision_floor: 8,
                 lease_expires_at: timestamp(now + 180_000).unwrap(),
                 lease_maximum_at: timestamp(now + 240_000).unwrap(),
@@ -230,6 +241,11 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 )
                 .unwrap()
         };
+        assert!(matches!(
+            run(claims.clone()),
+            wire::CreateOutcome::Pending { .. }
+        ));
+        drop(busy);
         let first = run(claims.clone());
         assert!(
             matches!(&first, wire::CreateOutcome::Ready { sandbox, .. }
@@ -247,7 +263,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 &target,
                 &wire::Target {
                     host_id: "next-host".into(),
-                    generation: 4,
+                    generation: 5,
                     ..target.clone()
                 },
             )
@@ -308,7 +324,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
     .unwrap();
     let pin = format!(
         "{}/{id}/{snapshot}",
-        store.placement_key(PINS, &placement(id, 3))
+        store.placement_key(PINS, &placement(id, 4))
     );
     assert!(
         store.get(&pin, 1).await.is_ok(),

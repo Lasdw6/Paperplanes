@@ -10,6 +10,10 @@ struct Launch {
     ready_at_ms: Option<u64>,
     #[serde(default)]
     fenced: bool,
+    #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
+    delete_after_us: Option<u64>,
 }
 
 #[cfg(test)]
@@ -25,7 +29,7 @@ pub(super) fn pause_placement_test(id: Uuid, step: &str) {
 }
 
 impl Firecracker {
-    fn placement_path(&self, id: Uuid) -> PathBuf {
+    pub(super) fn placement_path(&self, id: Uuid) -> PathBuf {
         self.upgrade_state.join(format!("placement-{id}.json"))
     }
 
@@ -68,6 +72,8 @@ impl Firecracker {
                 boot_id: self.boot_id,
                 ready_at_ms: None,
                 fenced: true,
+                retryable: false,
+                delete_after_us: None,
             },
         )
         .map_err(driver_error)
@@ -93,10 +99,10 @@ impl Firecracker {
                     operation: "launch a stale placement",
                 });
             }
-            Ok(saved) if saved.generation == order.generation => {
-                if saved.fenced {
-                    return Err(VmmError::NotFound(id));
-                }
+            Ok(saved) if saved.generation == order.generation && saved.fenced => {
+                return Err(VmmError::NotFound(id));
+            }
+            Ok(saved) if saved.generation == order.generation && !saved.retryable => {
                 if saved.boot_id == order.boot_id
                     && let Some(ready) = saved.ready_at_ms
                     && let Ok(machine) = self.machine(id)
@@ -147,6 +153,8 @@ impl Firecracker {
                 boot_id: order.boot_id,
                 ready_at_ms: None,
                 fenced: false,
+                retryable: false,
+                delete_after_us: None,
             },
         )
         .map_err(driver_error)?;
@@ -158,11 +166,63 @@ impl Firecracker {
         Ok(PlacementPreparation::New)
     }
 
+    // The node uses this only for an explicit pre-launch refusal while its
+    // create claim is still held. An interrupted or unknown launch stays spent.
+    pub(super) fn mark_placement_retryable(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<(), VmmError> {
+        let path = self.placement_path(id);
+        let mut saved: Launch = read_json(&path).map_err(driver_error)?;
+        if saved.generation != generation
+            || saved.fenced
+            || saved.ready_at_ms.is_some()
+            || self.machines()?.contains_key(&id)
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "retry placement already dispatched",
+            });
+        }
+        self.complete_placement(id, false)?;
+        saved.retryable = true;
+        write_json(&path, &saved).map_err(driver_error)
+    }
+
+    pub(super) fn schedule_placement_cleanup(
+        &self,
+        id: Uuid,
+        generation: u64,
+        after_us: u64,
+    ) -> Result<(), VmmError> {
+        let path = self.placement_path(id);
+        let mut saved: Launch = read_json(&path).map_err(driver_error)?;
+        if saved.generation != generation || !saved.fenced {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "forget a live placement",
+            });
+        }
+        saved.boot_id = self.boot_id;
+        saved.delete_after_us = Some(after_us);
+        write_json(&path, &saved).map_err(driver_error)
+    }
+
+    pub(super) fn retained_placement_credit(&self, id: Uuid) -> Result<u64, VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        let path = self
+            .retained_dir
+            .join(id.to_string())
+            .with_extension(SOURCE_SUFFIX);
+        retained::placement_source_charge(&path, id).map_err(driver_error)
+    }
+
     pub(super) fn stage_placement_source(
         &self,
         id: Uuid,
     ) -> Result<(BackupDisk, DiskLayout), VmmError> {
-        let (disk, layout, _) = self.capture_retained_backup(id)?;
+        let (disk, layout, _) = self.capture_archived_disk(id, false)?;
         #[cfg(test)]
         pause_placement_test(id, "copy");
         let _disks = self.retained.lock().map_err(lock_error)?;
@@ -348,4 +408,98 @@ pub(super) fn recover_sources(retained: &Path) -> io::Result<()> {
         recover_source(retained, id, false)?;
     }
     Ok(())
+}
+
+fn placement_journals(
+    state: &Path,
+) -> io::Result<impl Iterator<Item = io::Result<(Uuid, PathBuf)>>> {
+    Ok(fs::read_dir(state)?.filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Some(Err(error)),
+        };
+        let name = entry.file_name();
+        let id = name
+            .to_str()?
+            .strip_prefix("placement-")?
+            .strip_suffix(".json")?
+            .parse::<Uuid>()
+            .ok()?;
+        (name == format!("placement-{id}.json").as_str()).then(|| Ok((id, entry.path())))
+    }))
+}
+
+pub(super) fn prune_deleted_journals(state: &Path, boot: Uuid) -> io::Result<()> {
+    for entry in placement_journals(state)? {
+        let (id, path) = entry?;
+        if let Err(error) = prune_deleted_journal(&path, boot) {
+            tracing::warn!(sandbox=%id, %error, "could not prune placement journal");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn pending_prunes(state: &Path) -> io::Result<Vec<(Uuid, u64)>> {
+    let mut pending = Vec::new();
+    for entry in placement_journals(state)? {
+        let (id, path) = entry?;
+        match read_json::<Launch>(&path) {
+            Ok(saved) if saved.fenced => {
+                pending.extend(saved.delete_after_us.map(|after| (id, after)));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(sandbox=%id, %error, "could not read placement journal"),
+        }
+    }
+    Ok(pending)
+}
+
+pub(super) fn prune_deleted_journal(path: &Path, boot: Uuid) -> io::Result<()> {
+    let saved: Launch = match read_json(path) {
+        Ok(saved) => saved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if saved.fenced
+        && saved
+            .delete_after_us
+            .is_some_and(|after| saved.boot_id != boot || crate::create_clock_us() >= after)
+    {
+        fs::remove_file(path)?;
+        File::open(path.parent().expect("placement state directory"))?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_fenced_and_settled_deletes_outside_the_registration_window_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let path = dir.path().join(format!("placement-{id}.json"));
+        let mut launch = Launch {
+            generation: 2,
+            boot_id: boot,
+            ready_at_ms: None,
+            fenced: true,
+            retryable: false,
+            delete_after_us: None,
+        };
+        write_json(&path, &launch).unwrap();
+        prune_deleted_journals(dir.path(), boot).unwrap();
+        assert!(path.exists());
+        launch.delete_after_us = Some(u64::MAX);
+        write_json(&path, &launch).unwrap();
+        prune_deleted_journals(dir.path(), boot).unwrap();
+        assert!(path.exists());
+        assert_eq!(pending_prunes(dir.path()).unwrap(), [(id, u64::MAX)]);
+        prune_deleted_journals(dir.path(), Uuid::new_v4()).unwrap();
+        assert!(!path.exists());
+        assert!(pending_prunes(dir.path()).unwrap().is_empty());
+    }
 }

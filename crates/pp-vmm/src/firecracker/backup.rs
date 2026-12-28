@@ -50,14 +50,17 @@ impl Firecracker {
             reserved: Arc::clone(&self.snapshot_disk_mib),
             mib,
         };
-        let file = tempfile::Builder::new()
-            .prefix(STAGING_PREFIX)
-            .tempfile_in(&self.snapshots)
-            .map_err(driver_error)?;
         Ok(BackupDisk {
-            file,
+            file: self.portable_staging_file()?,
             reservation: Some(reservation),
         })
+    }
+
+    fn portable_staging_file(&self) -> Result<tempfile::NamedTempFile, VmmError> {
+        tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempfile_in(&self.snapshots)
+            .map_err(driver_error)
     }
 
     pub(super) fn capture_backup_disk(
@@ -149,6 +152,14 @@ impl Firecracker {
         &self,
         id: Uuid,
     ) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
+        self.capture_archived_disk(id, true)
+    }
+
+    pub(super) fn capture_archived_disk(
+        &self,
+        id: Uuid,
+        reserve: bool,
+    ) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
         if crate::retained_cutover_held() {
             return Err(VmmError::Driver(
                 "retained disk cutover hold is active".into(),
@@ -167,7 +178,15 @@ impl Firecracker {
             bytes: u64::from(record.config.resources.disk_mb.get()) * MIB,
             base_sha256: record.config.image.rootfs_sha256,
         };
-        let disk = self.backup_disk(layout.bytes)?;
+        let disk = if reserve {
+            self.backup_disk(layout.bytes)?
+        } else {
+            // Only a reflink will use this file, against the archive's charge.
+            BackupDisk {
+                file: self.portable_staging_file()?,
+                reservation: None,
+            }
+        };
         let source = open_writable_disk(&directory.join("root"), &layout)?;
         let captured_at_ms = capture_writable_disk(&source, &disk)?;
         Ok((disk, layout, captured_at_ms))
@@ -205,11 +224,16 @@ impl Firecracker {
         }
         // The verified staging file's allocated bytes now count against free
         // space. The normal admission path reserves the restored writable disk.
+        let credit = if order.is_some() && disk.reservation.is_none() {
+            self.retained_placement_credit(id)?
+        } else {
+            0
+        };
         drop(disk.reservation.take());
         self.allocate(
             id,
             &config,
-            Some(SnapshotFiles::PortableDisk(disk.file.path())),
+            Some(SnapshotFiles::PortableDisk(disk.file.path(), credit)),
             false,
             None,
             check,

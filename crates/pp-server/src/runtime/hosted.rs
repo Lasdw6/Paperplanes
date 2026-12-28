@@ -1557,6 +1557,12 @@ impl Runtime {
         let backup_due = !disk.is_released()
             && policy.is_some_and(|policy| owed || (policy.hosted && policy.on_stop))
             && !store.hosted_disk_backup_confirmed(&request.target, disk)?;
+        if (backup_due || owed)
+            && !store.placement_superseded(target)?
+            && !super::placement::placement_boot_current(&record)
+        {
+            return Err(VmmError::BootConfirmationRequired.into());
+        }
         let sandbox = if backup_due {
             store.sandbox(id)?.map(|(sandbox, _)| sandbox)
         } else {

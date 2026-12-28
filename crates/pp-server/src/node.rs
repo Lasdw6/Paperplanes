@@ -207,6 +207,8 @@ pub(crate) enum PlacementSource {
     Snapshot {
         id: Uuid,
         generation: std::num::NonZeroU64,
+        #[serde(default)]
+        fallback: bool,
         hosted: Box<backup::HostedSource>,
     },
     RetainedDisk,
@@ -669,6 +671,27 @@ struct NodeState {
 }
 
 impl NodeState {
+    fn schedule_placement_prune(&self, id: Uuid, after: u64) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_micros(
+                after.saturating_sub(create_clock_us()),
+            ))
+            .await;
+            let Ok(lock) = state.placement_lock(id) else {
+                return;
+            };
+            let guard = lock.write_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                if let Err(error) = state.vmm.prune_placement_journal(id) {
+                    tracing::warn!(sandbox=%id, %error, "could not prune placement journal");
+                }
+            })
+            .await;
+        });
+    }
+
     fn placement_lock(&self, id: Uuid) -> Result<Arc<RwLock<()>>, VmmError> {
         let mut locks = self.placements.lock().map_err(driver_error)?;
         if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
@@ -694,20 +717,38 @@ pub fn node_router_with_backup(
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
 ) -> Router {
+    let state = NodeState {
+        placements: Arc::default(),
+        vmm,
+        guest_workers: Arc::new(GuestSlots::new("node")),
+        creates: Arc::new(Mutex::new(CreateClaims::default())),
+        auth,
+        backup,
+        capacity_probe: Arc::new(Semaphore::new(1)),
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let state = state.clone();
+        handle.spawn(async move {
+            let vmm = Arc::clone(&state.vmm);
+            match tokio::task::spawn_blocking(move || vmm.pending_placement_prunes()).await {
+                Ok(Ok(pending)) => {
+                    for (id, after) in pending {
+                        state.schedule_placement_prune(id, after);
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not resume placement journal cleanup")
+                }
+                Err(error) => tracing::warn!(%error, "placement journal cleanup task stopped"),
+            }
+        });
+    }
     crate::health_router().merge(
         Router::new()
             .route("/node", post(handle_node))
             .route("/hosted/v1/backup-self-test", post(node_backup_self_test))
             .layer(DefaultBodyLimit::max(pp_guest::MAX_FRAME + 4096))
-            .with_state(NodeState {
-                placements: Arc::default(),
-                vmm,
-                guest_workers: Arc::new(GuestSlots::new("node")),
-                creates: Arc::new(Mutex::new(CreateClaims::default())),
-                auth,
-                backup,
-                capacity_probe: Arc::new(Semaphore::new(1)),
-            }),
+            .with_state(state),
     )
 }
 
@@ -857,7 +898,13 @@ async fn handle_node(
                     if let Some(generation) = generation {
                         state.vmm.fence_placement(id, generation)?;
                     }
-                    state.vmm.delete(id).map(|()| NodeReply::Ok)
+                    state.vmm.delete(id)?;
+                    if let Some(generation) = generation {
+                        let after = create_clock_us().saturating_add(REQUEST_WINDOW_US);
+                        state.vmm.placement_deleted(id, generation, after)?;
+                        state.schedule_placement_prune(id, after);
+                    }
+                    Ok(NodeReply::Ok)
                 };
                 reply_for(match &state.backup {
                     Some(backup) => backup.with_disk_delete(id, delete),
@@ -1432,6 +1479,7 @@ fn start_placement(
                 PlacementSource::Snapshot {
                     id: snapshot,
                     generation,
+                    fallback,
                     hosted,
                 } => {
                     let backup = backup.ok_or(BackupError::Disabled)?;
@@ -1442,7 +1490,11 @@ fn start_placement(
                         Some(&hosted),
                         profile,
                         check,
-                        Some((generation, lease)),
+                        Some(backup::PlacementRestore {
+                            generation,
+                            lease,
+                            fallback,
+                        }),
                     )
                 }
                 PlacementSource::RetainedDisk => {
@@ -1458,6 +1510,16 @@ fn start_placement(
             return vmm
                 .finish_placement(id, true)
                 .map(|ready_at_ms| NodeReply::HostedReady { ready_at_ms });
+        }
+        if matches!(
+            launch,
+            Err(backup::RestoreError::Backup(
+                BackupError::Busy | BackupError::Unavailable | BackupError::Capture
+            ) | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
+        ) && check.check().is_ok()
+        {
+            vmm.retry_placement(id, lease.generation)?;
+            return Ok(NodeReply::SleepBusy);
         }
         if let Err(error) = launch {
             tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");

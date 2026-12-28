@@ -1099,6 +1099,36 @@ impl S3 {
 }
 
 impl Guard<'_> {
+    pub(super) async fn confirm_fallback_source(
+        &self,
+        chosen: &Manifest,
+        generation: NonZeroU64,
+        check: pp_vmm::CreateCheck<'_>,
+    ) -> Result<(), BackupError> {
+        let source = Some(chosen.source.id);
+        let mut pages = self
+            .store
+            .client
+            .list_objects_v2()
+            .bucket(&self.store.bucket)
+            .prefix(self.store.manifest_prefix(source))
+            .into_paginator()
+            .send();
+        while let Some(page) = pages.next().await {
+            for entry in page.map_err(|_| BackupError::Unavailable)?.contents() {
+                check.check().map_err(|_| BackupError::Unavailable)?;
+                let (header, _) = self.store.listed_snapshot(entry).await?;
+                if header.generation > generation
+                    || (header.generation == generation
+                        && header.captured_at > chosen.captured_at_ms)
+                {
+                    return Err(BackupError::Incompatible);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
         self.store.put_chunk(digest, data).await
     }

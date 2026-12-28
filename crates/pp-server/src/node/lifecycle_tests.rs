@@ -3536,6 +3536,62 @@ async fn idle_delete_cancels_explicit_sleep_before_final_backup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_delete_preserves_a_final_capture_owed_on_an_unconfirmed_boot() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let id = target.sandbox_id;
+    spawn_blocking(move || {
+        runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, Uuid::new_v4())
+            .unwrap();
+        let request = hosted::Delete {
+            target: target.clone(),
+            operation_id: "boot-delete".into(),
+            originating_key_id: "key".into(),
+            budget: idle_request_budget(),
+        };
+        assert!(matches!(
+            runtime.hosted_delete(request.clone()),
+            Err(RuntimeError::Driver(VmmError::BootConfirmationRequired))
+        ));
+        assert!(
+            runtime
+                .read_store()
+                .unwrap()
+                .hosted_record(&target)
+                .unwrap()
+                .is_some()
+        );
+        runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, crate::machine_boot_id().unwrap())
+            .unwrap();
+        assert!(matches!(
+            runtime.hosted_delete(request).unwrap(),
+            hosted::DeleteOutcome::Absent { .. }
+        ));
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "backup"), (id, "delete")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_delete_reaches_node_when_final_backup_stays_busy_until_deadline() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {

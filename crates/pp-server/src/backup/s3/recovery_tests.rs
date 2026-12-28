@@ -2738,3 +2738,34 @@ async fn minio_state_backup_round_trip_self_test_defers_to_an_existing_lease() {
     );
     assert_eq!(store.test_backup().await, BackupSelfTest::Passed);
 }
+
+#[tokio::test]
+#[ignore = "requires local MinIO and PP_BACKUP_* settings"]
+async fn minio_placement_fallback_rejects_a_newer_committed_manifest() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let original = snapshot(&store, &placement(id, 2), 1, true).await;
+    let guard = store.transfer().await.unwrap();
+    guard
+        .confirm_fallback_source(
+            &original,
+            NonZeroU64::new(2).unwrap(),
+            CreateCheck::default(),
+        )
+        .await
+        .unwrap();
+    guard.release().await.unwrap();
+    snapshot(&store, &placement(id, 3), 2, true).await;
+    let guard = store.transfer().await.unwrap();
+    assert!(matches!(
+        guard
+            .confirm_fallback_source(
+                &original,
+                NonZeroU64::new(2).unwrap(),
+                CreateCheck::default(),
+            )
+            .await,
+        Err(BackupError::Incompatible)
+    ));
+    guard.release().await.unwrap();
+}

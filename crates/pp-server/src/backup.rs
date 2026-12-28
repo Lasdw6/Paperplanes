@@ -461,6 +461,13 @@ impl Drop for DiskAccessGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PlacementRestore {
+    pub generation: NonZeroU64,
+    pub lease: pp_vmm::PlacementLease,
+    pub fallback: bool,
+}
+
 pub struct BackupService {
     store: Option<S3>,
     policy: Policy,
@@ -1441,7 +1448,7 @@ impl BackupService {
         hosted: Option<&HostedSource>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
-        placement: Option<(NonZeroU64, pp_vmm::PlacementLease)>,
+        placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
         let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
@@ -1467,7 +1474,7 @@ impl BackupService {
         hosted: Option<&HostedSource>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
-        placement: Option<(NonZeroU64, pp_vmm::PlacementLease)>,
+        placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
@@ -1476,10 +1483,20 @@ impl BackupService {
         let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = match placement {
-                Some((generation, _)) => {
-                    handle
-                        .block_on(store.manifest_for_generation(snapshot, source, generation))?
-                        .0
+                Some(order) => {
+                    let (manifest, _) = handle.block_on(store.manifest_for_generation(
+                        snapshot,
+                        source,
+                        order.generation,
+                    ))?;
+                    if order.fallback {
+                        handle.block_on(guard.confirm_fallback_source(
+                            &manifest,
+                            order.generation,
+                            check,
+                        ))?;
+                    }
+                    manifest
                 }
                 None => handle.block_on(store.manifest(snapshot, source))?,
             };
@@ -1535,8 +1552,8 @@ impl BackupService {
                 handle.block_on(guard.pin_source(
                     &Placement {
                         sandbox_id: id,
-                        generation: placement.map_or(INITIAL_GENERATION, |(_, order)| {
-                            NonZeroU64::new(order.generation)
+                        generation: placement.map_or(INITIAL_GENERATION, |order| {
+                            NonZeroU64::new(order.lease.generation)
                                 .expect("validated placement generation")
                         }),
                     },
@@ -1551,7 +1568,7 @@ impl BackupService {
         release?;
         check.check()?;
         match placement {
-            Some((_, order)) => vmm.boot_placement_disk(id, &config, disk, &layout, order, check),
+            Some(order) => vmm.boot_placement_disk(id, &config, disk, &layout, order.lease, check),
             None => vmm.create_from_disk(id, &config, disk, &layout, check),
         }
         .map_err(|error| match error {

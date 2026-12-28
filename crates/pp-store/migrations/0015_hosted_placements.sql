@@ -12,3 +12,5 @@ CREATE TABLE hosted_placement_orders (
     PRIMARY KEY (runtime_account_id, sandbox_id, generation),
     FOREIGN KEY (account_id, host_id) REFERENCES hosted_enrollment(account_id, host_id)
 ) STRICT;
+
+CREATE INDEX hosted_challenge_expiry ON hosted_challenges (expires_at);

@@ -320,6 +320,12 @@ impl Store {
             }
             tx.execute_batch("RELEASE placement_predecessor")?;
         }
+        if placement.is_some() && matches!(reason, Some(RejectionReason::Capacity)) {
+            return Ok(HostedAdmission::Outcome(rejected(
+                attempt,
+                RejectionReason::Capacity,
+            )));
+        }
         let outcome = match reason {
             Some(reason) => rejected(attempt, reason),
             None => CreateOutcome::Pending {
@@ -758,11 +764,30 @@ impl Store {
     }
 
     pub fn finish_placement_delete(
-        &self,
+        &mut self,
         mutation: HostedMutation<'_>,
-        outcome: &impl Serialize,
+        outcome: &pp_api::hosted::DeleteOutcome,
     ) -> Result<(), StoreError> {
-        save_receipt(&self.db, mutation, Some(serde_json::to_string(outcome)?))
+        let pp_api::hosted::DeleteOutcome::Absent { target, .. } = outcome else {
+            return Err(StoreError::PlacementConflict);
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_retirements
+             (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+             VALUES (?1,?2,?3,?4,0)",
+            params![
+                self.account_id,
+                target.account_id,
+                target.sandbox_id,
+                target.generation as i64
+            ],
+        )?;
+        save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn finish_hosted_delete(

@@ -18,6 +18,8 @@ pub(super) struct PlacementStart {
     profile_revision: String,
     source: wire_placement::Source,
     fence: wire_placement::Fence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<wire_placement::SnapshotFallback>,
     #[serde(skip)]
     boot_id: Uuid,
     revision: u64,
@@ -67,7 +69,47 @@ impl PlacementStart {
     }
 }
 
+fn valid_snapshot_source(
+    snapshot: Uuid,
+    generation: u64,
+    predecessor: &wire::Target,
+    fallback: Option<&wire_placement::SnapshotFallback>,
+) -> bool {
+    match fallback {
+        None => generation == predecessor.generation,
+        Some(proof) => {
+            let Some(hops) = predecessor.generation.checked_sub(generation) else {
+                return false;
+            };
+            generation != 0
+                && (1..=32).contains(&hops)
+                && proof.latest_confirmed_snapshot_id == snapshot
+                && proof.superseded.len() as u64 == hops
+                && proof
+                    .superseded
+                    .last()
+                    .is_some_and(|last| last.target == *predecessor)
+                && proof.superseded.iter().enumerate().all(|(index, item)| {
+                    item.target.account_id == predecessor.account_id
+                        && item.target.sandbox_id == predecessor.sandbox_id
+                        && item.target.generation == generation + index as u64 + 1
+                        && item.started_from == snapshot
+                        && identifier(&item.target.host_id)
+                        && item.fence.remote_evidence().is_some_and(identifier)
+                })
+        }
+    }
+}
+
 impl Runtime {
+    pub(crate) fn placement_boot_id(&self) -> Option<Uuid> {
+        let Backend::Node(node) = &self.backend else {
+            return None;
+        };
+        node.placement_boot_id()
+            .filter(|boot| crate::machine_boot_id() == Some(*boot))
+    }
+
     pub(crate) fn place(
         &self,
         enrollment: &HostedEnrollment,
@@ -106,7 +148,7 @@ impl Runtime {
         }
         let snapshot = match (&order.source, &order.fence) {
             (wire_placement::Source::RetainedDisk, wire_placement::Fence::LocalRetainedDisk)
-                if previous.host_id == target.host_id =>
+                if previous.host_id == target.host_id && order.fallback.is_none() =>
             {
                 None
             }
@@ -115,14 +157,16 @@ impl Runtime {
                     snapshot_id,
                     generation,
                 },
-                wire_placement::Fence::InstanceStopped { evidence_id }
-                | wire_placement::Fence::InstanceTerminated { evidence_id }
-                | wire_placement::Fence::RuntimeReleased { evidence_id }
-                | wire_placement::Fence::OwnerDestroyed { evidence_id },
-            ) if previous.host_id != target.host_id
+                fence,
+            ) if (previous.host_id != target.host_id || order.fallback.is_some())
                 && !snapshot_id.is_nil()
-                && *generation == previous.generation
-                && identifier(evidence_id) =>
+                && fence.remote_evidence().is_some_and(identifier)
+                && valid_snapshot_source(
+                    *snapshot_id,
+                    *generation,
+                    &previous,
+                    order.fallback.as_ref(),
+                ) =>
             {
                 Some(backup::SnapshotSource {
                     snapshot_id: *snapshot_id,
@@ -148,6 +192,7 @@ impl Runtime {
             profile_revision: order.profile_revision.clone(),
             source: order.source,
             fence: order.fence,
+            fallback: order.fallback,
             boot_id,
             revision: order.revision_floor + 1,
             expires_at_ms,
@@ -183,6 +228,7 @@ impl Runtime {
             return Err(RuntimeError::Conflict("placement requires a node"));
         };
         let id = placement.target.sandbox_id;
+        let register_by_us = node.create_deadline_us();
         let pending = || wire::CreateOutcome::Pending {
             attempt: request.attempt.clone(),
         };
@@ -195,6 +241,7 @@ impl Runtime {
                 generation,
             } => PlacementSource::Snapshot {
                 id: snapshot_id,
+                fallback: placement.fallback.is_some(),
                 generation: NonZeroU64::new(generation).expect("validated source"),
                 hosted: Box::new(HostedSource {
                     account_id: enrollment.account_id.clone(),
@@ -222,7 +269,7 @@ impl Runtime {
                 },
                 maximum_expires_at_ms: placement.maximum_at_ms,
             },
-            register_by_us: node.create_deadline_us(),
+            register_by_us,
             expires_at_us: node
                 .bounded_restore_deadline_us(deadline.saturating_duration_since(Instant::now())),
         });
@@ -326,18 +373,18 @@ impl Runtime {
         let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.require_storage()?;
-        {
+        let known = {
             let store = self.store()?;
-            if store.hosted_record(target)?.is_none()
-                && store.pending_placement(target.sandbox_id)?.as_ref() != Some(target)
-            {
-                return Err(RuntimeError::NotFound("sandbox not found"));
-            }
-            // Persist before any RPC. A failed or interrupted stop must never
-            // reopen data, wake, backup, or placement on the old generation.
+            let known = store.hosted_record(target)?.is_some()
+                || store.pending_placement(target.sandbox_id)?.as_ref() == Some(target);
+            // Reserve the fence even when the order arrives before placement.
             store
                 .supersede_placement(target, successor)
                 .map_err(placement_conflict)?;
+            known
+        };
+        if !known {
+            return Ok(());
         }
         self.stop_placement(target)
     }

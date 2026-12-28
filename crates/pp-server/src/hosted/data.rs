@@ -179,10 +179,6 @@ pub fn hosted_routers(
         ));
     }
     let verifier = Verifier::new(config.trust)?;
-    let placements = node
-        .as_ref()
-        .and_then(NodeClient::placement_boot_id)
-        .is_some_and(|boot| crate::machine_boot_id() == Some(boot));
     let mut state = lifecycle_state(
         store,
         profiles,
@@ -191,7 +187,7 @@ pub fn hosted_routers(
         config.enrollment,
         config.management,
     )?;
-    state.placements = placements;
+    state.placements = true;
     let pin = runtime::hosted::fingerprint(&(
         &state.enrollment.trust_root_id,
         &verifier.bootstrap_issuer,

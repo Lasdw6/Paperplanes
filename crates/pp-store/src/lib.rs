@@ -778,6 +778,10 @@ impl Store {
 
     pub fn purge_expired_keys(&self, now_ms: u64) -> Result<(), StoreError> {
         expire_keys(&self.db, &self.account_id, now_ms)?;
+        self.db.execute(
+            "DELETE FROM hosted_challenges WHERE expires_at<=?1",
+            [i64::try_from(now_ms / 1000).map_err(|_| StoreError::Timestamp)?],
+        )?;
         Ok(())
     }
 

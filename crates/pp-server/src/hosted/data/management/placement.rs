@@ -53,10 +53,21 @@ fn authorize<T: DeserializeOwned>(
     {
         return Err(denied());
     }
-    if crate::machine_boot_id() != Some(claims.boot_id) {
+    let Some(boot_id) = runtime.placement_boot_id() else {
+        return Err(RuntimeError::Conflict("node placement support unavailable"));
+    };
+    if boot_id != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
     }
     Ok(claims)
+}
+
+fn placement_failure(error: HttpError) -> HostedFailure {
+    if error.code() == &ErrorCode::Forbidden {
+        HostedFailure::denied()
+    } else {
+        error.into()
+    }
 }
 
 async fn place(
@@ -75,7 +86,8 @@ async fn place(
                 let claims = authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
                 runtime.place(&state.host.enrollment, claims, request.budget, deadline)
             })
-            .await?,
+            .await
+            .map_err(placement_failure)?,
     ))
 }
 
@@ -103,7 +115,8 @@ async fn confirm(
                     boot_id: claims.boot_id,
                 })
             })
-            .await?,
+            .await
+            .map_err(placement_failure)?,
     ))
 }
 
@@ -139,6 +152,7 @@ async fn supersede(
                     boot_id: claims.boot_id,
                 })
             })
-            .await?,
+            .await
+            .map_err(placement_failure)?,
     ))
 }

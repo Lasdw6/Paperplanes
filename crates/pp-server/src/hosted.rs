@@ -471,8 +471,16 @@ async fn features(
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
-    let supported = state.app.run(|runtime| Ok(runtime.sleep_enabled())).await?;
-    let boot_id = state.placements.then(crate::machine_boot_id).flatten();
+    let placements = state.placements;
+    let (supported, boot_id) = state
+        .app
+        .run(move |runtime| {
+            Ok((
+                runtime.sleep_enabled(),
+                placements.then(|| runtime.placement_boot_id()).flatten(),
+            ))
+        })
+        .await?;
     let mut capabilities = vec!["backup_self_test", "sandbox_types"];
     if supported {
         capabilities.insert(1, "sandbox_sleep_wake");

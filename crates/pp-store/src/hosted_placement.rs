@@ -23,7 +23,8 @@ pub(super) fn check_order(
     let conflict: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
            WHERE runtime_account_id=?1 AND sandbox_id=?2
-             AND (generation>?3 AND disposition!='deleted'
+             AND (disposition='deleted' AND successor_host_id IS NULL
+               OR generation>?3
                OR generation=?3 AND (disposition!='placed' OR attempt_key IS NOT ?4)))",
         params![
             runtime_account,
@@ -48,14 +49,26 @@ pub(super) fn prepare_order(
 ) -> Result<(), StoreError> {
     let id = placement.target.sandbox_id;
     let Some(previous) = placement.retained_predecessor else {
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE account_id=?1 AND id=?2)",
-            params![runtime_account, id],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Err(StoreError::PlacementConflict);
-        }
-        return Ok(());
+        let local: Option<bool> = db
+            .query_row(
+                "SELECT s.deleted=1 AND EXISTS(
+                SELECT 1 FROM hosted_placement_orders p
+                WHERE p.runtime_account_id=s.account_id AND p.sandbox_id=s.id
+                    AND p.generation=json_extract(h.summary,'$.target.generation')
+                    AND p.generation<?3 AND p.disposition='deleted'
+                    AND p.successor_host_id IS NOT NULL)
+             FROM sandboxes s LEFT JOIN hosted_sandboxes h
+             ON h.runtime_account_id=s.account_id AND h.sandbox_id=s.id
+             WHERE s.account_id=?1 AND s.id=?2",
+                params![runtime_account, id, placement.target.generation as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        return match local {
+            None => Ok(()),
+            Some(true) => remove_local_copy(db, runtime_account, placement.target),
+            Some(false) => Err(StoreError::PlacementConflict),
+        };
     };
 
     let allowed: bool = db.query_row(
@@ -90,6 +103,19 @@ pub(super) fn prepare_order(
     if !allowed {
         return Err(StoreError::PlacementConflict);
     }
+    remove_local_copy(db, runtime_account, previous)
+}
+
+fn remove_local_copy(
+    db: &Connection,
+    runtime_account: &str,
+    target: &Target,
+) -> Result<(), StoreError> {
+    let id = target.sandbox_id;
+    db.execute(
+        "DELETE FROM hosted_challenges WHERE account_id=?1 AND host_id=?2 AND sandbox_id=?3",
+        params![target.account_id, target.host_id, id],
+    )?;
     db.execute(
         "UPDATE hosted_attempts SET sandbox_id=NULL WHERE runtime_account_id=?1 AND sandbox_id=?2",
         params![runtime_account, id],
@@ -324,6 +350,25 @@ mod tests {
                 || Ok(None),
             )
         };
+        let mut full = limits();
+        full.max_disk_mib = 0;
+        assert!(matches!(
+            store
+                .admit_hosted_placement(
+                    &attempt,
+                    b"restore",
+                    &reservation(target.sandbox_id),
+                    full,
+                    None,
+                    placement(),
+                    || Ok(None)
+                )
+                .unwrap(),
+            HostedAdmission::Outcome(CreateOutcome::Rejected {
+                reason: pp_api::hosted::RejectionReason::Capacity,
+                ..
+            })
+        ));
         assert!(matches!(
             admit(&mut store, b"restore").unwrap(),
             HostedAdmission::Launch
@@ -406,6 +451,119 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_placement_delete_queues_its_generation_even_without_a_catalog_row() {
+        let mut store = Store::in_memory("local").unwrap();
+        let target = Target {
+            account_id: "fixture".into(),
+            host_id: "host".into(),
+            sandbox_id: Uuid::new_v4(),
+            generation: 4,
+        };
+        store
+            .pin_hosted_enrollment(&target.account_id, &target.host_id, "https://host.example")
+            .unwrap();
+        store.delete_placement(&target).unwrap();
+        let receipt = HostedMutation {
+            account_id: &target.account_id,
+            host_id: &target.host_id,
+            id: "delete",
+            purpose: "delete",
+            resource: "",
+            fingerprint: b"test",
+        };
+        store
+            .finish_placement_delete(
+                receipt,
+                &pp_api::hosted::DeleteOutcome::Absent {
+                    target: target.clone(),
+                    operation_id: "delete".into(),
+                    observed_at: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let pending = store.due_backup_retirements(0).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            (pending[0].sandbox_id, pending[0].generation),
+            (target.sandbox_id, target.generation)
+        );
+        assert!(pending[0].expired_at_ms.is_none());
+    }
+
+    #[test]
+    fn superseded_and_purged_copy_allows_return_but_customer_delete_stays_final() {
+        for moved in [true, false] {
+            let mut store = Store::in_memory("local").unwrap();
+            let previous = Target {
+                account_id: "account".into(),
+                host_id: "host".into(),
+                sandbox_id: Uuid::new_v4(),
+                generation: 1,
+            };
+            store
+                .pin_hosted_enrollment(
+                    &previous.account_id,
+                    &previous.host_id,
+                    "https://host.example",
+                )
+                .unwrap();
+            store
+                .register_catalog(
+                    &pp_profile::built_in_profiles().unwrap(),
+                    &pp_api::Node {
+                        id: "node".into(),
+                        state: pp_api::NodeState::Ready,
+                        protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+                    },
+                )
+                .unwrap();
+            let create = placement_attempt(&previous, "create");
+            let reservation = reservation(previous.sandbox_id);
+            store
+                .admit_hosted(&create, b"create", &reservation, limits(), || Ok(None))
+                .unwrap();
+            store
+                .publish_hosted(&create, &record(&previous, Uuid::new_v4()))
+                .unwrap();
+            if moved {
+                let away = Target {
+                    generation: 2,
+                    host_id: "other".into(),
+                    ..previous.clone()
+                };
+                store.supersede_placement(&previous, &away).unwrap();
+            }
+            store.delete_placement(&previous).unwrap();
+            store.mark_sandbox_deleted(previous.sandbox_id).unwrap();
+            let back = Target {
+                generation: 3,
+                ..previous.clone()
+            };
+            let result = store.admit_hosted_placement(
+                &placement_attempt(&back, "return"),
+                b"return",
+                &reservation,
+                limits(),
+                None,
+                PlacementAdmission {
+                    target: &back,
+                    retained_predecessor: None,
+                    revision_floor: 12,
+                    profile_id: "agent",
+                    profile_revision: "rev-1",
+                },
+                || Ok(None),
+            );
+            if moved {
+                assert!(matches!(result, Ok(HostedAdmission::Launch)));
+                assert!(store.placement_fenced(&previous).unwrap());
+            } else {
+                assert!(matches!(result, Err(StoreError::PlacementConflict)));
+            }
+        }
+    }
+
+    #[test]
     fn retained_placement_requires_a_stopped_predecessor_and_rolls_back_rejected_admission() {
         let mut store = Store::in_memory("local").unwrap();
         let previous = Target {
@@ -468,6 +626,11 @@ mod tests {
             Err(StoreError::PlacementConflict)
         ));
         store.mark_sandbox_dead(previous.sandbox_id).unwrap();
+        store.db.execute(
+            "INSERT INTO hosted_challenges VALUES (?1,?2,?3,1,'grant','key','unused',9999999999)",
+            params![previous.account_id, previous.host_id, previous.sandbox_id],
+        ).unwrap();
+
         assert!(matches!(
             move_with(&mut store, "rejected", true).unwrap(),
             HostedAdmission::Outcome(CreateOutcome::Rejected { .. })
