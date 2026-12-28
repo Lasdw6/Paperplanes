@@ -66,6 +66,7 @@ pub(in crate::firecracker) fn verify(
     firecracker: &Path,
     verify_data: bool,
     rollback: bool,
+    isolated: Option<(Uuid, Uuid)>,
 ) -> io::Result<String> {
     let firecracker = firecracker.canonicalize()?;
     let name = firecracker
@@ -91,6 +92,24 @@ pub(in crate::firecracker) fn verify(
         verified_bases: rootfs::VerifiedBases::default(),
     };
     let mut sleepers = BTreeMap::new();
+    if let Some((physical, sandbox)) = isolated {
+        let original = instances.join(physical.to_string());
+        let path = instances.join(format!("{sandbox}.held-recovery"));
+        let result = (|| {
+            let journal = read_journal(&path)
+                .map_err(|error| named_checkpoint_error("sleep.json", error))?
+                .ok_or_else(|| io::Error::other("missing sleep.json"))?;
+            if journal.id != sandbox {
+                return Err(io::Error::other(
+                    "sleep journal belongs to a different sandbox",
+                ));
+            }
+            check.sleeper(&path, physical, &journal, Some(&original))
+        })();
+        let (_, proof) = result.map_err(|error| checkpoint_error(sandbox, error))?;
+        sleepers.insert(physical, proof);
+        return serde_json::to_string(&sleepers).map_err(io::Error::other);
+    }
     let mut identities = HashSet::new();
     let mut slots = HashSet::new();
 
@@ -125,20 +144,18 @@ pub(in crate::firecracker) fn verify(
         let Some(physical) = filename.to_str().and_then(|name| name.parse::<Uuid>().ok()) else {
             continue;
         };
-        let Some(journal) = read_journal(&path)? else {
+        let Some(journal) = read_journal(&path).map_err(|error| {
+            checkpoint_error(physical, named_checkpoint_error("sleep.json", error))
+        })?
+        else {
             continue;
         };
         if journal.phase == Phase::Awake {
             continue;
         }
-        let (record, sleeper) = check.sleeper(&path, physical, &journal).map_err(|error| {
-            let kind = if is_storage_error(&error) {
-                io::ErrorKind::TimedOut
-            } else {
-                error.kind()
-            };
-            io::Error::new(kind, format!("sandbox {}: {error}", journal.id))
-        })?;
+        let (record, sleeper) = check
+            .sleeper(&path, physical, &journal, None)
+            .map_err(|error| checkpoint_error(journal.id, error))?;
         if !identities.insert(sleeper.sandbox_id) || !slots.insert(record.slot) {
             return Err(io::Error::other(format!(
                 "duplicate sleeping sandbox {}",
@@ -148,6 +165,19 @@ pub(in crate::firecracker) fn verify(
         sleepers.insert(physical, sleeper);
     }
     serde_json::to_string(&sleepers).map_err(io::Error::other)
+}
+
+fn checkpoint_error(id: Uuid, error: io::Error) -> io::Error {
+    named_checkpoint_error(id, error)
+}
+
+fn named_checkpoint_error(name: impl std::fmt::Display, error: io::Error) -> io::Error {
+    let kind = if is_storage_error(&error) {
+        io::ErrorKind::TimedOut
+    } else {
+        error.kind()
+    };
+    io::Error::new(kind, format!("{name}: {error}"))
 }
 
 /// A missing checkpoint component or invalid record needs investigation.
@@ -178,6 +208,7 @@ impl CheckpointCheck {
         path: &Path,
         physical: Uuid,
         journal: &Journal,
+        original: Option<&Path>,
     ) -> io::Result<(MachineRecord, Sleeper)> {
         if matches!(
             journal.phase,
@@ -192,7 +223,16 @@ impl CheckpointCheck {
         if journal.phase != Phase::Asleep || journal.id.is_nil() {
             return Err(io::Error::other("checkpoint is failed or has no owner"));
         }
-        let record: MachineRecord = read_json(&path.join("vm.json"))?;
+        let mut record: MachineRecord = read_json(&path.join("vm.json"))
+            .map_err(|error| named_checkpoint_error("vm.json", error))?;
+        if let Some(original) = original {
+            if record.root != original.join("root") {
+                return Err(io::Error::other(
+                    "VM root is unrelated to the held instance",
+                ));
+            }
+            record.root = path.join("root");
+        }
         validate_machine_record(path, physical, &record)?;
         if record.owner != Some(MachineOwner::Sandbox(journal.id)) {
             return Err(io::Error::other("checkpoint and VM owners differ"));
@@ -207,7 +247,8 @@ impl CheckpointCheck {
         } else {
             self.boot
         };
-        let marker = retained::held_sleep_lease(path, boot)?;
+        let marker = retained::held_sleep_lease(path, boot)
+            .map_err(|error| named_checkpoint_error("retain.json", error))?;
         if marker.is_some_and(|(id, record, _, disk)| {
             id == journal.id && disk == reserved_mib && record.revision != lease.lease.revision
         }) {
@@ -246,7 +287,8 @@ impl CheckpointCheck {
         if !fs::symlink_metadata(&record.root)?.is_dir() {
             return Err(io::Error::other("invalid checkpoint root directory"));
         }
-        let disk = rootfs::verify_writable_disk(&record.root, &record.config, record.uid)?;
+        let disk = rootfs::verify_writable_disk(&record.root, &record.config, record.uid)
+            .map_err(|error| named_checkpoint_error("writable disk", error))?;
         let mut verify_bytes = journal.memory_bytes.saturating_add(journal.state_bytes);
         let mut directory_paths = vec![
             (path.join(JOURNAL), true),

@@ -35,7 +35,24 @@ pub fn verify_sleep_cutover_for_rollback(
     verify_data: bool,
     rollback: bool,
 ) -> io::Result<String> {
-    sleep::cutover::verify(sandbox_dir, firecracker, verify_data, rollback)
+    sleep::cutover::verify(sandbox_dir, firecracker, verify_data, rollback, None)
+}
+
+pub fn verify_isolated_sleeper(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    physical: &str,
+    sandbox: &str,
+) -> io::Result<String> {
+    let physical = physical.parse().map_err(io::Error::other)?;
+    let sandbox = sandbox.parse().map_err(io::Error::other)?;
+    sleep::cutover::verify(
+        sandbox_dir,
+        firecracker,
+        true,
+        true,
+        Some((physical, sandbox)),
+    )
 }
 pub fn sleep_cutover_storage_error(error: &io::Error) -> bool {
     sleep::cutover::is_storage_error(error)

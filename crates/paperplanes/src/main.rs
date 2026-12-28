@@ -41,6 +41,9 @@ enum Command {
         /// Verify previous-boot evidence during rollback with the original binary.
         #[arg(long)]
         rollback: bool,
+        /// Read the set-aside jail for the supplied physical and logical UUIDs.
+        #[arg(long, num_args = 2, value_names = ["INSTANCE", "SANDBOX"])]
+        isolated_sleeper: Vec<String>,
         #[arg(long, default_value = "/usr/local/bin/firecracker")]
         firecracker: PathBuf,
     },
@@ -303,13 +306,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             firecracker,
             metadata_only,
             rollback,
+            isolated_sleeper,
         } => {
-            match pp_vmm::firecracker::verify_sleep_cutover_for_rollback(
-                &sandbox_dir,
-                &firecracker,
-                !metadata_only,
-                rollback,
-            ) {
+            let result = if let [physical, sandbox] = isolated_sleeper.as_slice() {
+                pp_vmm::firecracker::verify_isolated_sleeper(
+                    &sandbox_dir,
+                    &firecracker,
+                    physical,
+                    sandbox,
+                )
+            } else {
+                pp_vmm::firecracker::verify_sleep_cutover_for_rollback(
+                    &sandbox_dir,
+                    &firecracker,
+                    !metadata_only,
+                    rollback,
+                )
+            };
+            match result {
                 Ok(evidence) => println!("{evidence}"),
                 Err(error) => {
                     eprintln!("{error}");

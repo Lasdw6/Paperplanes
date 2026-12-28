@@ -140,16 +140,19 @@ host type, and storage conditions in the run metadata.
 
 ## Testing held upgrades with KVM
 
-Use a dedicated warm-pool test fixture. Set \`PP_TEST_SLEEP_KVM_DIR\` to its
-root and set \`PP_WARM_POOL_TEST_JAILER\` and
-\`PP_WARM_POOL_TEST_FIRECRACKER\` to the fixture's binaries.
-Set \`PP_TEST_SLEEP_WRITER\` to the built \`pp-vmm\` test executable,
-\`PP_TEST_RUNTIME_BINARY\` to the installed runtime build and
-\`PP_TEST_SLEEP_CANDIDATE\` to a separately built compatible runtime. The
-incompatibility cases also use \`PP_TEST_SLEEP_INCOMPATIBLE\`, a runtime that
+Use a dedicated warm-pool test fixture with a fresh sandbox filesystem for
+each case. A failed case can leave its sleeper behind. Select a single
+case with `-k NAME` when reusing the host with a newly prepared filesystem.
+Set `PP_TEST_SLEEP_KVM_DIR` to its
+root and set `PP_WARM_POOL_TEST_JAILER` and
+`PP_WARM_POOL_TEST_FIRECRACKER` to the fixture's binaries.
+Set `PP_TEST_SLEEP_WRITER` to the built `pp-vmm` test executable,
+`PP_TEST_RUNTIME_BINARY` to the installed runtime build and
+`PP_TEST_SLEEP_CANDIDATE` to a separately built compatible runtime. The
+incompatibility cases also use `PP_TEST_SLEEP_INCOMPATIBLE`, a runtime that
 advertises the same capability but rejects the checkpoint. Run the
 following from the repository root as a user with sudo access.
 
-\`\`\`sh
+```sh
 sudo --preserve-env=PP_TEST_SLEEP_KVM_DIR,PP_WARM_POOL_TEST_JAILER,PP_WARM_POOL_TEST_FIRECRACKER,PP_TEST_SLEEP_WRITER,PP_TEST_RUNTIME_BINARY,PP_TEST_SLEEP_CANDIDATE,PP_TEST_SLEEP_INCOMPATIBLE unshare --mount --propagation private env PP_TEST_SLEEP_REQUIRE_KVM=1 PYTHONPATH=install python3 -B -m unittest -v test_host_ops.CutoverTest -k executor_
-\`\`\`
+```

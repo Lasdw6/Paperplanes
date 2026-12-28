@@ -239,21 +239,25 @@ start. Changes to the host kernel, CPU microcode, or volume device number
 do not by themselves prevent rollback. If automatic recovery needs a retry,
 keep the runtime fenced and run the following with the operation ID.
 
-\`sudo paperplanes-host-ops --resume-retained-recovery OPERATION\`
+`sudo paperplanes-host-ops --resume-retained-recovery OPERATION`
 
 If a damaged checkpoint prevents restart, keep the node, API and socket
 stopped. Read the sandbox ID from the result or the host-operations journal.
 In the retained cutover hold file under `/etc/paperplanes`, find that
 `sandbox_id` in the `sleepers` map. Its key is the instance ID. Move only
-that instance directory on the sandbox filesystem. Rename \`jails/firecracker/INSTANCE\` to
-\`jails/firecracker/SANDBOX.held-recovery\`, using the logical sandbox ID in
+that instance directory on the sandbox filesystem. Rename `jails/firecracker/INSTANCE` to
+`jails/firecracker/SANDBOX.held-recovery`, using the logical sandbox ID in
 the new name. Preserve the directory and its files. If Firecracker has a
 different executable name, use its corresponding jail directory.
 
 Follow the operation-record and service steps below and use
-\`--clear-retained-hold\`. The command rechecks the remaining sleepers and
-validates the set-aside sandbox's disk and lease before releasing the hold.
-It names the quarantined sandbox and directory in the result and journal.
+`--clear-retained-hold`. The command verifies every remaining sleeper against the hold. For the
+set-aside sleeper, it records what the reader found and uses the hold's
+identity, lease, and disk charge. It names the sandbox and directory in
+the result and journal. A healthy set-aside checkpoint must be moved back
+or explicitly approved with `--allow-healthy-sleeper SANDBOX`. If the
+entire instance directory is missing, use `--missing-sleeper SANDBOX` to
+record the loss and keep the disk charge pending operator resolution.
 On restart, the runtime reports that sandbox as stopped or expired and
 keeps its disk charge. Automatic disk release and hosted deletion leave
 the quarantine intact. The next upgrade reports it as an explicit

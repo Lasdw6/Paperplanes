@@ -156,6 +156,11 @@ def sleep_checkpoint_ids(sandbox_dir: Path, *, include_isolated=False) -> set[st
         if not vmm_dir.is_dir():
             continue
         for jail in vmm_dir.iterdir():
+            if jail.name.endswith(".held-recovery"):
+                sandbox = jail.name.removesuffix(".held-recovery")
+                raise ValueError(f"{sandbox}: quarantined sleeper at {jail} needs operator recovery. "
+                                 "Preserve the disk, move the quarantine out of the instances directory, "
+                                 "and resolve the sandbox in the control plane. See docs/hosted-runtime.md.")
             isolated = jail.name.endswith(".deleting") or ".quarantined-" in jail.name
             if isolated and not include_isolated:
                 continue

@@ -69,6 +69,122 @@ class HostOperationsTest(unittest.TestCase):
             with self.assertRaisesRegex(ops.RetainedStorageUnavailable, "mount missing"):
                 ops.check_sleep_cohort(verify_data=True, sleepers=sleeps)
 
+    def test_clear_damage_table_with_real_reader(self):
+        writer = os.environ.get("PP_TEST_SLEEP_WRITER")
+        binary = os.environ.get("PP_TEST_RUNTIME_BINARY")
+        if not writer or not binary or os.geteuid() != 0:
+            self.skipTest("requires built root sleep fixture")
+        cases = [("memory written", "root/sleep-memory", "write"),
+                 ("disk truncated", "root/rootfs-upper.ext4", "truncate"),
+                 ("disk missing", "root/rootfs-upper.ext4", "missing"),
+                 ("disk written", "root/rootfs-upper.ext4", "write"),
+                 ("disk metadata changed", "root/rootfs-upper.ext4", "chmod")]
+        cases += [(f"{name} {damage}", name, damage)
+                  for name in ("sleep.json", "vm.json", "retain.json")
+                  for damage in ("missing", "corrupt")]
+        cases += [("jail missing", "", "missing"), ("healthy jail", "", "healthy")]
+        for label, name, damage in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                firecracker = root / "firecracker"
+                firecracker.touch()
+                (root / "paperplanes").symlink_to(Path(binary).resolve(strict=True))
+                (root / "status").mkdir()
+                sandbox = str(uuid4())
+
+                def run(*args, **kwargs):
+                    if args[0] == "systemctl":
+                        value = {"ActiveState": "failed", "MainPID": "0", "ControlPID": "0",
+                                 "ControlGroup": ""}[args[2].split("=")[1]]
+                        return subprocess.CompletedProcess(args, 0, stdout=value + "\n")
+                    return subprocess.run(args, check=True, **kwargs)
+
+                with (patch.multiple(ops, BIN=root, ASSETS=root, STATE=root, CONFIG=root, run=run),
+                      patch.object(ops, "sandbox_path", return_value=root),
+                      patch.object(ops, "check_offline_archives") as verify_catalog):
+                    env = dict(os.environ, PP_SLEEP_FIXTURE_DIR=str(root),
+                               PP_SLEEP_FIXTURE_FIRECRACKER=str(firecracker), PP_SLEEP_FIXTURE_ID=sandbox)
+                    subprocess.run([writer, "--ignored", "--exact",
+                                    "firecracker::sleep::cutover::tests::executor_fixture"],
+                                   env=env, check=True, capture_output=True)
+                    evidence = ops.check_sleep_cohort(verify_data=True)
+                    instance, proof = next(iter(evidence.items()))
+                    instances = root / "jails/firecracker"
+                    original = instances / instance
+                    quarantine = instances / f"{sandbox}.held-recovery"
+                    ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": evidence})
+                    if not name and damage == "missing":
+                        shutil.rmtree(original)
+                        with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "held checkpoint is missing"):
+                            ops.clear_orphaned_retained_hold(OPERATION)
+                        ops.clear_orphaned_retained_hold(OPERATION, missing_sleepers=[sandbox])
+                    else:
+                        original.rename(quarantine)
+                        if name:
+                            path = quarantine / name
+                            if damage == "missing":
+                                path.unlink()
+                            elif damage == "corrupt":
+                                path.write_text("corrupt journal")
+                            elif damage == "truncate":
+                                path.write_bytes(b"")
+                            elif damage == "chmod":
+                                path.chmod(0o640)
+                            else:
+                                with path.open("r+b") as handle:
+                                    first = handle.read(1)
+                                    handle.seek(0)
+                                    handle.write(bytes([first[0] ^ 1]))
+                            ops.clear_orphaned_retained_hold(OPERATION)
+                        else:
+                            with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "sleeper is healthy"):
+                                ops.clear_orphaned_retained_hold(OPERATION)
+                            ops.clear_orphaned_retained_hold(OPERATION, allow_healthy=[sandbox])
+                    verify_catalog.assert_called_once()
+                    self.assertIsNone(ops.retained_hold_owner())
+                    marker = json.loads((quarantine / "held-recovery.json").read_text())
+                    self.assertTrue(marker["finding"])
+                    if label.startswith("disk"):
+                        self.assertIn("writable disk", marker["finding"])
+                    self.assertEqual(marker["disk_mib"], proof["disk_mib"])
+                    self.assertEqual(marker["lease"], proof["lease"])
+
+    def test_clear_refuses_duplicate_jails_other_holds_and_incapable_readers(self):
+        sandbox, instance = str(uuid4()), str(uuid4())
+        lease = {"revision": 1, "expires_at_ms": 4_000_000_000_000}
+        proof = {instance: {"sandbox_id": sandbox, "lease": lease, "disk_mib": 12,
+                            "boot_id": ops.boot_time()[0]}}
+        for fault, reason in (("duplicate", "original held jail still exists"),
+                              ("other hold", "belongs to a different hold"),
+                              ("capability", "install a runtime with held sleeper recovery")):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                jail = root / "jails/firecracker" / f"{sandbox}.held-recovery"
+                jail.mkdir(parents=True)
+                if fault == "duplicate":
+                    jail.with_name(instance).mkdir()
+                if fault == "other hold":
+                    ops.save(jail / "held-recovery.json", {"sandbox_id": sandbox, "lease": lease,
+                                                          "operation": str(uuid4())})
+                with (patch.object(ops, "sandbox_path", return_value=root),
+                      patch.object(ops, "check_sleep_cohort", return_value={}),
+                      patch.object(ops, "supports_sleep_cutover", return_value=fault != "capability")):
+                    with self.assertRaisesRegex(ops.RetainedArchiveUncertain, reason):
+                        ops.isolate_held_sleepers(OPERATION, proof, [], [])
+
+    def test_sleep_cutover_requires_recovery_capability(self):
+        def command(_binary, _verb, capability, **_kwargs):
+            return subprocess.CompletedProcess([], 0, stdout="1" if capability == "--sleep-cutover" else "0")
+        with patch.object(ops, "run", side_effect=command):
+            self.assertFalse(ops.supports_sleep_cutover(Path("candidate")))
+
+    def test_sleeper_diagnostic_preserves_the_last_line(self):
+        failure = subprocess.CalledProcessError(1, "verify", stderr="INFO opening base image\ninstance 7: bad disk\n")
+        with (patch.object(ops, "run", side_effect=failure),
+              patch.object(ops, "sandbox_path", return_value=Path("/fixture"))):
+            with self.assertRaisesRegex(ValueError, "^instance 7: bad disk$"):
+                ops.check_sleep_cohort(verify_data=True)
+
     def test_retained_hold_probe_refuses_protocol_with_blanket_delete_guard(self):
         with patch.object(ops.subprocess, "run") as run:
             for output, supported in (("0\n", False), ("1\n", False), ("2\n", True)):
@@ -963,18 +1079,77 @@ class CutoverTest(unittest.TestCase):
                     self.systemctl.assert_not_called()
                 isolated.rename(jail)
 
-    def test_drain_uses_one_inventory_and_survives_one_node_failure(self):
+    def test_broken_node_fails_before_closing_admission(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
-        ops.node_call.side_effect = [ValueError("node returned HTTP 503"), EMPTY_NODE]
+        ops.node_call.side_effect = ValueError("node returned HTTP 500")
         self.execute()
-        self.assertEqual(self.phase(), "draining")
-        self.assertIn("HTTP 503", json.loads(self.result.read_text())["reason"])
+        self.assertEqual(self.phase(), "failed")
+        self.assertIn("HTTP 500", json.loads(self.result.read_text())["reason"])
         self.assertEqual(ops.node_call.call_count, 1)
+        self.cordon.assert_not_called()
         self.systemctl.assert_not_called()
-        ops.node_call.side_effect = None
-        ops.node_call.return_value = EMPTY_NODE
+
+    def test_drain_caps_consecutive_inventory_failures(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        self.cordon.side_effect = self.set_drain
+        ops.node_call.side_effect = [EMPTY_NODE, ValueError("node returned HTTP 500"),
+                                     ValueError("node returned HTTP 500"), ValueError("node returned HTTP 500")]
+        for tick in range(3):
+            self.execute()
+            self.assertEqual(ops.node_call.call_count, tick + 2)
+        self.assertEqual(self.phase(), "failed")
+        self.assertFalse(ops.already_draining())
+        self.assertIn("HTTP 500", json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+
+    def test_archive_eio_fails_before_closing_admission(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        with patch.object(ops, "retained_archive_entries", side_effect=OSError(errno.EIO, "retained directory")):
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertIn("retained directory", json.loads(self.result.read_text())["reason"])
+        self.cordon.assert_not_called()
+
+    def test_quarantined_sleeper_blocks_an_upgrade_without_closing_admission(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        sandbox = uuid4()
+        path = self.sandboxes / "jails" / "firecracker" / f"{sandbox}.held-recovery"
+        path.mkdir(parents=True)
+        ops.save(path / "sleep.json", {"id": str(sandbox), "phase": "asleep"})
         self.execute()
-        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(self.phase(), "failed")
+        reason = json.loads(self.result.read_text())["reason"]
+        self.assertIn(str(sandbox), reason)
+        self.assertIn("move the quarantine out", reason)
+        self.cordon.assert_not_called()
+
+    def test_tick_budget_accounts_for_elapsed_work(self):
+        now = time.monotonic()
+        pair = {"fixture": {"sandbox_id": "fixture", "verify_bytes": (7 << 30) - (64 << 20)}}
+        ops.check_sleep_budget(pair, now - 1, passes=4)
+        with self.assertRaisesRegex(ops.SleepCutoverBlocked, "no longer fit"):
+            ops.check_sleep_budget(pair, now - 45, passes=4)
+
+    def test_elapsed_backup_budget_refuses_cutover_before_stopping_services(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        next(iter(proof.values()))["verify_bytes"] = 5 << 30
+        tick = 0
+        def backup(*_):
+            nonlocal tick
+            tick = 800
+        with (patch.object(ops.time, "monotonic", side_effect=lambda: tick),
+              patch.object(ops, "backup", side_effect=backup)):
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertFalse(ops.already_draining())
+        self.assertIn("no longer fit", json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+
+    def test_shared_base_is_budgeted_once(self):
+        base = {"dev": 1, "inode": 5, "size": 512 << 20}
+        evidence = {"files": [[{}]] * 7 + [[base]]}
+        sleepers = {id: {"verify_bytes": 1 << 30, "evidence": evidence} for id in ("a", "b")}
+        self.assertEqual(ops.sleep_read_seconds(sleepers), 48)
 
     def test_sleep_verification_does_not_exceed_the_service_budget(self):
         _, _, proof = self.seed_sleeping_sandbox()
@@ -1001,14 +1176,32 @@ class CutoverTest(unittest.TestCase):
         self.assertIn("installed sleep inventory changed", json.loads(self.result.read_text())["reason"])
         self.systemctl.assert_not_called()
 
+    def test_a_delete_finishing_during_verification_returns_to_the_drain(self):
+        sandbox, _, proof = self.seed_sleeping_sandbox()
+
+        def verify(*, verify_data, **_):
+            if not verify_data:
+                return proof
+            with ops.open_db(ops.DATABASE, "rw") as db, db:
+                db.execute("UPDATE sandboxes SET deleted=1, dead=1 WHERE id=?", (sandbox.bytes,))
+            raise ValueError("writable disk disappeared")
+
+        ops.check_sleep_cohort.side_effect = verify
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertIn(str(sandbox), json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+
     def test_sleep_lease_renewal_while_reading_is_a_drain_blocker(self):
         sandbox, _, _ = self.seed_sleeping_sandbox()
         with ops.open_db(ops.DATABASE, "rw") as db, db:
             db.execute("UPDATE hosted_sandboxes SET expires_at_ms=expires_at_ms+1 WHERE sandbox_id=?",
                        (sandbox.bytes,))
-        self.execute()
-        self.assertEqual(self.phase(), "draining")
-        self.assertIn("lease is changing", json.loads(self.result.read_text())["reason"])
+        for _ in range(3):
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertFalse(ops.already_draining())
+        self.assertIn("catalog lease", json.loads(self.result.read_text())["reason"])
         self.systemctl.assert_not_called()
 
     def test_late_sleep_at_node_shutdown_blocks_the_swap(self):
@@ -1059,6 +1252,25 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.phase(), "rolled_back")
         self.assertIsNone(ops.retained_hold_owner())
         self.assertEqual(self.runtime.read_bytes(), OLD)
+
+    def test_reboot_comparison_refuses_a_replaced_inode_or_lease(self):
+        sandbox, _, proof = self.seed_sleeping_sandbox()
+        instance, expected = next(iter(proof.items()))
+        file_stamp = {"dev": 1, "inode": 20, "size": 50, "changed": [10, 11]}
+        expected["evidence"] = {"files": [[file_stamp.copy(), [12, 13]] for _ in range(4)]}
+        expected["boot_id"] = str(uuid4())
+        ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": proof})
+        for tamper in ("inode", "lease"):
+            with self.subTest(tamper=tamper):
+                current = json.loads(json.dumps(proof))
+                current[instance]["evidence"]["files"][3][0]["dev"] = 8
+                if tamper == "inode":
+                    current[instance]["evidence"]["files"][3][0]["inode"] += 1
+                else:
+                    current[instance]["lease"]["revision"] += 1
+                ops.check_sleep_cohort.return_value = current
+                with self.assertRaisesRegex(ops.RetainedArchiveUncertain, str(sandbox)):
+                    ops.check_held_storage(self.state / "work" / OPERATION, self.release_manifest(), rollback=True)
 
     def test_operator_clear_still_checks_each_remaining_sleeper(self):
         _, _, proof = self.seed_sleeping_sandbox()
@@ -1737,18 +1949,22 @@ class CutoverTest(unittest.TestCase):
         read = ops.read_archive_record
 
         def read_marker(path):
-            if path == archive / "retain.json":
+            if path == archive / "retain.json" and ops.already_draining():
                 raise OSError(errno.EIO, "cannot read marker: " + "x" * 1600, str(path))
             return read(path)
 
         with patch.object(ops, "read_archive_record", side_effect=read_marker):
             self.execute()
-        result = json.loads(self.result.read_bytes())
-        self.assertEqual(result["phase"], "draining")
-        self.assertEqual(result["blockers"]["retained"], 1)
-        self.assertIn("cannot read marker", result["reason"])
-        self.assertEqual(len(result["reason"]), 1024)
-        self.assertTrue(result["reason"].endswith("..."))
+            result = json.loads(self.result.read_bytes())
+            self.assertEqual(result["phase"], "draining")
+            self.assertEqual(result["blockers"]["retained"], 1)
+            self.assertIn("cannot read marker", result["reason"])
+            self.assertTrue(result["reason"].endswith("..."))
+            self.execute()
+            self.assertEqual(self.phase(), "draining")
+            self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertFalse(ops.already_draining())
         self.systemctl.assert_not_called()
 
     def test_archive_reason_limits_each_blocker_before_joining_the_result(self):
