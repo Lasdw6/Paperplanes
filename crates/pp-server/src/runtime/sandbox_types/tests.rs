@@ -549,3 +549,80 @@ fn blocking_an_open_warm_agent_is_cold_and_a_type_cap_cannot_raise_the_disk_shar
     assert_ne!(profile.id, base.id);
     assert_eq!(profile.admission.max_per_node, MAX);
 }
+
+#[test]
+fn a_stop_ignores_smaller_host_ceilings_and_does_not_approve_an_unknown_open_type() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("state.sqlite3");
+    let mut enrolled = enrollment();
+    let original = runtime(Store::open(&database, "local").unwrap(), &enrolled);
+    let mut spec = fixtures()["presets"]["browser"]["spec"].clone();
+    spec["max_per_server"] = json!(16);
+    let offered = type_request(spec.clone(), "browser", 1);
+    put(&original, &enrolled, offered.clone()).unwrap();
+    drop(original);
+
+    let open = |enrolled: &HostedEnrollment, cap| {
+        let runtime = Runtime::new(
+            Store::open(&database, "local").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            None,
+            NonZeroU32::new(cap).unwrap(),
+        )
+        .unwrap();
+        runtime.pin_hosted(enrolled).unwrap();
+        runtime
+    };
+    {
+        let runtime = open(&enrolled, 2);
+        let mut stop = offered;
+        stop["version"] = json!(2);
+        stop["active"] = json!(false);
+        put(&runtime, &enrolled, stop.clone()).unwrap();
+        stop["version"] = json!(3);
+        stop["active"] = json!(true);
+        assert!(matches!(
+            put(&runtime, &enrolled, stop),
+            Err(RuntimeError::SandboxType(TypeError::LimitExceeded))
+        ));
+    }
+    enrolled.retained_disk_limit_mib = NonZeroU32::new(4096).unwrap();
+    {
+        let runtime = open(&enrolled, 20);
+        let mut stop = type_request(spec.clone(), "browser", 3);
+        stop["active"] = json!(false);
+        put(&runtime, &enrolled, stop.clone()).unwrap();
+        stop["active"] = json!(true);
+        stop["version"] = json!(4);
+        assert!(matches!(
+            put(&runtime, &enrolled, stop),
+            Err(RuntimeError::SandboxType(TypeError::TooLarge {
+                resource: "disk_mb",
+                ..
+            }))
+        ));
+    }
+    enrolled.retained_disk_limit_mib = NonZeroU32::MAX;
+    let runtime = open(&enrolled, 20);
+    spec["internet"] = json!("open");
+    let mut stop = type_request(spec, "unseen", 4);
+    stop["active"] = json!(false);
+    let revision = stop["revision"].as_str().unwrap().to_owned();
+    put(&runtime, &enrolled, stop.clone()).unwrap();
+    let catalog = runtime.list_hosted_types(&enrolled.account_id).unwrap();
+    assert_eq!(catalog["types"][1]["active"], false);
+    let store = runtime.read_store().unwrap();
+    assert!(
+        runtime
+            .select_hosted_type(&store, &enrolled, "unseen", &revision, true)
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    stop["active"] = json!(true);
+    stop["version"] = json!(5);
+    assert!(matches!(
+        put(&runtime, &enrolled, stop),
+        Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+    ));
+}

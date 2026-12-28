@@ -78,7 +78,8 @@ fn managed_enabled(mode_path: &Path, lock_path: &Path) -> io::Result<bool> {
     let ruleset = serde_json::from_slice(&output.stdout)?;
     match policy(&ruleset)? {
         Policy::Open if committed_on => Ok(true),
-        Policy::Closed | Policy::Trial => Ok(false),
+        Policy::Closed => Ok(false),
+        Policy::Trial => Err(io::Error::other("guest access trial has not committed")),
         Policy::Open => Err(io::Error::other(
             "guest access firewall is open without a committed mode",
         )),
@@ -215,9 +216,9 @@ mod tests {
         let evidence = enabled();
         match expected.as_str() {
             "on" => assert!(matches!(evidence, Ok(true)), "{evidence:?}"),
-            "off" | "trial" => assert!(matches!(evidence, Ok(false)), "{evidence:?}"),
+            "off" => assert!(matches!(evidence, Ok(false)), "{evidence:?}"),
             "busy" => assert_eq!(evidence.unwrap_err().kind(), io::ErrorKind::WouldBlock),
-            "missing" => assert!(evidence.is_err()),
+            "trial" | "missing" => assert!(evidence.is_err()),
             _ => panic!("invalid test scenario {expected}"),
         }
 
@@ -252,10 +253,10 @@ mod tests {
                     "on",
                     Some(RuntimeError::SandboxType(TypeError::ApprovalRequired))
                 ) | (
-                    "off" | "trial",
+                    "off",
                     Some(RuntimeError::SandboxType(TypeError::InternetDisabled))
                 ) | (
-                    "busy" | "missing",
+                    "trial" | "busy" | "missing",
                     Some(RuntimeError::SandboxType(TypeError::InternetCheckFailed))
                 )
             ),

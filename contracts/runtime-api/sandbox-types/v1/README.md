@@ -26,7 +26,8 @@ changes on that server, remove it from the server's passkey pins.
 
 Managed nodes read the committed switch and the nftables table under a shared
 read-only lock. An unreadable or contended check returns the retryable
-type_internet_check_failed. A confirmed Off switch returns type_internet_disabled.
+type_internet_check_failed, as does a temporary opening trial. A confirmed Off
+switch returns type_internet_disabled.
 
 The local catalog keeps historical versions for restore. New creates check the
 offered version, while a restore can request the saved revision. If that revision

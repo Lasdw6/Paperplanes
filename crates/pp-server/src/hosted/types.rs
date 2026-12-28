@@ -282,6 +282,17 @@ mod approval_persistence {
         };
         let runtime = open();
         let mut open_request = fixture["runtime_put_open"].clone();
+        let mut absent_stop = open_request.clone();
+        absent_stop["version"] = json!(3);
+        absent_stop["active"] = json!(false);
+        absent_stop.as_object_mut().unwrap().remove("approval");
+        assert!(put(&runtime, absent_stop.clone()).is_ok());
+        absent_stop["version"] = json!(4);
+        absent_stop["active"] = json!(true);
+        assert!(matches!(
+            put(&runtime, absent_stop),
+            Err(RuntimeError::SandboxType(TypeError::ApprovalRequired))
+        ));
         assert!(put(&runtime, open_request.clone()).is_ok());
         std::fs::write(
             &credential,

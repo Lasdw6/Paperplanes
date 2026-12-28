@@ -92,6 +92,9 @@ impl TypeSpec {
         {
             return Err(TypeError::Invalid);
         }
+        if self.lease.maximum_seconds > 86_400 {
+            return Err(TypeError::LimitExceeded);
+        }
         Ok(canonical)
     }
 
@@ -147,9 +150,7 @@ impl TypeSpec {
     }
 
     fn check_limits(&self, limit: NonZeroU32) -> Result<(), TypeError> {
-        if self.max_per_server.is_some_and(|maximum| maximum > limit)
-            || self.lease.maximum_seconds > 86_400
-        {
+        if self.max_per_server.is_some_and(|maximum| maximum > limit) {
             return Err(TypeError::LimitExceeded);
         }
         Ok(())
@@ -402,28 +403,21 @@ impl Runtime {
             )?),
             None => None,
         };
-        // Only concurrent type writes wait on the probe. Creates can still
-        // reserve the previous version while validation is in progress.
+        let stopping = !request.active && !request.retain_only;
+        // A server must be able to stop offering a type even after its limits
+        // change. Only a put that can enable creation or restore needs a probe.
         if let (Some(spec), Some(profile)) = (&request.spec, &compiled) {
-            if profile.resources.disk_mb > enrollment.retained_disk_limit_mib {
-                return Err(TypeError::TooLarge {
-                    resource: "disk_mb",
-                    limit: enrollment.retained_disk_limit_mib.get().into(),
+            if !stopping {
+                if profile.resources.disk_mb > enrollment.retained_disk_limit_mib {
+                    return Err(TypeError::TooLarge {
+                        resource: "disk_mb",
+                        limit: enrollment.retained_disk_limit_mib.get().into(),
+                    }
+                    .into());
                 }
-                .into());
+                self.check_hosted_type_profile(profile, spec.internet == Internet::Open)?;
+                spec.check_limits(self.max_sandboxes)?;
             }
-            if request.active
-                || request.retain_only
-                || current
-                    .as_ref()
-                    .is_none_or(|row| row.revision != request.revision)
-            {
-                self.check_hosted_type_profile(
-                    profile,
-                    spec.internet == Internet::Open && (request.active || request.retain_only),
-                )?;
-            }
-            spec.check_limits(self.max_sandboxes)?;
             if spec.sleep.is_some() {
                 return Err(TypeError::SleepUnavailable.into());
             }
@@ -489,14 +483,14 @@ impl Runtime {
                     && current.as_ref().is_none_or(|row| row.baseline)
                     && base.egress.mode == EgressMode::Internet
                     && enrollment.profiles.contains_key("agent");
-                if existing > closed {
+                if stopping || existing > closed {
+                    // A stop keeps any existing authorization for this revision.
+                    // It cannot authorize a new Open revision.
                     existing
                 } else if !request.retain_only && previous > closed {
                     previous
                 } else if !request.retain_only && installed_open {
                     request.version
-                } else if !request.retain_only && !request.active && current.is_some() {
-                    0
                 } else {
                     check_approval(request.approval.as_ref(), closed)?
                 }

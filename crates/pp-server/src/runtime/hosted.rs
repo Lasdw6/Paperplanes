@@ -305,7 +305,12 @@ impl Runtime {
         let id = Uuid::new_v4();
         let lock = self.sandbox_lock(id, "hosted_create")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let (parked, parked_profile, _) = self.sleeping_slot_credit(&request.profile_id)?;
+        let (parked, _) = self.sleeping_slots()?;
+        let parked_profile = parked
+            .iter()
+            .filter(|sandbox| sandbox.profile_id == request.profile_id)
+            .count() as u32;
+        let parked_ids: Vec<_> = parked.iter().map(|sandbox| sandbox.id).collect();
         let mut store = self.store()?;
         self.storage.require_available()?;
         let restoring = snapshot.is_some();
@@ -364,8 +369,11 @@ impl Runtime {
                 .filter(|_| self.installed_profiles.contains(&request.profile_id));
             let mut max_per_node = profile
                 .as_ref()
-                .map_or(0, |profile| profile.admission.max_per_node.get())
-                .saturating_add(parked_profile);
+                .map_or(0, |profile| profile.admission.max_per_node.get());
+            if request.profile_id != "agent" {
+                // Legacy enrolled profiles still use the catalog profile count.
+                max_per_node = max_per_node.saturating_add(parked_profile);
+            }
             if restoring
                 && request.profile_id == "agent"
                 && let Some(limit) =
@@ -392,7 +400,7 @@ impl Runtime {
         });
         let limits = HostedLimits {
             max_per_node,
-            max_sandboxes: self.max_sandboxes.get().saturating_add(parked),
+            max_sandboxes: self.max_sandboxes.get().saturating_add(parked.len() as u32),
             disk_mib: profile
                 .as_ref()
                 .map_or(0, |profile| profile.resources.disk_mb.get()),
@@ -403,6 +411,7 @@ impl Runtime {
                 type_id: &request.profile_id,
                 revision: &request.profile_revision,
                 versioned,
+                parked: &parked_ids,
                 restore_from,
             });
         let binding_revoked = match &request.binding {

@@ -23,6 +23,7 @@ pub struct HostedTypeAdmission<'a> {
     // Baseline creates still count legacy standalone agent reservations and
     // retain the existing sleep policy. Versioned creates never sleep in v1.
     pub versioned: bool,
+    pub parked: &'a [Uuid],
     pub restore_from: Option<(Uuid, &'a str)>,
 }
 

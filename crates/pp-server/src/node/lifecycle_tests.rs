@@ -3794,3 +3794,57 @@ async fn the_node_checks_each_type_resource_against_empty_host_capacity() {
     });
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_sandboxes_free_type_slots_across_revisions() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let baseline = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        assert_eq!(runtime.sleep(baseline.sandbox_id, true).unwrap().power, pp_api::power::SleepState::Asleep);
+        let enrolled: HostedEnrollment = serde_json::from_value(serde_json::json!({
+            "account_id":"acct","host_id":"host","data_origin":"https://host.example","trust_root_id":"root",
+            "profiles":{"agent":{"revision":"1","lease":{"default_seconds":120,"maximum_seconds":120}}}
+        })).unwrap();
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/runtime-api/sandbox-types/v1/hosted-types.fixtures.json"
+        )).unwrap();
+        let install = |type_id: &str, version: u64, lease: u64| {
+            let mut spec = fixtures["presets"]["agent"]["spec"].clone();
+            spec["max_per_server"] = serde_json::json!(1);
+            spec["lease"]["default_seconds"] = serde_json::json!(lease);
+            let revision = format!("sha256-{:x}", Sha256::digest(spec.to_string()));
+            let body = serde_json::json!({
+                "account_id":"acct","host_id":"host","type_id":type_id,"version":version,
+                "revision":revision,"spec":spec,"active":true,"retain_only":false
+            });
+            runtime.put_hosted_type(&enrolled, serde_json::from_value(body).unwrap(),
+                |_, _| panic!("a blocked type needs no approval")).unwrap();
+            revision
+        };
+        let create = |type_id: &str, revision: &str, key: &str| {
+            runtime.hosted_create(&enrolled, hosted::Create {
+                attempt: hosted::Attempt { account_id: "acct".into(), host_id: "host".into(),
+                    attempt_key: key.into(), operation_id: key.into() },
+                budget: idle_request_budget(), profile_id: type_id.into(),
+                profile_revision: revision.into(), metadata: Default::default(),
+                timeout_seconds: None, binding: None,
+            }, None, Instant::now() + Duration::from_secs(10)).unwrap()
+        };
+        let agent = install("agent", 2, 900);
+        assert!(matches!(create("agent", &agent, "agent-edit"), hosted::CreateOutcome::Ready { .. }));
+        assert!(matches!(create("agent", &agent, "agent-full"), hosted::CreateOutcome::Rejected { reason: hosted::RejectionReason::Capacity, .. }));
+
+        let first = install("alias", 1, 900);
+        let hosted::CreateOutcome::Ready { sandbox, .. } = create("alias", &first, "alias-before-edit")
+        else { panic!("first alias must start"); };
+        // A parked machine reported by the node may predate this revision.
+        control.parked.lock().unwrap().insert(sandbox.target.sandbox_id, pp_vmm::unix_millis().unwrap());
+        let alias = install("alias", 2, 1000);
+        assert!(matches!(create("alias", &alias, "alias-after-edit"), hosted::CreateOutcome::Ready { .. }));
+        assert!(matches!(create("alias", &alias, "alias-full"), hosted::CreateOutcome::Rejected { reason: hosted::RejectionReason::Capacity, .. }));
+    }).await.unwrap();
+}

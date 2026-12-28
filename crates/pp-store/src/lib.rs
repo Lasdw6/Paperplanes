@@ -163,6 +163,14 @@ struct DatabaseFile {
     db_metadata: std::fs::Metadata,
 }
 
+impl Drop for DatabaseFile {
+    fn drop(&mut self) {
+        // A concurrent fork can temporarily inherit the open file description.
+        // Release the lock explicitly when the last runtime connection closes.
+        let _ = self.lock.unlock();
+    }
+}
+
 impl DatabaseFile {
     fn verify_identity(&self) -> Result<(), StoreError> {
         let current = std::fs::metadata(&self.lock_path)?;
@@ -1245,6 +1253,25 @@ mod tests {
             ))
             .storage_unavailable()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_the_last_store_releases_its_lock_even_with_an_inherited_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.sqlite3");
+        let store = Store::open(&path, "state").unwrap();
+        let reader = store.open_reader().unwrap().unwrap();
+        let inherited = store.file.as_ref().unwrap().lock.try_clone().unwrap();
+        drop(store);
+        assert!(matches!(
+            Store::open(&path, "state"),
+            Err(StoreError::Locked(_))
+        ));
+        drop(reader);
+        let reopened = Store::open(&path, "state").unwrap();
+        assert!(inherited.metadata().is_ok());
+        drop(reopened);
     }
 
     #[cfg(unix)]
