@@ -39,9 +39,9 @@ The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
 it would take more than 20 seconds to abort. The estimate starts at 125 MiB/s.
-It uses the slowest recent save of at least 512 MiB to avoid short disk
-bursts. A faster rate applies only within 25% of the largest measured save.
-A failed save lowers the rate. A request can
+It uses the slowest recent save. A save smaller than 512 MiB can lower
+the estimate, but cannot raise it. A faster rate applies only within 25% of
+the largest measured save. A failed save lowers the rate. A request can
 cancel a capture before it commits. A request that arrives after commit
 uses the wake path. Standalone data
 requests can restore memory automatically. Starting a standalone sandbox

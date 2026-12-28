@@ -1634,7 +1634,7 @@ impl Vmm for Firecracker {
         Ok(())
     }
 
-    fn wait_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
+    fn wait_idle_sleep(&self, id: Uuid, attempt: u64, deleting: bool) -> Result<(), VmmError> {
         let vm = self.machine(id)?;
         {
             let mut cancelled = vm.idle_sleep_cancelled.lock().map_err(lock_error)?;
@@ -1646,8 +1646,12 @@ impl Vmm for Firecracker {
             Instant::now() + sleep::SLEEP_OPERATION_WAIT,
             || Ok(()),
         )?;
-        if vm.sleep_state() == Some(pp_api::power::SleepState::Sleeping) {
-            return Err(VmmError::SleepBusy);
+        if let Some(state) = vm.sleep_state() {
+            let readable = sleep::sleep_journal_readable(&vm.directory);
+            let can_clean_up = deleting && (vm.removing.load(Ordering::Acquire) || !readable);
+            if !can_clean_up && (!readable || state == pp_api::power::SleepState::Sleeping) {
+                return Err(VmmError::SleepBusy);
+            }
         }
         Ok(())
     }

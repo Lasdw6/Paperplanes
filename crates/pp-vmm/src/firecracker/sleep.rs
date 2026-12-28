@@ -37,11 +37,11 @@ pub(super) struct SaveRates {
 
 impl SaveRates {
     fn record(&mut self, mib: u64, elapsed: Duration, at: Instant) {
-        if mib < MIN_SAVE_SAMPLE_MIB {
-            return;
-        }
         let millis = elapsed.as_millis().max(1);
         let rate = (u128::from(mib) * 1000 / millis).clamp(1, u128::from(u64::MAX));
+        if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= u128::from(self.rate(mib, at))) {
+            return;
+        }
         if self.recent.len() == SAVE_RATE_SAMPLES {
             self.recent.pop_front();
         }
@@ -295,6 +295,10 @@ pub(super) fn journal_sandbox(directory: &Path) -> Option<Uuid> {
         .flatten()
         .map(|journal| journal.id)
         .filter(|id| !id.is_nil())
+}
+
+pub(super) fn sleep_journal_readable(directory: &Path) -> bool {
+    matches!(read_journal(directory), Ok(Some(_)))
 }
 
 fn read_journal(directory: &Path) -> io::Result<Option<Journal>> {
@@ -2467,6 +2471,8 @@ mod tests {
         assert_eq!(rates.rate(6144, now), 62);
         let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
         assert_eq!(rates.rate(1200, later), 125);
+        rates.record(500, Duration::from_secs(50), later);
+        assert_eq!(rates.rate(6144, later), 10);
     }
 
     #[test]

@@ -140,6 +140,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::Conflict,
                 "sandbox is active or changing power state",
             ),
+            RuntimeError::Driver(VmmError::CaptureUnconfirmed) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::BackupBusy,
+                "the node did not confirm that disk capture finished",
+            ),
             RuntimeError::Driver(VmmError::WakeMemoryLossRequired) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,

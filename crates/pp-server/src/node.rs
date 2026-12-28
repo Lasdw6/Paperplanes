@@ -101,6 +101,8 @@ pub(crate) enum NodeRequest {
         attempt: u64,
         #[serde(default)]
         wait: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deleting: bool,
     },
     Sleep {
         id: Uuid,
@@ -296,7 +298,13 @@ impl NodeClient {
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
-        let timeout = matches!(request, NodeRequest::RestoreDisk { .. }).then_some(RESTORE_WINDOW);
+        let timeout = match &request {
+            NodeRequest::RestoreDisk { .. } => Some(RESTORE_WINDOW),
+            NodeRequest::Backup {
+                request: backup::Request::Capture { .. },
+            } => Some(NODE_REQUEST_TIMEOUT),
+            _ => None,
+        };
         self.call_with_timeout(request, timeout)
     }
 
@@ -322,13 +330,38 @@ impl NodeClient {
                 .timeout_connect(Some(timeout.min(Duration::from_secs(3))))
                 .build();
         }
-        let response = http.send_json(Envelope::new(request)).map_err(driver_error);
+        let sleep_probe = matches!(
+            request,
+            NodeRequest::SleepSupported | NodeRequest::BeginIdleSleep
+        );
+        let capture = matches!(
+            request,
+            NodeRequest::Backup {
+                request: backup::Request::Capture { .. }
+            }
+        );
+        let response = http
+            .send_json(Envelope::new(request))
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(400) if sleep_probe => VmmError::SleepUnavailable,
+                _ if capture => VmmError::CaptureUnconfirmed,
+                error => driver_error(error),
+            });
         let reply: Envelope<NodeReply> = response?
             .body_mut()
             .with_config()
             .limit(pp_guest::MAX_FRAME as u64 + 4096)
             .read_json()
-            .map_err(driver_error)?;
+            .map_err(|error| {
+                if capture {
+                    VmmError::CaptureUnconfirmed
+                } else {
+                    driver_error(error)
+                }
+            })?;
+        if capture && reply.node_protocol_version != NODE_PROTOCOL_VERSION {
+            return Err(VmmError::CaptureUnconfirmed);
+        }
         Self::decode_reply(reply)
     }
 
@@ -1001,9 +1034,14 @@ pub(crate) fn apply(
             policy,
             attempt,
         } => vmm.idle_sleep(id, policy, attempt)?,
-        NodeRequest::CancelIdleSleep { id, attempt, wait } => {
+        NodeRequest::CancelIdleSleep {
+            id,
+            attempt,
+            wait,
+            deleting,
+        } => {
             if wait {
-                vmm.wait_idle_sleep(id, attempt)?;
+                vmm.wait_idle_sleep(id, attempt, deleting)?;
             } else {
                 vmm.cancel_idle_sleep(id, attempt)?;
             }

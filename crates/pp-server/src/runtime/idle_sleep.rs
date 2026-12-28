@@ -309,6 +309,7 @@ impl Runtime {
             id,
             attempt,
             wait: false,
+            deleting: false,
         };
         let result = match &self.backend {
             Backend::Node(node) => node.call_with_timeout(request, Some(Duration::from_secs(3))),
@@ -330,9 +331,29 @@ impl Runtime {
         id: Uuid,
         deadline: Instant,
     ) -> Result<(), RuntimeError> {
+        self.quiesce_sandbox(id, deadline, false)
+    }
+
+    pub(super) fn quiesce_for_delete(
+        &self,
+        id: Uuid,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        self.quiesce_sandbox(id, deadline, true)
+    }
+
+    fn quiesce_sandbox(
+        &self,
+        id: Uuid,
+        deadline: Instant,
+        deleting: bool,
+    ) -> Result<(), RuntimeError> {
         let Backend::Node(node) = &self.backend else {
             return Ok(());
         };
+        if !self.idle_sleep.enabled() {
+            return Ok(());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if self.idle_sleep.status() != IdleSleepStatus::Ready
             && !self
@@ -358,6 +379,7 @@ impl Runtime {
             id,
             attempt,
             wait: true,
+            deleting,
         };
         match node.call_with_timeout(request, Some(remaining)) {
             Ok(NodeReply::Ok) | Err(VmmError::NotFound(_)) => Ok(()),
@@ -591,7 +613,9 @@ pub(super) fn begin_idle_sleep(backend: &Backend) -> IdleSleepStatus {
     };
     match node.call_with_timeout(NodeRequest::BeginIdleSleep, Some(Duration::from_secs(2))) {
         Ok(NodeReply::SleepSupported(true)) => IdleSleepStatus::Ready,
-        Ok(NodeReply::SleepSupported(false)) => IdleSleepStatus::Disabled,
+        Ok(NodeReply::SleepSupported(false)) | Err(VmmError::SleepUnavailable) => {
+            IdleSleepStatus::Disabled
+        }
         _ => IdleSleepStatus::Starting,
     }
 }

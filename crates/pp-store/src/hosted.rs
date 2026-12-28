@@ -782,7 +782,9 @@ impl Store {
         node: &str,
         after: Uuid,
         limit: u32,
+        pending_capture_only: bool,
     ) -> Result<Vec<Target>, StoreError> {
+        let pending = serde_json::to_string(&HostedDisk::Capture(None))?;
         Ok(self.db.prepare_cached(
             r#"SELECT json_extract(h.summary, '$.target')
                FROM hosted_sandboxes h JOIN sandboxes s ON s.account_id=h.runtime_account_id AND s.id=h.sandbox_id
@@ -791,8 +793,14 @@ impl Store {
                WHERE h.runtime_account_id=?1 AND s.node_id=?2 AND s.ready=1 AND s.deleted=0
                  AND json_type(s.labels,'$."ppr.ignore"') IS NULL AND a.disk_mib>0
                  AND json_extract(h.summary,'$.state') IN ('running','stopped','expired') AND h.sandbox_id>?3
+                 AND (NOT ?5 OR (json_extract(h.summary,'$.state') IN ('stopped','expired')
+                   AND EXISTS (SELECT 1 FROM hosted_mutations m
+                     WHERE m.account_id=h.account_id AND m.host_id=h.host_id AND m.purpose='disk-release'
+                       AND m.resource_id=json_extract(h.summary,'$.target.sandbox_id')
+                       AND m.mutation_id=CAST(json_extract(h.summary,'$.target.generation') AS TEXT)
+                       AND m.outcome=?6)))
                ORDER BY h.sandbox_id LIMIT ?4"#,
-        )?.query_map(params![self.account_id,node,after,limit], |row| deserialize_column(row, 0))?
+        )?.query_map(params![self.account_id,node,after,limit,pending_capture_only,pending], |row| deserialize_column(row, 0))?
             .collect::<Result<_,_>>()?)
     }
 

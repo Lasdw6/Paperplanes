@@ -73,7 +73,16 @@ impl Firecracker {
             TryLockError::WouldBlock => VmmError::SleepBusy,
             TryLockError::Poisoned(error) => lock_error(error),
         })?;
-        let parked = machine.releases_compute() && !machine.removing.load(Ordering::Acquire);
+        if machine.removing.load(Ordering::Acquire)
+            || (machine.sleep_state() == Some(pp_api::power::SleepState::Sleeping)
+                && !super::sleep::sleep_journal_readable(&machine.directory))
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "capture disk",
+            });
+        }
+        let parked = machine.releases_compute();
         if parked {
             if machine.alive().map_err(driver_error)? {
                 return Err(VmmError::SleepBusy);

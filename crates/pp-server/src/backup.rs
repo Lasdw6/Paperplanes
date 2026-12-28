@@ -220,6 +220,8 @@ pub(crate) enum Request {
         sandbox: Sandbox,
         guest: Guest,
         report_busy: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        distinguish_capture_busy: bool,
         #[serde(default)]
         account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +276,7 @@ pub(crate) enum Reply {
     List(StateSnapshots),
     Checked(bool),
     Deleted,
+    CaptureBusy,
     Error(BackupError),
 }
 
@@ -377,6 +380,11 @@ struct Recovery {
     busy: Option<(Instant, Instant)>,
 }
 
+struct CaptureOptions {
+    reuse_unchanged: bool,
+    distinguish_busy: bool,
+}
+
 pub struct BackupService {
     store: Option<S3>,
     policy: Policy,
@@ -384,6 +392,7 @@ pub struct BackupService {
     restore_rate: u64,
     full_verify: Duration,
     transfer: Arc<Semaphore>,
+    capture_owner: Mutex<Option<Uuid>>,
     bases: Mutex<Bases>,
     reads: Semaphore,
     self_test: Semaphore,
@@ -485,6 +494,7 @@ impl BackupService {
             restore_rate,
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
+            capture_owner: Mutex::new(None),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
@@ -681,13 +691,23 @@ impl BackupService {
                 sandbox,
                 guest,
                 report_busy,
+                distinguish_capture_busy,
                 account,
                 placement,
                 reuse_unchanged,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
-                    self.capture(vmm, sandbox, guest, account, placement, reuse_unchanged)
-                        .map(Reply::Snapshot)
+                    self.capture(
+                        vmm,
+                        sandbox,
+                        guest,
+                        account,
+                        placement,
+                        CaptureOptions {
+                            reuse_unchanged,
+                            distinguish_busy: distinguish_capture_busy,
+                        },
+                    )
                 });
                 if report_busy && matches!(result, Err(BackupError::Busy)) {
                     self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
@@ -748,20 +768,40 @@ impl BackupService {
         guest: Guest,
         account: Option<String>,
         placement: Option<CapturePlacement>,
-        reuse_unchanged: bool,
-    ) -> Result<StateSnapshot, BackupError> {
+        options: CaptureOptions,
+    ) -> Result<Reply, BackupError> {
         self.store()?;
-        let permit = Arc::clone(&self.transfer)
-            .try_acquire_owned()
-            .map_err(|_| BackupError::Busy)?;
-        let (mut disk, layout, captured_at_ms) = vmm.capture_disk(source.id).map_err(|error| {
-            if matches!(error, VmmError::SleepBusy) {
-                return BackupError::Busy;
+        let owner = || {
+            self.capture_owner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        };
+        let permit = {
+            let mut owner = owner();
+            match Arc::clone(&self.transfer).try_acquire_owned() {
+                Ok(permit) => {
+                    *owner = Some(source.id);
+                    permit
+                }
+                Err(_) if options.distinguish_busy && *owner == Some(source.id) => {
+                    return Ok(Reply::CaptureBusy);
+                }
+                Err(_) => return Err(BackupError::Busy),
             }
-            tracing::warn!(sandbox = %source.id, %error, "could not capture sandbox disk");
-            self.record(Err(BackupError::Capture), RecoveryErrorClass::Node);
-            BackupError::Capture
-        })?;
+        };
+        // Upload uses the staged file and can continue after this sandbox is deleted.
+        let captured = vmm.capture_disk(source.id);
+        *owner() = None;
+        let (mut disk, layout, captured_at_ms) = match captured {
+            Ok(disk) => disk,
+            Err(VmmError::SleepBusy) if options.distinguish_busy => return Ok(Reply::CaptureBusy),
+            Err(VmmError::SleepBusy) => return Err(BackupError::Busy),
+            Err(error) => {
+                tracing::warn!(sandbox = %source.id, %error, "could not capture sandbox disk");
+                self.record(Err(BackupError::Capture), RecoveryErrorClass::Node);
+                return Err(BackupError::Capture);
+            }
+        };
         if layout.bytes > MAX_DISK_BYTES {
             self.record(Err(BackupError::Limit), RecoveryErrorClass::Capacity);
             return Err(BackupError::Limit);
@@ -801,7 +841,7 @@ impl BackupService {
                 &mut manifest,
                 base.as_ref(),
                 placement.as_ref(),
-                reuse_unchanged,
+                options.reuse_unchanged,
             );
             drop(base);
             if let Ok(verified_at) = result
@@ -830,7 +870,7 @@ impl BackupService {
                 });
             }
         });
-        Ok(summary)
+        Ok(Reply::Snapshot(summary))
     }
 
     pub(crate) fn requires_stop_capture(&self) -> bool {

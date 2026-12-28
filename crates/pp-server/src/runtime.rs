@@ -1198,10 +1198,11 @@ impl Runtime {
         if timeout.is_zero() {
             return Err(VmmError::SleepBusy.into());
         }
-        let NodeReply::SleepSupported(supported) =
-            node.call_with_timeout(NodeRequest::SleepSupported, Some(timeout))?
-        else {
-            return Err(VmmError::SleepUnavailable.into());
+        let supported = match node.call_with_timeout(NodeRequest::SleepSupported, Some(timeout)) {
+            Ok(NodeReply::SleepSupported(supported)) => supported,
+            Err(VmmError::SleepUnavailable) => false,
+            Ok(_) => return Err(VmmError::SleepUnavailable.into()),
+            Err(error) => return Err(error.into()),
         };
         *cache = Some((Instant::now(), supported));
         Ok(supported)
@@ -1300,7 +1301,17 @@ impl Runtime {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "set_state")?;
         let deadline = Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP;
-        let _sandbox_lock = idle_sleep::lock_sleep_operation(&lock, deadline)?;
+        let _sandbox_lock = if self.idle_sleep.enabled() {
+            idle_sleep::lock_sleep_operation(&lock, deadline)?
+        } else {
+            match lock.try_lock() {
+                Ok(lock) => lock,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(RuntimeError::Conflict("sandbox is changing state"));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(RuntimeError::Poisoned),
+            }
+        };
         let mut sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
         if self.read_store()?.sandbox_is_hosted(id)? {
@@ -1317,6 +1328,7 @@ impl Runtime {
         self.storage.require_available()?;
         self.wait_for_idle_sleep(id, deadline)?;
         if state == SandboxState::Paused
+            && self.idle_sleep.enabled()
             && (self.idle_may_need_wake(id) || self.sleep_enabled())
             && self.power(id)?.power != pp_api::power::SleepState::Awake
         {
@@ -1358,7 +1370,11 @@ impl Runtime {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "delete")?;
         let deadline = Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP;
-        let _guard = idle_sleep::lock_sleep_operation(&lock, deadline)?;
+        let _guard = if self.idle_sleep.enabled() {
+            idle_sleep::lock_sleep_operation(&lock, deadline)?
+        } else {
+            lock.lock().map_err(|_| RuntimeError::Poisoned)?
+        };
         let (sandbox, deleted) = self
             .read_store()?
             .sandbox(id)?
@@ -1372,7 +1388,7 @@ impl Runtime {
         if self.has_hosted() {
             self.resolve_hosted_lease(id)?;
         }
-        self.wait_for_idle_sleep(id, deadline)?;
+        self.quiesce_for_delete(id, deadline)?;
         if sandbox.state != SandboxState::Dead && self.backup_policy().on_stop {
             self.capture_before_stop(&sandbox, deadline)?;
         }

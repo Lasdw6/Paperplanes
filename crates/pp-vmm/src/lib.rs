@@ -297,6 +297,8 @@ pub enum VmmError {
     SleepUnavailable,
     #[error("sandbox has active guest work")]
     SleepBusy,
+    #[error("the node did not confirm whether disk capture finished")]
+    CaptureUnconfirmed,
     #[error("automatic sleep refused: {0:?}")]
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
@@ -456,7 +458,8 @@ pub trait Vmm: Send + Sync {
     fn cancel_idle_sleep(&self, _id: Uuid, _attempt: u64) -> Result<(), VmmError> {
         Err(VmmError::SleepUnavailable)
     }
-    fn wait_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
+    fn wait_idle_sleep(&self, id: Uuid, attempt: u64, deleting: bool) -> Result<(), VmmError> {
+        let _ = deleting;
         self.cancel_idle_sleep(id, attempt)
     }
     fn wake(&self, _id: Uuid, _allow_memory_loss: bool) -> Result<bool, VmmError> {
