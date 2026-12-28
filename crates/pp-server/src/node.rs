@@ -21,12 +21,12 @@ use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
@@ -55,6 +55,7 @@ impl<T> Envelope<T> {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum NodeRequest {
     Describe,
+    PlacementBoot,
     Inventory,
     Diagnostics,
     VerifyTypeApproval {
@@ -90,6 +91,27 @@ pub(crate) enum NodeRequest {
         register_by_us: u64,
         expires_at_us: u64,
     },
+    StartPlacement {
+        id: Uuid,
+        source: PlacementSource,
+        lease: pp_vmm::PlacementLease,
+        profile: Box<Profile>,
+        register_by_us: u64,
+        expires_at_us: u64,
+    },
+    SupersedePlacement {
+        id: Uuid,
+        generation: u64,
+    },
+    PlacementFinalSnapshot {
+        id: Uuid,
+        generation: u64,
+        deadline_us: u64,
+    },
+    DeletePlacement {
+        id: Uuid,
+        generation: u64,
+    },
     Backup {
         request: backup::Request,
     },
@@ -121,6 +143,8 @@ pub(crate) enum NodeRequest {
         allow_memory_loss: bool,
         #[serde(default)]
         management: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     Power {
         id: Uuid,
@@ -170,6 +194,8 @@ enum GuestNodeRequest {
         request: GuestRequest,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_deadline_us: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
 }
 
@@ -178,6 +204,17 @@ enum GuestNodeRequest {
 enum NodeMessage {
     Guest(GuestNodeRequest),
     Lifecycle(NodeRequest),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PlacementSource {
+    Snapshot {
+        id: Uuid,
+        generation: std::num::NonZeroU64,
+        hosted: Box<backup::HostedSource>,
+    },
+    RetainedDisk,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -191,6 +228,7 @@ pub(crate) enum NodeReply {
     LeaseStatus(LeaseStatus),
     HostedDiskMissing(bool),
     Capabilities(Capabilities),
+    PlacementBoot(Option<Uuid>),
     SleepSupported(bool),
     Woke(bool),
     Power(pp_api::power::SandboxPower),
@@ -222,6 +260,19 @@ pub(crate) enum NodeReply {
     TypeProfileCheck(Option<TypeProfileRejection>),
     TypeApprovalVerified(bool),
     RestoreDiskSizeMismatch,
+    PlacementStopped {
+        retained: bool,
+    },
+    PlacementNewerSnapshot {
+        snapshot_id: Uuid,
+    },
+    PlacementUnreadableSnapshot {
+        snapshot_id: Uuid,
+    },
+    PlacementRetired {
+        stopped_current: bool,
+    },
+    PlacementFinalSnapshot(pp_api::placement::FinalSnapshot),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
@@ -312,7 +363,9 @@ impl NodeClient {
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
         let timeout = match &request {
-            NodeRequest::RestoreDisk { .. } => Some(RESTORE_WINDOW),
+            NodeRequest::RestoreDisk { .. } | NodeRequest::StartPlacement { .. } => {
+                Some(RESTORE_WINDOW)
+            }
             NodeRequest::CheckTypeProfile { .. } | NodeRequest::VerifyTypeApproval { .. } => {
                 Some(Duration::from_secs(5))
             }
@@ -322,6 +375,13 @@ impl NodeClient {
             _ => None,
         };
         self.call_with_timeout(request, timeout)
+    }
+
+    pub(crate) fn placement_boot_id(&self) -> Option<Uuid> {
+        match self.call_with_timeout(NodeRequest::PlacementBoot, Some(Duration::from_secs(3))) {
+            Ok(NodeReply::PlacementBoot(boot)) => boot,
+            _ => None,
+        }
     }
 
     pub(crate) fn call_with_timeout(
@@ -399,6 +459,7 @@ impl NodeClient {
         &self,
         id: Uuid,
         request: GuestRequest,
+        generation: Option<u64>,
         queue_deadline_us: u64,
     ) -> Result<NodeReply, VmmError> {
         let exec = matches!(request, GuestRequest::Exec { .. });
@@ -406,6 +467,7 @@ impl NodeClient {
             id,
             request,
             queue_deadline_us: Some(queue_deadline_us),
+            generation,
         };
         self.call_guest_rpc(request, exec.then_some(id), NODE_REQUEST_TIMEOUT)
             .await
@@ -610,14 +672,56 @@ impl Drop for ClaimGuard {
     }
 }
 
+type PlacementLocks = Arc<Mutex<HashMap<Uuid, Weak<RwLock<()>>>>>;
+
 #[derive(Clone)]
 struct NodeState {
+    placements: PlacementLocks,
+    placement_changes: PlacementLocks,
     vmm: Arc<dyn Vmm>,
     guest_workers: Arc<GuestSlots>,
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
     capacity_probe: Arc<Semaphore>,
+}
+
+impl NodeState {
+    fn schedule_placement_prune(&self, id: Uuid, after: u64) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_micros(
+                after.saturating_sub(create_clock_us()),
+            ))
+            .await;
+            let Ok(lock) = Self::placement_lock_in(&state.placement_changes, id) else {
+                return;
+            };
+            let guard = lock.write_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                if let Err(error) = state.vmm.prune_placement_journal(id) {
+                    tracing::warn!(sandbox=%id, %error, "could not prune placement journal");
+                }
+            })
+            .await;
+        });
+    }
+
+    fn placement_lock(&self, id: Uuid) -> Result<Arc<RwLock<()>>, VmmError> {
+        Self::placement_lock_in(&self.placements, id)
+    }
+
+    fn placement_lock_in(locks: &PlacementLocks, id: Uuid) -> Result<Arc<RwLock<()>>, VmmError> {
+        let mut locks = locks.lock().map_err(driver_error)?;
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(RwLock::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        Ok(lock)
+    }
 }
 
 pub fn node_router(vmm: impl Vmm + 'static, auth: RuntimeToken) -> Router {
@@ -633,19 +737,39 @@ pub fn node_router_with_backup(
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
 ) -> Router {
+    let state = NodeState {
+        placements: Arc::default(),
+        placement_changes: Arc::default(),
+        vmm,
+        guest_workers: Arc::new(GuestSlots::new("node")),
+        creates: Arc::new(Mutex::new(CreateClaims::default())),
+        auth,
+        backup,
+        capacity_probe: Arc::new(Semaphore::new(1)),
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let state = state.clone();
+        handle.spawn(async move {
+            let vmm = Arc::clone(&state.vmm);
+            match tokio::task::spawn_blocking(move || vmm.pending_placement_prunes()).await {
+                Ok(Ok(pending)) => {
+                    for (id, after) in pending {
+                        state.schedule_placement_prune(id, after);
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not resume placement journal cleanup")
+                }
+                Err(error) => tracing::warn!(%error, "placement journal cleanup task stopped"),
+            }
+        });
+    }
     crate::health_router().merge(
         Router::new()
             .route("/node", post(handle_node))
             .route("/hosted/v1/backup-self-test", post(node_backup_self_test))
             .layer(DefaultBodyLimit::max(pp_guest::MAX_FRAME + 4096))
-            .with_state(NodeState {
-                vmm,
-                guest_workers: Arc::new(GuestSlots::new("node")),
-                creates: Arc::new(Mutex::new(CreateClaims::default())),
-                auth,
-                backup,
-                capacity_probe: Arc::new(Semaphore::new(1)),
-            }),
+            .with_state(state),
     )
 }
 
@@ -724,6 +848,7 @@ async fn handle_node(
             id,
             request,
             queue_deadline_us,
+            generation,
         }) => {
             let reply = async {
                 let exec = matches!(request, GuestRequest::Exec { .. });
@@ -739,6 +864,11 @@ async fn handle_node(
                         guest_limit,
                     )
                     .await?;
+                let placement = state.placement_lock(id)?;
+                let _placement = placement.try_read().map_err(|_| VmmError::SleepBusy)?;
+                state
+                    .vmm
+                    .check_placement_guest(id, generation.unwrap_or(1))?;
                 permit.dispatch()?;
                 let start = Instant::now();
                 let reply = state.vmm.guest_async(id, request, permit.deadline_us).await;
@@ -751,7 +881,11 @@ async fn handle_node(
             return Ok(Json(Envelope::new(reply_for(reply))));
         }
     };
-    if let NodeRequest::Delete { id } = request {
+    if let NodeRequest::Delete { id } | NodeRequest::DeletePlacement { id, .. } = request {
+        let generation = match request {
+            NodeRequest::DeletePlacement { generation, .. } => Some(generation),
+            _ => None,
+        };
         // Fence a Create that has been sent but has not reached this handler.
         let pending = {
             let now = create_clock_us();
@@ -771,8 +905,23 @@ async fn handle_node(
             if let Some(mut pending) = pending {
                 let _ = pending.wait_for(|finished| *finished).await;
             }
+            let write = match NodeState::placement_lock_in(&state.placement_changes, id) {
+                Ok(lock) => lock.write_owned().await,
+                Err(error) => return Ok(reply_for(Err(error))),
+            };
             tokio::task::spawn_blocking(move || {
-                let delete = || state.vmm.delete(id).map(|()| NodeReply::Ok);
+                let _write = write;
+                let delete = || {
+                    if let Some(generation) = generation {
+                        state.vmm.fence_placement(id, generation)?;
+                    }
+                    state.vmm.delete(id)?;
+                    let after = create_clock_us().saturating_add(REQUEST_WINDOW_US);
+                    if state.vmm.placement_deleted(id, generation, after)? {
+                        state.schedule_placement_prune(id, after);
+                    }
+                    Ok(NodeReply::Ok)
+                };
                 reply_for(match &state.backup {
                     Some(backup) => backup.with_disk_delete(id, delete),
                     None => delete(),
@@ -793,14 +942,22 @@ async fn handle_node(
     }
     | NodeRequest::RestoreDisk {
         id, expires_at_us, ..
+    }
+    | NodeRequest::StartPlacement {
+        id, expires_at_us, ..
     } = &request
     {
-        let window = if matches!(request, NodeRequest::RestoreDisk { .. }) {
+        let window = if matches!(
+            request,
+            NodeRequest::RestoreDisk { .. } | NodeRequest::StartPlacement { .. }
+        ) {
             RESTORE_WINDOW.as_micros() as u64
         } else {
             REQUEST_WINDOW_US
         };
-        if let NodeRequest::RestoreDisk { register_by_us, .. } = &request {
+        if let NodeRequest::RestoreDisk { register_by_us, .. }
+        | NodeRequest::StartPlacement { register_by_us, .. } = &request
+        {
             let now = create_clock_us();
             if *register_by_us <= now || *register_by_us > now + REQUEST_WINDOW_US {
                 return Ok(Json(Envelope::new(NodeReply::Backup(
@@ -823,6 +980,41 @@ async fn handle_node(
     } else {
         None
     };
+    let wake_guard = if let NodeRequest::Wake { id, .. } = &request {
+        match state
+            .placement_lock(*id)
+            .and_then(|lock| lock.try_read_owned().map_err(|_| VmmError::SleepBusy))
+        {
+            Ok(guard) => Some(guard),
+            Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
+        }
+    } else {
+        None
+    };
+    let (placement, changes) = match &request {
+        NodeRequest::StartPlacement { id, .. }
+        | NodeRequest::SupersedePlacement { id, .. }
+        | NodeRequest::HostedCreate { id, .. }
+        | NodeRequest::RestoreDisk {
+            id, lease: Some(_), ..
+        } => {
+            let guards = (|| {
+                let changes = NodeState::placement_lock_in(&state.placement_changes, *id)?
+                    .try_write_owned()
+                    .map_err(|_| VmmError::SleepBusy)?;
+                let access = state
+                    .placement_lock(*id)?
+                    .try_write_owned()
+                    .map_err(|_| VmmError::SleepBusy)?;
+                Ok((Some(access), Some(changes)))
+            })();
+            match guards {
+                Ok(guards) => guards,
+                Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
+            }
+        }
+        _ => (None, None),
+    };
     let queued = Instant::now();
     let create = match &request {
         NodeRequest::Create { id, .. } | NodeRequest::HostedCreate { id, .. } => Some(*id),
@@ -831,6 +1023,9 @@ async fn handle_node(
     let reply = tokio::task::spawn_blocking(move || {
         // The worker owns the permit even if the API drops the request.
         let _capacity_probe = capacity_probe;
+        let _placement = placement;
+        let _changes = changes;
+        let _wake_guard = wake_guard;
         let _worker = create.map(|id| {
             CreatePhase::record(id, "node_create_worker_wait", queued.elapsed());
             CreatePhase::begin(id, "node_create_worker")
@@ -885,10 +1080,33 @@ async fn handle_node(
                     })
                 }
             }
+            NodeRequest::SupersedePlacement { id, generation } => reply_for(
+                vmm.retire_placement_through(id, generation)
+                    .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
+            ),
+            NodeRequest::PlacementFinalSnapshot {
+                id,
+                generation,
+                deadline_us,
+            } => {
+                let snapshot = state.backup.as_ref().map_or(
+                    pp_api::placement::FinalSnapshot::Unknown {
+                        reason: "backups_disabled".into(),
+                    },
+                    |backup| backup.placement_final_snapshot(id, generation, deadline_us),
+                );
+                NodeReply::PlacementFinalSnapshot(snapshot)
+            }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
+            NodeRequest::RestoreDisk { id, lease, .. }
+                if lease.is_some()
+                    && let Err(error) = vmm.check_placement_guest(id, 1) =>
+            {
+                reply_for(Err(error))
+            }
             NodeRequest::RestoreDisk {
                 id,
                 snapshot,
@@ -916,6 +1134,12 @@ async fn handle_node(
                             None => NodeReply::Ok,
                         },
                         Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
+                        Err(
+                            backup::RestoreError::NewerPlacementSnapshot(_)
+                            | backup::RestoreError::UnreadablePlacementSnapshot(_),
+                        ) => {
+                            unreachable!("restore-as-copy has no placement source check")
+                        }
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
                         }
@@ -926,6 +1150,21 @@ async fn handle_node(
                 }
                 None => NodeReply::Backup(backup::Reply::Error(BackupError::Disabled)),
             },
+            NodeRequest::StartPlacement {
+                id,
+                source,
+                lease,
+                profile,
+                ..
+            } => start_placement(
+                vmm,
+                state.backup.as_deref(),
+                id,
+                source,
+                lease,
+                *profile,
+                check,
+            ),
             request => {
                 let mut reply = reply_for(apply(vmm, request, check));
                 if let NodeReply::Inventory { backup, .. } = &mut reply {
@@ -1102,6 +1341,7 @@ pub(crate) fn apply(
     check: CreateCheck<'_>,
 ) -> Result<NodeReply, VmmError> {
     match request {
+        NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
         NodeRequest::VerifyTypeApproval { approval } => {
@@ -1156,8 +1396,11 @@ pub(crate) fn apply(
                 _ => unreachable!(),
             };
             check.check()?;
-            if lease_seconds.is_some() && vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
-                return Err(VmmError::AlreadyExists(id));
+            if lease_seconds.is_some() {
+                vmm.check_placement_guest(id, 1)?;
+                if vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
+                    return Err(VmmError::AlreadyExists(id));
+                }
             }
             let image = Instant::now();
             let config = machine_config(vmm, &profile)?;
@@ -1224,7 +1467,9 @@ pub(crate) fn apply(
             id,
             allow_memory_loss,
             management,
+            generation,
         } => {
+            vmm.check_placement_guest(id, generation.unwrap_or(1))?;
             let restored = if management {
                 vmm.wake_managed(id, allow_memory_loss)?
             } else {
@@ -1247,6 +1492,12 @@ pub(crate) fn apply(
             ));
         }
         NodeRequest::Retire { id } => vmm.retire(id)?,
+        NodeRequest::SupersedePlacement { .. } | NodeRequest::PlacementFinalSnapshot { .. } => {
+            unreachable!("placement retirement has its own node handler")
+        }
+        NodeRequest::DeletePlacement { .. } => {
+            unreachable!("placement delete joins the create worker")
+        }
         NodeRequest::ReleaseHostedDisk { id, probe_only, .. } => {
             return Ok(NodeReply::LeaseUpdated(
                 !probe_only && vmm.release_hosted_disk(id)?,
@@ -1254,13 +1505,118 @@ pub(crate) fn apply(
         }
         NodeRequest::Snapshot { id } => return Ok(NodeReply::Snapshot(vmm.snapshot(id)?)),
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
-        NodeRequest::Backup { .. } | NodeRequest::RestoreDisk { .. } => {
+        NodeRequest::Backup { .. }
+        | NodeRequest::RestoreDisk { .. }
+        | NodeRequest::StartPlacement { .. } => {
             return Ok(NodeReply::Backup(backup::Reply::Error(
                 BackupError::Disabled,
             )));
         }
     }
     Ok(NodeReply::Ok)
+}
+
+fn start_placement(
+    vmm: &dyn Vmm,
+    backup: Option<&BackupService>,
+    id: Uuid,
+    source: PlacementSource,
+    lease: pp_vmm::PlacementLease,
+    profile: Profile,
+    check: CreateCheck<'_>,
+) -> NodeReply {
+    let retained = matches!(source, PlacementSource::RetainedDisk);
+    let result = (|| -> Result<NodeReply, VmmError> {
+        check.check()?;
+        match vmm.prepare_placement(id, lease, retained)? {
+            pp_vmm::PlacementPreparation::Ready(ready_at_ms) => {
+                return Ok(NodeReply::HostedReady { ready_at_ms });
+            }
+            pp_vmm::PlacementPreparation::Stopped => return placement_stopped(vmm, id),
+            pp_vmm::PlacementPreparation::New => {}
+        }
+        let launch = (|| -> Result<(), backup::RestoreError> {
+            match source {
+                PlacementSource::Snapshot {
+                    id: snapshot,
+                    generation,
+                    hosted,
+                } => {
+                    let backup = backup.ok_or(BackupError::Disabled)?;
+                    backup.restore_with_placement(
+                        vmm,
+                        id,
+                        snapshot,
+                        Some(&hosted),
+                        profile,
+                        check,
+                        Some(backup::PlacementRestore { generation, lease }),
+                    )
+                }
+                PlacementSource::RetainedDisk => {
+                    let config = machine_config(vmm, &profile)?;
+                    let (disk, layout) = vmm.stage_retained_placement(id)?;
+                    check.check()?;
+                    vmm.boot_placement_disk(id, &config, disk, &layout, lease, check)?;
+                    Ok(())
+                }
+            }
+        })();
+        if launch.is_ok() && check.check().is_ok() {
+            return vmm
+                .finish_placement(id, true)
+                .map(|ready_at_ms| NodeReply::HostedReady { ready_at_ms });
+        }
+        if matches!(
+            launch,
+            Err(backup::RestoreError::Backup(
+                BackupError::Busy | BackupError::Unavailable | BackupError::Capture
+            ) | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
+        ) && !check.is_cancelled()
+        {
+            vmm.retry_placement(id, lease.generation)?;
+            return Ok(NodeReply::SleepBusy);
+        }
+        if let Err(error) = &launch {
+            tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");
+        }
+        vmm.finish_placement(id, false)?;
+        let stopped = placement_stopped(vmm, id)?;
+        if let (
+            Err(backup::RestoreError::NewerPlacementSnapshot(snapshot_id)),
+            NodeReply::PlacementStopped { retained: false },
+        ) = (&launch, &stopped)
+        {
+            return Ok(NodeReply::PlacementNewerSnapshot {
+                snapshot_id: *snapshot_id,
+            });
+        }
+        if let (
+            Err(backup::RestoreError::UnreadablePlacementSnapshot(snapshot_id)),
+            NodeReply::PlacementStopped { retained: false },
+        ) = (&launch, &stopped)
+        {
+            return Ok(NodeReply::PlacementUnreadableSnapshot {
+                snapshot_id: *snapshot_id,
+            });
+        }
+        Ok(stopped)
+    })();
+    reply_for(result)
+}
+
+fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {
+    let retained = match vmm.hosted_lease_status(id)? {
+        LeaseStatus::Retired { .. } => true,
+        LeaseStatus::Missing if vmm.confirm_hosted_disk_missing(id)? => false,
+        _ => {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "settle placement disk",
+            });
+        }
+    };
+    Ok(NodeReply::PlacementStopped { retained })
 }
 
 pub(crate) fn machine_config(vmm: &dyn Vmm, profile: &Profile) -> Result<MachineConfig, VmmError> {

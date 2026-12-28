@@ -3,6 +3,7 @@
 mod backup;
 mod contract;
 pub mod hosted;
+pub mod placement;
 pub mod power;
 
 pub use backup::*;

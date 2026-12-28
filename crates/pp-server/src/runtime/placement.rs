@@ -1,0 +1,552 @@
+use super::*;
+use crate::backup::{HostedSource, SnapshotType};
+use crate::node::PlacementSource;
+use hosted::{HostedEnrollment, continuation, from_ms, identifier, parse_ms};
+use pp_api::{hosted as wire, placement as wire_placement};
+use pp_store::{HostedRecord, PlacementAdmission};
+use pp_vmm::{PlacementLease, VmLease};
+use serde::Serialize;
+use std::num::NonZeroU64;
+
+const MAX_WIRE_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Serialize)]
+pub(super) struct PlacementStart {
+    pub target: wire::Target,
+    previous: wire::Target,
+    profile_id: String,
+    profile_revision: String,
+    source: wire_placement::Source,
+    fence: wire_placement::Fence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<wire_placement::SnapshotFallback>,
+    #[serde(skip)]
+    boot_id: Uuid,
+    revision: u64,
+    expires_at_ms: u64,
+    maximum_at_ms: u64,
+}
+
+pub(super) fn placement_conflict(error: StoreError) -> RuntimeError {
+    match error {
+        StoreError::PlacementConflict => {
+            RuntimeError::Conflict("placement conflicts with local state")
+        }
+        error => error.into(),
+    }
+}
+
+impl PlacementStart {
+    pub(super) fn admission(&self) -> PlacementAdmission<'_> {
+        PlacementAdmission {
+            target: &self.target,
+            retained_predecessor: matches!(self.source, wire_placement::Source::RetainedDisk)
+                .then_some(&self.previous),
+            revision_floor: self.revision - 1,
+            started_from: self.source.origin(),
+            profile_id: &self.profile_id,
+            profile_revision: &self.profile_revision,
+        }
+    }
+
+    pub(super) fn check_placement_source(&self, store: &Store) -> Result<(), RuntimeError> {
+        store
+            .verify_placement_target(&self.previous)
+            .map_err(placement_conflict)?;
+        if let Some(proof) = &self.fallback {
+            store
+                .verify_placement_provenance(proof)
+                .map_err(placement_conflict)?;
+        }
+        if matches!(self.source, wire_placement::Source::RetainedDisk)
+            && let Some(previous) = store.hosted_record(&self.previous)?
+            && (self.expires_at_ms > previous.expires_at_ms
+                || !parse_ms(&previous.sandbox.lease.maximum_expires_at)
+                    .is_some_and(|maximum| self.maximum_at_ms <= maximum))
+        {
+            return Err(RuntimeError::Conflict(
+                "placement would extend the retained lease",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn valid_lease(&self, now: u64, maximum_seconds: u32) -> bool {
+        now < self.expires_at_ms
+            && self.expires_at_ms <= self.maximum_at_ms
+            && self.maximum_at_ms <= now.saturating_add(u64::from(maximum_seconds) * 1000)
+    }
+}
+
+fn valid_snapshot_source(
+    snapshot: Uuid,
+    generation: u64,
+    predecessor: &wire::Target,
+    fallback: Option<&wire_placement::SnapshotFallback>,
+) -> bool {
+    match fallback {
+        None => generation == predecessor.generation,
+        Some(proof) => {
+            let Some(hops) = predecessor.generation.checked_sub(generation) else {
+                return false;
+            };
+            generation != 0
+                && (1..=32).contains(&hops)
+                && proof.latest_confirmed_snapshot_id == snapshot
+                && proof.snapshot_release.target.generation == generation
+                && proof.snapshot_release.target.account_id == predecessor.account_id
+                && proof.snapshot_release.target.sandbox_id == predecessor.sandbox_id
+                && identifier(&proof.snapshot_release.target.host_id)
+                && proof
+                    .snapshot_release
+                    .fence
+                    .remote_evidence()
+                    .is_some_and(identifier)
+                && proof.superseded.len() as u64 == hops
+                && proof
+                    .superseded
+                    .last()
+                    .is_some_and(|last| last.target == *predecessor)
+                && proof.superseded.iter().enumerate().all(|(index, item)| {
+                    item.target.account_id == predecessor.account_id
+                        && item.target.sandbox_id == predecessor.sandbox_id
+                        && item.target.generation == generation + index as u64 + 1
+                        && item.started_from.valid()
+                        && identifier(&item.target.host_id)
+                        && item.fence.remote_evidence().is_some_and(identifier)
+                })
+        }
+    }
+}
+
+impl Runtime {
+    pub(crate) fn placement_boot_id(&self) -> Option<Uuid> {
+        let Backend::Node(node) = &self.backend else {
+            return None;
+        };
+        node.placement_boot_id()
+            .filter(|boot| crate::machine_boot_id() == Some(*boot))
+    }
+
+    pub(crate) fn place(
+        &self,
+        enrollment: &HostedEnrollment,
+        claims: wire_placement::Claims<wire_placement::Place>,
+        budget: wire::Budget,
+        deadline: Instant,
+    ) -> Result<wire::CreateOutcome, RuntimeError> {
+        self.require_storage()?;
+        if pp_vmm::retained_cutover_held() {
+            return Err(RuntimeError::Driver(VmmError::SleepBusy));
+        }
+        let wire_placement::Claims {
+            target,
+            boot_id,
+            order,
+            ..
+        } = claims;
+        let previous = order.predecessor;
+        if !enrollment.owns(&target.account_id, &target.host_id)
+            || previous.account_id != target.account_id
+            || previous.sandbox_id != target.sandbox_id
+            || target.sandbox_id.is_nil()
+            || previous.generation == 0
+            || previous.generation.checked_add(1) != Some(target.generation)
+            || target.generation > MAX_WIRE_INTEGER
+            || order.revision_floor >= MAX_WIRE_INTEGER
+            || !identifier(&previous.host_id)
+            || !identifier(&order.operation_id)
+            || !identifier(&order.profile_id)
+            || !identifier(&order.profile_revision)
+        {
+            return Err(RuntimeError::BadRequest("invalid hosted placement"));
+        }
+        if crate::machine_boot_id() != Some(boot_id) {
+            return Err(VmmError::BootConfirmationRequired.into());
+        }
+        let snapshot = match (&order.source, &order.fence) {
+            (wire_placement::Source::RetainedDisk, wire_placement::Fence::LocalRetainedDisk)
+                if previous.host_id == target.host_id && order.fallback.is_none() =>
+            {
+                None
+            }
+            (
+                wire_placement::Source::Snapshot {
+                    snapshot_id,
+                    generation,
+                },
+                fence,
+            ) if (previous.host_id != target.host_id || order.fallback.is_some())
+                && !snapshot_id.is_nil()
+                && fence.remote_evidence().is_some_and(identifier)
+                && valid_snapshot_source(
+                    *snapshot_id,
+                    *generation,
+                    &previous,
+                    order.fallback.as_ref(),
+                ) =>
+            {
+                Some(backup::SnapshotSource {
+                    snapshot_id: *snapshot_id,
+                    sandbox_id: target.sandbox_id,
+                    profile_revision: None,
+                })
+            }
+            _ => {
+                return Err(RuntimeError::BadRequest(
+                    "placement does not prove its predecessor is fenced",
+                ));
+            }
+        };
+        let expires_at_ms = parse_ms(&order.lease_expires_at)
+            .ok_or(RuntimeError::BadRequest("invalid placement lease"))?;
+        let maximum_at_ms = parse_ms(&order.lease_maximum_at)
+            .ok_or(RuntimeError::BadRequest("invalid placement lease limit"))?;
+
+        let placement = PlacementStart {
+            target: target.clone(),
+            previous,
+            profile_id: order.profile_id.clone(),
+            profile_revision: order.profile_revision.clone(),
+            source: order.source,
+            fence: order.fence,
+            fallback: order.fallback,
+            boot_id,
+            revision: order.revision_floor + 1,
+            expires_at_ms,
+            maximum_at_ms,
+        };
+        let request = wire::Create {
+            attempt: wire::Attempt {
+                account_id: target.account_id,
+                host_id: target.host_id,
+                attempt_key: order.operation_id.clone(),
+                operation_id: order.operation_id,
+            },
+            budget,
+            profile_id: order.profile_id,
+            profile_revision: order.profile_revision,
+            timeout_seconds: None,
+            metadata: order.metadata,
+            binding: order.binding,
+        };
+        self.hosted_create_inner(enrollment, request, snapshot, deadline, Some(&placement))
+    }
+
+    pub(super) fn launch_placement(
+        &self,
+        enrollment: &HostedEnrollment,
+        request: wire::Create,
+        placement: &PlacementStart,
+        profile: &Profile,
+        versioned: bool,
+        deadline: Instant,
+    ) -> Result<wire::CreateOutcome, RuntimeError> {
+        let Backend::Node(node) = &self.backend else {
+            return Err(RuntimeError::Conflict("placement requires a node"));
+        };
+        let id = placement.target.sandbox_id;
+        let register_by_us = node.create_deadline_us();
+        let pending = || wire::CreateOutcome::Pending {
+            attempt: request.attempt.clone(),
+        };
+        if self.read_store()?.placement_fenced(&placement.target)? || Instant::now() >= deadline {
+            return Ok(pending());
+        }
+        let source = match placement.source {
+            wire_placement::Source::Snapshot {
+                snapshot_id,
+                generation,
+            } => PlacementSource::Snapshot {
+                id: snapshot_id,
+                generation: NonZeroU64::new(generation).expect("validated source"),
+                hosted: Box::new(HostedSource {
+                    account_id: enrollment.account_id.clone(),
+                    sandbox_id: id,
+                    sandbox_type: versioned.then(|| SnapshotType {
+                        id: request.profile_id.clone(),
+                        revision: request.profile_revision.clone(),
+                    }),
+                    revision_switch: None,
+                    host_id: Some(enrollment.host_id.clone()),
+                }),
+            },
+            wire_placement::Source::RetainedDisk => PlacementSource::RetainedDisk,
+        };
+        let result = node.call(NodeRequest::StartPlacement {
+            id,
+            source,
+            profile: Box::new(profile.clone()),
+            lease: PlacementLease {
+                generation: placement.target.generation,
+                boot_id: placement.boot_id,
+                lease: VmLease {
+                    revision: placement.revision,
+                    expires_at_ms: placement.expires_at_ms,
+                },
+                maximum_expires_at_ms: placement.maximum_at_ms,
+            },
+            register_by_us,
+            expires_at_us: node
+                .bounded_restore_deadline_us(deadline.saturating_duration_since(Instant::now())),
+        });
+        let (ready_at, stopped, retained) = match result {
+            Ok(NodeReply::HostedReady { ready_at_ms }) => (ready_at_ms, false, true),
+            Ok(NodeReply::PlacementUnreadableSnapshot { snapshot_id }) => {
+                let mut store = self.store()?;
+                if store.placement_fenced(&placement.target)? {
+                    return Ok(pending());
+                }
+                return store
+                    .fail_hosted(
+                        id,
+                        &format!("unreadable_snapshot:{snapshot_id}"),
+                        from_ms(now_ms()?)?,
+                    )?
+                    .ok_or(RuntimeError::Conflict("placement reservation disappeared"));
+            }
+            Ok(NodeReply::PlacementNewerSnapshot { snapshot_id }) => {
+                let mut store = self.store()?;
+                if store.placement_fenced(&placement.target)? {
+                    return Ok(pending());
+                }
+                return store
+                    .fail_hosted(
+                        id,
+                        &format!("newer_snapshot:{snapshot_id}"),
+                        from_ms(now_ms()?)?,
+                    )?
+                    .ok_or(RuntimeError::Conflict("placement reservation disappeared"));
+            }
+            Ok(NodeReply::PlacementStopped { retained }) => {
+                (now_ms()?.min(placement.expires_at_ms), true, retained)
+            }
+            _ => return Ok(pending()),
+        };
+        let mut store = self.store()?;
+        if store.placement_fenced(&placement.target)? {
+            return Ok(pending());
+        }
+        if stopped && !retained {
+            return store
+                .fail_hosted(id, "placement_interrupted", from_ms(now_ms()?)?)?
+                .ok_or(RuntimeError::Conflict("placement reservation disappeared"));
+        }
+        let target = placement.target.clone();
+        let grant = if !stopped {
+            let expires_at = from_ms(placement.expires_at_ms)?;
+            request
+                .binding
+                .map(|binding| continuation(enrollment, target.clone(), binding, expires_at))
+        } else {
+            None
+        };
+        // A revocation can arrive during the restore. Publish the disk without
+        // access if it did, just as a customer without a binding has no grant.
+        let grant = match grant {
+            Some(grant) if !store.hosted_grant_revoked(&grant, None)? => Some(grant),
+            _ => None,
+        };
+        let record = HostedRecord {
+            sandbox: wire::Sandbox {
+                target,
+                profile_id: request.profile_id,
+                profile_revision: request.profile_revision,
+                revision: placement.revision,
+                state: if stopped {
+                    wire::SandboxState::Stopped
+                } else {
+                    wire::SandboxState::Running
+                },
+                metadata: request.metadata,
+                data_origin: enrollment.data_origin.clone(),
+                observed_at: from_ms(now_ms()?)?,
+                lease: wire::Lease {
+                    ready_at: from_ms(ready_at)?,
+                    expires_at: from_ms(placement.expires_at_ms)?,
+                    maximum_expires_at: from_ms(placement.maximum_at_ms)?,
+                },
+            },
+            grant,
+            expires_at_ms: placement.expires_at_ms,
+            boot_id: Some(placement.boot_id),
+        };
+        if stopped {
+            Ok(store.publish_stopped_placement(&request.attempt, &record)?)
+        } else {
+            self.idle_sleep.track(&store, id, true);
+            Ok(store.publish_hosted(&request.attempt, &record)?)
+        }
+    }
+
+    pub(crate) fn confirm_placement(
+        &self,
+        target: &wire::Target,
+        boot_id: Uuid,
+    ) -> Result<(), RuntimeError> {
+        let lock = self.sandbox_lock(target.sandbox_id, "confirm_placement")?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        self.require_storage()?;
+        if crate::machine_boot_id() != Some(boot_id) {
+            return Err(VmmError::BootConfirmationRequired.into());
+        }
+        let record = self
+            .read_store()?
+            .hosted_record(target)?
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        if self.read_store()?.placement_fenced(target)? {
+            return Err(RuntimeError::Conflict("placement is fenced"));
+        }
+        if record.boot_id != Some(boot_id) && record.sandbox.state == wire::SandboxState::Running {
+            // A previous boot's memory can never be used. Retire to disk;
+            // starting the sandbox again requires a new placement order.
+            self.stop_placement(target, Instant::now() + Duration::from_secs(15))?;
+        }
+        if !self.store()?.confirm_placement(target, boot_id)? {
+            return Err(RuntimeError::Conflict("placement is fenced"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn supersede_placement(
+        &self,
+        target: &wire::Target,
+        successor: &wire::Target,
+        deadline: Instant,
+    ) -> Result<wire_placement::FinalSnapshot, RuntimeError> {
+        let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        self.require_storage()?;
+        let id = target.sandbox_id;
+        let mut store = self.store()?;
+        if !store.placement_retirement_confirmed(target, successor)? {
+            let local = store.hosted_target(id)?.or(store.pending_placement(id)?);
+            if local.as_ref().is_some_and(|current| {
+                current.account_id != target.account_id
+                    || current.host_id != target.host_id
+                    || current.generation > target.generation
+            }) {
+                return Err(RuntimeError::Conflict(
+                    "placement conflicts with local state",
+                ));
+            }
+            if let Some((sandbox, _)) = store.sandbox(id)? {
+                ensure_unprotected(&sandbox)?;
+                if local.is_none() {
+                    return Err(RuntimeError::Conflict(
+                        "placement conflicts with local state",
+                    ));
+                }
+            }
+            let earlier = local
+                .as_ref()
+                .filter(|current| current.generation < target.generation);
+            store
+                .supersede_placement(target, successor, earlier)
+                .map_err(placement_conflict)?;
+            drop(store);
+
+            // Only the node can rule out a local VM, including one whose
+            // placement receipt was lost or whose registration was delayed.
+            self.stop_placement(target, deadline).map_err(|error| {
+                tracing::warn!(sandbox=%id, ?error, "placement retirement was not confirmed");
+                RuntimeError::Backup(pp_api::BackupError::Busy)
+            })?;
+            self.store()?
+                .confirm_placement_retirement(target, successor)
+                .map_err(placement_conflict)?;
+        } else {
+            drop(store);
+        }
+        drop(_guard);
+        Ok(self.placement_final_snapshot(target, deadline))
+    }
+
+    fn placement_final_snapshot(
+        &self,
+        target: &wire::Target,
+        deadline: Instant,
+    ) -> wire_placement::FinalSnapshot {
+        use wire_placement::FinalSnapshot;
+
+        let unknown = |reason: &str| FinalSnapshot::Unknown {
+            reason: reason.into(),
+        };
+        let Backend::Node(node) = &self.backend else {
+            return unknown("storage_unavailable");
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        // Leave time to return the confirmed stop even if the lookup runs out of budget.
+        let Some(work) = timeout.checked_sub(Duration::from_millis(100)) else {
+            return unknown("deadline");
+        };
+        let result = node.call_with_timeout(
+            NodeRequest::PlacementFinalSnapshot {
+                id: target.sandbox_id,
+                generation: target.generation,
+                deadline_us: pp_vmm::create_clock_us().saturating_add(work.as_micros() as u64),
+            },
+            Some(timeout),
+        );
+        match result {
+            Ok(NodeReply::PlacementFinalSnapshot(snapshot)) => snapshot,
+            _ if Instant::now() >= deadline => unknown("deadline"),
+            other => {
+                tracing::warn!(sandbox=%target.sandbox_id, error=?other.err(), "placement snapshot lookup did not reply");
+                unknown("storage_unavailable")
+            }
+        }
+    }
+
+    fn stop_placement(&self, target: &wire::Target, deadline: Instant) -> Result<(), RuntimeError> {
+        let id = target.sandbox_id;
+        if pp_vmm::retained_cutover_held() {
+            return Err(RuntimeError::Driver(VmmError::SleepBusy));
+        }
+        let Backend::Node(node) = &self.backend else {
+            return Err(RuntimeError::Backup(pp_api::BackupError::Busy));
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(RuntimeError::Backup(pp_api::BackupError::Busy));
+        }
+        match node.call_with_timeout(
+            NodeRequest::SupersedePlacement {
+                id,
+                generation: target.generation,
+            },
+            Some(timeout),
+        )? {
+            NodeReply::PlacementRetired { stopped_current } => {
+                if stopped_current {
+                    self.mark_sandbox_dead(id)?;
+                }
+                Ok(())
+            }
+            _ => Err(RuntimeError::Conflict(
+                "node did not confirm placement retirement",
+            )),
+        }
+    }
+
+    pub(crate) fn require_placement_boot(&self, target: &wire::Target) -> Result<(), RuntimeError> {
+        let store = self.read_store()?;
+        let record = store
+            .hosted_record(target)?
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        if store.placement_fenced(target)? {
+            return Err(RuntimeError::Conflict("placement is fenced"));
+        }
+        if !placement_boot_current(&record) {
+            return Err(VmmError::BootConfirmationRequired.into());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn placement_boot_current(record: &HostedRecord) -> bool {
+    match record.boot_id {
+        Some(boot) => crate::machine_boot_id() == Some(boot),
+        None => !cfg!(target_os = "linux") && record.sandbox.target.generation == 1,
+    }
+}

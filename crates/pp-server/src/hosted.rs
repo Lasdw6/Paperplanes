@@ -23,6 +23,7 @@ struct HostedState {
     enrollment: Arc<HostedEnrollment>,
     lifecycle: RuntimeToken,
     customer_delete: RuntimeToken,
+    placements: bool,
 }
 
 pub fn hosted_lifecycle(
@@ -79,6 +80,7 @@ fn lifecycle_state(
         enrollment: Arc::new(enrollment),
         lifecycle: credentials.lifecycle,
         customer_delete: credentials.customer_delete,
+        placements: false,
     })
 }
 
@@ -534,7 +536,9 @@ async fn get_sandbox(
 
 #[derive(serde::Serialize)]
 struct Features {
-    capabilities: &'static [&'static str],
+    capabilities: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_id: Option<Uuid>,
     sandbox_types: SandboxTypeFeatures,
 }
 
@@ -550,13 +554,26 @@ async fn features(
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
-    let supported = state.app.run(|runtime| Ok(runtime.sleep_enabled())).await?;
+    let placements = state.placements;
+    let (supported, boot_id) = state
+        .app
+        .run(move |runtime| {
+            Ok((
+                runtime.sleep_enabled(),
+                placements.then(|| runtime.placement_boot_id()).flatten(),
+            ))
+        })
+        .await?;
+    let mut capabilities = vec!["backup_self_test", "sandbox_types"];
+    if supported {
+        capabilities.insert(1, "sandbox_sleep_wake");
+    }
+    if boot_id.is_some() {
+        capabilities.push(pp_api::placement::CAPABILITY);
+    }
     Ok(Json(Features {
-        capabilities: if supported {
-            &["backup_self_test", "sandbox_sleep_wake", "sandbox_types"]
-        } else {
-            &["backup_self_test", "sandbox_types"]
-        },
+        capabilities,
+        boot_id,
         sandbox_types: SandboxTypeFeatures {
             restore_source_revision: true,
         },
@@ -644,10 +661,7 @@ async fn wake(
     Ok(Json(
         state
             .app
-            .mutate(move |runtime| {
-                runtime.hosted_get(&request.target)?;
-                runtime.wake(request.target.sandbox_id, true, request.allow_memory_loss)
-            })
+            .mutate(move |runtime| runtime.wake_hosted(&request.target, request.allow_memory_loss))
             .await?,
     ))
 }

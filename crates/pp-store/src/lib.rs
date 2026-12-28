@@ -2,6 +2,8 @@
 
 mod hosted;
 mod hosted_data;
+mod hosted_placement;
+pub use hosted_placement::PlacementAdmission;
 mod hosted_types;
 mod teardown_fence;
 pub use hosted::{
@@ -29,7 +31,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 pub struct IdleSleepCandidate {
     pub policy: pp_profile::SleepPolicy,
@@ -76,6 +78,8 @@ pub enum StoreError {
     TeardownFence(&'static str),
     #[error("hosted admissions are draining")]
     HostedDraining,
+    #[error("hosted placement conflicts with local state")]
+    PlacementConflict,
     #[error("hosted sandbox type catalog is full")]
     TooManyHostedTypes,
 }
@@ -299,7 +303,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=13 => {
+            0..=14 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -354,7 +358,10 @@ impl Store {
                 if version < 13 {
                     tx.execute_batch(include_str!("../migrations/0013_sleep_policy.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0014_sandbox_types.sql"))?;
+                if version < 14 {
+                    tx.execute_batch(include_str!("../migrations/0014_sandbox_types.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0015_hosted_placements.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -771,6 +778,10 @@ impl Store {
 
     pub fn purge_expired_keys(&self, now_ms: u64) -> Result<(), StoreError> {
         expire_keys(&self.db, &self.account_id, now_ms)?;
+        self.db.execute(
+            "DELETE FROM hosted_challenges WHERE expires_at<=?1",
+            [i64::try_from(now_ms / 1000).map_err(|_| StoreError::Timestamp)?],
+        )?;
         Ok(())
     }
 

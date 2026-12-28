@@ -6,7 +6,7 @@ mod fence;
 mod incremental;
 mod s3;
 
-use checks::Checked;
+use checks::{Checked, Publication};
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
@@ -15,7 +15,10 @@ use pp_api::{
 };
 use pp_profile::Guest;
 use pp_vmm::{CreateCheck, DiskLayout, Vmm, VmmError};
-use s3::{Encryption, S3};
+use s3::{
+    Encryption, S3,
+    placement::{CommittedSnapshot, PublicationReceipt},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -426,6 +429,7 @@ struct CaptureOptions {
 #[derive(Default)]
 struct DiskAccess {
     capture: Option<Uuid>,
+    upload: Option<(Uuid, NonZeroU64)>,
     deleting: HashMap<Uuid, DeleteQueue>,
 }
 
@@ -433,6 +437,22 @@ struct DiskAccess {
 struct DeleteQueue {
     count: usize,
     active: bool,
+}
+
+struct UploadGuard {
+    service: Arc<BackupService>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        self.service
+            .disk_access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upload = None;
+        self.service.upload_finished.notify_all();
+    }
 }
 
 struct DiskAccessGuard<'a> {
@@ -461,6 +481,12 @@ impl Drop for DiskAccessGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PlacementRestore {
+    pub generation: NonZeroU64,
+    pub lease: pp_vmm::PlacementLease,
+}
+
 pub struct BackupService {
     store: Option<S3>,
     policy: Policy,
@@ -470,10 +496,12 @@ pub struct BackupService {
     transfer: Arc<Semaphore>,
     disk_access: Mutex<DiskAccess>,
     delete_finished: Condvar,
+    upload_finished: Condvar,
     bases: Mutex<Bases>,
     reads: Semaphore,
     self_test: Semaphore,
     checks_dir: Option<PathBuf>,
+    missing_publications: Mutex<HashMap<Uuid, Instant>>,
     #[cfg(test)]
     unchanged_disk_reads: std::sync::atomic::AtomicUsize,
     jobs: Mutex<VecDeque<StateSnapshot>>,
@@ -602,10 +630,12 @@ impl BackupService {
             transfer: Arc::new(Semaphore::new(1)),
             disk_access: Mutex::default(),
             delete_finished: Condvar::new(),
+            upload_finished: Condvar::new(),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
             checks_dir: None,
+            missing_publications: Mutex::default(),
             #[cfg(test)]
             unchanged_disk_reads: std::sync::atomic::AtomicUsize::new(0),
             jobs: Mutex::new(VecDeque::new()),
@@ -899,7 +929,7 @@ impl BackupService {
         options: CaptureOptions,
     ) -> Result<Reply, BackupError> {
         self.store()?;
-        let (permit, reading) = {
+        let (upload, reading) = {
             let mut access = self
                 .disk_access
                 .lock()
@@ -911,14 +941,24 @@ impl BackupService {
                 .try_acquire_owned()
                 .map_err(|_| BackupError::Busy)?;
             access.capture = Some(source.id);
+            access.upload = placement
+                .as_ref()
+                .map(|placement| (source.id, placement.generation));
             (
-                permit,
+                UploadGuard {
+                    service: Arc::clone(self),
+                    _permit: permit,
+                },
                 DiskAccessGuard {
                     service: self,
                     deleting: None,
                 },
             )
         };
+        if let Some(placement) = &placement {
+            vmm.check_placement_capture(source.id, placement.generation.get())
+                .map_err(|_| BackupError::Busy)?;
+        }
         let (mut disk, layout, captured_at_ms) = match vmm.capture_disk(source.id) {
             Ok(disk) => disk,
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
@@ -965,7 +1005,7 @@ impl BackupService {
             uploaded_bytes: 0,
         };
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _upload = upload;
             let source_id = manifest.source.id;
             let base = service.bases().take(source_id);
             let result = service.complete_capture(
@@ -1003,6 +1043,190 @@ impl BackupService {
             }
         });
         Ok(Reply::Snapshot(summary))
+    }
+
+    pub(crate) fn placement_final_snapshot(
+        &self,
+        id: Uuid,
+        generation: u64,
+        deadline_us: u64,
+    ) -> pp_api::placement::FinalSnapshot {
+        use pp_api::placement::FinalSnapshot;
+
+        let unknown = |reason: &str| FinalSnapshot::Unknown {
+            reason: reason.into(),
+        };
+        let (Some(store), Some(through)) = (&self.store, NonZeroU64::new(generation)) else {
+            return unknown("storage_unavailable");
+        };
+        let remaining =
+            || Duration::from_micros(deadline_us.saturating_sub(pp_vmm::create_clock_us()));
+        {
+            let uploading = |access: &DiskAccess| {
+                access
+                    .upload
+                    .is_some_and(|(sandbox, generation)| sandbox == id && generation <= through)
+            };
+            let access = self
+                .disk_access
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let (access, _) = self
+                .upload_finished
+                .wait_timeout_while(access, remaining(), |access| uploading(access))
+                .unwrap_or_else(|error| error.into_inner());
+            if uploading(&access) {
+                return unknown("upload_pending");
+            }
+        }
+        let known =
+            |CommittedSnapshot { id, generation }: CommittedSnapshot| FinalSnapshot::Known {
+                snapshot_id: id,
+                generation: generation.get(),
+            };
+        if let Some(dir) = self.checks_dir.as_deref() {
+            match Publication::latest(dir, &store.publication_prefix(id), through) {
+                Ok(Some((generation, key, mut record))) => {
+                    let placement = Placement {
+                        sandbox_id: id,
+                        generation,
+                    };
+                    let resolved = Handle::current().block_on(async {
+                        tokio::time::timeout(
+                            remaining(),
+                            self.settle_publication(store, &placement, &mut record),
+                        )
+                        .await
+                    });
+                    match resolved {
+                        Ok(Ok(PublicationReceipt::Committed)) => {
+                            if let Err(error) = record.save(dir, &key) {
+                                tracing::warn!(sandbox=%id, ?error, "could not save reconciled publication");
+                            }
+                            if generation == through {
+                                return known(CommittedSnapshot {
+                                    id: record.snapshot.expect("verified publication").id,
+                                    generation,
+                                });
+                            }
+                        }
+                        Ok(Ok(PublicationReceipt::Abandoned)) => {
+                            if let Err(error) = record.save(dir, &key) {
+                                tracing::warn!(sandbox=%id, ?error, "could not save cleared publication");
+                            }
+                            // A refused or removed publication can expose an
+                            // older snapshot. Obtain it from current inventory.
+                        }
+                        Ok(Ok(PublicationReceipt::Missing)) => return unknown("upload_pending"),
+                        Ok(Err(BackupError::Corrupt)) => {
+                            let snapshot = record.snapshot.expect("unreadable publication").id;
+                            tracing::warn!(%snapshot, "could not verify placement publication");
+                            return unknown(&format!("unreadable_snapshot:{snapshot}"));
+                        }
+                        Err(_) => return unknown("deadline"),
+                        Ok(Err(error)) => {
+                            tracing::warn!(sandbox=%id, ?error, "could not reconcile placement publication");
+                            return unknown("storage_unavailable");
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(sandbox=%id, ?error, "could not read placement publication records");
+                    return unknown("storage_unavailable");
+                }
+            }
+        }
+
+        // The node fence and the sandbox's settled upload make this a read-only scan.
+        let cancelled = AtomicBool::new(false);
+        let check = CreateCheck::new(&cancelled, deadline_us);
+        match Handle::current().block_on(store.final_placement_snapshot(id, through, check)) {
+            Ok(Some(snapshot)) => known(snapshot),
+            Ok(None) => FinalSnapshot::None,
+            Err(RestoreError::UnreadablePlacementSnapshot(snapshot)) => {
+                unknown(&format!("unreadable_snapshot:{snapshot}"))
+            }
+            Err(_) if remaining().is_zero() => unknown("deadline"),
+            Err(error) => {
+                tracing::warn!(sandbox=%id, ?error, "could not verify final placement snapshot");
+                unknown("storage_unavailable")
+            }
+        }
+    }
+
+    async fn settle_publication(
+        &self,
+        store: &S3,
+        placement: &Placement,
+        record: &mut Publication,
+    ) -> Result<PublicationReceipt, BackupError> {
+        let Some(snapshot) = record.snapshot else {
+            return Ok(PublicationReceipt::Abandoned);
+        };
+        let mut receipt = store
+            .publication_receipt(
+                placement.sandbox_id,
+                snapshot.id,
+                placement.generation,
+                snapshot.sequence,
+            )
+            .await?;
+        if receipt == PublicationReceipt::Missing {
+            if snapshot.confirmed {
+                receipt = PublicationReceipt::Abandoned;
+            } else {
+                let quiesced = record.writer.as_ref().is_some_and(|writer| {
+                    writer.closed
+                        || fence::publication_writer_quiesced(writer.boot, writer.process.as_ref())
+                });
+                if !quiesced {
+                    return Ok(receipt);
+                }
+                // Wait one S3 operation timeout after observing both writer
+                // quiescence and a missing object, giving a delivered PUT
+                // time to finish. The conditional fence arbitrates even a
+                // later write, so correctness does not depend on the grace.
+                let elapsed = self
+                    .missing_publications
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .entry(snapshot.id)
+                    .or_insert_with(Instant::now)
+                    .elapsed();
+                if elapsed < s3::PUBLICATION_GRACE {
+                    return Ok(receipt);
+                }
+                receipt = store
+                    .fence_publication(
+                        placement.sandbox_id,
+                        snapshot.id,
+                        placement.generation,
+                        snapshot.sequence,
+                    )
+                    .await?;
+            }
+        }
+        match receipt {
+            PublicationReceipt::Committed => {
+                record.snapshot = Some(checks::PublicationSnapshot {
+                    confirmed: true,
+                    ..snapshot
+                });
+                record.previous = None;
+                record.writer = None;
+            }
+            PublicationReceipt::Abandoned => {
+                record.snapshot = record.previous.take();
+                record.writer = None;
+            }
+            PublicationReceipt::Missing => return Ok(receipt),
+        }
+        self.missing_publications
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&snapshot.id);
+        Ok(receipt)
     }
 
     pub(crate) fn capturing_disk(&self, id: Uuid) -> bool {
@@ -1351,7 +1575,65 @@ impl BackupService {
                     tracing::error!(sandbox = %manifest.source.id, "full backup scan disagreed with extent comparison; disabled reuse until restart");
                 }
             }
-            handle.block_on(guard.commit(manifest, placement.map_or(INITIAL_GENERATION, |p| p.generation)))?;
+            let mut publication = match (placement, self.checks_dir.as_deref()) {
+                (Some(placement), Some(dir)) => {
+                    let sandbox_id = manifest.source.id;
+                    let generation = placement.generation;
+                    let scope = Placement { sandbox_id, generation };
+                    let key = store.publication_key(sandbox_id, generation);
+                    let mut last = Publication::load(dir, &key).map_err(|_| BackupError::Capture)?;
+                    if let Some(record) = last.as_mut()
+                        && record.snapshot.is_some_and(|snapshot| !snapshot.confirmed)
+                    {
+                        let settled = handle.block_on(self.settle_publication(store, &scope, record))?;
+                        if settled == PublicationReceipt::Missing {
+                            return Err(BackupError::Busy);
+                        }
+                        record.save(dir, &key)?;
+                    }
+                    let seed = if last.is_none() {
+                        // Recover the placement's high-water mark before a
+                        // node with missing local state can publish again.
+                        let check = CreateCheck::new(&self.stopping,
+                            pp_vmm::create_clock_us().saturating_add(MAX_TRANSFER.as_micros() as u64));
+                        handle.block_on(store.placement_sequence(sandbox_id, generation, check))
+                            .map_err(|error| {
+                                tracing::warn!(%sandbox_id, %generation, ?error, "could not recover placement publication sequence");
+                                BackupError::Unavailable
+                            })?
+                    } else {
+                        None
+                    };
+                    let record = Publication::reserve(dir, &key, manifest.id, last, seed)?;
+                    Some((dir, key, record))
+                }
+                _ => None,
+            };
+            let publication_result = handle.block_on(guard.commit_sequenced(
+                manifest,
+                placement.map_or(INITIAL_GENERATION, |p| p.generation),
+                publication.as_ref().map(|(_, _, record)| record.sequence),
+            ));
+            if let Some((dir, key, record)) = &mut publication {
+                if publication_result.is_ok() {
+                    if let Some(snapshot) = record.snapshot.as_mut() {
+                        snapshot.confirmed = true;
+                    }
+                    record.previous = None;
+                    record.writer = None;
+                } else if !guard.has_unconfirmed_write() {
+                    // Keep the reserved sequence and recover the prior
+                    // receipt when this PUT was definitively refused.
+                    record.snapshot = record.previous.take();
+                    record.writer = None;
+                } else if let Some(writer) = record.writer.as_mut() {
+                    writer.closed = true;
+                }
+                if let Err(error) = record.save(dir, key) {
+                    tracing::warn!(snapshot=%manifest.id, ?error, "could not save placement publication");
+                }
+            }
+            publication_result?;
             tracing::info!(
                 snapshot = %manifest.id,
                 scanned_bytes,
@@ -1429,9 +1711,23 @@ impl BackupService {
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
     ) -> Result<(), RestoreError> {
+        self.restore_with_placement(vmm, id, snapshot, hosted, profile, check, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_with_placement(
+        &self,
+        vmm: &dyn Vmm,
+        id: Uuid,
+        snapshot: Uuid,
+        hosted: Option<&HostedSource>,
+        profile: pp_profile::Profile,
+        check: CreateCheck<'_>,
+        placement: Option<PlacementRestore>,
+    ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
         let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
-        let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check);
+        let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check, placement);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
             Err(RestoreError::Backup(
@@ -1444,6 +1740,7 @@ impl BackupService {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restore_inner(
         &self,
         vmm: &dyn Vmm,
@@ -1452,6 +1749,7 @@ impl BackupService {
         hosted: Option<&HostedSource>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
+        placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
@@ -1459,7 +1757,32 @@ impl BackupService {
             handle.block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))?;
         let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
-            let manifest = handle.block_on(store.manifest(snapshot, source))?;
+            let manifest = match placement {
+                Some(order) => {
+                    let read = store.placement_manifest(snapshot, source, order.generation);
+                    let timeout = check
+                        .limit(Duration::from_secs(15))
+                        .map_err(|_| BackupError::Unavailable)?;
+                    let (manifest, sequence) = handle.block_on(async { tokio::time::timeout(timeout, read).await })
+                        .map_err(|_| BackupError::Unavailable)?
+                        .map_err(|error| {
+                            if error == BackupError::Corrupt {
+                                tracing::warn!(%snapshot, ?source, "could not read selected placement manifest");
+                                RestoreError::UnreadablePlacementSnapshot(snapshot)
+                            } else { error.into() }
+                        })?;
+                    if let Some(newer) = handle.block_on(guard.newer_placement_snapshot(
+                        &manifest,
+                        order.generation,
+                        sequence,
+                        check,
+                    ))? {
+                        return Err(RestoreError::NewerPlacementSnapshot(newer));
+                    }
+                    manifest
+                }
+                None => handle.block_on(store.manifest(snapshot, source))?,
+            };
             let compatible_type = match hosted {
                 Some(host) if let Some(revision) = &host.revision_switch => {
                     let target_matches = host.sandbox_type.as_ref().map_or_else(
@@ -1505,14 +1828,17 @@ impl BackupService {
                 );
             }
             let config = crate::node::machine_config(vmm, &profile)?;
-            check.check()?;
+            check.check().map_err(|_| BackupError::Unavailable)?;
             let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
             self.download(&guard, disk.file.as_file_mut(), &manifest, check)?;
             if let Some(source) = source {
                 handle.block_on(guard.pin_source(
                     &Placement {
                         sandbox_id: id,
-                        generation: INITIAL_GENERATION,
+                        generation: placement.map_or(INITIAL_GENERATION, |order| {
+                            NonZeroU64::new(order.lease.generation)
+                                .expect("validated placement generation")
+                        }),
                     },
                     source,
                     snapshot,
@@ -1523,14 +1849,15 @@ impl BackupService {
         let release = handle.block_on(guard.release());
         let (config, disk, layout) = staged?;
         release?;
-        check.check()?;
-        vmm.create_from_disk(id, &config, disk, &layout, check)
-            .map_err(|error| match error {
-                VmmError::IncompatibleSnapshot(_) => {
-                    RestoreError::Backup(BackupError::Incompatible)
-                }
-                error => RestoreError::Driver(error),
-            })
+        check.check().map_err(|_| BackupError::Unavailable)?;
+        match placement {
+            Some(order) => vmm.boot_placement_disk(id, &config, disk, &layout, order.lease, check),
+            None => vmm.create_from_disk(id, &config, disk, &layout, check),
+        }
+        .map_err(|error| match error {
+            VmmError::IncompatibleSnapshot(_) => RestoreError::Backup(BackupError::Incompatible),
+            error => RestoreError::Driver(error),
+        })
     }
 
     fn download(
@@ -1641,8 +1968,11 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
     Ok(())
 }
 
+#[derive(Debug)]
 pub(crate) enum RestoreError {
     DiskSizeMismatch,
+    NewerPlacementSnapshot(Uuid),
+    UnreadablePlacementSnapshot(Uuid),
     Backup(BackupError),
     Driver(VmmError),
 }

@@ -186,9 +186,56 @@ impl Store {
         sandbox_type: Option<HostedTypeAdmission<'_>>,
         rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
     ) -> Result<HostedAdmission, StoreError> {
+        self.admit_hosted_inner(
+            attempt,
+            fingerprint,
+            reservation,
+            limits,
+            sandbox_type,
+            None,
+            rejection,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_hosted_placement(
+        &mut self,
+        attempt: &Attempt,
+        fingerprint: &[u8],
+        reservation: &PreparedReservation,
+        limits: HostedLimits,
+        sandbox_type: Option<HostedTypeAdmission<'_>>,
+        placement: PlacementAdmission<'_>,
+        rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
+    ) -> Result<HostedAdmission, StoreError> {
+        self.admit_hosted_inner(
+            attempt,
+            fingerprint,
+            reservation,
+            limits,
+            sandbox_type,
+            Some(placement),
+            rejection,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_hosted_inner(
+        &mut self,
+        attempt: &Attempt,
+        fingerprint: &[u8],
+        reservation: &PreparedReservation,
+        limits: HostedLimits,
+        sandbox_type: Option<HostedTypeAdmission<'_>>,
+        placement: Option<PlacementAdmission<'_>>,
+        rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
+    ) -> Result<HostedAdmission, StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(placement) = &placement {
+            hosted_placement::check_order(&tx, &self.account_id, placement, attempt)?;
+        }
         if let Some((operation, saved, outcome)) = attempt_row(&tx, attempt)? {
             // A missing-attempt fence has no create payload to fingerprint.
             if operation != attempt.operation_id || (!saved.is_empty() && saved != fingerprint) {
@@ -207,6 +254,10 @@ impl Store {
                 }));
             }
             return Ok(HostedAdmission::Outcome(outcome));
+        }
+        if let Some(placement) = &placement {
+            tx.execute_batch("SAVEPOINT placement_predecessor")?;
+            hosted_placement::prepare_order(&tx, &self.account_id, placement)?;
         }
         let now_ms: i64 = tx.query_row(
             "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
@@ -261,6 +312,20 @@ impl Store {
             },
         };
         let launch = reason.is_none();
+        if let Some(placement) = &placement {
+            if launch {
+                hosted_placement::save_order(&tx, &self.account_id, placement, attempt)?;
+            } else {
+                tx.execute_batch("ROLLBACK TO placement_predecessor")?;
+            }
+            tx.execute_batch("RELEASE placement_predecessor")?;
+        }
+        if placement.is_some() && matches!(reason, Some(RejectionReason::Capacity)) {
+            return Ok(HostedAdmission::Outcome(rejected(
+                attempt,
+                RejectionReason::Capacity,
+            )));
+        }
         let outcome = match reason {
             Some(reason) => rejected(attempt, reason),
             None => CreateOutcome::Pending {
@@ -324,13 +389,30 @@ impl Store {
         attempt: &Attempt,
         record: &HostedRecord,
     ) -> Result<CreateOutcome, StoreError> {
+        self.publish_hosted_result(attempt, record, None)
+    }
+
+    pub fn publish_stopped_placement(
+        &mut self,
+        attempt: &Attempt,
+        record: &HostedRecord,
+    ) -> Result<CreateOutcome, StoreError> {
+        self.publish_hosted_result(attempt, record, Some("placement_interrupted"))
+    }
+
+    fn publish_hosted_result(
+        &mut self,
+        attempt: &Attempt,
+        record: &HostedRecord,
+        stopped: Option<&str>,
+    ) -> Result<CreateOutcome, StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = record.sandbox.target.sandbox_id;
         if tx.execute(
-            "UPDATE sandboxes SET ready = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
-            params![self.account_id, id],
+            "UPDATE sandboxes SET ready = 1, dead = ?3 WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id, stopped.is_some()],
         )? != 1
         {
             return Err(StoreError::SandboxMissing(id));
@@ -354,9 +436,16 @@ impl Store {
                 record.boot_id,
             ],
         )?;
-        let outcome = CreateOutcome::Ready {
-            attempt: attempt.clone(),
-            sandbox: Box::new(record.sandbox.clone()),
+        let outcome = match stopped {
+            Some(reason) => CreateOutcome::Failed {
+                attempt: attempt.clone(),
+                reason: reason.into(),
+                released_at: None,
+            },
+            None => CreateOutcome::Ready {
+                attempt: attempt.clone(),
+                sandbox: Box::new(record.sandbox.clone()),
+            },
         };
         if tx.execute(
             "UPDATE hosted_attempts SET outcome = ?3 WHERE runtime_account_id = ?1 AND sandbox_id = ?2",
@@ -672,6 +761,33 @@ impl Store {
             params![mutation.account_id, mutation.host_id, mutation.purpose, mutation.resource,
                 mutation.id, mutation.fingerprint],
         )? == 1)
+    }
+
+    pub fn finish_placement_delete(
+        &mut self,
+        mutation: HostedMutation<'_>,
+        outcome: &pp_api::hosted::DeleteOutcome,
+    ) -> Result<(), StoreError> {
+        let pp_api::hosted::DeleteOutcome::Absent { target, .. } = outcome else {
+            return Err(StoreError::PlacementConflict);
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_retirements
+             (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+             VALUES (?1,?2,?3,?4,0)",
+            params![
+                self.account_id,
+                target.account_id,
+                target.sandbox_id,
+                target.generation as i64
+            ],
+        )?;
+        save_receipt(&tx, mutation, Some(serde_json::to_string(outcome)?))?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn finish_hosted_delete(

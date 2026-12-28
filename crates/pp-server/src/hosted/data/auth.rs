@@ -66,7 +66,32 @@ impl Verifier {
         request: DataProof<'_>,
         now: u64,
     ) -> Result<Access, DataFailure> {
-        let record = live_record(store, target, now)?;
+        let record = store
+            .hosted_record_for_access(target)?
+            .ok_or(DataFailure::HIDDEN)?;
+        let moved = store.placement_superseded(target)?;
+        if !moved {
+            check_record(store, &record, now)?;
+        }
+        let verified = self.verify_access(store, target, request, now, record);
+        if moved {
+            return Err(if verified.is_ok() {
+                DataFailure::MOVED
+            } else {
+                DataFailure::HIDDEN
+            });
+        }
+        verified
+    }
+
+    fn verify_access(
+        &self,
+        store: &mut Store,
+        target: &wire::Target,
+        request: DataProof<'_>,
+        now: u64,
+        record: HostedRecord,
+    ) -> Result<Access, DataFailure> {
         let grant = record.grant.ok_or(DataFailure::TOKEN)?;
         let token = jws::Jws::parse(request.token).ok_or(DataFailure::TOKEN)?;
         let header: wire::BootstrapHeader = token.header().ok_or(DataFailure::TOKEN)?;
@@ -220,6 +245,17 @@ pub(super) fn live_record(
     let record = store
         .hosted_record_for_access(target)?
         .ok_or(DataFailure::HIDDEN)?;
+    check_record(store, &record, now)?;
+    Ok(record)
+}
+
+fn check_record(store: &Store, record: &HostedRecord, now: u64) -> Result<(), DataFailure> {
+    if store.placement_fenced(&record.sandbox.target)? {
+        return Err(DataFailure::HIDDEN);
+    }
+    if !crate::runtime::placement::placement_boot_current(record) {
+        return Err(DataFailure::wake_queue("waiting_for_boot_confirmation"));
+    }
     if record.sandbox.state == wire::SandboxState::Expired
         || (now >= record.expires_at_ms && record.sandbox.state == wire::SandboxState::Running)
     {
@@ -228,7 +264,7 @@ pub(super) fn live_record(
     if record.sandbox.state != wire::SandboxState::Running {
         return Err(DataFailure::HIDDEN);
     }
-    Ok(record)
+    Ok(())
 }
 
 pub(super) fn renewal_grant(

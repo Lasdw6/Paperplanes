@@ -28,15 +28,21 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub(super) mod gc;
+pub(super) mod placement;
 mod publication_history;
 mod retention;
 use publication_history::InventoryChange;
 mod self_test;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) const PUBLICATION_GRACE: Duration = OP_TIMEOUT;
 const MANIFESTS: &str = "manifests/";
 const CHUNKS: &str = "chunks/";
 const GENERATION: &str = "generation";
+const CAPTURED_AT: &str = "captured-at-ms";
+const SEQUENCE: &str = "placement-sequence";
+const ABANDONED: &str = "placement-abandoned";
+const PLACEMENT_READS: usize = 16;
 const PINS: &str = "retention/pins/";
 const DELETIONS: &str = "retention/deleted/";
 const EXPIRATIONS: &str = "retention/expired/";
@@ -52,6 +58,7 @@ pub(super) struct S3 {
     account: Option<String>,
     host_id: String,
     prefix: String,
+    publication_scope: String,
     encryption: Encryption,
     #[cfg(test)]
     put_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -185,6 +192,16 @@ pub(super) enum Encryption {
 
 impl S3 {
     pub(super) async fn new(config: Config) -> Self {
+        let publication_scope = super::checksum(
+            &serde_json::to_vec(&(
+                &config.bucket,
+                &config.prefix,
+                &config.account,
+                &config.region,
+                &config.endpoint,
+            ))
+            .expect("serializable backup destination"),
+        );
         let aws = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(config.region))
             .retry_config(RetryConfig::standard().with_max_attempts(2))
@@ -212,6 +229,7 @@ impl S3 {
             },
             account: config.account,
             host_id: config.host_id,
+            publication_scope,
             encryption: config.encryption,
             #[cfg(test)]
             put_requests: Default::default(),
@@ -260,6 +278,19 @@ impl S3 {
         etag: Option<&str>,
         generation: Option<NonZeroU64>,
     ) -> Result<bool, MutationError> {
+        self.conditional_put_version(key, data, content_type, etag, generation, None)
+            .await
+    }
+
+    async fn conditional_put_version(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        content_type: &'static str,
+        etag: Option<&str>,
+        generation: Option<NonZeroU64>,
+        publication: Option<PublicationMetadata>,
+    ) -> Result<bool, MutationError> {
         let data = SdkBody::from(data);
         let mut backoff = MutationBackoff::default();
         loop {
@@ -269,6 +300,22 @@ impl S3 {
                 put.metadata(GENERATION, generation.to_string())
             } else {
                 put
+            };
+            let put = match publication {
+                Some(PublicationMetadata::Snapshot {
+                    captured_at,
+                    sequence,
+                }) => {
+                    let put = put.metadata(CAPTURED_AT, captured_at.to_string());
+                    match sequence {
+                        Some(sequence) => put.metadata(SEQUENCE, sequence.to_string()),
+                        None => put,
+                    }
+                }
+                Some(PublicationMetadata::Abandoned(sequence)) => put
+                    .metadata(ABANDONED, "1")
+                    .metadata(SEQUENCE, sequence.to_string()),
+                None => put,
             };
             let put = match etag {
                 Some(etag) => put.if_match(etag),
@@ -308,6 +355,23 @@ impl S3 {
         self.get_object(key, limit).await.map(|object| object.data)
     }
 
+    #[cfg(test)]
+    pub(super) async fn put_test_manifest(&self, manifest: &Manifest) -> Result<bool, BackupError> {
+        self.conditional_put_version(
+            &self.manifest_key(manifest.id, Some(manifest.source.id)),
+            serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?,
+            "application/json",
+            None,
+            Some(INITIAL_GENERATION),
+            Some(PublicationMetadata::Snapshot {
+                captured_at: manifest.captured_at_ms,
+                sequence: None,
+            }),
+        )
+        .await
+        .map_err(|error| error.backup_error())
+    }
+
     async fn get_object(&self, key: &str, limit: usize) -> Result<Object, BackupError> {
         tokio::time::timeout(OP_TIMEOUT, async {
             let date = S3Date::default();
@@ -339,6 +403,11 @@ impl S3 {
                 .and_then(|time| time.to_millis().ok())
                 .and_then(|millis| u64::try_from(millis).ok());
             let generation = object.metadata().and_then(|m| m.get(GENERATION)).cloned();
+            let sequence = object.metadata().and_then(|m| m.get(SEQUENCE)).cloned();
+            let abandoned = object
+                .metadata()
+                .and_then(|m| m.get(ABANDONED))
+                .is_some_and(|value| value == "1");
             let mut data = Vec::new();
             object
                 .body
@@ -354,6 +423,8 @@ impl S3 {
                 data,
                 etag,
                 generation,
+                sequence,
+                abandoned,
                 modified_ms,
                 storage_now_ms: u64::try_from(date.0.load(Ordering::Relaxed))
                     .ok()
@@ -766,6 +837,19 @@ impl S3 {
         let object = self
             .get_object(&self.manifest_key(id, source), MANIFEST_LIMIT)
             .await?;
+        let manifest = self.decode_manifest(id, source, &object)?;
+        Ok((manifest, object))
+    }
+
+    fn decode_manifest(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+        object: &Object,
+    ) -> Result<Manifest, BackupError> {
+        if object.abandoned && object.data.is_empty() {
+            return Err(BackupError::Missing);
+        }
         let manifest: Manifest =
             serde_json::from_slice(&object.data).map_err(|_| BackupError::Corrupt)?;
         manifest.validate(id)?;
@@ -774,7 +858,27 @@ impl S3 {
         {
             return Err(BackupError::Corrupt);
         }
-        Ok((manifest, object))
+        Ok(manifest)
+    }
+
+    async fn listed_tombstone(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+    ) -> Result<bool, BackupError> {
+        if listed.size() != Some(0) {
+            return Ok(false);
+        }
+        let key = listed.key().ok_or(BackupError::Corrupt)?;
+        let publication = self.get_object(key, 0).await?;
+        if publication.etag.as_deref() != listed.e_tag()
+            || !listed
+                .last_modified()
+                .and_then(|date| date.to_millis().ok())
+                .is_some_and(|listed| publication.was_published_at(listed))
+        {
+            return Err(BackupError::Busy);
+        }
+        Ok(publication.abandoned)
     }
 
     pub(super) async fn list(
@@ -792,15 +896,21 @@ impl S3 {
             .send()
             .await
             .map_err(|_| BackupError::Unavailable)?;
+        let mut items = Vec::new();
+        for object in page.contents() {
+            if let Some((id, actual_source)) =
+                object.key().and_then(|key| self.parse_manifest_key(key))
+                && actual_source == source
+            {
+                match self.listed_tombstone(object).await {
+                    Ok(false) => items.push(id),
+                    Ok(true) | Err(BackupError::Missing) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         Ok(StateSnapshots {
-            items: page
-                .contents()
-                .iter()
-                .filter_map(|obj| {
-                    let (id, actual_source) = self.parse_manifest_key(obj.key()?)?;
-                    (source == actual_source).then_some(id)
-                })
-                .collect(),
+            items,
             cursor: page.next_continuation_token().map(str::to_owned),
         })
     }
@@ -858,6 +968,7 @@ impl S3 {
                 id,
                 source,
                 generation: stored.generation()?,
+                sequence: stored.sequence()?,
                 captured_at: manifest.captured_at_ms,
                 published_at,
             },
@@ -1190,10 +1301,20 @@ impl Guard<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn commit(
         &mut self,
         manifest: &Manifest,
         generation: NonZeroU64,
+    ) -> Result<(), BackupError> {
+        self.commit_sequenced(manifest, generation, None).await
+    }
+
+    pub(super) async fn commit_sequenced(
+        &mut self,
+        manifest: &Manifest,
+        generation: NonZeroU64,
+        sequence: Option<NonZeroU64>,
     ) -> Result<(), BackupError> {
         let source = self.store.account.as_ref().map(|_| manifest.source.id);
         let key = self.store.manifest_key(manifest.id, source);
@@ -1203,7 +1324,17 @@ impl Guard<'_> {
         }
         let put = self
             .store
-            .conditional_put(&key, json, "application/json", None, Some(generation))
+            .conditional_put_version(
+                &key,
+                json,
+                "application/json",
+                None,
+                Some(generation),
+                Some(PublicationMetadata::Snapshot {
+                    captured_at: manifest.captured_at_ms,
+                    sequence,
+                }),
+            )
             .await;
         // A dropped response may follow a committed write.
         if put == Ok(true)
@@ -1215,7 +1346,9 @@ impl Guard<'_> {
                 .read_manifest(manifest.id, source)
                 .await
                 .is_ok_and(|(stored, object)| {
-                    &stored == manifest && object.generation() == Ok(generation)
+                    &stored == manifest
+                        && object.generation() == Ok(generation)
+                        && object.sequence() == Ok(sequence)
                 }))
         {
             self.record_change(InventoryChange::Published {
@@ -1244,6 +1377,10 @@ impl Guard<'_> {
             self.unresolved_write |= error == MutationError::Unconfirmed;
             error.backup_error()
         })
+    }
+
+    pub(super) fn has_unconfirmed_write(&self) -> bool {
+        self.unresolved_write
     }
 
     pub(super) async fn release(self) -> Result<(), BackupError> {
@@ -1345,11 +1482,20 @@ struct Object {
     data: Vec<u8>,
     etag: Option<String>,
     generation: Option<String>,
+    sequence: Option<String>,
+    abandoned: bool,
     modified_ms: Option<u64>,
     storage_now_ms: Option<u64>,
 }
 
 impl Object {
+    fn sequence(&self) -> Result<Option<NonZeroU64>, BackupError> {
+        self.sequence
+            .as_deref()
+            .map(|value| canonical(value).ok_or(BackupError::Corrupt))
+            .transpose()
+    }
+
     fn was_published_at(&self, listed_millis: i64) -> bool {
         // GET returns an HTTP date with second precision. LIST can retain
         // fractional seconds, which still matter when selecting snapshots.
@@ -1420,10 +1566,20 @@ impl Retired {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PublicationMetadata {
+    Snapshot {
+        captured_at: u64,
+        sequence: Option<NonZeroU64>,
+    },
+    Abandoned(NonZeroU64),
+}
+
 struct SnapshotHeader {
     id: Uuid,
     source: Option<Uuid>,
     generation: NonZeroU64,
+    sequence: Option<NonZeroU64>,
     captured_at: u64,
     published_at: i64,
 }
@@ -1694,6 +1850,7 @@ pub(super) mod tests {
             account: None,
             host_id: "test-host".into(),
             prefix: "test/v1/".into(),
+            publication_scope: "test".into(),
             encryption: Encryption::Bucket,
             put_requests: Default::default(),
         }

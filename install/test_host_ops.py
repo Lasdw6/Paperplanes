@@ -365,6 +365,7 @@ AUTHORIZATION_TABLES = {
     "hosted_signer_set_receipts", "hosted_proofs", "hosted_challenges",
     "hosted_revocations", "hosted_revocation_receipts", "admission_control", "backup_retirements",
     "hosted_type_versions", "hosted_types", "hosted_sandbox_types", "hosted_type_restores",
+    "hosted_placement_orders",
 }
 CATALOG_TABLES = {
     "templates", "profiles", "nodes", "profile_sleep_policies", "sandbox_sleep_policies",
@@ -2568,6 +2569,9 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_sandbox_types VALUES ('a',CAST('sandbox' AS BLOB),'alias','revision');
                 INSERT INTO hosted_type_restores VALUES ('a',CAST('sandbox' AS BLOB),X'01',
                     'alias','revision','revision');
+                INSERT INTO hosted_placement_orders
+                    (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition)
+                    VALUES ('a','a','h',CAST('sandbox' AS BLOB),2,'deleted');
 
                 UPDATE sandboxes SET dead=1, deleted=1 WHERE id=CAST('sandbox' AS BLOB);
                 UPDATE hosted_sandboxes SET expires_at_ms=10, expiry_pending=1,

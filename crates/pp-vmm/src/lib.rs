@@ -355,6 +355,20 @@ pub struct VmLease {
     pub expires_at_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PlacementLease {
+    pub generation: u64,
+    pub boot_id: Uuid,
+    pub lease: VmLease,
+    pub maximum_expires_at_ms: u64,
+}
+
+pub enum PlacementPreparation {
+    New,
+    Ready(u64),
+    Stopped,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub enum LeaseStatus {
     Live,
@@ -514,6 +528,85 @@ pub trait Vmm: Send + Sync {
     fn has_failed_backup_resume(&self) -> bool {
         false
     }
+    fn placement_boot_id(&self) -> Option<Uuid> {
+        None
+    }
+
+    fn check_placement_guest(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        if generation != 1 {
+            return Err(VmmError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    fn fence_placement(&self, _id: Uuid, _generation: u64) -> Result<(), VmmError> {
+        Err(VmmError::GuestUnavailable)
+    }
+
+    fn prepare_placement(
+        &self,
+        _id: Uuid,
+        _order: PlacementLease,
+        _retained: bool,
+    ) -> Result<PlacementPreparation, VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
+    fn stage_retained_placement(&self, _id: Uuid) -> Result<(BackupDisk, DiskLayout), VmmError> {
+        Err(VmmError::Driver("retained placement is unavailable".into()))
+    }
+
+    fn boot_placement_disk(
+        &self,
+        _id: Uuid,
+        _config: &MachineConfig,
+        _disk: BackupDisk,
+        _layout: &DiskLayout,
+        _order: PlacementLease,
+        _check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
+    fn retry_placement(&self, _id: Uuid, _generation: u64) -> Result<(), VmmError> {
+        Err(VmmError::GuestUnavailable)
+    }
+
+    fn pending_placement_prunes(&self) -> Result<Vec<(Uuid, u64)>, VmmError> {
+        Ok(Vec::new())
+    }
+
+    fn prune_placement_journal(&self, _id: Uuid) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    fn placement_deleted(
+        &self,
+        _id: Uuid,
+        _generation: Option<u64>,
+        _after_us: u64,
+    ) -> Result<bool, VmmError> {
+        Ok(false)
+    }
+
+    fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
+    fn check_placement_capture(&self, _id: Uuid, _generation: u64) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        self.fence_placement(id, generation)?;
+        self.supersede_placement(id)?;
+        Ok(true)
+    }
+
+    fn supersede_placement(&self, _id: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
     fn stage_backup_disk(&self, _bytes: u64) -> Result<BackupDisk, VmmError> {
         Err(VmmError::Driver(
             "portable disk restore is unavailable".into(),
@@ -666,7 +759,7 @@ impl<'a> CreateCheck<'a> {
         self.limit(Duration::MAX).map(drop)
     }
 
-    fn limit(self, timeout: Duration) -> Result<Duration, VmmError> {
+    pub fn limit(self, timeout: Duration) -> Result<Duration, VmmError> {
         if self.is_cancelled() {
             return Err(VmmError::Driver("sandbox create was cancelled".into()));
         }

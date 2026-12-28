@@ -1,0 +1,57 @@
+# Hosted placement v1
+
+Use the lifecycle bearer on the runtime management listener. Discover support through `GET /hosted/v1/features`. A runtime that advertises `hosted.placement.v1` returns its current `boot_id` UUID there. The original hosted-v1 create, snapshot restore, and create-status formats still apply.
+
+| Pilot operation | Runtime request | Order type |
+| --- | --- | --- |
+| `runtime.hosted.place` | `POST /hosted/v1/placements` | `pp-placement-place+jwt` |
+| `runtime.hosted.confirm` | `POST /hosted/v1/placements/confirm` | `pp-placement-confirm+jwt` |
+| `runtime.hosted.supersede` | `POST /hosted/v1/placements/supersede` | `pp-placement-supersede+jwt` |
+
+The request body contains `signed_order` (compact JWS) and `budget` (the hosted-v1 `Budget` with `remaining_ms` and `deadline_ms`). Use a current, unrevoked enrollment signer from the hosted signer set. The protected header contains `alg: ES256`, `kid`, and the operation's `typ`. The signed payload contains these fields.
+
+- `iss` equals the enrolled bootstrap issuer. `aud` equals `paperplanes-runtime-placement`.
+- `iat` and `exp` are integer Unix seconds. An order can be valid for up to 300 seconds. The runtime accepts at most 30 seconds of forward skew on `iat`.
+- `target` is the hosted-v1 target with `account_id`, `host_id`, `sandbox_id`, and `generation`. The host and account must match the enrollment receiving the order.
+- `boot_id` comes from that host's current features response. `order` contains the operation-specific fields below.
+
+## Place
+
+`order` contains `operation_id`, `profile_id`, `profile_revision`, `predecessor` (a complete hosted-v1 target), `source`, `fence`, `revision_floor`, `lease_expires_at`, `lease_maximum_at`, `metadata`, and optional `binding` (the hosted-v1 `BindingRequest`). Lease timestamps are absolute and use the hosted-v1 format. The destination starts at `revision_floor + 1`. The account and sandbox UUID stay the same and the destination generation is predecessor generation plus one. The destination applies its current profile, lease, admission, disk, and grant policies.
+
+| Source | Accepted fence | Additional checks |
+| --- | --- | --- |
+| `{"kind":"retained_disk"}` | `{"kind":"local_retained_disk"}` | Same host, stopped catalog record with the same profile and revision, disk still charged, a valid retained lease whose limits are carried forward and no unresolved local jail or lease change. |
+| `{"kind":"snapshot","snapshot_id":"…","generation":1}` | One of `instance_stopped`, `instance_terminated`, `runtime_released`, or `owner_destroyed` with `evidence_id` | A committed snapshot for the specified sandbox and predecessor generation on another host, or a verified fallback as described below. The destination must have no live local copy or physical disk collision. The destination verifies the profile and the snapshot's writable disk. |
+
+The control plane attests to cross-host fence evidence in the signed order. Remote stop and evidence collection belong to the control plane. An unreachable server and a pending stop never qualify. The runtime verifies a retained disk locally before starting it. An ambiguous disk or a local collision requires operator resolution.
+
+For recovery from a failed intermediate placement, include the signed optional `fallback` object. Its `latest_confirmed_snapshot_id` must match the selected snapshot. Use `snapshot_release` to identify and fence the generation that produced the snapshot. List every intervening generation through the predecessor, in ascending order, in `superseded` (at most 32). Each entry includes its full target, its release fence, and the actual source ordered for that generation. Encode `started_from` as `{"kind":"snapshot","snapshot_id":"…"}` or `{"kind":"retained_disk"}`. Record the ordered source even when that launch failed before booting. The runtime checks local placement history against the attestation. A fallback may return to the predecessor host after that host verifies local disk absence.
+
+For every same-ID snapshot restore, the runtime checks committed manifests under the backup transfer lock. A newer committed snapshot fails the placement with reason `newer_snapshot:<snapshot-id>`. Console should reconcile that snapshot and issue a fresh successor order with the original sources of all intervening generations. A deadline or storage failure before launch leaves the placement pending for an exact retry. An unreadable manifest that could be newer stops the restore with reason `unreadable_snapshot:<snapshot-id>`. The operator log identifies the object. Console must obtain every required release fence before observing the latest confirmed snapshot.
+
+A capacity rejection before reservation carries no recorded placement effect. Retry the exact order while the lease and signature are valid, or refresh its signed envelope. A positively identified pre-launch storage or host capacity refusal can also be retried under the same generation. An uncertain launch is settled without spawning again.
+
+Place returns the hosted-v1 `CreateOutcome`. The returned attempt has both `attempt_key` and `operation_id` equal to the signed `operation_id`. A ready result contains the original ID, new generation and optional new grant. A grant revoked while restoring stays unusable. For an unconfirmed result, call `POST /hosted/v1/create-status` with the attempt, or resend the same order. Keep every field in `order` and `target` identical. The signature, times on the envelope, boot ID after an observed reboot, and budget may be refreshed. The runtime refuses lower generations and refuses an attempt to change an existing order. A prior durable result may have been overtaken by a later fence, so Pilot must reconcile generation before publishing access.
+
+A node interruption can leave the attempt pending and the disk retained. An exact retry settles the attempt without launching the same generation a second time. A failed launch that left a recoverable disk keeps its charge and a stopped record. Recovery of that disk requires a separate, signed successor order. Signed customer deletion uses the existing hosted-v1 delete route for the destination generation. It cancels an admitted restore durably and acknowledges absence only after the node has removed any copy for that generation.
+
+## Confirm and supersede
+
+`confirm` uses `order: {}`. It confirms the still-current placement on this boot. The runtime retires any previous-boot compute to disk before confirming it. A retained disk that needs compute again requires a fresh successor placement. Console must send a signed confirm before pre-alpha.24 sandboxes regain data access after an upgrade. A Linux catalog record without a recorded boot ID also requires confirmation.
+
+`supersede` uses `order: {"successor": …}` with the full successor target. It durably fences the prior placement before the node retires compute and discards memory. An order arriving before placement still writes a fence. Success requires the node to confirm that every local copy at or below the requested generation has stopped. If the node cannot confirm retirement, the endpoint returns a retryable 503 and keeps the fence in place. A purged, superseded local copy allows a higher generation to return to that host. A customer deletion of the current identity remains final. The old disk stays charged for owner recovery. Dispose of these archives through the existing scoped delete flow. A valid, unexpired token with a valid, unconsumed key proof can receive `410 sandbox_moved` on the old host. The response carries no destination address. An invalid proof receives `404 not_found`.
+
+Confirm returns the target and boot ID after the runtime and node accept the action. Confirm requires local storage and node readiness. Supersede returns the target and boot ID after the runtime has durably fenced the requested placement and the node confirms it stopped. Console can count the old copy as released when it receives this acknowledgment, regardless of the snapshot state.
+
+The supersede response carries a separate `final_snapshot`.
+
+- `{"state":"known","snapshot_id":"…","generation":2}` identifies the latest committed snapshot through the acknowledged generation and names the generation that published it.
+- `{"state":"none"}` confirms that no committed snapshot was found through that generation.
+- `{"state":"unknown","reason":"…"}` reports a lookup still outstanding. Reasons are `upload_pending`, `deadline`, `storage_unavailable`, `backups_disabled`, and `unreadable_snapshot:<snapshot-id>`. Repeat the same supersede order to refresh this field.
+
+The runtime waits only for uploads of the superseded copy, within the request budget. It re-reads the snapshot named by the node’s durable publication record before returning it. Once a writer is quiescent and the grace period elapses, a conditional empty marker can settle a missing publication. The marker prevents a delayed PUT from replacing it and is hidden from snapshot inventory, restore, and cleanup. New snapshots carry a monotonic sequence within their generation. Legacy snapshots fall back to capture time. Placement independently checks committed inventory before boot, including when the supersede acknowledged a stop with an unknown snapshot.
+
+Deleting an older copy preserves any newer pending placement. Pilot should finish every required confirmation or supersede before marking a reconnected host ready. An invalid or unauthorized signed order returns 403 with code `policy_denied`. A wrong boot or placement conflict returns 409. A valid data request waiting for boot confirmation receives retryable 503 with reason `waiting_for_boot_confirmation`.
+
+Release, Pilot forwarding, placement policy and proof collection belong to later steps. Use `POST /hosted/v1/snapshots/restore` for the existing restore-as-copy workflow.

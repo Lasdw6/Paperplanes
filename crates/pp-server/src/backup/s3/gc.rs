@@ -863,6 +863,11 @@ impl S3 {
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
             for listed in page.contents() {
+                // Keep the immutable fence at its manifest key. It has no
+                // chunk references and a delayed PUT must still lose to it.
+                if self.listed_tombstone(listed).await? {
+                    continue;
+                }
                 let object = CleanupObject::listed(listed, CleanupKind::Snapshot)?;
                 if let Some(snapshot) = cache.cached(&object) {
                     inventory.snapshots.push(snapshot);
@@ -1012,6 +1017,7 @@ impl S3 {
                     id,
                     source,
                     generation: object.generation()?,
+                    sequence: None,
                     captured_at: manifest.captured_at_ms,
                     // GET timestamps have second precision. Use the end of
                     // that second when checking against a LIST timestamp.
@@ -2081,6 +2087,7 @@ mod tests {
                 id,
                 source: None,
                 generation: INITIAL_GENERATION,
+                sequence: None,
                 captured_at: 1,
                 published_at: 1,
             },
@@ -2129,6 +2136,7 @@ mod tests {
                     id,
                     source: Some(sandbox),
                     generation: INITIAL_GENERATION,
+                    sequence: None,
                     captured_at: i as u64,
                     published_at: i as i64,
                 },
@@ -2199,6 +2207,7 @@ mod tests {
                 id: saved,
                 source: None,
                 generation: INITIAL_GENERATION,
+                sequence: None,
                 captured_at: 1,
                 published_at: 1,
             },
@@ -2452,6 +2461,7 @@ mod tests {
                                 id,
                                 source: (index != 0).then_some(sandbox),
                                 generation: INITIAL_GENERATION,
+                                sequence: None,
                                 captured_at: timestamp as u64,
                                 published_at: timestamp,
                             },
@@ -2564,6 +2574,7 @@ mod tests {
                     id,
                     source: Some(sandbox),
                     generation: INITIAL_GENERATION,
+                    sequence: None,
                     captured_at: age as u64,
                     published_at: age,
                 },

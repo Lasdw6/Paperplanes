@@ -232,6 +232,11 @@ impl pp_vmm::Vmm for RetainedCaptureNode {
 }
 
 #[cfg(target_os = "linux")]
+mod placement;
+#[cfg(target_os = "linux")]
+mod placement_fallback;
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_replaces_a_lost_bucket_after_retained_cutover() {
@@ -722,7 +727,7 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
         assert!(entry.owner.is_none());
         entry.owner = Some(BackupOwner {
             host_id: DEAD_HOST.into(),
-            boot_id: None,
+            boot_id: crate::machine_boot_id(),
             process: None,
         });
         let proof = signed_evidence(&store, &entry, json!({"kind":"stopped"}), &key);
@@ -2232,6 +2237,7 @@ pub(super) fn fixture_s3(endpoint: String) -> S3 {
         account: None,
         host_id: "local-host".into(),
         prefix: "test/".into(),
+        publication_scope: "local".into(),
         encryption: Encryption::Bucket,
         put_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
@@ -2734,4 +2740,41 @@ async fn minio_state_backup_round_trip_self_test_defers_to_an_existing_lease() {
             .unwrap()
     );
     assert_eq!(store.test_backup().await, BackupSelfTest::Passed);
+}
+
+#[tokio::test]
+#[ignore = "requires local MinIO and PP_BACKUP_* settings"]
+async fn minio_placement_fallback_rejects_a_newer_committed_manifest() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let original = snapshot(&store, &placement(id, 2), 1, true).await;
+    let generation = NonZeroU64::new(2).unwrap();
+    let guard = store.transfer().await.unwrap();
+    assert_eq!(
+        guard
+            .newer_placement_snapshot(&original, generation, None, CreateCheck::default())
+            .await
+            .unwrap(),
+        None
+    );
+    guard.release().await.unwrap();
+
+    for (candidate_generation, captured_at) in [(2, 2), (3, 1)] {
+        let newer = snapshot(
+            &store,
+            &placement(id, candidate_generation),
+            captured_at,
+            true,
+        )
+        .await;
+        let guard = store.transfer().await.unwrap();
+        assert_eq!(
+            guard
+                .newer_placement_snapshot(&original, generation, None, CreateCheck::default())
+                .await
+                .unwrap(),
+            Some(newer.id)
+        );
+        guard.release().await.unwrap();
+    }
 }

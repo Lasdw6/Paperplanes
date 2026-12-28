@@ -7,6 +7,7 @@ mod launch_assets;
 mod leases;
 mod network;
 mod numa;
+mod placement;
 mod reaper;
 mod retained;
 mod rootfs;
@@ -276,13 +277,13 @@ struct SnapshotRecord {
 enum SnapshotFiles<'a> {
     Manual(&'a Path, Option<DiskRateLimit>),
     Template(&'a Path, &'a str),
-    PortableDisk(&'a Path),
+    PortableDisk(&'a Path, u64),
 }
 
 impl<'a> SnapshotFiles<'a> {
     fn directory(self) -> &'a Path {
         match self {
-            Self::Manual(path, _) | Self::Template(path, _) | Self::PortableDisk(path) => path,
+            Self::Manual(path, _) | Self::Template(path, _) | Self::PortableDisk(path, _) => path,
         }
     }
 }
@@ -547,6 +548,7 @@ impl Firecracker {
         let volume_io = VolumeIo::prepare(&sandbox_dir, &limits.disk_budget)?;
         let numa = numa::Topology::open(&host::cgroup_root(), limits.memory_reserve_mib)?;
         let boot_id = crate::machine_boot_id()?;
+        placement::prune_deleted_journals(&state, boot_id)?;
         let logical_cpus = thread::available_parallelism()?.get() as u64;
         let host_network = Arc::new(HostNetwork::lock(limits.max_sandboxes.get())?);
         let upgrade_fence = database_dir.join(".paperplanes-upgrade");
@@ -786,6 +788,52 @@ impl Firecracker {
             .ok_or(VmmError::NotFound(id))
     }
 
+    fn start_disk_machine(
+        &self,
+        id: Uuid,
+        check: CreateCheck<'_>,
+        order: Option<crate::PlacementLease>,
+    ) -> Result<(), VmmError> {
+        let machine = self.machine(id)?;
+        let ready = {
+            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+            if let Some(order) = order {
+                #[cfg(test)]
+                placement::pause_placement_test(id, "disk_installed");
+                self.mark_placement_lease(id, &machine, order)?;
+                #[cfg(test)]
+                placement::pause_placement_test(id, "lease_saved");
+            }
+            self.spawn(&machine, check).map_err(driver_error)?;
+            if let Some(order) = order {
+                #[cfg(test)]
+                placement::pause_placement_test(id, "spawned");
+                self.arm_placement_lease(id, &machine, order)?;
+                #[cfg(test)]
+                placement::pause_placement_test(id, "lease_armed");
+            }
+            let ready = (machine.record.config.image.agent_protocol >= 1)
+                .then(|| GuestReady::bind(machine.root(), machine.uid()))
+                .transpose()
+                .map_err(driver_error)?;
+            let _boot = CreatePhase::begin(id, "firecracker_boot");
+            if !machine.awaiting_clone_init() {
+                let limit = self
+                    .launch_disk_rate_limit(id, &machine.record.config)
+                    .map_err(driver_error)?;
+                machine
+                    .record_disk_rate_limit(limit)
+                    .map_err(driver_error)?;
+            }
+            machine
+                .cold_boot(ready.is_some(), self.logical_cpus, check)
+                .map_err(driver_error)?;
+            ready
+        };
+        let _guest_ready = CreatePhase::begin(id, "guest_ready");
+        machine.finish_boot(ready, check).map_err(driver_error)
+    }
+
     fn allocate(
         &self,
         id: Uuid,
@@ -870,7 +918,13 @@ impl Firecracker {
             if policy.memory > 1 {
                 memory.refresh_swap().map_err(driver_error)?;
             }
-            let claimed = self.claim_slot(&machines, id, config, &memory, requested_disk);
+            let disk_to_reserve = match snapshot {
+                Some(SnapshotFiles::PortableDisk(_, credit)) => {
+                    requested_disk.saturating_sub(credit)
+                }
+                _ => requested_disk,
+            };
+            let claimed = self.claim_slot(&machines, id, config, &memory, disk_to_reserve);
             match claimed {
                 Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
                 Err(error) => {
@@ -1603,30 +1657,7 @@ impl Vmm for Firecracker {
     }
 
     fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
-        let machine = self.machine(id)?;
-        let ready = {
-            let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-            self.spawn(&machine, check).map_err(driver_error)?;
-            let ready = (machine.record.config.image.agent_protocol >= 1)
-                .then(|| GuestReady::bind(machine.root(), machine.uid()))
-                .transpose()
-                .map_err(driver_error)?;
-            let _boot = CreatePhase::begin(id, "firecracker_boot");
-            if !machine.awaiting_clone_init() {
-                let limit = self
-                    .launch_disk_rate_limit(id, &machine.record.config)
-                    .map_err(driver_error)?;
-                machine
-                    .record_disk_rate_limit(limit)
-                    .map_err(driver_error)?;
-            }
-            machine
-                .cold_boot(ready.is_some(), self.logical_cpus, check)
-                .map_err(driver_error)?;
-            ready
-        };
-        let _guest_ready = CreatePhase::begin(id, "guest_ready");
-        machine.finish_boot(ready, check).map_err(driver_error)
+        self.start_disk_machine(id, check, None)
     }
 
     fn start_warm(
@@ -1806,6 +1837,89 @@ impl Vmm for Firecracker {
             })
     }
 
+    fn placement_boot_id(&self) -> Option<Uuid> {
+        Some(self.boot_id)
+    }
+
+    fn check_placement_guest(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.placement_guest_allowed(id, generation)
+    }
+
+    fn fence_placement(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.fence_placement_launch(id, generation)
+    }
+
+    fn prepare_placement(
+        &self,
+        id: Uuid,
+        order: crate::PlacementLease,
+        retained: bool,
+    ) -> Result<crate::PlacementPreparation, VmmError> {
+        self.claim_placement(id, order, retained)
+    }
+
+    fn stage_retained_placement(&self, id: Uuid) -> Result<(BackupDisk, DiskLayout), VmmError> {
+        self.stage_placement_source(id)
+    }
+
+    fn boot_placement_disk(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
+        disk: BackupDisk,
+        layout: &DiskLayout,
+        order: crate::PlacementLease,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        self.allocate_portable_disk(id, config, disk, layout, check, Some(order))
+    }
+
+    fn retry_placement(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.mark_placement_retryable(id, generation)
+    }
+
+    fn pending_placement_prunes(&self) -> Result<Vec<(Uuid, u64)>, VmmError> {
+        placement::pending_prunes(&self.upgrade_state).map_err(driver_error)
+    }
+
+    fn prune_placement_journal(&self, id: Uuid) -> Result<(), VmmError> {
+        placement::prune_deleted_journal(&self.placement_path(id), self.boot_id)
+            .map_err(driver_error)
+    }
+
+    fn placement_deleted(
+        &self,
+        id: Uuid,
+        generation: Option<u64>,
+        after_us: u64,
+    ) -> Result<bool, VmmError> {
+        self.schedule_placement_cleanup(id, generation, after_us)
+    }
+
+    fn finish_placement(&self, id: Uuid, ready: bool) -> Result<u64, VmmError> {
+        self.complete_placement(id, ready)
+    }
+
+    fn check_placement_capture(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        self.check_placement_capture_source(id, generation)
+    }
+
+    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        self.retire_placement_at_or_below(id, generation)
+    }
+
+    fn supersede_placement(&self, id: Uuid) -> Result<(), VmmError> {
+        self.retire_retained(id)?;
+        self.verify_no_placement_jail(id)?;
+        match self.retained_status_with_untracked_jails(id, true)? {
+            LeaseStatus::Retired { .. } | LeaseStatus::Missing => self.discard_retired_memory(id),
+            _ => Err(VmmError::InvalidState {
+                id,
+                operation: "verify placement retirement",
+            }),
+        }
+    }
+
     fn stage_backup_disk(&self, bytes: u64) -> Result<BackupDisk, VmmError> {
         self.backup_disk(bytes)
     }
@@ -1880,7 +1994,7 @@ impl Vmm for Firecracker {
         if retained.exists() || retained.with_extension("delete.json").exists() {
             self.delete_retained(id)?;
         }
-        Ok(())
+        self.delete_placement_source(id)
     }
 
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
@@ -2720,7 +2834,7 @@ impl Machine {
         let run = File::open(root.join("run"))?;
         run.set_permissions(fs::Permissions::from_mode(0o700))?;
         fchown(&run, Some(self.uid()), Some(self.uid()))?;
-        let cloned = if let Some(SnapshotFiles::PortableDisk(path)) = snapshot {
+        let cloned = if let Some(SnapshotFiles::PortableDisk(path, _)) = snapshot {
             rootfs::stage_portable(root, &self.record.config, path, self.uid(), bases, check)?;
             true
         } else {
