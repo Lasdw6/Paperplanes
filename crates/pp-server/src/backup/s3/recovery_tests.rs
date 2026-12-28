@@ -233,6 +233,8 @@ impl pp_vmm::Vmm for RetainedCaptureNode {
 
 #[cfg(target_os = "linux")]
 mod placement;
+#[cfg(target_os = "linux")]
+mod placement_fallback;
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2745,27 +2747,33 @@ async fn minio_placement_fallback_rejects_a_newer_committed_manifest() {
     let store = create_bucket().await;
     let id = Uuid::new_v4();
     let original = snapshot(&store, &placement(id, 2), 1, true).await;
+    let generation = NonZeroU64::new(2).unwrap();
     let guard = store.transfer().await.unwrap();
-    guard
-        .confirm_fallback_source(
-            &original,
-            NonZeroU64::new(2).unwrap(),
-            CreateCheck::default(),
-        )
-        .await
-        .unwrap();
-    guard.release().await.unwrap();
-    snapshot(&store, &placement(id, 3), 2, true).await;
-    let guard = store.transfer().await.unwrap();
-    assert!(matches!(
+    assert_eq!(
         guard
-            .confirm_fallback_source(
-                &original,
-                NonZeroU64::new(2).unwrap(),
-                CreateCheck::default(),
-            )
-            .await,
-        Err(BackupError::Incompatible)
-    ));
+            .newer_placement_snapshot(&original, generation, CreateCheck::default())
+            .await
+            .unwrap(),
+        None
+    );
     guard.release().await.unwrap();
+
+    for (candidate_generation, captured_at) in [(2, 2), (3, 1)] {
+        let newer = snapshot(
+            &store,
+            &placement(id, candidate_generation),
+            captured_at,
+            true,
+        )
+        .await;
+        let guard = store.transfer().await.unwrap();
+        assert_eq!(
+            guard
+                .newer_placement_snapshot(&original, generation, CreateCheck::default())
+                .await
+                .unwrap(),
+            Some(newer.id)
+        );
+        guard.release().await.unwrap();
+    }
 }

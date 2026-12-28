@@ -1,11 +1,15 @@
 use super::*;
-use pp_api::hosted::{Attempt, Target};
+use pp_api::{
+    hosted::{Attempt, Target},
+    placement::{Origin, SnapshotFallback},
+};
 
 pub struct PlacementAdmission<'a> {
     pub target: &'a Target,
     /// Only same-host retained-disk orders may replace a local catalog row.
     pub retained_predecessor: Option<&'a Target>,
     pub revision_floor: u64,
+    pub started_from: Origin,
     pub profile_id: &'a str,
     pub profile_revision: &'a str,
 }
@@ -140,21 +144,60 @@ pub(super) fn save_order(
     let target = placement.target;
     db.execute(
         "INSERT INTO hosted_placement_orders
-         (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, disposition)
-         VALUES (?1,?2,?3,?4,?5,?6,'placed')",
+         (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, started_from, disposition)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed')",
         params![
             runtime_account,
             target.account_id,
             target.host_id,
             target.sandbox_id,
             target.generation as i64,
-            attempt.attempt_key
+            attempt.attempt_key,
+            serde_json::to_string(&placement.started_from)?
         ],
     )?;
     Ok(())
 }
 
 impl Store {
+    pub fn verify_placement_provenance(&self, proof: &SnapshotFallback) -> Result<(), StoreError> {
+        for (target, origin) in std::iter::once((&proof.snapshot_release.target, None)).chain(
+            proof
+                .superseded
+                .iter()
+                .map(|item| (&item.target, Some(item.started_from))),
+        ) {
+            let saved = self
+                .db
+                .query_row(
+                    "SELECT account_id,host_id,started_from FROM hosted_placement_orders
+                 WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3",
+                    params![self.account_id, target.sandbox_id, target.generation as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((account, host, started_from)) = saved {
+                let recorded = started_from
+                    .as_deref()
+                    .map(serde_json::from_str::<Origin>)
+                    .transpose()?;
+                if account != target.account_id
+                    || host != target.host_id
+                    || matches!((origin, recorded), (Some(claimed), Some(actual)) if claimed != actual)
+                {
+                    return Err(StoreError::PlacementConflict);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn pending_placement(&self, id: Uuid) -> Result<Option<Target>, StoreError> {
         Ok(self
             .db
@@ -214,11 +257,15 @@ impl Store {
     }
 
     pub fn supersede_placement(
-        &self,
+        &mut self,
         target: &Target,
         successor: &Target,
+        earlier: Option<&Target>,
     ) -> Result<(), StoreError> {
-        let updated = self.db.execute(
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "INSERT INTO hosted_placement_orders
              (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id)
              VALUES (?1,?2,?3,?4,?5,'superseded',?6)
@@ -232,6 +279,20 @@ impl Store {
         if updated != 1 {
             return Err(StoreError::PlacementConflict);
         }
+        if let Some(earlier) = earlier {
+            // An acknowledgement through a later generation also supersedes
+            // the earlier local copy. Preserve an existing successor or delete.
+            tx.execute(
+                "INSERT INTO hosted_placement_orders
+                 (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id)
+                 VALUES (?1,?2,?3,?4,?5,'superseded',?6)
+                 ON CONFLICT DO UPDATE SET disposition='superseded',successor_host_id=excluded.successor_host_id
+                 WHERE hosted_placement_orders.disposition='placed'",
+                 params![self.account_id,earlier.account_id,earlier.host_id,earlier.sandbox_id,earlier.generation as i64,
+                         successor.host_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -336,6 +397,7 @@ mod tests {
             target: &target,
             retained_predecessor: None,
             revision_floor: 10,
+            started_from: Origin::RetainedDisk,
             profile_id: "agent",
             profile_revision: "rev-1",
         };
@@ -405,14 +467,18 @@ mod tests {
             generation: 3,
             ..target.clone()
         };
-        store.supersede_placement(&target, &successor).unwrap();
-        store.supersede_placement(&target, &successor).unwrap();
+        store
+            .supersede_placement(&target, &successor, None)
+            .unwrap();
+        store
+            .supersede_placement(&target, &successor, None)
+            .unwrap();
         let different = Target {
             host_id: "other".into(),
             ..successor
         };
         assert!(matches!(
-            store.supersede_placement(&target, &different),
+            store.supersede_placement(&target, &different, None),
             Err(StoreError::PlacementConflict)
         ));
         store.delete_placement(&target).unwrap();
@@ -440,6 +506,7 @@ mod tests {
                     target: &queued,
                     retained_predecessor: None,
                     revision_floor: 10,
+                    started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
                 },
@@ -531,7 +598,7 @@ mod tests {
                     host_id: "other".into(),
                     ..previous.clone()
                 };
-                store.supersede_placement(&previous, &away).unwrap();
+                store.supersede_placement(&previous, &away, None).unwrap();
             }
             store.delete_placement(&previous).unwrap();
             store.mark_sandbox_deleted(previous.sandbox_id).unwrap();
@@ -549,6 +616,7 @@ mod tests {
                     target: &back,
                     retained_predecessor: None,
                     revision_floor: 12,
+                    started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
                 },
@@ -612,6 +680,7 @@ mod tests {
                     target: &next,
                     retained_predecessor: Some(&previous),
                     revision_floor: 12,
+                    started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
                 },

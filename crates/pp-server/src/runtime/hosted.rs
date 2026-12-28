@@ -334,7 +334,7 @@ impl Runtime {
         let mut store = self.store()?;
         self.storage.require_available()?;
         if let Some(placement) = placement {
-            placement.check_retained_lease(&store)?;
+            placement.check_placement_source(&store)?;
         }
         let restoring = snapshot.is_some() || placement.is_some();
         let restore_from = snapshot.as_ref().and_then(|snapshot| {
@@ -1557,9 +1557,8 @@ impl Runtime {
         let backup_due = !disk.is_released()
             && policy.is_some_and(|policy| owed || (policy.hosted && policy.on_stop))
             && !store.hosted_disk_backup_confirmed(&request.target, disk)?;
-        if (backup_due || owed)
-            && !store.placement_superseded(target)?
-            && !super::placement::placement_boot_current(&record)
+        let superseded = store.placement_superseded(target)?;
+        if (backup_due || owed) && !superseded && !super::placement::placement_boot_current(&record)
         {
             return Err(VmmError::BootConfirmationRequired.into());
         }
@@ -1596,7 +1595,7 @@ impl Runtime {
             // Fence the predecessor before dispatching even the legacy delete.
             // A lost reply must not allow a retained-disk placement to race it.
             self.store()?.delete_placement(target)?;
-            let deleted = if target.generation > 1 {
+            let deleted = if target.generation > 1 && !superseded {
                 self.delete_placement_node(target)
             } else {
                 self.backend.delete(id)

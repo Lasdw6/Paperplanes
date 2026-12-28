@@ -1873,7 +1873,12 @@ impl Vmm for Firecracker {
             .map_err(driver_error)
     }
 
-    fn placement_deleted(&self, id: Uuid, generation: u64, after_us: u64) -> Result<(), VmmError> {
+    fn placement_deleted(
+        &self,
+        id: Uuid,
+        generation: Option<u64>,
+        after_us: u64,
+    ) -> Result<bool, VmmError> {
         self.schedule_placement_cleanup(id, generation, after_us)
     }
 

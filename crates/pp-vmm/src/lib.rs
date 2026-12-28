@@ -581,10 +581,10 @@ pub trait Vmm: Send + Sync {
     fn placement_deleted(
         &self,
         _id: Uuid,
-        _generation: u64,
+        _generation: Option<u64>,
         _after_us: u64,
-    ) -> Result<(), VmmError> {
-        Ok(())
+    ) -> Result<bool, VmmError> {
+        Ok(false)
     }
 
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {

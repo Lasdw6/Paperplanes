@@ -435,10 +435,14 @@
           "items": {
             "$ref": "#/$defs/SupersededSource"
           }
+        },
+        "snapshot_release": {
+          "$ref": "#/$defs/SnapshotRelease"
         }
       },
       "required": [
         "latest_confirmed_snapshot_id",
+        "snapshot_release",
         "superseded"
       ],
       "additionalProperties": false
@@ -450,11 +454,10 @@
           "$ref": "#/$defs/Target"
         },
         "started_from": {
-          "type": "string",
-          "format": "uuid"
+          "$ref": "#/$defs/PlacementOrigin"
         },
         "fence": {
-          "$ref": "#/$defs/Fence"
+          "$ref": "#/$defs/ReleaseFence"
         }
       },
       "required": [
@@ -463,6 +466,74 @@
         "fence"
       ],
       "additionalProperties": false
+    },
+    "SnapshotRelease": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "fence": {
+          "$ref": "#/$defs/ReleaseFence"
+        }
+      },
+      "required": [
+        "target",
+        "fence"
+      ],
+      "additionalProperties": false
+    },
+    "PlacementOrigin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "snapshot_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "retained_disk"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ReleaseFence": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Fence"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "instance_stopped",
+                "instance_terminated",
+                "runtime_released",
+                "owner_destroyed"
+              ]
+            }
+          }
+        }
+      ]
     }
   }
 }

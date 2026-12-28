@@ -15,6 +15,9 @@ struct NodeFixture {
     starts: AtomicUsize,
     restore_busy: AtomicBool,
     deletes: AtomicUsize,
+    supersedes: AtomicUsize,
+    stop_busy: AtomicBool,
+    restore_stopped: AtomicUsize,
 }
 
 async fn placement_fixture() -> (
@@ -44,18 +47,30 @@ async fn placement_fixture() -> (
                             untracked_jails: Vec::new(), reattached_paused: Vec::new(),
                             warm_pools: Default::default(), backup: None,
                         },
-                        "sleep_support" => NodeReply::SleepSupported(false),
+                        "sleep_supported" => NodeReply::SleepSupported(false),
+                        "cancel_idle_sleep" => NodeReply::Ok,
                         "start_placement" => {
                             node.starts.fetch_add(1, Ordering::SeqCst);
                             if node.restore_busy.load(Ordering::SeqCst) {
                                 NodeReply::SleepBusy
                             } else {
-                                NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() }
+                                match node.restore_stopped.load(Ordering::SeqCst) {
+                                    1 => NodeReply::PlacementStopped { retained: true },
+                                    2 => NodeReply::PlacementStopped { retained: false },
+                                    _ => NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() },
+                                }
                             }
                         }
                         "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
-                        "supersede_placement" => NodeReply::Ok,
-                        "delete_placement" => {
+                        "supersede_placement" => {
+                            node.supersedes.fetch_add(1, Ordering::SeqCst);
+                            if node.stop_busy.load(Ordering::SeqCst) {
+                                NodeReply::SleepBusy
+                            } else {
+                                NodeReply::Ok
+                            }
+                        }
+                        "delete_placement" | "delete" => {
                             node.deletes.fetch_add(1, Ordering::SeqCst);
                             NodeReply::Ok
                         }
@@ -128,7 +143,7 @@ fn place(target: &wire::Target) -> Value {
     claims(
         target,
         json!({
-            "operation_id": format!("place-{}", target.sandbox_id), "profile_id":"agent", "profile_revision":"rev-1",
+            "operation_id": format!("place-{}-{}", target.sandbox_id, target.generation), "profile_id":"agent", "profile_revision":"rev-1",
             "source":{"kind":"snapshot","snapshot_id":Uuid::new_v4(),"generation":target.generation-1},
             "predecessor":{"account_id":target.account_id, "host_id":"source", "sandbox_id":target.sandbox_id,
                 "generation":target.generation-1},
@@ -141,6 +156,30 @@ fn place(target: &wire::Target) -> Value {
 
 fn header(kind: &str) -> Value {
     json!({"alg":"ES256","typ":kind,"kid":"key"})
+}
+
+fn fallback(target: &wire::Target, generation: u64, snapshot: Uuid) -> Value {
+    let mut wire = place(target);
+    let order = &mut wire["order"];
+    let fence = &order["fence"];
+    let earlier = |generation, host: &str| wire::Target {
+        generation,
+        host_id: host.into(),
+        ..target.clone()
+    };
+    let hops: Vec<_> = (generation + 1..target.generation)
+        .map(|hop| {
+            json!({"target":earlier(hop, "source"),
+            "started_from":{"kind":"snapshot","snapshot_id":snapshot},"fence":fence})
+        })
+        .collect();
+    order["fallback"] = json!({
+        "latest_confirmed_snapshot_id":snapshot,
+        "snapshot_release":{"target":earlier(generation, "snapshot-host"),"fence":fence},
+        "superseded":hops
+    });
+    order["source"] = json!({"kind":"snapshot","snapshot_id":snapshot,"generation":generation});
+    wire
 }
 
 async fn post_json(app: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
@@ -326,12 +365,7 @@ async fn placement_http_requires_source_proof_and_replays_the_exact_attempt() {
             "source {path}"
         );
     }
-    let mut fallback = order.clone();
-    fallback["order"]["source"]["generation"] = json!(2);
-    let snapshot = fallback["order"]["source"]["snapshot_id"].clone();
-    fallback["order"]["fallback"] = json!({"latest_confirmed_snapshot_id":snapshot,
-        "superseded":[{"target":fallback["order"]["predecessor"],"started_from":snapshot,"fence":fallback["order"]["fence"]}]
-    });
+    let fallback = fallback(&target, 1, Uuid::new_v4());
     for (path, value) in [
         (
             "/order/fallback/latest_confirmed_snapshot_id",
@@ -339,10 +373,27 @@ async fn placement_http_requires_source_proof_and_replays_the_exact_attempt() {
         ),
         ("/order/fallback/superseded", json!([])),
         (
-            "/order/fallback/superseded/0/started_from",
+            "/order/fallback/superseded/0/started_from/snapshot_id",
+            json!(Uuid::nil()),
+        ),
+        ("/order/fallback/superseded/1/target/generation", json!(2)),
+        (
+            "/order/fallback/superseded/0/target/account_id",
+            json!("other-tenant"),
+        ),
+        (
+            "/order/fallback/superseded/0/target/sandbox_id",
             json!(Uuid::new_v4()),
         ),
-        ("/order/fallback/superseded/0/target/generation", json!(2)),
+        ("/order/fallback/superseded/0/target/generation", json!(3)),
+        (
+            "/order/fallback/snapshot_release/target/generation",
+            json!(2),
+        ),
+        (
+            "/order/fallback/snapshot_release/fence",
+            json!({"kind":"local_retained_disk"}),
+        ),
         (
             "/order/fallback/superseded/0/fence",
             json!({"kind":"local_retained_disk"}),
@@ -364,6 +415,40 @@ async fn placement_http_requires_source_proof_and_replays_the_exact_attempt() {
             "fallback {path}"
         );
     }
+    let mut missing_release = fallback.clone();
+    missing_release["order"]["fallback"]
+        .as_object_mut()
+        .unwrap()
+        .remove("snapshot_release");
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &missing_release
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut reversed = fallback.clone();
+    reversed["order"]["fallback"]["superseded"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    assert_eq!(
+        signed(
+            app,
+            &signer,
+            PLACE,
+            &header(wire_placement::PLACE),
+            &reversed
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let (status, ready) = signed(
         app,
         &signer,
@@ -558,4 +643,253 @@ async fn placement_http_delete_cancels_a_pending_restore_and_replays_absence() {
     );
     assert_eq!(node.starts.load(Ordering::SeqCst), 1);
     assert_eq!(node.deletes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseding_an_unseen_generation_requires_the_node_to_stop_the_older_copy() {
+    let (routers, signer, node, _directory) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    let running = target(2);
+    let reply = signed(
+        app,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &place(&running),
+    )
+    .await;
+    assert_eq!(reply.1["state"], "ready", "{reply:?}");
+    let unseen = wire::Target {
+        generation: 3,
+        ..running.clone()
+    };
+    let successor = wire::Target {
+        generation: 4,
+        host_id: "elsewhere".into(),
+        ..running.clone()
+    };
+    let command = claims(&unseen, json!({"successor":successor}));
+    node.stop_busy.store(true, Ordering::SeqCst);
+    let reply = signed(
+        app,
+        &signer,
+        SUPERSEDE,
+        &header(wire_placement::SUPERSEDE),
+        &command,
+    )
+    .await;
+    assert_eq!(reply.0, StatusCode::SERVICE_UNAVAILABLE, "{reply:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 1);
+    let reply = signed(
+        app,
+        &signer,
+        CONFIRM,
+        &header(wire_placement::CONFIRM),
+        &claims(&running, json!({})),
+    )
+    .await;
+    assert_eq!(reply.0, StatusCode::CONFLICT, "{reply:?}");
+    node.stop_busy.store(false, Ordering::SeqCst);
+    let reply = signed(
+        app,
+        &signer,
+        SUPERSEDE,
+        &header(wire_placement::SUPERSEDE),
+        &command,
+    )
+    .await;
+    assert_eq!(reply.0, StatusCode::OK, "{reply:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalPlacement {
+    Running,
+    KeptDisk,
+    FailedBeforeDisk,
+    NeverSeen,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PlacementAction {
+    Place,
+    Confirm,
+    Supersede,
+    Delete,
+}
+
+async fn delete_target(
+    app: &Router,
+    target: &wire::Target,
+    operation_id: &str,
+) -> (StatusCode, Value) {
+    post_json(
+        app,
+        "/hosted/v1/sandboxes/delete",
+        "delete",
+        json!({
+            "target":target, "operation_id":operation_id, "originating_key_id":"key",
+            "budget":{"deadline_ms":now_ms().unwrap()+10_000,"remaining_ms":10_000}
+        }),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_http_local_transition_matrix() {
+    use LocalPlacement::*;
+    use PlacementAction::*;
+    let ok = StatusCode::OK;
+    let conflict = StatusCode::CONFLICT;
+    let missing = StatusCode::NOT_FOUND;
+    let cases = [
+        (Running, [conflict, ok, ok, ok]),
+        (KeptDisk, [ok, ok, ok, ok]),
+        (FailedBeforeDisk, [ok, missing, ok, ok]),
+        (NeverSeen, [ok, missing, ok, ok]),
+        (Deleted, [conflict, conflict, conflict, ok]),
+    ];
+    for (initial, expected) in cases {
+        for (action, expected_status) in [Place, Confirm, Supersede, Delete]
+            .into_iter()
+            .zip(expected)
+        {
+            let (routers, signer, node, _directory) = placement_fixture().await;
+            let app = &routers.management;
+            node.probes.store(true, Ordering::SeqCst);
+            let original = target(2);
+            let first = place(&original);
+            let mode = match initial {
+                KeptDisk => 1,
+                FailedBeforeDisk => 2,
+                _ => 0,
+            };
+            if initial != NeverSeen {
+                node.restore_stopped.store(mode, Ordering::SeqCst);
+                let seeded =
+                    signed(app, &signer, PLACE, &header(wire_placement::PLACE), &first).await;
+                assert_eq!(seeded.0, ok, "{initial:?} seed: {seeded:?}");
+                match initial {
+                    KeptDisk => {
+                        assert_eq!(seeded.1["state"], "failed");
+                        assert!(seeded.1.get("released_at").is_none());
+                    }
+                    FailedBeforeDisk => {
+                        assert_eq!(seeded.1["state"], "failed");
+                        assert!(seeded.1.get("released_at").is_some());
+                    }
+                    _ => assert_eq!(seeded.1["state"], "ready"),
+                }
+                node.restore_stopped.store(0, Ordering::SeqCst);
+                if initial == Deleted {
+                    let deleted = delete_target(app, &original, "seed-delete").await;
+                    assert_eq!(
+                        (deleted.0, &deleted.1["state"]),
+                        (ok, &json!("absent")),
+                        "{deleted:?}"
+                    );
+                }
+            }
+            let next = wire::Target {
+                generation: 3,
+                ..original.clone()
+            };
+            let response = match action {
+                Place => {
+                    if initial != NeverSeen {
+                        let replay =
+                            signed(app, &signer, PLACE, &header(wire_placement::PLACE), &first)
+                                .await;
+                        match initial {
+                            Deleted => assert_eq!(replay.0, conflict, "{replay:?}"),
+                            FailedBeforeDisk | KeptDisk => {
+                                assert_eq!(replay.1["state"], "failed", "{replay:?}")
+                            }
+                            _ => assert_eq!(replay.1["state"], "ready", "{replay:?}"),
+                        }
+                    }
+                    let order = match initial {
+                        Running | KeptDisk => {
+                            let mut order = place(&next);
+                            order["order"]["predecessor"] = json!(original);
+                            order["order"]["source"] = json!({"kind":"retained_disk"});
+                            order["order"]["revision_floor"] =
+                                json!(first["order"]["revision_floor"].as_u64().unwrap() + 1);
+
+                            order["order"]["fence"] = json!({"kind":"local_retained_disk"});
+                            order["order"]["lease_expires_at"] =
+                                first["order"]["lease_expires_at"].clone();
+                            order["order"]["lease_maximum_at"] =
+                                first["order"]["lease_maximum_at"].clone();
+                            order
+                        }
+                        FailedBeforeDisk => {
+                            let mut order = fallback(&next, 1, Uuid::new_v4());
+                            order["order"]["predecessor"] = json!(original);
+                            order["order"]["fallback"]["superseded"][0]["target"] = json!(original);
+                            order["order"]["fallback"]["superseded"][0]["started_from"] = json!({"kind":"snapshot","snapshot_id":first["order"]["source"]["snapshot_id"]});
+                            order
+                        }
+                        NeverSeen => first,
+                        Deleted => place(&next),
+                    };
+                    signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order).await
+                }
+                Confirm => {
+                    signed(
+                        app,
+                        &signer,
+                        CONFIRM,
+                        &header(wire_placement::CONFIRM),
+                        &claims(&original, json!({})),
+                    )
+                    .await
+                }
+                Supersede => {
+                    signed(
+                        app,
+                        &signer,
+                        SUPERSEDE,
+                        &header(wire_placement::SUPERSEDE),
+                        &claims(&original, json!({"successor":next})),
+                    )
+                    .await
+                }
+                Delete => delete_target(app, &original, "matrix-delete").await,
+            };
+            assert_eq!(
+                response.0, expected_status,
+                "{initial:?} × {action:?}: {response:?}"
+            );
+            if expected_status == ok {
+                match action {
+                    Place => assert_eq!(response.1["state"], "ready", "{initial:?}: {response:?}"),
+                    Confirm | Supersede => assert_eq!(response.1["target"], json!(original)),
+                    Delete => {
+                        assert_eq!(response.1["state"], "absent", "{initial:?}: {response:?}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn placement_http_accepts_a_fenced_lost_retained_disk_generation() {
+    let (routers, signer, node, _directory) = placement_fixture().await;
+    node.probes.store(true, Ordering::SeqCst);
+    let destination = target(3);
+    let mut order = fallback(&destination, 1, Uuid::new_v4());
+    order["order"]["fallback"]["superseded"][0]["started_from"] = json!({"kind":"retained_disk"});
+    let response = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &order,
+    )
+    .await;
+    assert_eq!(response.1["state"], "ready", "{response:?}");
 }

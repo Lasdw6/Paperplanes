@@ -58,6 +58,14 @@ impl Firecracker {
         if crate::retained_cutover_held() {
             return Err(VmmError::SleepBusy);
         }
+        if self.machines()?.contains_key(&id)
+            && self.leases.current(id).map_err(driver_error)?.is_none()
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "fence a VM without a hosted lease",
+            });
+        }
         let path = self.placement_path(id);
         match read_json::<Launch>(&path) {
             Ok(saved) if saved.generation > generation => return Err(VmmError::NotFound(id)),
@@ -193,20 +201,29 @@ impl Firecracker {
     pub(super) fn schedule_placement_cleanup(
         &self,
         id: Uuid,
-        generation: u64,
+        generation: Option<u64>,
         after_us: u64,
-    ) -> Result<(), VmmError> {
+    ) -> Result<bool, VmmError> {
         let path = self.placement_path(id);
-        let mut saved: Launch = read_json(&path).map_err(driver_error)?;
-        if saved.generation != generation || !saved.fenced {
+        let mut saved: Launch = match read_json(&path) {
+            Ok(saved) => saved,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && generation.is_none() => {
+                return Ok(false);
+            }
+            Err(error) => return Err(driver_error(error)),
+        };
+        if generation.is_some_and(|generation| saved.generation != generation || !saved.fenced) {
             return Err(VmmError::InvalidState {
                 id,
                 operation: "forget a live placement",
             });
         }
         saved.boot_id = self.boot_id;
+        saved.fenced = true;
+        saved.retryable = false;
         saved.delete_after_us = Some(after_us);
-        write_json(&path, &saved).map_err(driver_error)
+        write_json(&path, &saved).map_err(driver_error)?;
+        Ok(true)
     }
 
     pub(super) fn retained_placement_credit(&self, id: Uuid) -> Result<u64, VmmError> {

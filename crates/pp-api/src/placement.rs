@@ -47,6 +47,22 @@ pub struct Place {
     pub binding: Option<BindingRequest>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Origin {
+    Snapshot { snapshot_id: Uuid },
+    RetainedDisk,
+}
+
+impl Origin {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Snapshot { snapshot_id } => !snapshot_id.is_nil(),
+            Self::RetainedDisk => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
@@ -54,12 +70,24 @@ pub enum Source {
     RetainedDisk,
 }
 
-/// A fresh attestation for the exact inherited snapshot. The placement authority
-/// must fence each intervening placement before observing the backup inventory.
+impl Source {
+    pub fn origin(&self) -> Origin {
+        match self {
+            Self::Snapshot { snapshot_id, .. } => Origin::Snapshot {
+                snapshot_id: *snapshot_id,
+            },
+            Self::RetainedDisk => Origin::RetainedDisk,
+        }
+    }
+}
+
+/// The authority fences the snapshot's generation and each intervening
+/// placement before attesting to the latest confirmed snapshot.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotFallback {
     pub latest_confirmed_snapshot_id: Uuid,
+    pub snapshot_release: SnapshotRelease,
     pub superseded: Vec<SupersededSource>,
 }
 
@@ -67,7 +95,14 @@ pub struct SnapshotFallback {
 #[serde(deny_unknown_fields)]
 pub struct SupersededSource {
     pub target: Target,
-    pub started_from: Uuid,
+    pub started_from: Origin,
+    pub fence: Fence,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRelease {
+    pub target: Target,
     pub fence: Fence,
 }
 

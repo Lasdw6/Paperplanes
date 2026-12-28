@@ -7,6 +7,7 @@ CREATE TABLE hosted_placement_orders (
     sandbox_id BLOB NOT NULL,
     generation INTEGER NOT NULL CHECK (generation >= 1),
     attempt_key TEXT,
+    started_from TEXT,
     successor_host_id TEXT,
     disposition TEXT NOT NULL CHECK (disposition IN ('placed', 'superseded', 'deleted')),
     PRIMARY KEY (runtime_account_id, sandbox_id, generation),

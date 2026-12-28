@@ -207,8 +207,6 @@ pub(crate) enum PlacementSource {
     Snapshot {
         id: Uuid,
         generation: std::num::NonZeroU64,
-        #[serde(default)]
-        fallback: bool,
         hosted: Box<backup::HostedSource>,
     },
     RetainedDisk,
@@ -258,6 +256,9 @@ pub(crate) enum NodeReply {
     RestoreDiskSizeMismatch,
     PlacementStopped {
         retained: bool,
+    },
+    PlacementNewerSnapshot {
+        snapshot_id: Uuid,
     },
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
@@ -884,13 +885,9 @@ async fn handle_node(
             if let Some(mut pending) = pending {
                 let _ = pending.wait_for(|finished| *finished).await;
             }
-            let write = if generation.is_some() {
-                match state.placement_lock(id) {
-                    Ok(lock) => Some(lock.write_owned().await),
-                    Err(error) => return Ok(reply_for(Err(error))),
-                }
-            } else {
-                None
+            let write = match state.placement_lock(id) {
+                Ok(lock) => lock.write_owned().await,
+                Err(error) => return Ok(reply_for(Err(error))),
             };
             tokio::task::spawn_blocking(move || {
                 let _write = write;
@@ -899,9 +896,8 @@ async fn handle_node(
                         state.vmm.fence_placement(id, generation)?;
                     }
                     state.vmm.delete(id)?;
-                    if let Some(generation) = generation {
-                        let after = create_clock_us().saturating_add(REQUEST_WINDOW_US);
-                        state.vmm.placement_deleted(id, generation, after)?;
+                    let after = create_clock_us().saturating_add(REQUEST_WINDOW_US);
+                    if state.vmm.placement_deleted(id, generation, after)? {
                         state.schedule_placement_prune(id, after);
                     }
                     Ok(NodeReply::Ok)
@@ -976,7 +972,12 @@ async fn handle_node(
         None
     };
     let placement = match &request {
-        NodeRequest::StartPlacement { id, .. } | NodeRequest::SupersedePlacement { id, .. } => {
+        NodeRequest::StartPlacement { id, .. }
+        | NodeRequest::SupersedePlacement { id, .. }
+        | NodeRequest::HostedCreate { id, .. }
+        | NodeRequest::RestoreDisk {
+            id, lease: Some(_), ..
+        } => {
             match state
                 .placement_lock(*id)
                 .and_then(|lock| lock.try_write_owned().map_err(|_| VmmError::SleepBusy))
@@ -1055,6 +1056,12 @@ async fn handle_node(
                 Some(backup) => backup.call(vmm, request),
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
+            NodeRequest::RestoreDisk { id, lease, .. }
+                if lease.is_some()
+                    && let Err(error) = vmm.check_placement_guest(id, 1) =>
+            {
+                reply_for(Err(error))
+            }
             NodeRequest::RestoreDisk {
                 id,
                 snapshot,
@@ -1082,6 +1089,9 @@ async fn handle_node(
                             None => NodeReply::Ok,
                         },
                         Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
+                        Err(backup::RestoreError::NewerPlacementSnapshot(_)) => {
+                            unreachable!("restore-as-copy has no placement source check")
+                        }
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
                         }
@@ -1337,8 +1347,11 @@ pub(crate) fn apply(
                 _ => unreachable!(),
             };
             check.check()?;
-            if lease_seconds.is_some() && vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
-                return Err(VmmError::AlreadyExists(id));
+            if lease_seconds.is_some() {
+                vmm.check_placement_guest(id, 1)?;
+                if vmm.hosted_lease_status(id)? != LeaseStatus::Missing {
+                    return Err(VmmError::AlreadyExists(id));
+                }
             }
             let image = Instant::now();
             let config = machine_config(vmm, &profile)?;
@@ -1479,7 +1492,6 @@ fn start_placement(
                 PlacementSource::Snapshot {
                     id: snapshot,
                     generation,
-                    fallback,
                     hosted,
                 } => {
                     let backup = backup.ok_or(BackupError::Disabled)?;
@@ -1490,11 +1502,7 @@ fn start_placement(
                         Some(&hosted),
                         profile,
                         check,
-                        Some(backup::PlacementRestore {
-                            generation,
-                            lease,
-                            fallback,
-                        }),
+                        Some(backup::PlacementRestore { generation, lease }),
                     )
                 }
                 PlacementSource::RetainedDisk => {
@@ -1521,11 +1529,21 @@ fn start_placement(
             vmm.retry_placement(id, lease.generation)?;
             return Ok(NodeReply::SleepBusy);
         }
-        if let Err(error) = launch {
+        if let Err(error) = &launch {
             tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");
         }
         vmm.finish_placement(id, false)?;
-        placement_stopped(vmm, id)
+        let stopped = placement_stopped(vmm, id)?;
+        if let (
+            Err(backup::RestoreError::NewerPlacementSnapshot(snapshot_id)),
+            NodeReply::PlacementStopped { retained: false },
+        ) = (&launch, &stopped)
+        {
+            return Ok(NodeReply::PlacementNewerSnapshot {
+                snapshot_id: *snapshot_id,
+            });
+        }
+        Ok(stopped)
     })();
     reply_for(result)
 }

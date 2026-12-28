@@ -586,7 +586,9 @@ fn superseded_host_reveals_the_move_only_to_a_valid_key() {
         host_id: "successor-host".into(),
         ..target.clone()
     };
-    store.supersede_placement(&target, &successor).unwrap();
+    store
+        .supersede_placement(&target, &successor, None)
+        .unwrap();
     let proof = sign_proof(
         &client,
         &client_jwk,

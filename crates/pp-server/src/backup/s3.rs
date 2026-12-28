@@ -1099,12 +1099,13 @@ impl S3 {
 }
 
 impl Guard<'_> {
-    pub(super) async fn confirm_fallback_source(
+    pub(super) async fn newer_placement_snapshot(
         &self,
         chosen: &Manifest,
         generation: NonZeroU64,
         check: pp_vmm::CreateCheck<'_>,
-    ) -> Result<(), BackupError> {
+    ) -> Result<Option<Uuid>, BackupError> {
+        let mut newest = None;
         let source = Some(chosen.source.id);
         let mut pages = self
             .store
@@ -1122,11 +1123,17 @@ impl Guard<'_> {
                     || (header.generation == generation
                         && header.captured_at > chosen.captured_at_ms)
                 {
-                    return Err(BackupError::Incompatible);
+                    let key = (
+                        header.generation,
+                        header.captured_at,
+                        header.published_at,
+                        header.id,
+                    );
+                    newest = newest.max(Some(key));
                 }
             }
         }
-        Ok(())
+        Ok(newest.map(|(_, _, _, id)| id))
     }
 
     pub(super) async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {

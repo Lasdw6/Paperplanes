@@ -215,9 +215,21 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 fence: evidence.clone(),
                 fallback: Some(order::SnapshotFallback {
                     latest_confirmed_snapshot_id: snapshot,
+                    snapshot_release: order::SnapshotRelease {
+                        target: wire::Target {
+                            generation: 2,
+                            host_id: "old".into(),
+                            ..target.clone()
+                        },
+                        fence: order::Fence::InstanceTerminated {
+                            evidence_id: "fixture".into(),
+                        },
+                    },
                     superseded: vec![order::SupersededSource {
                         target: predecessor,
-                        started_from: snapshot,
+                        started_from: order::Origin::Snapshot {
+                            snapshot_id: snapshot,
+                        },
                         fence: evidence,
                     }],
                 }),
@@ -260,10 +272,13 @@ async fn minio_same_id_restore_from_committed_snapshot() {
         assert!(vmm.check_placement_guest(id, 2).is_err());
         runtime
             .supersede_placement(
-                &target,
+                &wire::Target {
+                    generation: 5,
+                    ..target.clone()
+                },
                 &wire::Target {
                     host_id: "next-host".into(),
-                    generation: 5,
+                    generation: 6,
                     ..target.clone()
                 },
             )
@@ -280,6 +295,12 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             target: target.clone(), operation_id: "delete-placement".into(),
             originating_key_id: "fixture-key".into(), budget: budget.clone(),
         }).unwrap(), wire::DeleteOutcome::Absent { target: deleted, .. } if deleted == target));
+        assert!(
+            vmm.pending_placement_prunes()
+                .unwrap()
+                .iter()
+                .any(|(expired, _)| *expired == id)
+        );
         let copy = runtime
             .hosted_create(
                 &enrollment,
@@ -318,7 +339,30 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             ),
             "from-snapshot"
         );
-        vmm.delete(sandbox.target.sandbox_id).unwrap();
+        let legacy = sandbox.target;
+        runtime
+            .supersede_placement(
+                &legacy,
+                &wire::Target {
+                    generation: 2,
+                    host_id: "next-host".into(),
+                    ..legacy.clone()
+                },
+            )
+            .unwrap();
+        assert!(matches!(runtime.hosted_delete(wire::Delete {
+            target: legacy.clone(), operation_id: "delete-moved-copy".into(),
+            originating_key_id: "fixture-key".into(), budget: wire::Budget {
+                deadline_ms: crate::runtime::now_ms().unwrap() + 15_000,
+                remaining_ms: 15_000,
+            },
+        }).unwrap(), wire::DeleteOutcome::Absent { target: deleted, .. } if deleted == legacy));
+        assert!(
+            vmm.pending_placement_prunes()
+                .unwrap()
+                .iter()
+                .any(|(expired, _)| *expired == legacy.sandbox_id)
+        );
     })
     .await
     .unwrap();

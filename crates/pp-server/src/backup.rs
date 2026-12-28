@@ -465,7 +465,6 @@ impl Drop for DiskAccessGuard<'_> {
 pub(crate) struct PlacementRestore {
     pub generation: NonZeroU64,
     pub lease: pp_vmm::PlacementLease,
-    pub fallback: bool,
 }
 
 pub struct BackupService {
@@ -1489,12 +1488,12 @@ impl BackupService {
                         source,
                         order.generation,
                     ))?;
-                    if order.fallback {
-                        handle.block_on(guard.confirm_fallback_source(
-                            &manifest,
-                            order.generation,
-                            check,
-                        ))?;
+                    if let Some(newer) = handle.block_on(guard.newer_placement_snapshot(
+                        &manifest,
+                        order.generation,
+                        check,
+                    ))? {
+                        return Err(RestoreError::NewerPlacementSnapshot(newer));
                     }
                     manifest
                 }
@@ -1688,6 +1687,7 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
 #[derive(Debug)]
 pub(crate) enum RestoreError {
     DiskSizeMismatch,
+    NewerPlacementSnapshot(Uuid),
     Backup(BackupError),
     Driver(VmmError),
 }

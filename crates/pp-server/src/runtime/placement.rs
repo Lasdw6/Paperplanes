@@ -43,12 +43,18 @@ impl PlacementStart {
             retained_predecessor: matches!(self.source, wire_placement::Source::RetainedDisk)
                 .then_some(&self.previous),
             revision_floor: self.revision - 1,
+            started_from: self.source.origin(),
             profile_id: &self.profile_id,
             profile_revision: &self.profile_revision,
         }
     }
 
-    pub(super) fn check_retained_lease(&self, store: &Store) -> Result<(), RuntimeError> {
+    pub(super) fn check_placement_source(&self, store: &Store) -> Result<(), RuntimeError> {
+        if let Some(proof) = &self.fallback {
+            store
+                .verify_placement_provenance(proof)
+                .map_err(placement_conflict)?;
+        }
         if matches!(self.source, wire_placement::Source::RetainedDisk)
             && let Some(previous) = store.hosted_record(&self.previous)?
             && (self.expires_at_ms > previous.expires_at_ms
@@ -84,6 +90,15 @@ fn valid_snapshot_source(
             generation != 0
                 && (1..=32).contains(&hops)
                 && proof.latest_confirmed_snapshot_id == snapshot
+                && proof.snapshot_release.target.generation == generation
+                && proof.snapshot_release.target.account_id == predecessor.account_id
+                && proof.snapshot_release.target.sandbox_id == predecessor.sandbox_id
+                && identifier(&proof.snapshot_release.target.host_id)
+                && proof
+                    .snapshot_release
+                    .fence
+                    .remote_evidence()
+                    .is_some_and(identifier)
                 && proof.superseded.len() as u64 == hops
                 && proof
                     .superseded
@@ -93,7 +108,7 @@ fn valid_snapshot_source(
                     item.target.account_id == predecessor.account_id
                         && item.target.sandbox_id == predecessor.sandbox_id
                         && item.target.generation == generation + index as u64 + 1
-                        && item.started_from == snapshot
+                        && item.started_from.valid()
                         && identifier(&item.target.host_id)
                         && item.fence.remote_evidence().is_some_and(identifier)
                 })
@@ -241,7 +256,6 @@ impl Runtime {
                 generation,
             } => PlacementSource::Snapshot {
                 id: snapshot_id,
-                fallback: placement.fallback.is_some(),
                 generation: NonZeroU64::new(generation).expect("validated source"),
                 hosted: Box::new(HostedSource {
                     account_id: enrollment.account_id.clone(),
@@ -275,6 +289,19 @@ impl Runtime {
         });
         let (ready_at, stopped, retained) = match result {
             Ok(NodeReply::HostedReady { ready_at_ms }) => (ready_at_ms, false, true),
+            Ok(NodeReply::PlacementNewerSnapshot { snapshot_id }) => {
+                let mut store = self.store()?;
+                if store.placement_fenced(&placement.target)? {
+                    return Ok(pending());
+                }
+                return store
+                    .fail_hosted(
+                        id,
+                        &format!("newer_snapshot:{snapshot_id}"),
+                        from_ms(now_ms()?)?,
+                    )?
+                    .ok_or(RuntimeError::Conflict("placement reservation disappeared"));
+            }
             Ok(NodeReply::PlacementStopped { retained }) => {
                 (now_ms()?.min(placement.expires_at_ms), true, retained)
             }
@@ -373,20 +400,40 @@ impl Runtime {
         let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.require_storage()?;
-        let known = {
-            let store = self.store()?;
-            let known = store.hosted_record(target)?.is_some()
-                || store.pending_placement(target.sandbox_id)?.as_ref() == Some(target);
-            // Reserve the fence even when the order arrives before placement.
+        let id = target.sandbox_id;
+        {
+            let mut store = self.store()?;
+            let local = store.hosted_target(id)?.or(store.pending_placement(id)?);
+            if local.as_ref().is_some_and(|current| {
+                current.account_id != target.account_id
+                    || current.host_id != target.host_id
+                    || current.generation > target.generation
+            }) {
+                return Err(RuntimeError::Conflict(
+                    "placement conflicts with local state",
+                ));
+            }
+            if let Some((sandbox, _)) = store.sandbox(id)? {
+                ensure_unprotected(&sandbox)?;
+                if local.is_none() {
+                    return Err(RuntimeError::Conflict(
+                        "placement conflicts with local state",
+                    ));
+                }
+            }
+            let earlier = local
+                .as_ref()
+                .filter(|current| current.generation < target.generation);
             store
-                .supersede_placement(target, successor)
+                .supersede_placement(target, successor, earlier)
                 .map_err(placement_conflict)?;
-            known
-        };
-        if !known {
-            return Ok(());
         }
-        self.stop_placement(target)
+        // Only the node can rule out a local VM, including one whose placement
+        // receipt was lost or whose registration was delayed.
+        self.stop_placement(target).map_err(|error| {
+            tracing::warn!(sandbox=%id, ?error, "placement retirement was not confirmed");
+            RuntimeError::Backup(pp_api::BackupError::Busy)
+        })
     }
 
     fn stop_placement(&self, target: &wire::Target) -> Result<(), RuntimeError> {
