@@ -140,6 +140,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::Conflict,
                 "sandbox is active or changing power state",
             ),
+            RuntimeError::Driver(VmmError::SleepStorageBusy) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                "checkpoint storage did not respond in time; retry sleep",
+            ),
             RuntimeError::Driver(VmmError::CaptureUnconfirmed) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::BackupBusy,

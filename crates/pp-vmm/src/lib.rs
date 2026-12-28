@@ -297,6 +297,8 @@ pub enum VmmError {
     SleepUnavailable,
     #[error("sandbox has active guest work")]
     SleepBusy,
+    #[error("checkpoint storage did not respond in time; retry sleep")]
+    SleepStorageBusy,
     #[error("the node did not confirm whether disk capture finished")]
     CaptureUnconfirmed,
     #[error("automatic sleep refused: {0:?}")]

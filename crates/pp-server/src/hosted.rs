@@ -108,13 +108,42 @@ fn management_router(state: HostedState) -> Router {
         .with_state(state)
 }
 
-struct HostedFailure(StatusCode, &'static str, &'static str);
+#[derive(Clone, Copy)]
+enum HostedFailureCode {
+    InvalidRequest,
+    PolicyDenied,
+    NotFound,
+    Capacity,
+    Conflict,
+    LifecycleBusy,
+    CreateQueueFull,
+    CreateQueueTimeout,
+    ServiceUnavailable,
+}
+
+impl HostedFailureCode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::PolicyDenied => "policy_denied",
+            Self::NotFound => "not_found",
+            Self::Capacity => "capacity",
+            Self::Conflict => "conflict",
+            Self::LifecycleBusy => "lifecycle_busy",
+            Self::CreateQueueFull => "create_queue_full",
+            Self::CreateQueueTimeout => "create_queue_timeout",
+            Self::ServiceUnavailable => "service_unavailable",
+        }
+    }
+}
+
+struct HostedFailure(StatusCode, HostedFailureCode, &'static str);
 
 impl HostedFailure {
     fn invalid() -> Self {
         Self(
             StatusCode::BAD_REQUEST,
-            "invalid_request",
+            HostedFailureCode::InvalidRequest,
             "invalid hosted request",
         )
     }
@@ -122,13 +151,17 @@ impl HostedFailure {
     fn denied() -> Self {
         Self(
             StatusCode::FORBIDDEN,
-            "policy_denied",
+            HostedFailureCode::PolicyDenied,
             "hosted credential denied",
         )
     }
 
     fn hidden() -> Self {
-        Self(StatusCode::NOT_FOUND, "not_found", "sandbox not found")
+        Self(
+            StatusCode::NOT_FOUND,
+            HostedFailureCode::NotFound,
+            "sandbox not found",
+        )
     }
 }
 
@@ -137,14 +170,16 @@ impl IntoResponse for HostedFailure {
         let mut response = (
             self.0,
             Json(wire::HostedError {
-                code: self.1.into(),
+                code: self.1.as_str().into(),
                 message: self.2.into(),
             }),
         )
             .into_response();
         if matches!(
             self.1,
-            "lifecycle_busy" | "create_queue_full" | "create_queue_timeout"
+            HostedFailureCode::LifecycleBusy
+                | HostedFailureCode::CreateQueueFull
+                | HostedFailureCode::CreateQueueTimeout
         ) {
             http_error::set_retry_after(&mut response);
         }
@@ -155,35 +190,80 @@ impl IntoResponse for HostedFailure {
 impl From<HttpError> for HostedFailure {
     fn from(error: HttpError) -> Self {
         let message = error.message();
-        match error.api_error().code {
-            ErrorCode::BadRequest => Self(StatusCode::BAD_REQUEST, "invalid_request", message),
+        let error = error.api_error();
+        match error.code {
+            ErrorCode::BadRequest => Self(
+                StatusCode::BAD_REQUEST,
+                HostedFailureCode::InvalidRequest,
+                message,
+            ),
             ErrorCode::NotFound => Self::hidden(),
+            ErrorCode::CapacityExceeded => Self(
+                StatusCode::CONFLICT,
+                HostedFailureCode::Capacity,
+                if error
+                    .details
+                    .is_some_and(|details| details.resource.as_deref() == Some("disk"))
+                {
+                    "sandbox disk capacity reached"
+                } else {
+                    message
+                },
+            ),
             ErrorCode::Conflict => Self(
                 StatusCode::CONFLICT,
-                "conflict",
+                HostedFailureCode::Conflict,
                 "hosted operation conflicts with local state",
             ),
             ErrorCode::LifecycleBusy => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "lifecycle_busy",
-                "sandbox lifecycle workers are busy",
+                HostedFailureCode::LifecycleBusy,
+                message,
             ),
             ErrorCode::CreateQueueFull => Self(
                 StatusCode::TOO_MANY_REQUESTS,
-                "create_queue_full",
+                HostedFailureCode::CreateQueueFull,
                 "sandbox create queue is full",
             ),
             ErrorCode::CreateQueueTimeout => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "create_queue_timeout",
+                HostedFailureCode::CreateQueueTimeout,
                 "sandbox create worker wait expired",
             ),
             _ => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "service_unavailable",
+                HostedFailureCode::ServiceUnavailable,
                 "hosted result unavailable",
             ),
         }
+    }
+}
+
+#[test]
+fn hosted_error_codes_are_listed_in_the_schema() {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/hosted-v1/schema.json"
+    ))
+    .unwrap();
+    let listed = schema["$defs"]["HostedError"]["properties"]["code"]["enum"]
+        .as_array()
+        .unwrap();
+    for code in [
+        HostedFailureCode::InvalidRequest,
+        HostedFailureCode::PolicyDenied,
+        HostedFailureCode::NotFound,
+        HostedFailureCode::Capacity,
+        HostedFailureCode::Conflict,
+        HostedFailureCode::LifecycleBusy,
+        HostedFailureCode::CreateQueueFull,
+        HostedFailureCode::CreateQueueTimeout,
+        HostedFailureCode::ServiceUnavailable,
+    ] {
+        assert!(
+            listed.iter().any(|item| item == code.as_str()),
+            "{}",
+            code.as_str()
+        );
     }
 }
 
@@ -553,7 +633,7 @@ async fn wake(
     if pp_vmm::retained_cutover_held() {
         return Err(HostedFailure(
             StatusCode::SERVICE_UNAVAILABLE,
-            "lifecycle_busy",
+            HostedFailureCode::LifecycleBusy,
             "runtime upgrade in progress",
         ));
     }
@@ -643,7 +723,7 @@ async fn capacity(
         .await?;
     let capacity = capacity.ok_or(HostedFailure(
         StatusCode::SERVICE_UNAVAILABLE,
-        "service_unavailable",
+        HostedFailureCode::ServiceUnavailable,
         "host capacity unavailable",
     ))?;
     if let Some(power) = power {

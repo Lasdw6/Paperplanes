@@ -1598,15 +1598,16 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
     let socket = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
     let stopped = Arc::new(AtomicBool::new(false));
+    let disk_full = Arc::new(AtomicBool::new(true));
     let captures = Arc::new(Mutex::new(Vec::<Value>::new()));
     let reused = Arc::new(Mutex::new(Vec::<bool>::new()));
     let lookups = Arc::new(AtomicUsize::new(0));
     let missing = Arc::new(AtomicBool::new(false));
     let node = {
-        let (stopped, captures) = (stopped.clone(), captures.clone());
+        let (stopped, captures, disk_full) = (stopped.clone(), captures.clone(), disk_full.clone());
         let (lookups, missing, reused) = (lookups.clone(), missing.clone(), reused.clone());
         Router::new().route("/node", post(move |Json(frame): Json<Value>| {
-            let (stopped, captures) = (stopped.clone(), captures.clone());
+            let (stopped, captures, disk_full) = (stopped.clone(), captures.clone(), disk_full.clone());
             let (lookups, missing, reused) = (lookups.clone(), missing.clone(), reused.clone());
             async move {
                 let input = &frame["message"];
@@ -1623,6 +1624,9 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
                             .map(|saved| json!({saved["source"]["id"].as_str().unwrap():"asleep"})).unwrap_or(json!({})),
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "sleep" if disk_full.load(Ordering::SeqCst) => json!({
+                        "result":"host_capacity", "value":{"limit":100,"current":100,"resource":"disk"}
+                    }),
                     "sleep" => json!({"result":"ok"}),
                     "power" => json!({"result":"power","value":pp_api::power::SandboxPower {
                         generation: 1, boot: 1, power: pp_api::power::SleepState::Asleep, wake_reason: None,
@@ -1670,15 +1674,24 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
     let reply = request(&app, "PUT", "/hosted/v1/sleep-policy", MANAGEMENT, policy).await;
     assert_eq!(reply.status(), StatusCode::OK);
     let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, unique_create(0, 60)).await);
-    let reply = request(
-        &app,
-        "POST",
-        "/hosted/v1/sandboxes/sleep",
-        MANAGEMENT,
-        json!({"target":ready.target}),
-    )
-    .await;
-    assert_eq!(reply.status(), StatusCode::OK);
+    let sleep = || {
+        request(
+            &app,
+            "POST",
+            "/hosted/v1/sandboxes/sleep",
+            MANAGEMENT,
+            json!({"target":ready.target}),
+        )
+    };
+    let reply = sleep().await;
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    let failure: wire::HostedError =
+        serde_json::from_slice(&to_bytes(reply.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(failure.code, "capacity");
+    assert_eq!(failure.message, "sandbox disk capacity reached");
+    assert!(captures.lock().unwrap().is_empty());
+    disk_full.store(false, Ordering::SeqCst);
+    assert_eq!(sleep().await.status(), StatusCode::OK);
     // An explicit request gets its own backup, which then covers this sleep.
     let body = json!({"account_id":"acme","host_id":"host-1","sandbox_id":ready.target.sandbox_id});
     let capture = "/hosted/v1/snapshots/capture";

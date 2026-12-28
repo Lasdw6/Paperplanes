@@ -226,6 +226,7 @@ struct Machine {
     guest_operations: AtomicUsize,
     sleep_phase: std::sync::atomic::AtomicU8,
     sleep_demand: std::sync::atomic::AtomicU8,
+    wake_ready: AtomicBool,
     idle_sleep_cancelled: Mutex<u64>,
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
@@ -658,6 +659,7 @@ impl Firecracker {
         vmm.load_sleepers(sleepers).map_err(io::Error::other)?;
         vmm.load_reattached(survivors).map_err(io::Error::other)?;
         vmm.resume_interrupted_sleeps().map_err(io::Error::other)?;
+        vmm.recover_waking_guests().map_err(io::Error::other)?;
         if let Some(handoff) = handoff {
             handoff.acknowledge(&state, attached)?;
         }
@@ -682,15 +684,17 @@ impl Firecracker {
             let internal = record.owner == Some(MachineOwner::Internal);
             let clone_pending = internal || record.clone_initialized == Some(false);
             let warm_profile = record.warm_profile.clone();
+            let recovering_wake = sleep::reattaches_wake(&directory).map_err(driver_error)?;
             let backup_resume_failed = AtomicBool::new(false);
-            let paused = backup::recover_capture_pause(
-                id,
-                &directory,
-                record.uid,
-                &peer.state,
-                &backup_resume_failed,
-            )
-            .map_err(driver_error)?;
+            let paused = !recovering_wake
+                && backup::recover_capture_pause(
+                    id,
+                    &directory,
+                    record.uid,
+                    &peer.state,
+                    &backup_resume_failed,
+                )
+                .map_err(driver_error)?;
             let arc = Arc::new(Machine {
                 directory,
                 record,
@@ -702,6 +706,7 @@ impl Firecracker {
                 guest_operations: AtomicUsize::new(0),
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
+                wake_ready: AtomicBool::new(false),
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
@@ -731,6 +736,11 @@ impl Firecracker {
                         .watch(Arc::clone(&self.exit_events))
                         .map_err(driver_error)?;
                 }
+            }
+            if recovering_wake {
+                arc.guest_operations
+                    .store(sleep::BLOCK_GUESTS, Ordering::Release);
+                arc.set_sleep_state(Some(pp_api::power::SleepState::Waking));
             }
             let requested = saved_limit
                 .map(|limit| limit.refillable_credit_mib)
@@ -903,6 +913,7 @@ impl Firecracker {
             guest_operations: AtomicUsize::new(0),
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
+            wake_ready: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
@@ -1705,6 +1716,9 @@ impl Vmm for Firecracker {
             Instant::now() + sleep::SLEEP_OPERATION_WAIT,
             || Ok(()),
         )?;
+        if deleting {
+            self.stop_wake_for_delete(&vm)?;
+        }
         if let Some(state) = vm.sleep_state() {
             let readable = sleep::sleep_journal_readable(&vm.directory);
             let can_clean_up = deleting && (vm.removing.load(Ordering::Acquire) || !readable);
@@ -2898,7 +2912,7 @@ impl Machine {
             json!({"iface_id": "eth0"})
         };
         interface["host_dev_name"] = json!(self.record.network.tap());
-        interface["guest_mac"] = json!("02:00:00:00:00:02");
+        interface["guest_mac"] = json!(network::GUEST_MAC);
         self.api_checked("PUT", Network::API_PATH, interface, check)?;
         self.api_checked(
             "PUT",
@@ -3801,6 +3815,24 @@ fn recover_networks(
     // Fence the whole cohort before reading shared state or attempting
     // repairs. A per-sandbox error must not leave a later link open.
     let mut failure = None;
+    let waking: HashSet<_> = survivors
+        .iter()
+        .filter_map(|(_, record, peer)| {
+            match sleep::reattaches_wake(&instances.join(record.id.to_string())) {
+                Ok(true) => {
+                    if let Err(error) = fence_surviving_link(host_network, record, peer) {
+                        failure.get_or_insert(error);
+                    }
+                    Some(record.id)
+                }
+                Ok(false) => None,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    Some(record.id)
+                }
+            }
+        })
+        .collect();
     let mut internet = Vec::new();
     for (_, record, peer) in survivors {
         if recovery_egress(record).mode != pp_profile::EgressMode::Internet {
@@ -3856,6 +3888,11 @@ fn recover_networks(
             record
                 .network
                 .restore_namespace(&peer.network_namespace()?)?;
+            if waking.contains(&record.id) {
+                record
+                    .network
+                    .clear_interrupted_restore_probe(host_network)?;
+            }
             if recovery_egress(record).mode == pp_profile::EgressMode::Internet {
                 record.network.check_namespace_firewall(host_network)?;
             }
@@ -3901,6 +3938,7 @@ fn recover_networks(
             host_network,
             egress,
             idle_clone,
+            !waking.contains(&record.id),
             &off_policies,
             || fence_surviving_link(host_network, record, peer),
         ) {
@@ -3939,6 +3977,7 @@ fn recover_networks(
                 host_network,
                 &record.config.egress,
                 repair,
+                !waking.contains(&record.id),
                 || {
                     api(
                         &record.root.join("api.sock"),
@@ -3958,6 +3997,7 @@ fn recover_networks(
                 Err(fence_error) => {
                     failure.get_or_insert(fence_error);
                 }
+                // A waking sandbox rebuilds its policy before its link opens.
                 Ok(_) if network::internet_admission_error(&error).is_some() => {
                     tracing::warn!(sandbox = %record.id, %error, "sandbox internet remains fenced due to host internet capacity");
                 }
@@ -4039,15 +4079,17 @@ fn startup_inventory(
     let mut survivors = Vec::new();
     let mut departed = Vec::new();
     for physical in ids {
-        if sleep::has_marker(&instances.join(physical.to_string()))? {
-            if expected.contains_key(&physical) || survivor_populated(cgroups, physical)? {
+        let jail = instances.join(physical.to_string());
+        let populated = survivor_populated(cgroups, physical)?;
+        if sleep::has_marker(&jail)? && !(populated && sleep::reattaches_wake(&jail)?) {
+            if expected.contains_key(&physical) || populated {
                 return Err(io::Error::other(format!(
                     "parked VM {physical} conflicts with live inventory"
                 )));
             }
             continue;
         }
-        if !survivor_populated(cgroups, physical)? {
+        if !populated {
             departed.push(physical);
             continue;
         }
@@ -4056,7 +4098,6 @@ fn startup_inventory(
                 "VM {physical} is live despite a changed host boot ID"
             )));
         }
-        let jail = instances.join(physical.to_string());
         let path = jail.join("vm.json");
         let mut record: MachineRecord = read_json(&path).map_err(|error| {
             io::Error::other(format!(
@@ -4493,6 +4534,7 @@ mod tests {
             guest_operations: AtomicUsize::new(0),
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
+            wake_ready: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),

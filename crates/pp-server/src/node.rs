@@ -197,6 +197,7 @@ pub(crate) enum NodeReply {
     Activity(pp_api::power::SandboxActivity),
     SleepUnavailable,
     SleepBusy,
+    SleepStorageBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
     ColdWakeExhausted,
@@ -511,6 +512,7 @@ impl NodeClient {
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
+            NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
             NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
@@ -948,6 +950,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
+        Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
         Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
@@ -1298,6 +1301,21 @@ mod tests {
                 resource: None,
             }
         ));
+    }
+
+    #[test]
+    fn slow_checkpoint_storage_reaches_the_client_as_retryable() {
+        let reply = Envelope::new(reply_for(Err(VmmError::SleepStorageBusy)));
+        let wire = serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+        let Err(error) = NodeClient::decode_reply(wire) else {
+            panic!("storage pressure was accepted");
+        };
+        assert!(matches!(error, VmmError::SleepStorageBusy));
+        let response = axum::response::IntoResponse::into_response(
+            crate::http_error::HttpError::from(crate::runtime::RuntimeError::Driver(error)),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("retry-after"));
     }
 
     #[test]

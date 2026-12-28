@@ -1,7 +1,10 @@
 mod firewall;
 mod internet;
+#[cfg(test)]
+pub(super) use internet::LOW_INTERNET_CAPACITY;
 mod link_ioctl;
 mod pool;
+pub(super) mod restore_probe;
 
 pub(super) use pool::NetworkPool;
 
@@ -35,6 +38,9 @@ use uuid::Uuid;
 pub const TAP: &str = "tap0";
 pub const GUEST_IP: &str = "172.30.0.2";
 const GATEWAY: &str = "172.30.0.1";
+// Each sandbox has its own L2 segment. This address survives a rebuilt TAP.
+const GATEWAY_MAC: &str = "02:00:00:00:00:01";
+pub(super) const GUEST_MAC: &str = "02:00:00:00:00:02";
 const UPLINK: &str = "uplink";
 // Block special-use addresses as well as the runtime's transit subnet. Apply
 // before conntrack, and check again on the host after any destination NAT.
@@ -440,7 +446,7 @@ impl HostNetwork {
         }
     }
 
-    fn nft(&self, rules: &str) -> io::Result<()> {
+    pub(super) fn nft(&self, rules: &str) -> io::Result<()> {
         nft(&mut self.command("nft"), rules)
     }
 
@@ -868,9 +874,10 @@ impl Network {
             "netns",
             &self.namespace,
         ])?;
+        let tap = self.tap();
         self.ns_batch(host, &format!(
-            "tuntap add dev {} mode tap user {uid}\naddr add {GATEWAY}/30 dev {}\naddr add {}/30 dev {UPLINK}\n",
-            self.tap(), self.tap(), self.namespace_ip,
+            "tuntap add dev {tap} mode tap user {uid}\nlink set dev {tap} address {GATEWAY_MAC}\naddr add {GATEWAY}/30 dev {tap}\naddr add {}/30 dev {UPLINK}\n",
+            self.namespace_ip,
         ))?;
         host.ip(&[
             "addr",
@@ -1052,6 +1059,7 @@ impl Network {
         host: &HostNetwork,
         egress: &Egress,
         idle_clone: bool,
+        reopen_link: bool,
         cache: &OffPolicyCache,
         fence: impl FnOnce() -> io::Result<bool>,
     ) -> io::Result<()> {
@@ -1085,6 +1093,9 @@ impl Network {
             if !rules_match_expected(&expected) {
                 return Err(io::Error::other("could not verify restored Off firewall"));
             }
+        }
+        if !reopen_link {
+            return Ok(());
         }
         let reopen = if idle_clone {
             // An idle clone is host-owned and will be handed to a customer.
@@ -1123,6 +1134,7 @@ impl Network {
         host: &HostNetwork,
         egress: &Egress,
         repair: bool,
+        reopen_link: bool,
         configure_interface: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let dev = &self.host_dev;
@@ -1137,13 +1149,20 @@ impl Network {
             host.clear_conntrack(self.namespace_ip)?;
         }
         configure_interface()?;
+        if reopen_link {
+            self.open_verified_link(host)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_verified_link(&self, host: &HostNetwork) -> io::Result<()> {
         host.ip(&[
             "link",
             "set",
             "dev",
-            dev,
+            &self.host_dev,
             "alias",
-            &runtime_link_alias(dev),
+            &runtime_link_alias(&self.host_dev),
             "up",
         ])
     }
@@ -1517,7 +1536,7 @@ fn internet_guard_forward(dev: &str, connections: u32) -> String {
     )
 }
 
-fn internet_guard_table(device: &str) -> String {
+pub(super) fn internet_guard_table(device: &str) -> String {
     format!("paperplanes_{device}")
 }
 

@@ -1800,7 +1800,12 @@
             "invalid_request",
             "policy_denied",
             "conflict",
-            "unavailable"
+            "unavailable",
+            "capacity",
+            "lifecycle_busy",
+            "create_queue_full",
+            "create_queue_timeout",
+            "service_unavailable"
           ]
         },
         "message": {
