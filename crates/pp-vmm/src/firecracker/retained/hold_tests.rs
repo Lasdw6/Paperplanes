@@ -60,7 +60,7 @@ fn seed_archive(archive: &Path, id: Uuid) {
     fs::write(archive.join("disk"), DISK).unwrap();
 }
 
-fn fixture_driver(path: &Path) -> Firecracker {
+pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
     fs::create_dir(path.join("retained")).unwrap();
     let disk_budget = DiskBudget {
         bandwidth_mib_per_sec: NonZeroU32::MIN,

@@ -116,8 +116,11 @@ hosted disk on that node can be confirmed missing, so quota stays held and a
 drained upgrade is refused. The error names the directory. Copy the disk you
 need from its `root` directory, move the quarantined directory out of the
 instances directory, then retry. Apply the same procedure to an isolated
-`<id>.deleting` directory named by the upgrade check. The next check runs
-without a restart.
+`<id>.deleting` directory named by the upgrade check. A deletion directory
+with a readable `awake` marker can pass because startup retries its removal
+outside the live inventory. The next check runs without a restart. Resolve any quarantined sleeper with the current runtime
+before manually reinstalling an older binary. Older runtimes can treat its
+disk as missing and release the disk charge.
 
 Changing the `sleep` section in a profile file after the profile was first
 registered does not change the stored policy, including turning sleep off.
@@ -136,3 +139,23 @@ The tool records checkpoint bytes, the interval from pausing through image
 sync and verification, request latency, and neighbour exec latencies against
 an idle baseline. It requires memory restore on every wake. Keep VM size,
 host type, and storage conditions in the run metadata.
+
+
+## Testing held upgrades with KVM
+
+Use a dedicated warm-pool test fixture with a fresh sandbox filesystem for
+each case. A failed case can leave its sleeper behind. Select a single
+case with `-k NAME` when reusing the host with a newly prepared filesystem.
+Set `PP_TEST_SLEEP_KVM_DIR` to its
+root and set `PP_WARM_POOL_TEST_JAILER` and
+`PP_WARM_POOL_TEST_FIRECRACKER` to the fixture's binaries.
+Set `PP_TEST_SLEEP_WRITER` to the built `pp-vmm` test executable,
+`PP_TEST_RUNTIME_BINARY` to the installed runtime build and
+`PP_TEST_SLEEP_CANDIDATE` to a separately built compatible runtime. The
+incompatibility cases also use `PP_TEST_SLEEP_INCOMPATIBLE`, a runtime that
+advertises the same capability but rejects the checkpoint. Run the
+following from the repository root as a user with sudo access.
+
+```sh
+sudo --preserve-env=PP_TEST_SLEEP_KVM_DIR,PP_WARM_POOL_TEST_JAILER,PP_WARM_POOL_TEST_FIRECRACKER,PP_TEST_SLEEP_WRITER,PP_TEST_RUNTIME_BINARY,PP_TEST_SLEEP_CANDIDATE,PP_TEST_SLEEP_INCOMPATIBLE unshare --mount --propagation private env PP_TEST_SLEEP_REQUIRE_KVM=1 PYTHONPATH=install python3 -B -m unittest -v test_host_ops.CutoverTest -k executor_
+```

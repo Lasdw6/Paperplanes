@@ -360,6 +360,9 @@ pub enum LeaseStatus {
         lease: Option<VmLease>,
         expired: bool,
     },
+    Quarantined {
+        expired: bool,
+    },
     Missing,
 }
 

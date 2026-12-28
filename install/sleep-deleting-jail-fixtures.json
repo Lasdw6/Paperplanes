@@ -1,0 +1,42 @@
+[
+  {
+    "name": "no journal",
+    "journal": null,
+    "blocked": false
+  },
+  {
+    "name": "awake",
+    "journal": "{\"phase\":\"awake\"}",
+    "blocked": false
+  },
+  {
+    "name": "asleep",
+    "journal": "{\"phase\":\"asleep\"}",
+    "blocked": true
+  },
+  {
+    "name": "interrupted wake",
+    "journal": "{\"phase\":\"waking\"}",
+    "blocked": true
+  },
+  {
+    "name": "unknown phase",
+    "journal": "{\"phase\":\"future\"}",
+    "blocked": true
+  },
+  {
+    "name": "missing phase",
+    "journal": "{}",
+    "blocked": true
+  },
+  {
+    "name": "malformed journal",
+    "journal": "{\"phase\":\"awake\"",
+    "blocked": true
+  },
+  {
+    "name": "symlink to awake",
+    "journal": "{\"phase\":\"awake\"}",
+    "blocked": true
+  }
+]

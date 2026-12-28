@@ -373,12 +373,7 @@ fn read_journal(directory: &Path) -> io::Result<Option<Journal>> {
     let path = directory.join(JOURNAL);
     match fs::symlink_metadata(&path) {
         Ok(stat) if stat.is_file() && stat.uid() == 0 && stat.mode() & 0o077 == 0 => {
-            serde_json::from_reader(File::open(path)?)
-                .map(Some)
-                .map_err(|error| match error.io_error_kind() {
-                    Some(kind) => io::Error::new(kind, error),
-                    None => io::Error::new(io::ErrorKind::InvalidData, error),
-                })
+            decode_journal(fs::read(path))
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -387,6 +382,12 @@ fn read_journal(directory: &Path) -> io::Result<Option<Journal>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn decode_journal(bytes: io::Result<Vec<u8>>) -> io::Result<Option<Journal>> {
+    serde_json::from_slice(&bytes?)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 pub(super) fn has_marker(directory: &Path) -> io::Result<bool> {

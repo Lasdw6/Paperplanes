@@ -42,6 +42,31 @@ class UpgradeCompatTest(unittest.TestCase):
                 (jail / "sleep.json").write_text("partial state")
             compat.require_no_sleep_checkpoints(root)
 
+    def test_deleting_jail_checkpoint_guards_match_runtime_reader(self):
+        cases = json.loads(Path(__file__).with_name("sleep-deleting-jail-fixtures.json").read_text())
+        for case in cases:
+            with self.subTest(case=case["name"]), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                jail = root / "jails/firecracker/00000000-0000-4000-8000-000000000001.deleting"
+                jail.mkdir(parents=True)
+                marker = jail / "sleep.json"
+                if case["name"] == "symlink to awake":
+                    source = root / "journal"
+                    source.write_text(case["journal"])
+                    marker.symlink_to(source)
+                elif case["journal"] is not None:
+                    marker.write_text(case["journal"])
+                if case["blocked"]:
+                    with self.assertRaisesRegex(compat.SleepCheckpointRemovalPending, "removal in progress"):
+                        compat.sleep_checkpoint_ids(root, include_isolated=True)
+                else:
+                    try:
+                        sleepers = compat.sleep_checkpoint_ids(root, include_isolated=True)
+                    except compat.SleepCheckpointRemovalPending as error:
+                        self.fail(f"a deletion directory without a sleep checkpoint should pass: {error}")
+                    self.assertEqual(sleepers, set())
+                self.assertTrue(jail.exists())
+
     def test_staged_executables_must_match_the_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

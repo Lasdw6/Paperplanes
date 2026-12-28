@@ -1151,6 +1151,15 @@ fn sleep_cutover_fixture(test: &str, rollback: bool) {
                 policy.max_sleep_seconds = NonZeroU32::new(3600).unwrap();
                 vmm.sleep(id, policy).unwrap();
             }
+            "confirm-executor" => {
+                assert!(!crate::retained_cutover_held());
+                assert!(vmm.sandbox_power(id).unwrap().waiting_for_boot_confirmation);
+                assert!(matches!(
+                    vmm.wake(id, true),
+                    Err(VmmError::BootConfirmationRequired)
+                ));
+                assert!(!vmm.machine(id).unwrap().alive().unwrap());
+            }
             "held-executor" => {
                 assert!(crate::retained_cutover_held());
                 assert_eq!(

@@ -111,6 +111,36 @@ pub(super) fn expire_sleeping_lease(
     write_json(&path, &record)
 }
 
+#[derive(Deserialize)]
+struct HeldRecovery {
+    sandbox_id: Uuid,
+    lease: VmLease,
+}
+
+pub(super) fn held_recovery_lease(instances: &Path, sandbox: Uuid) -> io::Result<Option<VmLease>> {
+    let directory = instances.join(format!("{sandbox}.held-recovery"));
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata)
+            if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => return Err(io::Error::other("invalid held sleeper quarantine")),
+    }
+    let marker = directory.join("held-recovery.json");
+    let metadata = fs::symlink_metadata(&marker)?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("invalid held sleeper recovery record"));
+    }
+    let record: HeldRecovery = read_json(&marker)?;
+    if record.sandbox_id != sandbox || record.lease.revision == 0 || record.lease.expires_at_ms == 0
+    {
+        return Err(io::Error::other(
+            "invalid held sleeper recovery owner or lease",
+        ));
+    }
+    Ok(Some(record.lease))
+}
+
 impl Firecracker {
     pub(super) fn persist_initial_lease(
         &self,
@@ -284,6 +314,11 @@ impl Firecracker {
                 expired: record.expired,
             });
         }
+        if let Some(lease) = held_recovery_lease(&self.instances(), id).map_err(driver_error)? {
+            return Ok(LeaseStatus::Quarantined {
+                expired: unix_millis()? >= lease.expires_at_ms,
+            });
+        }
         verify_disk_missing(id, &self.retained_dir, &self.instances(), tracked.as_ref())
             .map_err(driver_error)?;
         Ok(LeaseStatus::Missing)
@@ -363,7 +398,11 @@ impl Firecracker {
     }
 
     pub(super) fn release_retained_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
-        if crate::retained_cutover_held() {
+        if crate::retained_cutover_held()
+            || held_recovery_lease(&self.instances(), id)
+                .map_err(driver_error)?
+                .is_some()
+        {
             return Ok(false);
         }
         let _disks = self.retained.lock().map_err(lock_error)?;
@@ -471,6 +510,11 @@ fn verify_disk_missing(
     instances: &Path,
     tracked: Option<&HashSet<Uuid>>,
 ) -> io::Result<()> {
+    if held_recovery_lease(instances, id)?.is_some() {
+        return Err(io::Error::other(
+            "quarantined sleeper needs operator recovery",
+        ));
+    }
     let name = id.to_string();
     let dir = retained.join(&name);
     for path in [
@@ -662,7 +706,7 @@ fn finish_delete(
 }
 
 #[cfg(test)]
-mod hold_tests;
+pub(in crate::firecracker) mod hold_tests;
 
 #[cfg(test)]
 mod tests {

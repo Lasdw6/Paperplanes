@@ -35,10 +35,31 @@ pub fn verify_sleep_cutover_for_rollback(
     verify_data: bool,
     rollback: bool,
 ) -> io::Result<String> {
-    sleep::cutover::verify(sandbox_dir, firecracker, verify_data, rollback)
+    sleep::cutover::verify(sandbox_dir, firecracker, verify_data, rollback, None)
+}
+
+pub fn verify_isolated_sleeper(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    physical: &str,
+    sandbox: &str,
+) -> io::Result<String> {
+    let physical = physical.parse().map_err(io::Error::other)?;
+    let sandbox = sandbox.parse().map_err(io::Error::other)?;
+    sleep::cutover::verify(
+        sandbox_dir,
+        firecracker,
+        true,
+        true,
+        Some((physical, sandbox)),
+    )
 }
 pub fn sleep_cutover_storage_error(error: &io::Error) -> bool {
     sleep::cutover::is_storage_error(error)
+}
+
+pub fn sleep_cutover_confirmed_damage(error: &io::Error) -> bool {
+    sleep::cutover::is_isolated_checkpoint_damage(error)
 }
 
 mod socket;
@@ -1827,6 +1848,14 @@ impl Vmm for Firecracker {
     }
 
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        if retained::held_recovery_lease(&self.instances(), id)
+            .map_err(driver_error)?
+            .is_some()
+        {
+            return Err(VmmError::Driver(
+                "quarantined sleeper needs operator recovery".into(),
+            ));
+        }
         if crate::retained_cutover_held() {
             // Under the hold, even a concurrent retirement must leave its
             // archive for a later delete after cutover.
