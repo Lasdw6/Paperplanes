@@ -1730,6 +1730,7 @@ mod tests {
             guest_operations: 0.into(),
             sleep_phase: 0.into(),
             sleep_demand: 0.into(),
+            wake_ready: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),

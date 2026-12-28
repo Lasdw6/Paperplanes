@@ -12,36 +12,62 @@ use std::{
 const PROBE_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const TABLE: &str = "paperplanes_restore_probe";
 
+pub(in crate::firecracker) struct RestoreProbe<'a> {
+    resources: ProbeResources<'a>,
+    socket: Socket,
+    sequence: u16,
+    content: u64,
+}
+
+struct ProbeResources<'a> {
+    network: &'a Network,
+    host: &'a HostNetwork,
+    address: String,
+    counter_installed: bool,
+}
+
+impl Drop for ProbeResources<'_> {
+    fn drop(&mut self) {
+        if self.counter_installed
+            && let Err(error) = self
+                .network
+                .install_policy(self.host, &format!("destroy table inet {TABLE}"))
+        {
+            tracing::warn!(%error, "could not remove wake probe counter");
+        }
+        if let Err(error) = self.network.ns(
+            self.host,
+            &["ip", "addr", "del", &self.address, "dev", "lo"],
+        ) {
+            tracing::warn!(%error, "could not remove wake probe address");
+        }
+    }
+}
+
 impl Network {
-    pub(in crate::firecracker) fn verify_restored_egress(
-        &self,
-        host: &HostNetwork,
+    pub(in crate::firecracker) fn prepare_restore_probe<'a>(
+        &'a self,
+        host: &'a HostNetwork,
         egress: &Egress,
-    ) -> io::Result<()> {
-        if egress.mode != EgressMode::Internet {
-            return Ok(());
+    ) -> io::Result<Option<RestoreProbe<'a>>> {
+        if egress.mode != EgressMode::Internet && egress.allowlist.is_empty() {
+            return Ok(None);
         }
         if link_is_up(&self.host_dev)? {
             return Err(io::Error::other(
                 "sandbox uplink is not fenced for the restore probe",
             ));
         }
-        // Start with the gateway address when resolving the guest. The ARP
-        // request also replaces any gateway MAC saved by an older runtime.
-        let addr = format!("{PROBE_IP}/32");
-        self.ns(host, &["ip", "addr", "add", &addr, "dev", "lo"])?;
-        let result = self.probe_restored_egress(host);
-        let cleanup = self.ns(host, &["ip", "addr", "del", &addr, "dev", "lo"]);
-        result.and(cleanup)
-    }
-
-    fn probe_restored_egress(&self, host: &HostNetwork) -> io::Result<()> {
-        self.ns(
+        let address = format!("{PROBE_IP}/32");
+        self.ns(host, &["ip", "addr", "add", &address, "dev", "lo"])?;
+        let mut probe = ProbeResources {
+            network: self,
             host,
-            &["ip", "neigh", "flush", "to", GUEST_IP, "dev", self.tap()],
-        )?;
-        let namespace = File::open(self.path())?;
-        let tap = self.tap().to_owned();
+            address,
+            counter_installed: false,
+        };
+        let namespace = File::open(probe.network.path())?;
+        let tap = probe.network.tap().to_owned();
         // Keep the node worker in the host namespace. The socket stays in
         // the network namespace where it was created.
         let socket = thread::Builder::new()
@@ -61,8 +87,8 @@ impl Network {
         let content = u64::from_be_bytes(bytes[2..10].try_into().expect("eight nonce bytes"));
         // Observe the reply before the regular firewall discards it. This
         // counter neither accepts traffic nor changes the egress policy.
-        let tap = self.tap();
-        self.install_policy(host, &format!(
+        let tap = probe.network.tap();
+        probe.network.install_policy(probe.host, &format!(
             "table inet {TABLE} {{
                 counter observed {{}}
                 chain observe {{
@@ -71,48 +97,76 @@ impl Network {
                 }}
             }}"
         ))?;
-        let result = (|| {
-            let mut request = [0; 16];
-            request[0] = 8; // ICMP echo request. Linux fills the identifier and checksum.
-            request[6..8].copy_from_slice(&sequence.to_be_bytes());
-            request[8..].copy_from_slice(&content.to_be_bytes());
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                socket.send(&request)?;
-                let wait = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(wait.min(Duration::from_millis(150)));
-                let reply = output(host.command("ip").args([
-                    "netns",
-                    "exec",
-                    &self.namespace,
-                    "nft",
-                    "-j",
-                    "list",
-                    "counter",
-                    "inet",
-                    TABLE,
-                    "observed",
-                ]))?;
-                let reply: serde_json::Value = serde_json::from_slice(&reply)?;
-                if reply["nftables"].as_array().is_some_and(|items| {
-                    items.iter().any(|item| {
-                        item["counter"]["packets"]
-                            .as_u64()
-                            .is_some_and(|value| value > 0)
-                    })
-                }) {
-                    return Ok(());
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "restored guest did not reply over the fenced TAP",
-                    ));
-                }
+        probe.counter_installed = true;
+        Ok(Some(RestoreProbe {
+            resources: probe,
+            socket,
+            sequence,
+            content,
+        }))
+    }
+}
+
+impl RestoreProbe<'_> {
+    pub(in crate::firecracker) fn observe(&self) -> io::Result<bool> {
+        // Resolve the guest after Wake so the ARP request replaces any
+        // gateway MAC cached by the restored guest.
+        self.resources.network.ns(
+            self.resources.host,
+            &[
+                "ip",
+                "neigh",
+                "flush",
+                "to",
+                GUEST_IP,
+                "dev",
+                self.resources.network.tap(),
+            ],
+        )?;
+        let mut request = [0; 16];
+        request[0] = 8; // Linux fills in the ICMP identifier and checksum.
+        request[6..8].copy_from_slice(&self.sequence.to_be_bytes());
+        request[8..].copy_from_slice(&self.content.to_be_bytes());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut send_at = Instant::now();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
             }
-        })();
-        let cleanup = self.install_policy(host, &format!("destroy table inet {TABLE}"));
-        result.and(cleanup)
+            if now >= send_at {
+                self.socket.send(&request)?;
+                send_at = now + Duration::from_millis(150);
+            }
+            let reply = output(self.resources.host.command("ip").args([
+                "netns",
+                "exec",
+                &self.resources.network.namespace,
+                "nft",
+                "-j",
+                "list",
+                "counter",
+                "inet",
+                TABLE,
+                "observed",
+            ]))?;
+            let reply: serde_json::Value = serde_json::from_slice(&reply)?;
+            if reply["nftables"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["counter"]["packets"]
+                        .as_u64()
+                        .is_some_and(|value| value > 0)
+                })
+            }) {
+                return Ok(true);
+            }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(15)),
+            );
+        }
     }
 }
 

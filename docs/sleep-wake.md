@@ -75,11 +75,13 @@ same boot. Hosted sandboxes automatically start from disk if the memory
 checkpoint is unusable. Standalone callers give explicit consent. The
 restored guest must acknowledge a forced kernel reseed with fresh
 host entropy and a synchronized clock before network and guest access
-reopen. For internet-enabled sandboxes the node also checks an IPv4
-round trip through the guest's gateway while its uplink is still down.
-The probe stays on the sandbox TAP and leaves the egress rules in place. New TAPs keep the same gateway MAC,
-and the probe refreshes old cached gateway addresses. If wake cannot be
-confirmed, the runtime stops the restored VM before allowing a disk boot. Hosted disk boots retry up to three times
+reopen. Sandboxes with internet access or an egress allowlist refresh
+the guest's gateway address and check an IPv4 round trip while the uplink
+is fenced. New TAPs keep the same gateway MAC. The probe stays on the
+sandbox TAP and leaves egress rules in place. A missing reply logs a
+warning and the node opens the uplink with the restored memory intact.
+If the guest cannot acknowledge wake, the runtime stops the restored VM
+before allowing a disk boot. Hosted disk boots retry up to three times
 with growing delays. An explicit management wake can start a new attempt
 after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`

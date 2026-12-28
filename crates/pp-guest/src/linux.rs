@@ -717,18 +717,7 @@ fn background_processes() -> io::Result<usize> {
 fn cpu_busy_percent() -> io::Result<u8> {
     fn sample() -> io::Result<(u64, u64)> {
         let stat = fs::read_to_string("/proc/stat")?;
-        let values = stat
-            .lines()
-            .next()
-            .ok_or(io::ErrorKind::InvalidData)?
-            .split_ascii_whitespace()
-            .skip(1)
-            .take(8)
-            .map(str::parse::<u64>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(io::Error::other)?;
-        let idle = *values.get(3).ok_or(io::ErrorKind::InvalidData)?;
-        Ok((values.into_iter().sum(), idle))
+        cpu_ticks(stat.lines().next().ok_or(io::ErrorKind::InvalidData)?)
     }
     let before = sample()?;
     std::thread::sleep(std::time::Duration::from_millis(750));
@@ -738,12 +727,39 @@ fn cpu_busy_percent() -> io::Result<u8> {
         .checked_sub(before.0)
         .filter(|elapsed| *elapsed > 0)
         .ok_or(io::ErrorKind::InvalidData)?;
-    let idle = after
+    let busy = after
         .1
         .checked_sub(before.1)
-        .filter(|idle| *idle <= elapsed)
+        .filter(|busy| *busy <= elapsed)
         .ok_or(io::ErrorKind::InvalidData)?;
-    Ok(((elapsed - idle).saturating_mul(100).div_ceil(elapsed)) as u8)
+    Ok(busy.saturating_mul(100).div_ceil(elapsed) as u8)
+}
+
+fn cpu_ticks(line: &str) -> io::Result<(u64, u64)> {
+    let mut fields = line.split_ascii_whitespace();
+    if fields.next() != Some("cpu") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut ticks = [0_u64; 8];
+    for tick in &mut ticks {
+        *tick = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+    }
+    // user, nice, system, idle, iowait, irq, softirq, steal. Linux
+    // already includes guest and guest_nice in user and nice.
+    let [user, nice, system, _, _, irq, softirq, _] = ticks;
+    Ok((ticks.iter().sum(), user + nice + system + irq + softirq))
+}
+
+#[test]
+fn cpu_sample_counts_guest_work_and_excludes_wait_and_steal() {
+    assert_eq!(
+        cpu_ticks("cpu 5 1 3 100 200 2 4 300 5 1").unwrap(),
+        (615, 15)
+    );
+    assert!(cpu_ticks("cpu 5 1 3 100").is_err());
 }
 
 fn tcp_may_be_active() -> io::Result<bool> {
