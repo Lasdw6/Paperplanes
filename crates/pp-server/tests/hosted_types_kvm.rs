@@ -5,7 +5,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
-use pp_api::{ExecRequest, ExecResult};
+use pp_api::{ExecRequest, ExecResult, WarmPoolStatus};
 use pp_guest::{Reply, Request as GuestRequest};
 use pp_server::{
     HostedLifecycle, HostedManagementCredentials, NodeClient, RuntimeToken, hosted_lifecycle,
@@ -25,6 +25,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::Arc,
+    time::Duration,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -174,6 +175,32 @@ impl Fixture {
         }
     }
 
+    async fn wait_for_agent_warm_pool(&self) {
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let healthy = self
+                    .vmm
+                    .warm_pool_health()
+                    .get("agent")
+                    .is_some_and(|status| status.status == WarmPoolStatus::Ready);
+                if healthy
+                    && self
+                        .vmm
+                        .diagnostics()
+                        .unwrap()
+                        .instances
+                        .iter()
+                        .any(|vm| vm.internal)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the open Agent warm pool did not become ready");
+    }
+
     async fn browser(&self) -> Sandbox<'_> {
         self.put_and_create(&fixtures()["runtime_put"]).await
     }
@@ -241,7 +268,15 @@ async fn response(
 
 impl Sandbox<'_> {
     fn record(&self) -> Value {
-        let path = self.jails.join(self.id.to_string()).join("vm.json");
+        let vm = self
+            .vmm
+            .diagnostics()
+            .unwrap()
+            .instances
+            .into_iter()
+            .find(|vm| vm.sandbox_id == self.id)
+            .expect("sandbox instance");
+        let path = self.jails.join(vm.instance_id.to_string()).join("vm.json");
         serde_json::from_slice(&fs::read(&path).unwrap_or_else(|err| panic!("{path:?}: {err}")))
             .unwrap()
     }
@@ -369,6 +404,7 @@ async fn blocked_type_cannot_reach_internet_with_open_control_on_same_node() {
 #[ignore = "requires KVM, a routed test peer and the isolated warm pool fixture"]
 async fn blocked_type_at_agent_size_cannot_use_the_open_agent_warm_pool() {
     let fixture = Fixture::open(true).await;
+    fixture.wait_for_agent_warm_pool().await;
     let agent = fixture.create("agent", "enrolled-agent-r1").await;
     assert_eq!(agent.record()["warm_profile"], "agent");
     assert_eq!(agent.run("test -e /root/agent-warm-pool").exit_code, 0);
