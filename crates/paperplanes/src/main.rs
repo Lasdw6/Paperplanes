@@ -32,6 +32,18 @@ struct Cli {
 enum Command {
     /// Run the runtime's schema migration on a disposable SQLite database.
     CheckState { database: PathBuf },
+    /// Verify held hosted sleep checkpoints without starting the node.
+    #[cfg(target_os = "linux")]
+    CheckSleepCutover {
+        sandbox_dir: PathBuf,
+        #[arg(long)]
+        metadata_only: bool,
+        /// Verify previous-boot evidence during rollback with the original binary.
+        #[arg(long)]
+        rollback: bool,
+        #[arg(long, default_value = "/usr/local/bin/firecracker")]
+        firecracker: PathBuf,
+    },
     /// Run the HTTP API and local scheduler.
     Server {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -220,6 +232,9 @@ enum Command {
         /// Report whether this build honors the retained-disk cutover hold.
         #[arg(long, conflicts_with = "upgrade_compat")]
         retained_cutover_hold: bool,
+        /// Report the verified sleep checkpoint protocol supported by this build.
+        #[arg(long, conflicts_with_all = ["upgrade_compat", "retained_cutover_hold"])]
+        sleep_cutover: bool,
     },
 }
 
@@ -240,7 +255,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
     }
     let targets = tracing_targets(std::env::var("RUST_LOG").as_deref().unwrap_or(""));
-    let log_writer = if matches!(&cli.command, Command::BackupGc { .. }) {
+    let structured_stdout = matches!(&cli.command, Command::BackupGc { .. });
+    #[cfg(target_os = "linux")]
+    let structured_stdout =
+        structured_stdout || matches!(&cli.command, Command::CheckSleepCutover { .. });
+    let log_writer = if structured_stdout {
         tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr)
     } else {
         tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stdout)
@@ -272,6 +291,34 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 );
             }
             Store::open_checked(&database, INSTALLATION_ACCOUNT)?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::CheckSleepCutover {
+            sandbox_dir,
+            firecracker,
+            metadata_only,
+            rollback,
+        } => {
+            match pp_vmm::firecracker::verify_sleep_cutover_for_rollback(
+                &sandbox_dir,
+                &firecracker,
+                !metadata_only,
+                rollback,
+            ) {
+                Ok(evidence) => println!("{evidence}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(
+                        if pp_vmm::firecracker::sleep_cutover_storage_error(&error) {
+                            75
+                        } else if error.kind() == io::ErrorKind::WouldBlock {
+                            76
+                        } else {
+                            1
+                        },
+                    );
+                }
+            }
         }
         Command::Server {
             bind,
@@ -628,7 +675,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Command::Version {
             upgrade_compat,
             retained_cutover_hold,
+            sleep_cutover,
         } => {
+            if sleep_cutover {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                println!("{}", pp_vmm::firecracker::SLEEP_CHECKPOINT_FORMAT);
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                println!("0");
+                return Ok(());
+            }
             if retained_cutover_hold {
                 println!("{}", if cfg!(target_os = "linux") { 2 } else { 0 });
                 return Ok(());

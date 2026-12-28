@@ -100,8 +100,14 @@ VM. Firecracker can still map the unlinked memory file until it exits.
 Sleeping images are local only. Configured backups clone the quiescent
 writable disk and upload it in the background. Sleeping lease expiry
 discards the memory image and retains the disk for final backup and release.
-A sleeping sandbox blocks a runtime upgrade. Wake or delete sleeping
-sandboxes before upgrading the runtime.
+A hosted upgrade can carry a sleeping checkpoint when both runtimes
+verify the same checkpoint and the release preserves the guest protocol,
+kernel, Firecracker, and catalog formats. Start while the checkpoint and
+lease have time for the required storage checks. A near-expiry checkpoint
+or a sleep or wake in progress can delay or block cutover. Resolve an
+incompatible checkpoint while the runtime is online. If the host reboots
+during a held cutover, the executor rolls back to the previous runtime and
+the hosted wake path requires its usual after-reboot confirmation.
 
 At startup, a jail with damaged records is renamed to
 `<id>.quarantined-<id>` in the instances directory instead of being deleted.
@@ -109,7 +115,9 @@ It keeps its disk. If its sandbox cannot be identified from any record, no
 hosted disk on that node can be confirmed missing, so quota stays held and a
 drained upgrade is refused. The error names the directory. Copy the disk you
 need from its `root` directory, move the quarantined directory out of the
-instances directory, then retry. The next check runs without a restart.
+instances directory, then retry. Apply the same procedure to an isolated
+`<id>.deleting` directory named by the upgrade check. The next check runs
+without a restart.
 
 Changing the `sleep` section in a profile file after the profile was first
 registered does not change the stored policy, including turning sleep off.

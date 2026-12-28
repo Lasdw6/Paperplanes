@@ -56,6 +56,7 @@ struct IdleSleepFixture {
     hold: Mutex<Option<IdleSleepGate>>,
     explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
     wake_gate: Mutex<Option<IdleSleepGate>>,
+    quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     busy_wakes: AtomicUsize,
     busy_backups: AtomicUsize,
@@ -107,16 +108,7 @@ impl IdleSleepFixture {
     ) -> Result<(), VmmError> {
         let id = gate.id;
         self.preparing.lock().unwrap().insert(id);
-        let result = gate
-            .entered
-            .send(())
-            .map_err(|_| driver_error("idle test exited before the probe"))
-            .and_then(|()| {
-                gate.release
-                    .recv_timeout(Duration::from_secs(5))
-                    .map_err(driver_error)
-            })
-            .and_then(|()| finish());
+        let result = gate.wait().and_then(|()| finish());
         self.events.lock().unwrap().push((id, event));
         self.preparing.lock().unwrap().remove(&id);
         self.completed.notify_all();
@@ -136,6 +128,17 @@ struct IdleSleepGate {
     id: Uuid,
     entered: oneshot::Sender<()>,
     release: mpsc::Receiver<()>,
+}
+
+impl IdleSleepGate {
+    fn wait(self) -> Result<(), VmmError> {
+        self.entered
+            .send(())
+            .map_err(|_| driver_error("idle test exited before the probe"))?;
+        self.release
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(driver_error)
+    }
 }
 
 struct TestVmm {
@@ -400,10 +403,20 @@ impl Vmm for TestVmm {
         let fixture = self.idle_sleep.as_ref().unwrap();
         let preparing = fixture.preparing.lock().unwrap();
         fixture.waiter.notify_one();
-        let _guard = fixture
-            .completed
-            .wait_while(preparing, |running| running.contains(&id))
-            .unwrap();
+        drop(
+            fixture
+                .completed
+                .wait_while(preparing, |running| running.contains(&id))
+                .unwrap(),
+        );
+        let gate = fixture
+            .quiescence_gate
+            .lock()
+            .unwrap()
+            .take_if(|gate| gate.id == id);
+        if let Some(gate) = gate {
+            gate.wait()?;
+        }
         Ok(())
     }
 
@@ -3107,43 +3120,71 @@ async fn idle_hosted_delete_rechecks_the_cutover_hold_after_waiting() {
         *fixture.control.events.lock().unwrap(),
         [(id, "attempt_finished")]
     );
-    let runtime = Arc::clone(&fixture.state.runtime);
-    let lookup = target.clone();
-    spawn_blocking(move || {
-        let store = runtime.read_store().unwrap();
-        assert!(store.hosted_record(&lookup).unwrap().is_some());
-        let (_, deleted) = store.sandbox(id).unwrap().unwrap();
-        assert!(!deleted);
-        let receipt = store
-            .hosted_receipt::<hosted::DeleteOutcome>(pp_store::HostedMutation {
-                account_id: &lookup.account_id,
-                host_id: &lookup.host_id,
-                purpose: "delete",
-                resource: "",
-                id: "cutover-delete",
-                fingerprint: &[0; 32],
-            })
-            .unwrap();
-        assert!(matches!(receipt, pp_store::HostedReceipt::Missing));
-    })
-    .await
-    .unwrap();
+    let assert_no_delete = || {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let lookup = target.clone();
+        spawn_blocking(move || {
+            let store = runtime.read_store().unwrap();
+            assert!(store.hosted_record(&lookup).unwrap().is_some());
+            let (_, deleted) = store.sandbox(id).unwrap().unwrap();
+            assert!(!deleted);
+            let receipt = store
+                .hosted_receipt::<hosted::DeleteOutcome>(pp_store::HostedMutation {
+                    account_id: &lookup.account_id,
+                    host_id: &lookup.host_id,
+                    purpose: "delete",
+                    resource: "",
+                    id: "cutover-delete",
+                    fingerprint: &[0; 32],
+                })
+                .unwrap();
+            assert!(matches!(receipt, pp_store::HostedReceipt::Missing));
+        })
+    };
+    assert_no_delete().await.unwrap();
 
+    // Repeat with an already-committed checkpoint. Pause the node's
+    // quiescence reply until the operation hold appears.
     fs::remove_file(&marker).unwrap();
     fixture.control.events.lock().unwrap().clear();
-    let (sleep, resume) = fixture.prepare(id).await;
-    let deleted = delete();
-    fixture.cancellation().await;
-    resume.send(()).unwrap();
-    sleep.await.unwrap();
+    fixture.run(fixture.claim().await).await.unwrap();
+    let parked_at = fixture.control.parked.lock().unwrap()[&id];
+    let jail = fixture._directory.path().join(id.to_string()).join("jail");
+    let disk = jail.join("rootfs-upper.ext4");
+    let checkpoint = jail.join("sleep-memory");
+    fs::write(&disk, b"writable disk contents").unwrap();
+    fs::write(&checkpoint, b"saved memory contents").unwrap();
+
+    let (waiting, finish) = IdleSleepFixture::hold_next(&fixture.control.quiescence_gate, id);
+    let rejected = delete();
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::write(&marker, b"cutover").unwrap();
+    finish.send(()).unwrap();
     assert!(matches!(
-        deleted.await.unwrap().unwrap(),
+        rejected.await.unwrap(),
+        Err(RuntimeError::Conflict(
+            "retained disk cutover hold is active"
+        ))
+    ));
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+    assert_eq!(fixture.control.parked.lock().unwrap()[&id], parked_at);
+    assert_eq!(fs::read(&disk).unwrap(), b"writable disk contents");
+    assert_eq!(fs::read(&checkpoint).unwrap(), b"saved memory contents");
+    assert_no_delete().await.unwrap();
+
+    fs::remove_file(&marker).unwrap();
+    assert!(matches!(
+        delete().await.unwrap().unwrap(),
         hosted::DeleteOutcome::Absent { .. }
     ));
     assert_eq!(
         *fixture.control.events.lock().unwrap(),
-        [(id, "attempt_finished"), (id, "backup"), (id, "delete"),]
+        [(id, "backup"), (id, "delete")]
     );
+    assert!(!disk.exists() && !checkpoint.exists());
 }
 
 fn idle_request_budget() -> hosted::Budget {

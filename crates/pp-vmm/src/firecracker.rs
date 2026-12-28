@@ -11,6 +11,36 @@ mod reaper;
 mod retained;
 mod rootfs;
 mod sleep;
+
+/// On-disk format understood by both sides of a held hosted cutover.
+/// A runtime author changing the journal, published evidence, saved CPU/device
+/// state interpretation, or the guest resume protocol must check the format-1
+/// fixture and bump this version for an incompatible reader or writer.
+pub const SLEEP_CHECKPOINT_FORMAT: u32 = 1;
+
+/// Verify the stopped sleep inventory using this build's checkpoint reader.
+pub fn verify_sleep_cutover(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    verify_data: bool,
+) -> io::Result<String> {
+    verify_sleep_cutover_for_rollback(sandbox_dir, firecracker, verify_data, false)
+}
+
+/// During a fenced rollback the original reader can verify a previous boot's
+/// files. The node still requires boot confirmation before starting the guest.
+pub fn verify_sleep_cutover_for_rollback(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    verify_data: bool,
+    rollback: bool,
+) -> io::Result<String> {
+    sleep::cutover::verify(sandbox_dir, firecracker, verify_data, rollback)
+}
+pub fn sleep_cutover_storage_error(error: &io::Error) -> bool {
+    sleep::cutover::is_storage_error(error)
+}
+
 mod socket;
 mod storage_command;
 mod upgrade_handoff;
@@ -432,12 +462,7 @@ impl Firecracker {
                 "expected Firecracker {FIRECRACKER_VERSION}, found {version}"
             )));
         }
-        let cpu_model = fs::read_to_string("/proc/cpuinfo")?
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(key, _)| key.trim() == "model name")
-            .map(|(_, value)| value.trim().to_owned())
-            .ok_or_else(|| io::Error::other("cannot determine host CPU model"))?;
+        let cpu_model = host_cpu_model()?;
         fs::create_dir_all(state)?;
         let state = state.canonicalize()?;
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
@@ -1107,6 +1132,9 @@ impl Firecracker {
     // The lifecycle guard is held by the caller. Fence adoption under the
     // admission lock before cleaning up any resource used by this reservation.
     fn remove_locked(&self, id: Uuid, machine: &Arc<Machine>, stop: bool) -> Result<(), VmmError> {
+        if machine.sleep_state().is_some() && crate::retained_cutover_held() {
+            return Err(VmmError::SleepBusy);
+        }
         {
             let machines = self.machines()?;
             if !machines
@@ -3625,6 +3653,15 @@ fn cleanup_snapshot_staging(snapshots: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn host_cpu_model() -> io::Result<String> {
+    fs::read_to_string("/proc/cpuinfo")?
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.trim() == "model name")
+        .map(|(_, value)| value.trim().to_owned())
+        .ok_or_else(|| io::Error::other("cannot determine host CPU model"))
+}
+
 fn validate_machine_record(dir: &Path, id: Uuid, record: &MachineRecord) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(metadata)
@@ -4451,7 +4488,7 @@ mod tests {
         }
     }
 
-    fn agent_config() -> MachineConfig {
+    pub(super) fn agent_config() -> MachineConfig {
         let profile = pp_profile::built_in_profiles()
             .unwrap()
             .into_iter()

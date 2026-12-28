@@ -1,0 +1,487 @@
+use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Serialize)]
+struct Sleeper {
+    sandbox_id: Uuid,
+    lease: VmLease,
+    disk_mib: u64,
+    checkpoint_expires_at_ms: u64,
+    boot_id: Uuid,
+    guest_protocol: u32,
+    verify_bytes: u64,
+    // Keep proofs opaque to the executor. It compares them without interpreting
+    // node file formats, inode stamps, or the checkpoint digest.
+    evidence: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct HeldSleeper {
+    sandbox_id: Uuid,
+}
+
+pub(super) fn held_cohort() -> io::Result<HashMap<Uuid, Uuid>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Hold {
+        Sleepers {
+            sleepers: HashMap<Uuid, HeldSleeper>,
+        },
+        Retained(String),
+    }
+
+    let path = Path::new(crate::RETAINED_CUTOVER_FILE);
+    let hold = match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 =>
+        {
+            read_json(path)?
+        }
+        Ok(_) => return Err(io::Error::other("unsafe retained cutover hold")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(extra) = std::env::var_os("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD") else {
+                return Ok(HashMap::new());
+            };
+            let Ok(hold) = read_json(Path::new(&extra)) else {
+                return Ok(HashMap::new());
+            };
+            hold
+        }
+        Err(error) => return Err(error),
+    };
+    match hold {
+        Hold::Sleepers { sleepers } => Ok(sleepers
+            .into_iter()
+            .map(|(instance, sleeper)| (instance, sleeper.sandbox_id))
+            .collect()),
+        Hold::Retained(operation) if !operation.is_empty() => Ok(HashMap::new()),
+        Hold::Retained(_) => Err(io::Error::other("invalid retained cutover hold")),
+    }
+}
+
+/// Read the current sleeper cohort and validate an unspent checkpoint without
+/// the node mutating, normalizing, or waking any jail.
+pub(in crate::firecracker) fn verify(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    verify_data: bool,
+    rollback: bool,
+) -> io::Result<String> {
+    let firecracker = firecracker.canonicalize()?;
+    let name = firecracker
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid Firecracker path"))?;
+    let instances = sandbox_dir.join("jails").join(name);
+    let check = CheckpointCheck {
+        cgroups: host::cgroup_root(),
+        boot: crate::machine_boot_id()?,
+        metadata: SnapshotMetadata {
+            format_version: SNAPSHOT_FORMAT_VERSION.into(),
+            vmm: "firecracker".into(),
+            vmm_version: FIRECRACKER_VERSION.into(),
+            cpu_model: host_cpu_model()?,
+        },
+        firecracker,
+        verify_data,
+        rollback,
+        verified_bases: rootfs::VerifiedBases::default(),
+    };
+    let mut sleepers = BTreeMap::new();
+    let mut identities = HashSet::new();
+    let mut slots = HashSet::new();
+
+    for entry in fs::read_dir(&instances)? {
+        let entry = entry?;
+        let path = entry.path();
+        let filename = entry.file_name();
+        if filename.to_string_lossy().contains(".quarantined-")
+            || filename.to_string_lossy().ends_with(".deleting")
+        {
+            if read_journal(&path)?.is_some_and(|journal| journal.phase != Phase::Awake) {
+                return Err(io::Error::other(format!(
+                    "unresolved sleep checkpoint in {}; see the isolated-jail recovery steps in docs/sleep-wake.md",
+                    path.display()
+                )));
+            }
+            continue;
+        }
+        let Some(physical) = filename.to_str().and_then(|name| name.parse::<Uuid>().ok()) else {
+            continue;
+        };
+        let Some(journal) = read_journal(&path)? else {
+            continue;
+        };
+        if journal.phase == Phase::Awake {
+            continue;
+        }
+        let (record, sleeper) = check.sleeper(&path, physical, &journal).map_err(|error| {
+            let kind = if is_storage_error(&error) {
+                io::ErrorKind::TimedOut
+            } else {
+                error.kind()
+            };
+            io::Error::new(kind, format!("sandbox {}: {error}", journal.id))
+        })?;
+        if !identities.insert(sleeper.sandbox_id) || !slots.insert(record.slot) {
+            return Err(io::Error::other(format!(
+                "duplicate sleeping sandbox {}",
+                journal.id
+            )));
+        }
+        sleepers.insert(physical, sleeper);
+    }
+    serde_json::to_string(&sleepers).map_err(io::Error::other)
+}
+
+/// A missing checkpoint component or invalid record needs investigation.
+/// Device and transport read failures can be retried with the hold in place.
+pub(in crate::firecracker) fn is_storage_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+        || error.raw_os_error().is_some_and(|errno| {
+            !matches!(
+                errno,
+                libc::ENOENT | libc::ENOTDIR | libc::EISDIR | libc::ELOOP
+            )
+        })
+}
+
+struct CheckpointCheck {
+    cgroups: PathBuf,
+    boot: Uuid,
+    metadata: SnapshotMetadata,
+    firecracker: PathBuf,
+    verify_data: bool,
+    rollback: bool,
+    verified_bases: rootfs::VerifiedBases,
+}
+
+impl CheckpointCheck {
+    fn sleeper(
+        &self,
+        path: &Path,
+        physical: Uuid,
+        journal: &Journal,
+    ) -> io::Result<(MachineRecord, Sleeper)> {
+        if matches!(
+            journal.phase,
+            Phase::Capturing | Phase::AbortingCapture | Phase::Loading | Phase::Waking
+        ) || survivor_populated(&self.cgroups, physical)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "sleep transition in progress",
+            ));
+        }
+        if journal.phase != Phase::Asleep || journal.id.is_nil() {
+            return Err(io::Error::other("checkpoint is failed or has no owner"));
+        }
+        let record: MachineRecord = read_json(&path.join("vm.json"))?;
+        validate_machine_record(path, physical, &record)?;
+        if record.owner != Some(MachineOwner::Sandbox(journal.id)) {
+            return Err(io::Error::other("checkpoint and VM owners differ"));
+        }
+        let reserved_mib = disk_mib(&record.config.resources);
+        let lease = journal
+            .lease
+            .ok_or_else(|| io::Error::other("missing hosted lease"))?;
+        let boot = if self.rollback {
+            journal.compatibility.boot_id
+        } else {
+            self.boot
+        };
+        if retained::held_sleep_lease(path, boot)?
+            != Some((journal.id, lease.lease, lease.boot_ms, reserved_mib))
+            || lease.window.deadline(lease.lease) != Some(lease.boot_ms)
+        {
+            return Err(io::Error::other("checkpoint and lease marker disagree"));
+        }
+        if journal.compatibility
+            != Compatibility::current(
+                boot,
+                &self.metadata,
+                &self.firecracker,
+                &record.root,
+                false,
+                record.config.image.agent_protocol,
+            )?
+        {
+            return Err(io::Error::other(
+                "checkpoint reader, Firecracker, CPU, boot or guest kernel differs",
+            ));
+        }
+        if !fs::symlink_metadata(&record.root)?.is_dir() {
+            return Err(io::Error::other("invalid checkpoint root directory"));
+        }
+        let disk = rootfs::verify_writable_disk(&record.root, &record.config, record.uid)?;
+        let mut verify_bytes = journal.memory_bytes.saturating_add(journal.state_bytes);
+        let mut directory_paths = vec![
+            (path.join(JOURNAL), true),
+            (path.join("vm.json"), true),
+            (path.join("retain.json"), true),
+            (disk, true),
+            (record.root.join(KERNEL), false),
+            (record.root.join(SLEEP_MEMORY), true),
+            (record.root.join(SLEEP_VMSTATE), true),
+        ];
+        if let Some(digest) = &record.config.image.rootfs_sha256 {
+            let lower = record.root.join(rootfs::base_name(digest)?);
+            let meta = fs::symlink_metadata(&lower)?;
+            if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o7777 != 0o444 {
+                return Err(io::Error::other("invalid checkpoint base image"));
+            }
+            verify_bytes = verify_bytes.saturating_add(meta.len());
+            if self.verify_data {
+                self.verified_bases
+                    .open(&lower, digest, CreateCheck::default())?;
+            }
+            directory_paths.push((lower, false));
+        }
+        let observe_files = || -> io::Result<Vec<_>> {
+            directory_paths
+                .iter()
+                .map(|(file, private)| file_evidence(file, *private))
+                .collect()
+        };
+        let files = observe_files()?;
+        if self.verify_data
+            && (!check_snapshot_files(&record.root, record.uid, journal, &Mutex::new(None))?
+                || files != observe_files()?)
+        {
+            return Err(io::Error::other("checkpoint files could not be verified"));
+        }
+        let sleeper = checkpoint_evidence(journal, lease.lease, &record, verify_bytes, files);
+        Ok((record, sleeper))
+    }
+}
+
+fn checkpoint_evidence(
+    journal: &Journal,
+    lease: VmLease,
+    record: &MachineRecord,
+    verify_bytes: u64,
+    files: Vec<(FileStamp, Option<(i64, i64)>)>,
+) -> Sleeper {
+    Sleeper {
+        sandbox_id: journal.id,
+        lease,
+        disk_mib: rootfs::writable_bytes(&record.config) / host::MIB,
+        checkpoint_expires_at_ms: journal.asleep_until_ms,
+        boot_id: journal.compatibility.boot_id,
+        guest_protocol: record.config.image.agent_protocol,
+        verify_bytes,
+        evidence: serde_json::json!({"files": files}),
+    }
+}
+
+// Kernel and base-image hardlinks are shared with other jails. Adding or
+// removing a link changes ctime without modifying the checkpoint's asset.
+fn file_evidence(file: &Path, private: bool) -> io::Result<(FileStamp, Option<(i64, i64)>)> {
+    let meta = fs::symlink_metadata(file)?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "invalid checkpoint file {}",
+            file.display()
+        )));
+    }
+    Ok((
+        FileStamp::read(file)?,
+        private.then_some((meta.ctime(), meta.ctime_nsec())),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, num::NonZeroU32};
+
+    fn fixture_record(physical: Uuid, sandbox: Uuid, directory: &Path) -> MachineRecord {
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut config = MachineConfig {
+            placement: None,
+            image: crate::FakeVmm::default()
+                .prepare_image(&profile.guest)
+                .unwrap(),
+            resources: profile.resources,
+            max_per_node: None,
+            egress: profile.egress,
+            readiness: profile.readiness,
+        };
+        config.image.agent_protocol = 4;
+        config.image.rootfs_sha256 = Some("a".repeat(64));
+        config.resources.disk_mb = NonZeroU32::new(16).unwrap();
+        MachineRecord {
+            id: physical,
+            slot: 0,
+            uid: UID_BASE,
+            root: directory.join("root"),
+            network: Network::new(physical, 0),
+            config,
+            swap_mib: 0,
+            numa_node: None,
+            disk_rate_limit: None,
+            reserved_disk_mib: 0,
+            owner: Some(MachineOwner::Sandbox(sandbox)),
+            warm_profile: None,
+            clone_initialized: None,
+        }
+    }
+
+    #[test]
+    fn format_one_keeps_its_evidence_and_new_formats_refuse_wake() {
+        let journal: Journal = serde_json::from_str(include_str!("format-1.json")).unwrap();
+        let lease = journal.lease.unwrap();
+        assert_eq!(lease.window.deadline(lease.lease), Some(61000));
+        assert_eq!(journal.phase, Phase::Asleep);
+        assert_eq!(journal.memory_bytes, 1024);
+        assert_eq!(journal.state_bytes, 64);
+        assert_eq!(journal.compatibility.checkpoint_format, Some(1));
+        assert_eq!(journal.compatibility.guest_protocol, Some(4));
+        assert!(require_wake_format(&journal.compatibility, 4).is_ok());
+        let mut future = journal.compatibility.clone();
+        future.checkpoint_format = Some(2);
+        assert!(matches!(
+            require_wake_format(&future, 4),
+            Err(VmmError::SleepCheckpointIncompatible)
+        ));
+        assert!(matches!(
+            require_wake_format(&journal.compatibility, 5),
+            Err(VmmError::SleepCheckpointIncompatible)
+        ));
+
+        let record = fixture_record(Uuid::nil(), journal.id, Path::new("/fixture"));
+        let evidence = checkpoint_evidence(&journal, lease.lease, &record, 1088, vec![]);
+        assert_eq!(
+            serde_json::to_value(evidence).unwrap(),
+            json!({
+                "sandbox_id": "00000000-0000-4000-8000-000000000001",
+                "lease": {"revision": 2, "expires_at_ms": 160000},
+                "disk_mib": 16,
+                "checkpoint_expires_at_ms": 170000,
+                "boot_id": "00000000-0000-4000-8000-000000000002",
+                "guest_protocol": 4,
+                "verify_bytes": 1088,
+                "evidence": {"files": []}
+            })
+        );
+    }
+
+    #[test]
+    #[ignore = "root fixture driven by install/test_host_ops.py"]
+    fn executor_fixture() {
+        use sha2::{Digest, Sha256};
+
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let sandbox_dir = PathBuf::from(std::env::var_os("PP_SLEEP_FIXTURE_DIR").unwrap());
+        let binary = PathBuf::from(std::env::var_os("PP_SLEEP_FIXTURE_FIRECRACKER").unwrap());
+        let instances = sandbox_dir.join("jails").join(binary.file_name().unwrap());
+        let sandbox: Uuid = std::env::var("PP_SLEEP_FIXTURE_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let boot = crate::machine_boot_id().unwrap();
+        if std::env::var_os("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD").is_some() {
+            assert!(crate::retained_cutover_held());
+            let recovered = super::super::recover(&instances, &host::cgroup_root(), boot).unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].1.id, sandbox);
+            assert_eq!(recovered[0].1.phase, Phase::Asleep);
+            assert_eq!(
+                recovered[0].1.compatibility.boot_id != boot,
+                std::env::var_os("PP_SLEEP_FIXTURE_REBOOTED").is_some()
+            );
+            return;
+        }
+
+        let physical = Uuid::new_v4();
+        let jail = instances.join(physical.to_string());
+        let mut record = fixture_record(physical, sandbox, &jail);
+        fs::create_dir_all(&record.root).unwrap();
+        let base_bytes = b"base image";
+        let digest = format!("{:x}", Sha256::digest(base_bytes));
+        let base = record.root.join(rootfs::base_name(&digest).unwrap());
+        fs::write(&base, base_bytes).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o444)).unwrap();
+        record.config.image.rootfs_sha256 = Some(digest);
+
+        let owned_file = |name, bytes: &[u8]| {
+            let file = File::create(record.root.join(name)).unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
+            fchown(&file, Some(record.uid), Some(record.uid)).unwrap();
+            (&file).write_all(bytes).unwrap();
+            file
+        };
+        owned_file(rootfs::UPPER, b"writable disk")
+            .set_len(rootfs::writable_bytes(&record.config))
+            .unwrap();
+        let memory = b"memory fixture";
+        let state = b"state fixture";
+        owned_file(SLEEP_MEMORY, memory);
+        owned_file(SLEEP_VMSTATE, state);
+        fs::write(record.root.join(KERNEL), b"kernel").unwrap();
+        write_json(&jail.join("vm.json"), &record).unwrap();
+
+        let window = leases::LeaseWindow::new(3600).unwrap();
+        let lease = VmLease {
+            revision: 2,
+            expires_at_ms: window.wall_ms + 3_600_000,
+        };
+        let boot_ms = window.deadline(lease).unwrap();
+        let mark = json!({
+            "sandbox_id": sandbox, "disk_mib": disk_mib(&record.config.resources),
+            "lease": lease, "boot_deadline": {"boot_id": boot, "expires_at_ms": boot_ms}
+        });
+        write_json(&jail.join("retain.json"), &mark).unwrap();
+        let compatibility = Compatibility::current(
+            boot,
+            &SnapshotMetadata {
+                format_version: SNAPSHOT_FORMAT_VERSION.into(),
+                vmm: "firecracker".into(),
+                vmm_version: FIRECRACKER_VERSION.into(),
+                cpu_model: host_cpu_model().unwrap(),
+            },
+            &binary,
+            &record.root,
+            false,
+            record.config.image.agent_protocol,
+        )
+        .unwrap();
+        Journal {
+            id: sandbox,
+            phase: Phase::Asleep,
+            compatibility,
+            memory_bytes: memory.len() as u64,
+            pause_ms: 0,
+            mapped_mib: 0,
+            original_disk_mib: None,
+            state_bytes: state.len() as u64,
+            boot: 1,
+            asleep_until_ms: lease.expires_at_ms,
+            parked_at_ms: Some(window.wall_ms),
+            digests: Some(snapshot_digests(&record.root).unwrap()),
+            lease: Some(SleepLease {
+                lease,
+                window,
+                boot_ms,
+            }),
+            cold_attempts: 0,
+            retry_cold_at_ms: 0,
+            cold_boot: None,
+        }
+        .save(&jail)
+        .unwrap();
+    }
+
+    #[test]
+    fn shared_checkpoint_assets_tolerate_new_hardlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let kernel = temp.path().join("kernel");
+        fs::write(&kernel, b"kernel").unwrap();
+        let before = file_evidence(&kernel, false).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        fs::hard_link(&kernel, temp.path().join("other-jail-kernel")).unwrap();
+        assert_eq!(file_evidence(&kernel, false).unwrap(), before);
+        fs::write(&kernel, b"new kernel contents").unwrap();
+        assert_ne!(file_evidence(&kernel, false).unwrap(), before);
+    }
+}

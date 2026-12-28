@@ -497,6 +497,9 @@ impl Runtime {
     }
 
     fn expire_hosted_target(&self, target: &wire::Target) -> Result<(), RuntimeError> {
+        if pp_vmm::retained_cutover_held() {
+            return Ok(());
+        }
         let id = target.sandbox_id;
         let lock = self.sandbox_lock(id, "expire_hosted")?;
         let Ok(_guard) = lock.try_lock() else {
@@ -891,7 +894,7 @@ impl Runtime {
     }
 
     pub(super) fn reconcile_hosted_leases(&self) -> Result<(), RuntimeError> {
-        if !self.has_hosted() {
+        if !self.has_hosted() || pp_vmm::retained_cutover_held() {
             return Ok(());
         }
         let pending = self.read_store()?.pending_hosted_leases()?;
@@ -987,6 +990,9 @@ impl Runtime {
         let digest = fingerprint(&request)?;
         let lock = self.sandbox_lock(id, "hosted_patch")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        if pp_vmm::retained_cutover_held() {
+            return Err(VmmError::SleepBusy.into());
+        }
         self.storage.require_available()?;
         self.resolve_hosted_lease(id)?;
         let mut store = self.store()?;

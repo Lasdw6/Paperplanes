@@ -53,6 +53,30 @@ pub(super) fn saved_lease(directory: &Path, boot_id: Uuid) -> io::Result<Option<
         .map(|(lease, deadline)| (lease, deadline.expires_at_ms)))
 }
 
+pub(super) fn held_sleep_lease(
+    dir: &Path,
+    boot: Uuid,
+) -> io::Result<Option<(Uuid, VmLease, u64, u64)>> {
+    if hosted_lease_sandbox(dir)?.is_none() {
+        return Ok(None);
+    }
+    let record: RetainedDisk = read_json(&dir.join(MARKER))?;
+    Ok(record
+        .lease
+        .zip(record.boot_deadline)
+        .filter(|(_, deadline)| {
+            deadline.boot_id == boot && !record.expired && !record.expiry_observed
+        })
+        .map(|(lease, deadline)| {
+            (
+                record.sandbox_id,
+                lease,
+                deadline.expires_at_ms,
+                record.disk_mib,
+            )
+        }))
+}
+
 pub(super) fn update_waking_lease(
     directory: &Path,
     boot_id: Uuid,
@@ -292,6 +316,9 @@ impl Firecracker {
     }
 
     pub(super) fn retire_locked(&self, id: Uuid, machine: &Arc<Machine>) -> Result<(), VmmError> {
+        if machine.sleep_state().is_some() && crate::retained_cutover_held() {
+            return Err(VmmError::SleepBusy);
+        }
         let _disks = self.retained.lock().map_err(lock_error)?;
         if !self
             .machines()?

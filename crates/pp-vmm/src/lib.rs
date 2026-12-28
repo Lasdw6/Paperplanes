@@ -307,6 +307,8 @@ pub enum VmmError {
     ColdWakeExhausted,
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
+    #[error("sleep checkpoint format or guest protocol is incompatible with this runtime")]
+    SleepCheckpointIncompatible,
 
     #[error(transparent)]
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),
@@ -684,6 +686,8 @@ pub fn create_clock_us() -> u64 {
         .as_micros() as u64
 }
 
+pub(crate) const RETAINED_CUTOVER_FILE: &str = "/etc/paperplanes/retained-cutover.json";
+
 /// The installed executor creates this hold while the API and node are stopped.
 /// Both services check it until the executor durably commits or restores the old runtime.
 pub fn retained_cutover_held() -> bool {
@@ -694,6 +698,6 @@ pub fn retained_cutover_held() -> bool {
         )
     }
 
-    held("/etc/paperplanes/retained-cutover.json")
+    held(RETAINED_CUTOVER_FILE)
         || std::env::var_os("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD").is_some_and(held)
 }

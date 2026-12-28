@@ -26,6 +26,43 @@ pub(super) fn writable_drive(shared: bool) -> &'static str {
     if shared { UPPER } else { LEGACY_ROOT }
 }
 
+/// Guest-visible writable capacity. The host reservation also charges for jail overhead.
+pub(super) fn writable_bytes(config: &MachineConfig) -> u64 {
+    u64::from(config.resources.disk_mb.get()) * host::MIB
+}
+
+pub(super) fn verify_writable_disk(
+    root: &Path,
+    config: &MachineConfig,
+    uid: u32,
+) -> io::Result<PathBuf> {
+    let disk = root.join(writable_drive(config.image.rootfs_sha256.is_some()));
+    let stat = fs::symlink_metadata(&disk)?;
+    if !stat.is_file() {
+        return Err(io::Error::other(format!(
+            "checkpoint writable disk {}: expected a regular file, found {:?}",
+            disk.display(),
+            stat.file_type(),
+        )));
+    }
+    if stat.uid() != uid {
+        return Err(io::Error::other(format!(
+            "checkpoint writable disk {}: expected UID {uid}, found {}",
+            disk.display(),
+            stat.uid(),
+        )));
+    }
+    let expected = writable_bytes(config);
+    if stat.len() != expected {
+        return Err(io::Error::other(format!(
+            "checkpoint writable disk {}: expected {expected} bytes, found {}",
+            disk.display(),
+            stat.len(),
+        )));
+    }
+    Ok(disk)
+}
+
 pub(super) fn base_name(digest: &str) -> io::Result<String> {
     if digest.len() != 64
         || !digest
@@ -211,7 +248,7 @@ pub(super) fn stage(
     check: CreateCheck<'_>,
 ) -> io::Result<bool> {
     check.check().map_err(io::Error::other)?;
-    let disk_bytes = u64::from(config.resources.disk_mb.get()) * host::MIB;
+    let disk_bytes = writable_bytes(config);
     let image = Path::new(&config.image.image_ref);
     let Some(digest) = config.image.rootfs_sha256.as_deref() else {
         let saved = snapshot.map(|directory| directory.join(LEGACY_ROOT));
@@ -281,7 +318,7 @@ pub(super) fn stage_portable(
     }
     check.check().map_err(io::Error::other)?;
     let disk = File::open(source)?;
-    if disk.metadata()?.len() != u64::from(config.resources.disk_mb.get()) * host::MIB {
+    if disk.metadata()?.len() != writable_bytes(config) {
         return Err(io::Error::other(
             "backup disk size does not match the profile disk",
         ));
@@ -419,6 +456,86 @@ mod tests {
             fs::metadata(snapshot_base).unwrap().ino(),
             pin.metadata().unwrap().ino()
         );
+    }
+
+    #[test]
+    #[ignore = "requires root, mkfs.ext4, fallocate and resize2fs"]
+    fn checkpoint_verifies_real_shared_and_resized_legacy_disks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let uid = super::super::UID_BASE;
+        let check = CreateCheck::default();
+        let assets = launch_assets::LaunchAssets::open(temp.path()).unwrap();
+        let bases = VerifiedBases::default();
+        let mut config = super::super::tests::agent_config();
+        config.resources.disk_mb = 32_u32.try_into().unwrap();
+
+        let source = temp.path().join("source.ext4");
+        File::create(&source)
+            .unwrap()
+            .set_len(16 * host::MIB)
+            .unwrap();
+        run_storage_command(
+            Command::new("mkfs.ext4").args(["-q", "-F"]).arg(&source),
+            check,
+        )
+        .unwrap();
+
+        for shared in [false, true] {
+            let root = temp.path().join(if shared { "shared" } else { "legacy" });
+            fs::create_dir(&root).unwrap();
+            if shared {
+                let digest = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+                let base = temp.path().join(base_name(&digest).unwrap());
+                fs::copy(&source, &base).unwrap();
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o444)).unwrap();
+                config.image.image_ref = base.to_string_lossy().into_owned();
+                config.image.rootfs_sha256 = Some(digest);
+            } else {
+                config.image.image_ref = source.to_string_lossy().into_owned();
+                config.image.rootfs_sha256 = None;
+            }
+            stage(&root, &config, None, uid, &bases, &assets, check).unwrap();
+            let disk = verify_writable_disk(&root, &config, uid).unwrap();
+            assert_eq!(
+                disk.file_name().unwrap(),
+                if shared { UPPER } else { LEGACY_ROOT }
+            );
+            assert_eq!(fs::metadata(&disk).unwrap().len(), 32 * host::MIB);
+            assert_eq!(
+                super::super::disk_mib(&config.resources),
+                32 + pp_profile::HOSTED_DISK_OVERHEAD_MIB,
+            );
+            assert!(
+                verify_writable_disk(&root, &config, uid + 1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("expected UID")
+            );
+            File::options()
+                .write(true)
+                .open(&disk)
+                .unwrap()
+                .set_len(33 * host::MIB)
+                .unwrap();
+            let error = verify_writable_disk(&root, &config, uid)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!(
+                "expected {} bytes, found {}",
+                32 * host::MIB,
+                33 * host::MIB
+            )));
+            fs::remove_file(&disk).unwrap();
+            symlink(&source, &disk).unwrap();
+            assert!(
+                verify_writable_disk(&root, &config, uid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("expected a regular file")
+            );
+        }
     }
 
     #[test]

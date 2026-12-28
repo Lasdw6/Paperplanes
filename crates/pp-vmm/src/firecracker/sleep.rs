@@ -3,6 +3,8 @@ use super::*;
 use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState};
 use std::io::Read;
 
+pub(super) mod cutover;
+
 const JOURNAL: &str = "sleep.json";
 const SLEEP_MEMORY: &str = "sleep-memory";
 const SLEEP_VMSTATE: &str = "sleep-vmstate";
@@ -263,7 +265,14 @@ struct Compatibility {
     boot_id: Uuid,
     host_kernel: String,
     vmm: SnapshotMetadata,
-    executable: FileStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_format: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_protocol: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu_signature: Option<String>,
     firecracker: FileStamp,
     guest_kernel: FileStamp,
 }
@@ -274,6 +283,65 @@ struct FileStamp {
     inode: u64,
     size: u64,
     changed: (i64, i64),
+}
+
+impl Compatibility {
+    fn current(
+        boot_id: Uuid,
+        metadata: &SnapshotMetadata,
+        firecracker: &Path,
+        root: &Path,
+        legacy: bool,
+        guest_protocol: u32,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            boot_id,
+            host_kernel: fs::read_to_string("/proc/sys/kernel/osrelease")?
+                .trim()
+                .into(),
+            vmm: metadata.clone(),
+            executable: legacy
+                .then(|| FileStamp::read(Path::new("/proc/self/exe")))
+                .transpose()?,
+            checkpoint_format: (!legacy).then_some(super::SLEEP_CHECKPOINT_FORMAT),
+            guest_protocol: (!legacy).then_some(guest_protocol),
+            cpu_signature: (!legacy).then(cpu_signature).transpose()?,
+            firecracker: FileStamp::read(firecracker)?,
+            guest_kernel: FileStamp::read(&root.join(KERNEL))?,
+        })
+    }
+}
+
+fn require_wake_format(compatibility: &Compatibility, guest_protocol: u32) -> Result<(), VmmError> {
+    if compatibility
+        .checkpoint_format
+        .is_some_and(|format| format != super::SLEEP_CHECKPOINT_FORMAT)
+        || compatibility
+            .guest_protocol
+            .is_some_and(|protocol| protocol != guest_protocol)
+    {
+        return Err(VmmError::SleepCheckpointIncompatible);
+    }
+    Ok(())
+}
+
+fn cpu_signature() -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let info = fs::read_to_string("/proc/cpuinfo")?;
+    let mut hasher = Sha256::new();
+    for (key, value) in info.lines().filter_map(|line| line.split_once(':')) {
+        let key = key.trim();
+        if matches!(
+            key,
+            "vendor_id" | "cpu family" | "model" | "stepping" | "microcode" | "flags"
+        ) {
+            hasher.update(key);
+            hasher.update(b":");
+            hasher.update(value.trim());
+            hasher.update(b"\n");
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 impl FileStamp {
@@ -430,9 +498,42 @@ pub(super) fn recover(
     cgroups: &Path,
     boot_id: Uuid,
 ) -> io::Result<Vec<(MachineRecord, Journal)>> {
-    restore_quarantines(instances)?;
+    let held = crate::retained_cutover_held();
+    let mut cohort = if held {
+        cutover::held_cohort()?
+    } else {
+        restore_quarantines(instances)?;
+        HashMap::new()
+    };
     let mut parked = Vec::new();
     for (physical, directory) in vm_entries(instances)? {
+        if held {
+            let expected = cohort.remove(&physical);
+            match (expected, read_journal(&directory)?) {
+                (Some(id), Some(journal))
+                    if journal.id == id
+                        && journal.phase == Phase::Asleep
+                        && !survivor_populated(cgroups, physical)? =>
+                {
+                    let record = read_json::<MachineRecord>(&directory.join("vm.json"))?;
+                    validate_machine_record(&directory, physical, &record)?;
+                    if record.owner != Some(MachineOwner::Sandbox(id))
+                        || retained::hosted_lease_sandbox(&directory)? != Some(id)
+                    {
+                        return Err(io::Error::other(format!("held sleeper {id} changed owner")));
+                    }
+                    parked.push((record, journal));
+                }
+                (None, None) => {}
+                (None, Some(journal)) if journal.phase == Phase::Awake => {}
+                _ => {
+                    return Err(io::Error::other(format!(
+                        "sleep jail {physical} differs from the held cohort"
+                    )));
+                }
+            }
+            continue;
+        }
         match recover_one(&directory, cgroups, physical, boot_id) {
             Ok(Some(sleeper)) => parked.push(sleeper),
             Ok(None) => {}
@@ -459,6 +560,9 @@ pub(super) fn recover(
             }
             Err(error) => return Err(error),
         }
+    }
+    if !cohort.is_empty() {
+        return Err(io::Error::other("held sleep jail is missing"));
     }
     Ok(parked)
 }
@@ -1071,34 +1175,42 @@ fn usable_snapshot(
     if journal.phase != Phase::Asleep || &journal.compatibility != compatibility {
         return Ok(false);
     }
+    check_snapshot_files(vm.root(), vm.uid(), journal, &vm.verified_sleep_image)
+}
+
+fn check_snapshot_files(
+    root: &Path,
+    uid: u32,
+    journal: &Journal,
+    cache: &Mutex<Option<VerifiedImage>>,
+) -> io::Result<bool> {
     for (name, bytes) in [
         (SLEEP_MEMORY, journal.memory_bytes),
         (SLEEP_VMSTATE, journal.state_bytes),
     ] {
-        let stat = match fs::symlink_metadata(vm.root().join(name)) {
+        let stat = match fs::symlink_metadata(root.join(name)) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
         if bytes == 0
             || !stat.is_file()
-            || stat.uid() != vm.uid()
-            || stat.gid() != vm.uid()
+            || stat.uid() != uid
+            || stat.gid() != uid
             || stat.mode() & 0o777 != 0o600
             || stat.len() != bytes
         {
             return Ok(false);
         }
     }
-    verified_snapshot(
-        vm.root(),
-        &vm.verified_sleep_image,
-        journal.digests.as_ref(),
-    )
+    verified_snapshot(root, cache, journal.digests.as_ref())
 }
 
 impl Firecracker {
     pub(super) fn resume_interrupted_sleeps(&self) -> Result<(), VmmError> {
+        if crate::retained_cutover_held() {
+            return Ok(());
+        }
         let machines = self
             .machines()?
             .iter()
@@ -1145,17 +1257,15 @@ impl Firecracker {
         self.wake_reserve_slots = reserve_slots.min(self.limits.max_sandboxes.get());
     }
 
-    fn sleep_compatibility(&self, vm: &Machine) -> io::Result<Compatibility> {
-        Ok(Compatibility {
-            boot_id: self.boot_id,
-            host_kernel: fs::read_to_string("/proc/sys/kernel/osrelease")?
-                .trim()
-                .into(),
-            vmm: self.metadata.clone(),
-            executable: FileStamp::read(Path::new("/proc/self/exe"))?,
-            firecracker: FileStamp::read(&self.binary)?,
-            guest_kernel: FileStamp::read(&vm.root().join(KERNEL))?,
-        })
+    fn sleep_compatibility(&self, vm: &Machine, legacy: bool) -> io::Result<Compatibility> {
+        Compatibility::current(
+            self.boot_id,
+            &self.metadata,
+            &self.binary,
+            vm.root(),
+            legacy,
+            vm.record.config.image.agent_protocol,
+        )
     }
 
     pub(super) fn power(&self, id: Uuid) -> Result<SandboxPower, VmmError> {
@@ -1197,6 +1307,9 @@ impl Firecracker {
     }
 
     fn check_sleep_upgrade(&self, id: Uuid) -> Result<(), VmmError> {
+        if crate::retained_cutover_held() {
+            return Err(VmmError::SleepBusy);
+        }
         self.require_resource_admission(id)?;
         if !self.refill_allowed() {
             return Err(VmmError::InvalidState {
@@ -1499,7 +1612,7 @@ impl Firecracker {
         };
         check_abort_budget(&writer)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
-        let compatibility = self.sleep_compatibility(vm).map_err(driver_error)?;
+        let compatibility = self.sleep_compatibility(vm, false).map_err(driver_error)?;
         let lease = current_lease()?;
         check_lease(lease)?;
         let previous = read_journal(&vm.directory).map_err(driver_error)?;
@@ -1791,6 +1904,10 @@ impl Firecracker {
                 "sleep journal belongs to a different sandbox".into(),
             ));
         }
+        require_wake_format(
+            &journal.compatibility,
+            vm.record.config.image.agent_protocol,
+        )?;
         journal.refresh_lease(&vm.directory).map_err(driver_error)?;
         normalize_departed_journal(&vm.directory, vm.root(), &mut journal).map_err(driver_error)?;
         if journal
@@ -1806,7 +1923,9 @@ impl Firecracker {
         {
             return Err(VmmError::BootConfirmationRequired);
         }
-        let compatibility = self.sleep_compatibility(&vm).map_err(driver_error)?;
+        let compatibility = self
+            .sleep_compatibility(&vm, journal.compatibility.checkpoint_format.is_none())
+            .map_err(driver_error)?;
         let now = crate::unix_millis()?;
         let hosted = journal.lease.is_some();
         if hosted
@@ -1885,7 +2004,7 @@ impl Firecracker {
             // A partially started disk boot may change the writable drive.
             journal.invalidate_backup_epoch(now);
             // The cold VM belongs to this boot, not to the one that saved it.
-            journal.compatibility = compatibility;
+            journal.compatibility = self.sleep_compatibility(&vm, false).map_err(driver_error)?;
             Phase::Waking
         };
         // A crash during load can return to Asleep after killing the paused loader.
@@ -2138,6 +2257,9 @@ impl Firecracker {
         vm: &Machine,
         lease: VmLease,
     ) -> Result<bool, VmmError> {
+        if crate::retained_cutover_held() {
+            return Err(VmmError::SleepBusy);
+        }
         let Some(mut journal) = read_journal(&vm.directory).map_err(driver_error)? else {
             return Ok(false);
         };
@@ -2188,6 +2310,9 @@ impl Firecracker {
         };
         if vm.sleep_state().is_none() {
             return Ok(false);
+        }
+        if crate::retained_cutover_held() {
+            return Ok(true);
         }
         if vm.removing.load(Ordering::Acquire) && vm.retain_disk.load(Ordering::Acquire) {
             let id = self
@@ -2268,6 +2393,79 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_sleep_recovery_refuses_to_treat_a_missing_journal_as_a_departed_vm() {
+        const TEST: &str = "firecracker::sleep::tests::held_sleep_recovery_refuses_to_treat_a_missing_journal_as_a_departed_vm";
+        const CHILD_ROOT: &str = "PP_TEST_HELD_SLEEP_RECOVERY_ROOT";
+        if let Some(path) = std::env::var_os(CHILD_ROOT) {
+            let root = PathBuf::from(path);
+            let error = recover(&root.join("jails"), &root.join("cgroups"), Uuid::nil())
+                .err()
+                .expect("the held journal must exist before ordinary startup recovery");
+            assert!(error.to_string().contains("differs from the held cohort"));
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let physical = Uuid::new_v4();
+        let jail = root.path().join("jails").join(physical.to_string());
+        fs::create_dir_all(&jail).unwrap();
+        fs::write(jail.join("saved-disk"), b"guest disk").unwrap();
+        let marker = root.path().join("retained-cutover.json");
+        write_json(
+            &marker,
+            &serde_json::json!({
+                "operation": Uuid::new_v4(),
+                "sleepers": {physical.to_string(): {"sandbox_id": Uuid::new_v4()}},
+            }),
+        )
+        .unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(CHILD_ROOT, root.path())
+            .env("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD", marker)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(jail.join("saved-disk")).unwrap(), b"guest disk");
+    }
+
+    #[test]
+    fn versioned_sleep_checkpoints_omit_the_executable_stamp_but_legacy_remains_strict() {
+        let root = tempfile::tempdir().unwrap();
+        let firecracker = root.path().join("firecracker");
+        fs::write(&firecracker, b"fixture").unwrap();
+        fs::write(root.path().join(KERNEL), b"kernel").unwrap();
+        let vmm = SnapshotMetadata {
+            format_version: SNAPSHOT_FORMAT_VERSION.into(),
+            vmm: "firecracker".into(),
+            vmm_version: FIRECRACKER_VERSION.into(),
+            cpu_model: "fixture".into(),
+        };
+        let current = |legacy| {
+            Compatibility::current(Uuid::nil(), &vmm, &firecracker, root.path(), legacy, 4).unwrap()
+        };
+        let modern = current(false);
+        let modern_json = serde_json::to_value(&modern).unwrap();
+        assert!(modern_json.get("executable").is_none());
+        assert_eq!(modern.checkpoint_format, Some(1));
+
+        let mut legacy = serde_json::to_value(current(true)).unwrap();
+        assert!(legacy.get("checkpoint_format").is_none());
+        assert_eq!(
+            serde_json::from_value::<Compatibility>(legacy.clone()).unwrap(),
+            current(true)
+        );
+        legacy["executable"]["inode"] = 0.into();
+        assert_ne!(
+            serde_json::from_value::<Compatibility>(legacy).unwrap(),
+            current(true)
+        );
+        let mut incompatible = modern;
+        incompatible.vmm.cpu_model = "changed".into();
+        assert_ne!(incompatible, current(false));
+    }
 
     #[test]
     fn only_management_can_restart_an_exhausted_cold_wake() {
