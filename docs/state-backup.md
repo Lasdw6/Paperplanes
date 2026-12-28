@@ -157,10 +157,10 @@ through completion and check the sandbox inventory if a response is lost.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
-| Customer delete | Tries the configured final backup and honors an existing final-backup obligation on a stopped or expired sandbox. A live export alone does not trigger a final capture when stop backups are off. If another upload is busy or capture fails, delete proceeds and the missed backup is reported. A transition on the same sandbox gets up to 30 seconds to clear. An unconfirmed capture leaves the disk for a retry. |
-| Hosted stop, lease or lifetime expiry | The node stops the VM on time. A final backup stays owed until the upload is confirmed, including when sleep or automatic disk release is disabled. The sweep keeps the disk while retrying. An occupied worker can be retried on the next sweep without degrading backup health. An unconfirmed capture keeps its retry delay. Repeated failed attempts increase the delay with jitter, up to five minutes per disk. |
+| Customer delete | Tries the configured final backup and honors any recorded obligation. For an expired sandbox, it checks for a capture already in progress and waits up to 30 seconds. If the capture state is still unknown, the node rejects deletion while a capture reads the disk. When deletion can proceed without a confirmed backup, the runtime reports the missed backup. |
+| Hosted stop, lease or lifetime expiry | The node stops the VM on time. If the API has yet to load backup policy, it records the disk and defers the backup decision. The disk stays until the policy is known and any owed upload is confirmed, even when sleep or automatic disk release is off. A busy worker can be retried on the next sweep. A failed or unconfirmed attempt increases the retry delay up to five minutes. Success or a policy change resets the delay. |
 | Failed create | Cleans up the unpublished sandbox. No final backup is required. |
-| Drain and upgrade | Keep the existing admission fences and retained disk cutover hold. An active hold defers automatic disk cleanup. |
+| Drain and upgrade | Retains admission fences. During the cutover hold, an expired sleeper stays parked and automatic disk cleanup waits. The runtime records the undecided disk for the sweep after the hold. |
 
 After an upgrade, hosts with automatic disk release enabled continue to
 process their existing retained disks. With disk release off, recorded

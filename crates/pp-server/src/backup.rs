@@ -56,6 +56,8 @@ pub(crate) struct Policy {
     pub hosted: bool,
     #[serde(default)]
     pub retention_days: Option<NonZeroU16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_revision: Option<u64>,
 }
 
 struct Config {
@@ -168,6 +170,7 @@ impl Config {
                 on_pause: boolean("PP_BACKUP_ON_PAUSE", true)?,
                 on_stop: boolean("PP_BACKUP_ON_STOP", true)?,
                 hosted: account.is_some(),
+                destination_revision: None,
                 retention_days: Some(
                     NonZeroU16::new(
                         number("PP_BACKUP_RETENTION_DAYS", 7)?
@@ -420,6 +423,31 @@ struct CaptureOptions {
     reuse_unchanged: bool,
 }
 
+#[derive(Default)]
+struct DiskAccess {
+    capture: Option<Uuid>,
+    deleting: std::collections::HashSet<Uuid>,
+}
+
+struct DiskAccessGuard<'a> {
+    access: &'a Mutex<DiskAccess>,
+    deleting: Option<Uuid>,
+}
+
+impl Drop for DiskAccessGuard<'_> {
+    fn drop(&mut self) {
+        let mut access = self
+            .access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(id) = self.deleting {
+            access.deleting.remove(&id);
+        } else {
+            access.capture = None;
+        }
+    }
+}
+
 pub struct BackupService {
     store: Option<S3>,
     policy: Policy,
@@ -427,7 +455,7 @@ pub struct BackupService {
     restore_rate: u64,
     full_verify: Duration,
     transfer: Arc<Semaphore>,
-    capture_owner: Mutex<Option<Uuid>>,
+    disk_access: Mutex<DiskAccess>,
     bases: Mutex<Bases>,
     reads: Semaphore,
     self_test: Semaphore,
@@ -464,7 +492,24 @@ impl BackupService {
                     let rate = (u64::from(config.rate.get()) * MIB).min(host_rate);
                     let restore_rate =
                         (u64::from(config.restore_rate.get()) * MIB).min(host_restore_rate);
-                    let policy = config.policy;
+                    let mut policy = config.policy;
+                    // The API can invalidate retry delays without learning the bucket name.
+                    let mut destination = Sha256::new();
+                    for part in [
+                        config.bucket.as_str(),
+                        config.region.as_str(),
+                        config.endpoint.as_deref().unwrap_or_default(),
+                        config.prefix.as_str(),
+                        config.account.as_deref().unwrap_or_default(),
+                    ] {
+                        destination.update((part.len() as u64).to_be_bytes());
+                        destination.update(part.as_bytes());
+                    }
+                    policy.destination_revision = Some(u64::from_be_bytes(
+                        destination.finalize()[..8]
+                            .try_into()
+                            .expect("eight digest bytes"),
+                    ));
                     let stale_seconds = config.coordination_stale_seconds;
                     let full_verify = config.full_verify;
                     (
@@ -529,7 +574,7 @@ impl BackupService {
             restore_rate,
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
-            capture_owner: Mutex::new(None),
+            disk_access: Mutex::default(),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
@@ -827,28 +872,27 @@ impl BackupService {
         options: CaptureOptions,
     ) -> Result<Reply, BackupError> {
         self.store()?;
-        let owner = || {
-            self.capture_owner
+        let (permit, reading) = {
+            let mut access = self
+                .disk_access
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        };
-        let permit = {
-            let mut owner = owner();
-            match Arc::clone(&self.transfer).try_acquire_owned() {
-                Ok(permit) => {
-                    *owner = Some(source.id);
-                    permit
-                }
-                Err(_) if *owner == Some(source.id) => {
-                    return Ok(Reply::CaptureBusy);
-                }
-                Err(_) => return Err(BackupError::Busy),
+                .unwrap_or_else(|error| error.into_inner());
+            if access.deleting.contains(&source.id) || access.capture == Some(source.id) {
+                return Ok(Reply::CaptureBusy);
             }
+            let permit = Arc::clone(&self.transfer)
+                .try_acquire_owned()
+                .map_err(|_| BackupError::Busy)?;
+            access.capture = Some(source.id);
+            (
+                permit,
+                DiskAccessGuard {
+                    access: &self.disk_access,
+                    deleting: None,
+                },
+            )
         };
-        // Upload uses the staged file and can continue after this sandbox is deleted.
-        let captured = vmm.capture_disk(source.id);
-        *owner() = None;
-        let (mut disk, layout, captured_at_ms) = match captured {
+        let (mut disk, layout, captured_at_ms) = match vmm.capture_disk(source.id) {
             Ok(disk) => disk,
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
@@ -878,6 +922,8 @@ impl BackupService {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push_front(summary.clone());
+        // Publication uses the staged file. A delete can now remove the original disk.
+        drop(reading);
         let service = Arc::clone(self);
         let mut manifest = Manifest {
             version: 1,
@@ -930,6 +976,35 @@ impl BackupService {
             }
         });
         Ok(Reply::Snapshot(summary))
+    }
+
+    pub(crate) fn capturing_disk(&self, id: Uuid) -> bool {
+        self.disk_access
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .capture
+            == Some(id)
+    }
+
+    pub(crate) fn with_disk_delete<T>(
+        &self,
+        id: Uuid,
+        delete: impl FnOnce() -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        {
+            let mut access = self
+                .disk_access
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if access.capture == Some(id) || !access.deleting.insert(id) {
+                return Err(VmmError::SleepBusy);
+            }
+        }
+        let _guard = DiskAccessGuard {
+            access: &self.disk_access,
+            deleting: Some(id),
+        };
+        delete()
     }
 
     pub(crate) fn requires_stop_capture(&self) -> bool {

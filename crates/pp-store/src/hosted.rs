@@ -688,7 +688,7 @@ impl Store {
             params![self.account_id, id],
         )?;
         tx.execute(
-            "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose IN ('disk-release','disk-backup-confirmed','disk-backup-final') AND resource_id=?3",
+            "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose IN ('disk-release','disk-backup-confirmed','disk-backup-final','disk-backup-undecided') AND resource_id=?3",
             params![mutation.account_id, mutation.host_id, id.to_string()],
         )?;
         tx.execute(
@@ -833,7 +833,7 @@ impl Store {
                     save_receipt(&tx, mutation, Some(serde_json::to_string(&disk)?))?;
                 } else {
                     tx.execute(
-                        "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose IN ('disk-release','disk-backup-confirmed','disk-backup-final') AND resource_id=?3 AND mutation_id=?4",
+                        "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose IN ('disk-release','disk-backup-confirmed','disk-backup-final','disk-backup-undecided') AND resource_id=?3 AND mutation_id=?4",
                         params![mutation.account_id, mutation.host_id, mutation.resource, mutation.id],
                     )?;
                 }
@@ -842,6 +842,53 @@ impl Store {
             return Ok(());
         }
         save_receipt(&self.db, mutation, Some(serde_json::to_string(&disk)?))?;
+        Ok(())
+    }
+
+    pub fn defer_hosted_backup_policy(&self, target: &Target) -> Result<(), StoreError> {
+        save_receipt(
+            &self.db,
+            disk_backup_receipt(
+                target,
+                "disk-backup-undecided",
+                &target.sandbox_id.to_string(),
+                &target.generation.to_string(),
+            ),
+            Some("true".into()),
+        )
+    }
+
+    pub fn hosted_backup_undecided(&self, target: &Target) -> Result<bool, StoreError> {
+        Ok(matches!(
+            self.hosted_receipt::<bool>(disk_backup_receipt(
+                target,
+                "disk-backup-undecided",
+                &target.sandbox_id.to_string(),
+                &target.generation.to_string(),
+            ))?,
+            HostedReceipt::Complete(true)
+        ))
+    }
+
+    pub fn settle_hosted_backup_policy(
+        &self,
+        target: &Target,
+        owed: bool,
+    ) -> Result<(), StoreError> {
+        if owed && !self.has_hosted_final_capture(target)? {
+            self.set_hosted_final_capture(target, None)?;
+        }
+        // Keep the undecided marker until the owed receipt is durable.
+        self.db.execute(
+            "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2
+             AND purpose='disk-backup-undecided' AND resource_id=?3 AND mutation_id=?4",
+            params![
+                target.account_id,
+                target.host_id,
+                target.sandbox_id.to_string(),
+                target.generation.to_string()
+            ],
+        )?;
         Ok(())
     }
 
@@ -921,7 +968,11 @@ impl Store {
                  AND json_type(s.labels,'$."ppr.ignore"') IS NULL AND a.disk_mib>0
                  AND json_extract(h.summary,'$.state') IN ('running','stopped','expired') AND h.sandbox_id>?3
                  AND (NOT ?5 OR (json_extract(h.summary,'$.state') IN ('stopped','expired')
-                   AND EXISTS (SELECT 1 FROM hosted_mutations m
+                   AND (EXISTS (SELECT 1 FROM hosted_mutations u
+                     WHERE u.account_id=h.account_id AND u.host_id=h.host_id AND u.purpose='disk-backup-undecided'
+                       AND u.resource_id=json_extract(h.summary,'$.target.sandbox_id')
+                       AND u.mutation_id=CAST(json_extract(h.summary,'$.target.generation') AS TEXT))
+                   OR EXISTS (SELECT 1 FROM hosted_mutations m
                      WHERE m.account_id=h.account_id AND m.host_id=h.host_id AND m.purpose='disk-release'
                        AND m.resource_id=json_extract(h.summary,'$.target.sandbox_id')
                        AND m.mutation_id=CAST(json_extract(h.summary,'$.target.generation') AS TEXT)
@@ -933,7 +984,7 @@ impl Store {
                        AND NOT EXISTS (SELECT 1 FROM hosted_mutations c WHERE c.account_id=m.account_id
                          AND c.host_id=m.host_id AND c.purpose='disk-backup-confirmed'
                          AND c.resource_id=m.resource_id AND c.mutation_id=m.mutation_id
-                         AND c.outcome=m.outcome))))
+                         AND c.outcome=m.outcome)))))
                ORDER BY h.sandbox_id LIMIT ?4"#,
         )?.query_map(params![self.account_id,node,after,limit,pending_capture_only,include_legacy_captures], |row| deserialize_column(row, 0))?
             .collect::<Result<_,_>>()?)

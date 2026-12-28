@@ -1700,6 +1700,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn node_delete_refuses_to_remove_a_disk_while_it_is_being_read() {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let service = Arc::new(BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        ));
+        let held = Uuid::new_v4();
+        service.disk_access.lock().unwrap().capture = Some(held);
+        let auth = "fixture-node-authorization-token";
+        let app = crate::node::node_router_with_backup(
+            Arc::new(pp_vmm::FakeVmm::default()),
+            crate::RuntimeToken::new(auth).unwrap(),
+            Some(service.clone()),
+        );
+        let node = |message: serde_json::Value| {
+            let request = axum::http::Request::post("/node")
+                .header("authorization", format!("Bearer {auth}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                    "message":message})
+                    .to_string(),
+                ))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let body = to_bytes(app.oneshot(request).await.unwrap().into_body(), 4096)
+                    .await
+                    .unwrap();
+                let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                response["message"]["result"].clone()
+            }
+        };
+        assert_eq!(node(json!({"operation":"release_hosted_disk","id":held,"captured":false,"probe_only":true})).await, "sleep_busy");
+        assert_eq!(
+            node(json!({"operation":"delete","id":held})).await,
+            "sleep_busy"
+        );
+        assert_eq!(
+            node(json!({"operation":"delete","id":Uuid::new_v4()})).await,
+            "ok"
+        );
+        service.disk_access.lock().unwrap().capture = None;
+        assert_eq!(node(json!({"operation":"delete","id":held})).await, "ok");
+    }
+
+    #[tokio::test]
     async fn queued_captures_stay_healthy_and_a_skipped_final_capture_reports_once() {
         use super::super::{Reply, Request};
         use std::time::Instant;

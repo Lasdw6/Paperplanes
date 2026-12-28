@@ -1446,7 +1446,12 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                         assert_eq!(input["request"]["id"], saved["id"]);
                         saved["status"] = json!(match (during_export, step) {
                             (false, 0 | 1) => "pending",
-                            (false, 2) => "failed",
+                            // The failed capture is no longer in the node's latest index
+                            // after restart. Retrying a known failure is covered with a clock.
+                            (false, 2) => return Json(json!({
+                                "node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,
+                                "message":{"result":"backup","value":{"kind":"error","value":"missing"}}
+                            })),
                             (true, 0 | 1) => "pending",
                             _ => "complete",
                         });

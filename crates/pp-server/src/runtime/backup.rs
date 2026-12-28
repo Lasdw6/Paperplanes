@@ -42,7 +42,7 @@ enum Trigger {
 
 #[derive(Default)]
 pub(super) struct Schedule {
-    policy: Policy,
+    policy: Option<Policy>,
     next_due: HashMap<Uuid, Instant>,
     stop_retries: HashMap<Uuid, StopRetry>,
 }
@@ -50,6 +50,17 @@ pub(super) struct Schedule {
 struct StopRetry {
     next: Instant,
     attempts: u32,
+    failed_upload: Option<Uuid>,
+}
+
+impl StopRetry {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            attempts: 0,
+            failed_upload: None,
+        }
+    }
 }
 
 impl StopRetry {
@@ -65,7 +76,7 @@ impl Runtime {
             .backup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let policy = policy.unwrap_or_default();
+        let policy = Some(policy.unwrap_or_default());
         if schedule.policy != policy {
             schedule.policy = policy;
             schedule.stop_retries.clear();
@@ -73,6 +84,10 @@ impl Runtime {
     }
 
     pub(crate) fn backup_policy(&self) -> Policy {
+        self.loaded_backup_policy().unwrap_or_default()
+    }
+
+    pub(super) fn loaded_backup_policy(&self) -> Option<Policy> {
         self.backup
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -584,7 +599,7 @@ impl Runtime {
         }
     }
 
-    pub(super) fn record_stop_attempt(&self, id: Uuid) {
+    pub(super) fn record_stop_attempt(&self, id: Uuid, failed_or_unconfirmed: bool) {
         if let Some(retry) = self
             .backup
             .lock()
@@ -592,7 +607,30 @@ impl Runtime {
             .stop_retries
             .get_mut(&id)
         {
+            if failed_or_unconfirmed {
+                retry.next = Instant::now() + retry.delay(id);
+            }
             retry.attempts = retry.attempts.saturating_add(1);
+        }
+    }
+
+    pub(super) fn record_stop_upload_failure(&self, id: Uuid, snapshot: Uuid) {
+        let now = Instant::now();
+        let mut backup = self
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let retry = backup
+            .stop_retries
+            .entry(id)
+            .or_insert_with(|| StopRetry::new(now));
+        if retry.failed_upload != Some(snapshot) {
+            // Submission (including an unconfirmed reply) counted this attempt already.
+            // A receipt recovered after a restart supplies the first observation instead.
+            retry.attempts = retry.attempts.max(1) - 1;
+            retry.next = now + retry.delay(id);
+            retry.attempts += 1;
+            retry.failed_upload = Some(snapshot);
         }
     }
 
@@ -610,18 +648,41 @@ impl Runtime {
             .backup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        backup.stop_retries.retain(|_, retry| {
-            now.saturating_duration_since(retry.next) < Duration::from_secs(600)
-        });
-        let retry = backup.stop_retries.entry(id).or_insert(StopRetry {
-            next: now,
-            attempts: 0,
-        });
+        let retry = backup
+            .stop_retries
+            .entry(id)
+            .or_insert_with(|| StopRetry::new(now));
         if now < retry.next {
             return false;
         }
         retry.next = now + retry.delay(id);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_retry_for_test(&self, id: Uuid) -> Option<(u32, Duration)> {
+        self.backup
+            .lock()
+            .unwrap()
+            .stop_retries
+            .get(&id)
+            .map(|retry| {
+                (
+                    retry.attempts,
+                    retry.next.saturating_duration_since(Instant::now()),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_stop_retry_for_test(&self, id: Uuid, elapsed: Duration) {
+        self.backup
+            .lock()
+            .unwrap()
+            .stop_retries
+            .get_mut(&id)
+            .unwrap()
+            .next -= elapsed;
     }
 
     pub(crate) fn get_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
@@ -700,10 +761,7 @@ mod tests {
 
     #[test]
     fn stop_retry_grows_with_jitter_and_resets_after_policy_changes() {
-        let mut retry = StopRetry {
-            next: Instant::now(),
-            attempts: 0,
-        };
+        let mut retry = StopRetry::new(Instant::now());
         let first = Uuid::nil();
         let second = Uuid::from_u128(5);
         assert_eq!(retry.delay(first), Duration::from_secs(30));
@@ -721,8 +779,9 @@ mod tests {
             2.try_into().unwrap(),
         )
         .unwrap();
+        runtime.update_backup_policy(None);
         assert!(runtime.take_stop_retry(first));
-        runtime.record_stop_attempt(first);
+        runtime.record_stop_attempt(first, false);
         assert!(!runtime.take_stop_retry(first));
         runtime.update_backup_policy(Some(Policy::default()));
         assert!(!runtime.take_stop_retry(first));
@@ -735,6 +794,20 @@ mod tests {
             runtime.backup.lock().unwrap().stop_retries[&first].attempts,
             0
         );
+        let policy = Policy {
+            hosted: true,
+            destination_revision: Some(1),
+            ..Policy::default()
+        };
+        runtime.update_backup_policy(Some(policy));
+        assert!(runtime.take_stop_retry(first));
+        runtime.update_backup_policy(Some(policy));
+        assert!(!runtime.take_stop_retry(first));
+        runtime.update_backup_policy(Some(Policy {
+            destination_revision: Some(2),
+            ..policy
+        }));
+        assert!(runtime.take_stop_retry(first));
     }
 
     #[test]

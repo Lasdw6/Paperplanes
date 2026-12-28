@@ -770,7 +770,11 @@ async fn handle_node(
                 let _ = pending.wait_for(|finished| *finished).await;
             }
             tokio::task::spawn_blocking(move || {
-                reply_for(state.vmm.delete(id).map(|()| NodeReply::Ok))
+                let delete = || state.vmm.delete(id).map(|()| NodeReply::Ok);
+                reply_for(match &state.backup {
+                    Some(backup) => backup.with_disk_delete(id, delete),
+                    None => delete(),
+                })
             })
             .await
         })
@@ -841,7 +845,13 @@ async fn handle_node(
                 captured,
                 probe_only,
             } => {
-                if let Some(job) = state
+                if state
+                    .backup
+                    .as_ref()
+                    .is_some_and(|backup| backup.capturing_disk(id))
+                {
+                    NodeReply::SleepBusy
+                } else if let Some(job) = state
                     .backup
                     .as_ref()
                     .and_then(|backup| backup.disk_capture_for_release(id, probe_only))
@@ -856,15 +866,21 @@ async fn handle_node(
                 {
                     NodeReply::LeaseUpdated(false)
                 } else {
-                    reply_for(apply(
-                        vmm,
-                        NodeRequest::ReleaseHostedDisk {
-                            id,
-                            captured,
-                            probe_only,
-                        },
-                        check,
-                    ))
+                    let release = || {
+                        apply(
+                            vmm,
+                            NodeRequest::ReleaseHostedDisk {
+                                id,
+                                captured,
+                                probe_only,
+                            },
+                            check,
+                        )
+                    };
+                    reply_for(match &state.backup {
+                        Some(backup) => backup.with_disk_delete(id, release),
+                        None => release(),
+                    })
                 }
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
