@@ -1,5 +1,3 @@
-#![allow(dead_code)] // The management routes are added in the next change.
-
 use super::{Runtime, RuntimeError, hosted::HostedEnrollment};
 use pp_api::hosted::LeasePolicy;
 use pp_profile::{Egress, EgressMode, Lifecycle, Profile, Resources, StartMode};
@@ -242,6 +240,23 @@ impl Runtime {
             lease: spec.lease,
             limit: limit.unwrap_or(self.max_sandboxes).get(),
         }))
+    }
+
+    pub(super) fn is_current_restore_revision(
+        &self,
+        store: &Store,
+        enrollment: &HostedEnrollment,
+        type_id: &str,
+        revision: &str,
+    ) -> Result<bool, RuntimeError> {
+        if let Some(current) = store.hosted_type(&enrollment.account_id, type_id)? {
+            return Ok(current.revision == revision);
+        }
+        Ok(type_id == "agent"
+            && enrollment
+                .profiles
+                .get(type_id)
+                .is_some_and(|profile| profile.revision == revision))
     }
 
     pub(super) fn hosted_type_restore_limit(
@@ -535,6 +550,129 @@ impl Runtime {
                 "unchanged"
             },
         })
+    }
+}
+
+impl Runtime {
+    pub(crate) fn check_hosted_type_profile(
+        &self,
+        profile: &Profile,
+        check_internet: bool,
+    ) -> Result<(), RuntimeError> {
+        use crate::node::{NodeReply, NodeRequest, TypeProfileRejection::*};
+
+        let NodeReply::TypeProfileCheck(rejection) =
+            self.backend.call(NodeRequest::CheckTypeProfile {
+                profile: Box::new(profile.clone()),
+                check_internet,
+            })?
+        else {
+            return Err(RuntimeError::StorageUnavailable);
+        };
+        let (resource, limit) = match rejection {
+            None => return Ok(()),
+            Some(ImageMissing) => return Err(TypeError::ImageMissing.into()),
+            Some(DiskBelowImage) => return Err(TypeError::Invalid.into()),
+            Some(InternetDisabled) => return Err(TypeError::InternetDisabled.into()),
+            Some(Vcpu(limit)) => ("vcpu", limit),
+            Some(Memory(limit)) => ("memory_mb", limit),
+            Some(Disk(limit)) => ("disk_mb", limit),
+        };
+        Err(TypeError::TooLarge { resource, limit }.into())
+    }
+
+    pub(crate) fn verify_hosted_type_approval(&self, approval: &serde_json::Value) -> bool {
+        // The privileged node reads the same current root-owned pins as host
+        // operations. This works on upgrades that replace only the binaries.
+        matches!(
+            self.backend
+                .call(crate::node::NodeRequest::VerifyTypeApproval {
+                    approval: approval.clone()
+                }),
+            Ok(crate::node::NodeReply::TypeApprovalVerified(true))
+        )
+    }
+
+    pub(crate) fn list_hosted_types(
+        &self,
+        account: &str,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        use serde_json::{Value, json};
+        let store = self.store()?;
+        let versions = store.hosted_type_versions(account)?;
+        let types: Vec<_> = store
+            .hosted_types(account)?
+            .into_iter()
+            .map(|current| {
+                let mut value = json!({
+                    "type_id": current.type_id,
+                    "version": current.version,
+                    "revision": current.revision,
+                    "active": current.active,
+                    "internet_closed_version": current.internet_closed_version,
+                });
+                if current.baseline {
+                    value["baseline"] = json!(true);
+                } else {
+                    let retained = versions
+                        .iter()
+                        .find(|version| {
+                            version.type_id == current.type_id
+                                && version.revision == current.revision
+                        })
+                        .ok_or(RuntimeError::StorageUnavailable)?;
+                    value["spec"] =
+                        serde_json::from_str(&retained.spec).map_err(StoreError::from)?;
+                    if let Some(profile) = self.profile(&retained.catalog_id)?
+                        && let StartMode::Warm {
+                            pool_size: Some(size),
+                            ..
+                        } = profile.start
+                    {
+                        value["warm_slots"] = json!(size);
+                    }
+                }
+                Ok(value)
+            })
+            .collect::<Result<_, RuntimeError>>()?;
+        let versions: Vec<_> = versions
+            .into_iter()
+            .map(|version| {
+                Ok(json!({
+                    "type_id": version.type_id,
+                    "revision": version.revision,
+                    "spec": serde_json::from_str::<Value>(&version.spec).map_err(StoreError::from)?,
+                }))
+            })
+            .collect::<Result<_, RuntimeError>>()?;
+        Ok(json!({ "types": types, "versions": versions }))
+    }
+}
+
+impl Runtime {
+    pub(crate) fn set_hosted_baseline_sleep_policy(
+        &self,
+        account: &str,
+        profile: &str,
+        policy: pp_profile::SleepPolicy,
+    ) -> Result<(), RuntimeError> {
+        let _update = self
+            .hosted_type_updates
+            .lock()
+            .map_err(|_| RuntimeError::Poisoned)?;
+        let mut store = self.store()?;
+        if store
+            .hosted_type(account, profile)?
+            .is_some_and(|state| !state.baseline)
+        {
+            return Err(RuntimeError::Conflict(
+                "sleep policy is managed by the sandbox type",
+            ));
+        }
+        if !store.set_profile_sleep_policy(profile, policy)? {
+            return Err(RuntimeError::NotFound("profile not found"));
+        }
+        Ok(())
     }
 }
 

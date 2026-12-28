@@ -1627,3 +1627,327 @@ async fn cleanup_fleet_fifty_sandboxes_after_fourteen_days() {
 async fn cleanup_fleet_one_hundred_sandboxes() {
     run_cleanup_fleet(100, 1, 24, 0, 0).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_snapshot_restores_on_either_host_and_checks_the_saved_public_revision() {
+    use super::recovery_tests::RetainedCaptureNode;
+    use crate::backup::{
+        BackupService, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, HostedSource, MIB,
+        Policy, RestoreError, SnapshotType, checksum,
+    };
+
+    let (store, state, server) = bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let mut snapshot = manifest();
+    snapshot.id = Uuid::new_v4();
+    snapshot.source.id = Uuid::new_v4();
+    snapshot.source.profile_id = "tv-source".into();
+    snapshot.source.template_id = "tv-source".into();
+    snapshot.account_id = Some(ACCOUNT.into());
+    let sandbox_type = SnapshotType {
+        id: "browser".into(),
+        revision: format!("sha256-{}", "1".repeat(64)),
+    };
+    snapshot.sandbox_type = Some(sandbox_type.clone());
+    let mut data = vec![0; crate::backup::CHUNK as usize];
+    data[..12].copy_from_slice(b"restored-moi");
+    let digest = checksum(&data);
+    snapshot.chunks = vec![Chunk {
+        index: 0,
+        sha256: digest.clone(),
+    }];
+    {
+        let mut state = state.lock().unwrap();
+        state.put(store.chunk_key(&digest), data);
+        state.put(
+            store.manifest_key(snapshot.id, Some(snapshot.source.id)),
+            serde_json::to_vec(&snapshot).unwrap(),
+        );
+    }
+    let service = BackupService::new(
+        Some(store),
+        Policy::default(),
+        64 * MIB,
+        64 * MIB,
+        DEFAULT_FULL_VERIFY,
+        DEFAULT_COORDINATION_STALE_SECONDS,
+    );
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.resources.disk_mb = (snapshot.disk.bytes / MIB)
+        .try_into()
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .unwrap();
+    let node = RetainedCaptureNode::default();
+    for (host, catalog) in [("source-host", "tv-source"), ("second-host", "tv-second")] {
+        profile.id = catalog.into();
+        let mut source = HostedSource {
+            account_id: ACCOUNT.into(),
+            sandbox_id: snapshot.source.id,
+            host_id: Some(host.into()),
+            revision_switch: None,
+            sandbox_type: Some(sandbox_type.clone()),
+        };
+        let id = Uuid::new_v4();
+        let summary = snapshot.clone().summary();
+        assert_eq!(summary.source.profile_id, "browser");
+        assert_eq!(summary.source.template_id, "browser");
+        let perform = |source: &HostedSource| {
+            tokio::task::block_in_place(|| {
+                service.restore(
+                    &node,
+                    id,
+                    snapshot.id,
+                    Some(source),
+                    profile.clone(),
+                    pp_vmm::CreateCheck::default(),
+                )
+            })
+        };
+        source.sandbox_type.as_mut().unwrap().revision = format!("sha256-{}", "2".repeat(64));
+        assert!(matches!(
+            perform(&source),
+            Err(RestoreError::Backup(BackupError::Incompatible))
+        ));
+        source.sandbox_type = Some(sandbox_type.clone());
+        assert!(perform(&source).is_ok());
+    }
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_type_restores_an_open_snapshot_under_its_current_blocked_revision() {
+    use super::recovery_tests::RetainedCaptureNode;
+    use crate::{
+        HostedEnrollment, RuntimeToken,
+        backup::{
+            BackupService, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB, Policy,
+            SnapshotType, checksum,
+        },
+        node::{NodeClient, node_router_with_backup},
+        runtime::{Runtime, backup::SnapshotSource, sandbox_types::TypePut},
+    };
+    use pp_api::hosted::{Create, CreateOutcome, RejectionReason};
+    use pp_store::Store;
+    use serde_json::{Value, json};
+    use std::{num::NonZeroU32, os::unix::fs::MetadataExt};
+
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/runtime-api/sandbox-types/v1/hosted-types.fixtures.json"
+    ))
+    .unwrap();
+    let case = &fixtures["restore_under_current"];
+    let mut request = case["runtime_request"].clone();
+    let saved_revision = request["source"]["profile_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target_revision = request["create"]["profile_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (bucket, objects, bucket_server) =
+        bucket(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let mut archived = manifest();
+    archived.source.id = serde_json::from_value(request["source"]["sandbox_id"].clone()).unwrap();
+    archived.id = serde_json::from_value(request["source"]["snapshot_id"].clone()).unwrap();
+    archived.account_id = Some(ACCOUNT.into());
+    archived.source.profile_id = "tv-old-open-browser".into();
+    archived.source.template_id = archived.source.profile_id.clone();
+    archived.sandbox_type = Some(SnapshotType {
+        id: "browser".into(),
+        revision: saved_revision.clone(),
+    });
+    archived.disk.bytes = 8192 * MIB;
+    let mut data = vec![0; crate::backup::CHUNK as usize];
+    data[..12].copy_from_slice(b"restored-moi");
+    let digest = checksum(&data);
+    archived.chunks = vec![Chunk {
+        index: 0,
+        sha256: digest.clone(),
+    }];
+    let oversized_id = Uuid::new_v4();
+    let old_blocked_id = Uuid::new_v4();
+    let oversized_key = bucket.manifest_key(oversized_id, Some(archived.source.id));
+    {
+        let mut objects = objects.lock().unwrap();
+        objects.put(bucket.chunk_key(&digest), data);
+        objects.put(
+            bucket.manifest_key(archived.id, Some(archived.source.id)),
+            serde_json::to_vec(&archived).unwrap(),
+        );
+        let mut oversized = archived.clone();
+        oversized.id = oversized_id;
+        oversized.disk.bytes += MIB;
+        objects.put(
+            oversized_key.clone(),
+            serde_json::to_vec(&oversized).unwrap(),
+        );
+        let mut old_blocked = archived.clone();
+        old_blocked.id = old_blocked_id;
+        old_blocked.sandbox_type.as_mut().unwrap().revision = target_revision.clone();
+        objects.put(
+            bucket.manifest_key(old_blocked_id, Some(archived.source.id)),
+            serde_json::to_vec(&old_blocked).unwrap(),
+        );
+    }
+    let backup = Arc::new(BackupService::new(
+        Some(bucket),
+        Policy::default(),
+        64 * MIB,
+        64 * MIB,
+        DEFAULT_FULL_VERIFY,
+        DEFAULT_COORDINATION_STALE_SECONDS,
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("node.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let uid = std::fs::metadata(&socket).unwrap().uid();
+    let node_token = "test-type-restore";
+    let driver = Arc::new(RetainedCaptureNode::default());
+    let router = node_router_with_backup(
+        driver.clone(),
+        RuntimeToken::new(node_token).unwrap(),
+        Some(backup),
+    );
+    let node = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let enrollment: HostedEnrollment = serde_json::from_value(json!({
+        "account_id": ACCOUNT, "host_id": "test-host", "data_origin": "https://test-host.example.test",
+        "trust_root_id": "test-root", "profiles":{"agent":{"revision":"enrolled-agent-r1",
+            "lease":{"default_seconds":1800,"maximum_seconds":86400}}}
+    })).unwrap();
+    request["create"]["attempt"]["account_id"] = json!(ACCOUNT);
+    let mut stopped = case["current_stopped_type"].clone();
+    stopped["account_id"] = json!(ACCOUNT);
+    tokio::task::block_in_place(|| {
+        let runtime = Runtime::new(
+            Store::open(&directory.path().join("runtime.sqlite3"), "local").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(NodeClient::new(socket, uid, node_token.into()).unwrap()),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        runtime.pin_hosted(&enrollment).unwrap();
+        let body: TypePut = serde_json::from_value(stopped.clone()).unwrap();
+        runtime
+            .put_hosted_type(
+                &enrollment,
+                body,
+                |profile, internet| runtime.check_hosted_type_profile(profile, internet),
+                |_, _| panic!("blocking internet should require no proof"),
+            )
+            .unwrap();
+
+        let attempt = |name: &str, snapshot: Uuid, target: &str, saved: Option<&str>| {
+            let mut body = request.clone();
+            body["create"]["attempt"]["attempt_key"] = json!(name);
+            body["create"]["attempt"]["operation_id"] = json!(name);
+            body["create"]["profile_revision"] = json!(target);
+            body["source"]["snapshot_id"] = json!(snapshot);
+            if let Some(saved) = saved {
+                body["source"]["profile_revision"] = json!(saved);
+            } else {
+                body["source"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("profile_revision");
+            }
+            let create: Create = serde_json::from_value(body["create"].clone()).unwrap();
+            let source: SnapshotSource = serde_json::from_value(body["source"].clone()).unwrap();
+            runtime
+                .hosted_create(
+                    &enrollment,
+                    create,
+                    Some(source),
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap()
+        };
+        let alternate = attempt(
+            "unknown-target-version",
+            archived.id,
+            &saved_revision,
+            Some(&target_revision),
+        );
+        assert!(matches!(
+            alternate,
+            CreateOutcome::Rejected {
+                reason: RejectionReason::ProfileUnavailable,
+                ..
+            }
+        ));
+        let exact = attempt(
+            "would-use-old-open-settings",
+            archived.id,
+            &saved_revision,
+            None,
+        );
+        assert!(matches!(
+            exact,
+            CreateOutcome::Rejected {
+                reason: RejectionReason::ProfileUnavailable,
+                ..
+            }
+        ));
+        let wrong_source = attempt(
+            "wrong-saved-type-version",
+            archived.id,
+            &target_revision,
+            Some("wrong-version"),
+        );
+        assert!(
+            matches!(wrong_source, CreateOutcome::Failed { reason, .. } if reason == "readiness_failed")
+        );
+        let original_backup = objects.lock().unwrap().objects[&oversized_key].clone();
+        let oversized = attempt(
+            "would-shrink-the-disk",
+            oversized_id,
+            &target_revision,
+            Some(&saved_revision),
+        );
+        assert!(
+            matches!(oversized, CreateOutcome::Failed { reason, .. } if reason == "restore_disk_size_mismatch")
+        );
+        assert_eq!(driver.restore_stages.load(Ordering::Acquire), 0);
+        assert_eq!(
+            objects.lock().unwrap().objects[&oversized_key],
+            original_backup
+        );
+        let restored = attempt(
+            "recover-under-blocked-settings",
+            archived.id,
+            &target_revision,
+            Some(&saved_revision),
+        );
+        assert!(matches!(restored, CreateOutcome::Ready { sandbox, .. } if
+            sandbox.profile_id == "browser" && sandbox.profile_revision == target_revision));
+        use sha2::{Digest, Sha256};
+        let mut resized = stopped;
+        resized["version"] = json!(6);
+        resized["spec"]["resources"]["disk_mb"] = json!(12 * 1024);
+        let canonical = serde_json::to_string(&resized["spec"]).unwrap();
+        resized["revision"] = json!(format!("sha256-{:x}", Sha256::digest(canonical)));
+        runtime
+            .put_hosted_type(
+                &enrollment,
+                serde_json::from_value(resized).unwrap(),
+                |profile, internet| runtime.check_hosted_type_profile(profile, internet),
+                |_, _| panic!("blocking internet should require no proof"),
+            )
+            .unwrap();
+        let original = attempt(
+            "restore-original-disk-size",
+            old_blocked_id,
+            &target_revision,
+            None,
+        );
+        assert!(matches!(original, CreateOutcome::Ready { sandbox, .. } if
+            sandbox.profile_id == "browser" && sandbox.profile_revision == target_revision));
+    });
+    bucket_server.abort();
+    node.abort();
+}

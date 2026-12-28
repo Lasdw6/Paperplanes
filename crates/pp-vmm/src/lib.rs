@@ -411,6 +411,14 @@ pub struct PowerInventory {
     pub sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
 }
 
+/// Per-sandbox memory commitment, including the monitor and drive cache.
+pub fn hosted_memory_mib(resources: &pp_profile::Resources) -> u64 {
+    let guest = u64::from(resources.memory_mb.get());
+    let monitor = 128 + guest.div_ceil(16);
+    let drive_cache = guest.div_ceil(4).clamp(512, 4096);
+    guest + monitor + drive_cache
+}
+
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;

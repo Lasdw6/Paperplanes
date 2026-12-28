@@ -134,6 +134,7 @@ impl S3 {
         };
         let id = Uuid::new_v4();
         let expected = Manifest {
+            sandbox_type: None,
             version: 1,
             id,
             account_id: self.account.clone(),

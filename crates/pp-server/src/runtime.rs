@@ -109,7 +109,6 @@ pub(crate) struct Runtime {
     reader: Option<Mutex<Store>>,
     profiles: RwLock<HashMap<String, Arc<Profile>>>,
     installed_profiles: HashSet<String>,
-    #[allow(dead_code)] // Used by the sandbox types management routes.
     hosted_type_updates: Mutex<()>,
     backend: Backend,
     max_sandboxes: NonZeroU32,
@@ -1013,6 +1012,8 @@ impl Runtime {
         {
             sandbox.state = SandboxState::Dead;
         }
+        let store = self.read_store()?;
+        self.public_sandbox(&mut sandbox, &store)?;
         Ok(sandbox)
     }
 
@@ -1026,7 +1027,19 @@ impl Runtime {
                     || live.contains(&sandbox.id)
             });
         }
+        let store = self.read_store()?;
+        for sandbox in &mut sandboxes {
+            self.public_sandbox(sandbox, &store)?;
+        }
         Ok(sandboxes)
+    }
+
+    fn public_sandbox(&self, sandbox: &mut Sandbox, store: &Store) -> Result<(), RuntimeError> {
+        if let Some((type_id, _)) = store.hosted_sandbox_type(sandbox.id)? {
+            sandbox.template_id.clone_from(&type_id);
+            sandbox.profile_id = type_id;
+        }
+        Ok(())
     }
 
     fn live_inventory(&self) -> Result<Vec<Uuid>, RuntimeError> {

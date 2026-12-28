@@ -309,13 +309,37 @@ impl Runtime {
         let mut store = self.store()?;
         self.storage.require_available()?;
         let restoring = snapshot.is_some();
-        let selection = self.select_hosted_type(
-            &store,
-            enrollment,
-            &request.profile_id,
-            &request.profile_revision,
-            restoring,
-        )?;
+        let restore_from = snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .profile_revision
+                .as_deref()
+                .map(|revision| (snapshot.snapshot_id, revision))
+        });
+        let switches_revision = restore_from.is_some();
+        let restore_revision_allowed = match restore_from {
+            None => true,
+            Some((_, saved)) => {
+                saved != request.profile_revision
+                    && identifier(saved)
+                    && self.is_current_restore_revision(
+                        &store,
+                        enrollment,
+                        &request.profile_id,
+                        &request.profile_revision,
+                    )?
+            }
+        };
+        let selection = if restore_revision_allowed {
+            self.select_hosted_type(
+                &store,
+                enrollment,
+                &request.profile_id,
+                &request.profile_revision,
+                restoring,
+            )?
+        } else {
+            None
+        };
         let (policy, profile, max_per_node, versioned) = if let Some(selection) = selection {
             (
                 Some(selection.lease),
@@ -324,13 +348,17 @@ impl Runtime {
                 true,
             )
         } else {
-            let policy = self.hosted_baseline(
-                &store,
-                enrollment,
-                &request.profile_id,
-                &request.profile_revision,
-                restoring,
-            )?;
+            let policy = if restore_revision_allowed {
+                self.hosted_baseline(
+                    &store,
+                    enrollment,
+                    &request.profile_id,
+                    &request.profile_revision,
+                    restoring,
+                )?
+            } else {
+                None
+            };
             let profile = self
                 .profile(&request.profile_id)?
                 .filter(|_| self.installed_profiles.contains(&request.profile_id));
@@ -375,7 +403,7 @@ impl Runtime {
                 type_id: &request.profile_id,
                 revision: &request.profile_revision,
                 versioned,
-                restore_from: None,
+                restore_from,
             });
         let binding_revoked = match &request.binding {
             Some(binding) => store.hosted_grant_revoked(
@@ -427,6 +455,23 @@ impl Runtime {
                     hosted: Some(crate::backup::HostedSource {
                         account_id: enrollment.account_id.clone(),
                         sandbox_id: snapshot.sandbox_id,
+                        sandbox_type: versioned.then(|| crate::backup::SnapshotType {
+                            id: request.profile_id.clone(),
+                            revision: request.profile_revision.clone(),
+                        }),
+                        revision_switch: snapshot.profile_revision.map(|saved_revision| {
+                            crate::backup::RestoreRevision {
+                                saved_revision,
+                                current: crate::backup::SnapshotType {
+                                    id: request.profile_id.clone(),
+                                    revision: request.profile_revision.clone(),
+                                },
+                                enrolled_revision: enrollment
+                                    .profiles
+                                    .get(&request.profile_id)
+                                    .map(|profile| profile.revision.clone()),
+                            }
+                        }),
                         host_id: Some(enrollment.host_id.clone()),
                     }),
                     lease: Some((lease_seconds, max)),
@@ -458,14 +503,20 @@ impl Runtime {
                     ));
             }
             started => {
+                let disk_size_mismatch =
+                    switches_revision && matches!(&started, Ok(NodeReply::RestoreDiskSizeMismatch));
                 let reason = if Instant::now() >= deadline {
                     "deadline_exceeded"
+                } else if disk_size_mismatch {
+                    "restore_disk_size_mismatch"
                 } else {
                     "readiness_failed"
                 };
                 let error = started.err().map(|error| error.to_string());
                 tracing::warn!(sandbox = %id, reason, error, "hosted sandbox did not become ready");
-                self.backend.delete(id)?;
+                if !disk_size_mismatch {
+                    self.backend.delete(id)?;
+                }
                 return self
                     .store()?
                     .fail_hosted(id, reason, from_ms(now_ms()?)?)?
@@ -760,6 +811,8 @@ impl Runtime {
             let hosted = Some(crate::backup::HostedSource {
                 account_id: target.account_id.clone(),
                 sandbox_id: id,
+                sandbox_type: None,
+                revision_switch: None,
                 host_id: None,
             });
             match self.backup_call_until(

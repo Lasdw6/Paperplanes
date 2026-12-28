@@ -92,11 +92,12 @@ async fn snapshot_with_id(
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
-struct RetainedCaptureNode {
+pub(super) struct RetainedCaptureNode {
     vm: pp_vmm::FakeVmm,
     retired: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
     captures: std::sync::atomic::AtomicUsize,
+    pub(super) restore_stages: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "linux")]
@@ -195,6 +196,32 @@ impl pp_vmm::Vmm for RetainedCaptureNode {
             },
             1,
         ))
+    }
+
+    fn stage_backup_disk(&self, bytes: u64) -> Result<pp_vmm::BackupDisk, pp_vmm::VmmError> {
+        self.restore_stages.fetch_add(1, Ordering::AcqRel);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(bytes).unwrap();
+        Ok(pp_vmm::BackupDisk::from_staged_file(file))
+    }
+
+    fn create_from_disk(
+        &self,
+        id: Uuid,
+        config: &pp_vmm::MachineConfig,
+        mut disk: pp_vmm::BackupDisk,
+        layout: &pp_vmm::DiskLayout,
+        check: CreateCheck<'_>,
+    ) -> Result<(), pp_vmm::VmmError> {
+        check.check()?;
+        assert_eq!(disk.file.as_file().metadata().unwrap().len(), layout.bytes);
+        disk.file.as_file_mut().rewind().unwrap();
+        let mut data = [0; 12];
+        disk.file.as_file_mut().read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"restored-moi");
+        assert_eq!(config.egress.mode, pp_profile::EgressMode::DenyByDefault);
+        self.vm.create(id, config)?;
+        self.vm.start(id)
     }
 
     fn release_hosted_disk(&self, _: Uuid) -> Result<bool, pp_vmm::VmmError> {

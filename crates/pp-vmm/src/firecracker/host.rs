@@ -313,13 +313,7 @@ impl DiskRateLimit {
 }
 
 pub fn memory_mib(resources: &Resources) -> u64 {
-    let guest = u64::from(resources.memory_mb.get());
-    // Fixed monitor costs plus guest-size-dependent host page tables and metadata.
-    let monitor = 128 + guest.div_ceil(16);
-    // The cgroup also holds buffered drive pages. Allow larger guests to write
-    // back while their full RAM is resident, and bound this allowance per VM.
-    let drive_cache = guest.div_ceil(4).clamp(512, 4096);
-    guest + monitor + drive_cache
+    crate::hosted_memory_mib(resources)
 }
 
 pub fn cgroup_limits(resources: &Resources, swap_mib: u64) -> [String; 4] {

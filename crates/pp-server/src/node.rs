@@ -56,6 +56,13 @@ pub(crate) enum NodeRequest {
     Describe,
     Inventory,
     Diagnostics,
+    VerifyTypeApproval {
+        approval: serde_json::Value,
+    },
+    CheckTypeProfile {
+        profile: Box<Profile>,
+        check_internet: bool,
+    },
     AdmissionCapacity {
         profile: Box<Profile>,
     },
@@ -210,6 +217,9 @@ pub(crate) enum NodeReply {
     },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
+    TypeProfileCheck(Option<TypeProfileRejection>),
+    TypeApprovalVerified(bool),
+    RestoreDiskSizeMismatch,
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
     Snapshot(Snapshot),
@@ -301,6 +311,9 @@ impl NodeClient {
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
         let timeout = match &request {
             NodeRequest::RestoreDisk { .. } => Some(RESTORE_WINDOW),
+            NodeRequest::CheckTypeProfile { .. } | NodeRequest::VerifyTypeApproval { .. } => {
+                Some(Duration::from_secs(5))
+            }
             NodeRequest::Backup {
                 request: backup::Request::Capture { .. },
             } => Some(NODE_REQUEST_TIMEOUT),
@@ -884,6 +897,9 @@ async fn handle_node(
                             None => NodeReply::Ok,
                         },
                         Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
+                        Err(backup::RestoreError::DiskSizeMismatch) => {
+                            NodeReply::RestoreDiskSizeMismatch
+                        }
                         Err(backup::RestoreError::Backup(error)) => {
                             NodeReply::Backup(backup::Reply::Error(error))
                         }
@@ -936,6 +952,149 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TypeProfileRejection {
+    ImageMissing,
+    DiskBelowImage,
+    Vcpu(u64),
+    Memory(u64),
+    Disk(u64),
+    InternetDisabled,
+}
+
+fn check_type_profile(
+    vmm: &dyn Vmm,
+    profile: &Profile,
+    check_internet: bool,
+) -> Result<NodeReply, VmmError> {
+    let Ok(config) = machine_config(vmm, profile) else {
+        return Ok(NodeReply::TypeProfileCheck(Some(
+            TypeProfileRejection::ImageMissing,
+        )));
+    };
+    if let Some(report) = vmm.admission_capacity(&config, None)? {
+        use pp_profile::{HOSTED_DISK_OVERHEAD_MIB, Resources};
+        let image = std::fs::metadata(&config.image.image_ref).map_err(driver_error)?;
+        if image.len() > u64::from(profile.resources.disk_mb.get()) * 1024 * 1024 {
+            return Ok(NodeReply::TypeProfileCheck(Some(
+                TypeProfileRejection::DiskBelowImage,
+            )));
+        }
+        let cpu = report.capacity.cpu_millis / 1000;
+        let memory = report.capacity.memory_bytes / (1024 * 1024);
+        let disk =
+            (report.capacity.disk_bytes / (1024 * 1024)).saturating_sub(HOSTED_DISK_OVERHEAD_MIB);
+        let rejection = if u64::from(profile.resources.vcpu.get()) > cpu {
+            Some(TypeProfileRejection::Vcpu(cpu))
+        } else if pp_vmm::hosted_memory_mib(&profile.resources) > memory {
+            let limit = (1..u32::try_from(memory).unwrap_or(u32::MAX))
+                .rev()
+                .find(|mib| {
+                    let resources = Resources {
+                        memory_mb: std::num::NonZeroU32::new(*mib).unwrap(),
+                        ..profile.resources.clone()
+                    };
+                    pp_vmm::hosted_memory_mib(&resources) <= memory
+                })
+                .unwrap_or_default();
+            Some(TypeProfileRejection::Memory(u64::from(limit)))
+        } else if u64::from(profile.resources.disk_mb.get()) > disk {
+            Some(TypeProfileRejection::Disk(disk))
+        } else if report.capacity.slots == 0 {
+            // Empty-host capacity uses the same NUMA and memory pressure
+            // accounting as launch admission, including per-profile ceilings.
+            Some(TypeProfileRejection::Memory(memory))
+        } else {
+            None
+        };
+        if let Some(rejection) = rejection {
+            return Ok(NodeReply::TypeProfileCheck(Some(rejection)));
+        }
+    }
+    if check_internet && !hosted_type_internet_enabled() {
+        return Ok(NodeReply::TypeProfileCheck(Some(
+            TypeProfileRejection::InternetDisabled,
+        )));
+    }
+    Ok(NodeReply::TypeProfileCheck(None))
+}
+
+fn hosted_type_internet_enabled() -> bool {
+    use std::{
+        fs,
+        path::Path,
+        process::{Command, Stdio},
+    };
+    let script = "/usr/local/sbin/paperplanes-sandbox-internet";
+    let dropin = "/etc/systemd/system/paperplanes-node.service.d/30-managed-guest-access.conf";
+    let mode_file = "/var/lib/paperplanes-bootstrap/sandbox-internet";
+    if [script, dropin, mode_file]
+        .into_iter()
+        .all(|path| matches!(Path::new(path).try_exists(), Ok(false)))
+    {
+        // Hosts without the managed switch still enforce the VM's egress policy.
+        return true;
+    }
+    // The root node sees both the configured switch and the effective firewall.
+    // A temporary opening trial never authorizes a type.
+    fs::read_to_string(mode_file).is_ok_and(|mode| mode.trim_end() == "on")
+        && Command::new("/usr/bin/timeout")
+            .args(["3", script, "confirm", "on"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+pub(crate) fn verify_type_assertion(
+    binary: &std::path::Path,
+    pins: &std::path::Path,
+    approval: &serde_json::Value,
+) -> bool {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let Ok(mut verifier) = Command::new("/usr/bin/timeout")
+        .arg("3")
+        .arg(binary)
+        .arg("verify-fleet-approval")
+        .arg("--trust")
+        .arg(pins)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let written = verifier.stdin.take().is_some_and(|mut input| {
+        serde_json::to_vec(approval).is_ok_and(|bytes| input.write_all(&bytes).is_ok())
+    });
+    verifier.wait().is_ok_and(|status| status.success()) && written
+}
+
+fn verify_local_type_assertion(approval: &serde_json::Value) -> bool {
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::MetadataExt, path::Path};
+        let pins = Path::new("/etc/paperplanes-host-ops/approval-passkeys.json");
+        // Host operations writes this file atomically. Only root may replace it.
+        if !fs::symlink_metadata(pins).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+        }) {
+            return false;
+        }
+        verify_type_assertion(Path::new("/usr/local/bin/pilot"), pins, approval)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = approval;
+        false
+    }
+}
+
 pub(crate) fn apply(
     vmm: &dyn Vmm,
     request: NodeRequest,
@@ -944,6 +1103,17 @@ pub(crate) fn apply(
     match request {
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
+        NodeRequest::VerifyTypeApproval { approval } => {
+            return Ok(NodeReply::TypeApprovalVerified(
+                verify_local_type_assertion(&approval),
+            ));
+        }
+        NodeRequest::CheckTypeProfile {
+            profile,
+            check_internet,
+        } => {
+            return check_type_profile(vmm, &profile, check_internet);
+        }
         NodeRequest::AdmissionCapacity { profile } => {
             let config = machine_config(vmm, &profile)?;
             let warm_profile =

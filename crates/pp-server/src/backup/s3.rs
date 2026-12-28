@@ -2390,6 +2390,8 @@ mod tests {
         let alice_source = super::super::HostedSource {
             account_id: "alice".into(),
             sandbox_id: source,
+            revision_switch: None,
+            sandbox_type: None,
             host_id: None,
         };
         let bob = std::sync::Arc::new(bob);

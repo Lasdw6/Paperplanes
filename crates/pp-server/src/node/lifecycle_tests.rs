@@ -773,6 +773,7 @@ async fn idle_fixture_node(
         Ok(NodeRequest::Backup {
             request:
                 backup::Request::Capture {
+                    sandbox_type: None,
                     sandbox,
                     distinguish_capture_busy,
                     ..
