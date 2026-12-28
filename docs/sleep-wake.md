@@ -155,7 +155,33 @@ Memory files contain sandbox secrets. Put the sandbox filesystem on
 encrypted storage when required by your environment. The runtime writes the
 files with mode 0600 and deletes their names before resuming the restored
 VM. Firecracker can still map the unlinked memory file until it exits.
-Sleeping images are local only. Configured backups clone the quiescent
+Sleeping images are local only.
+
+New checkpoints use a sparse memory file. On a cold boot, the runtime can skip
+untouched anonymous memory when the Firecracker cgroup has disabled swap since
+launch. Warm-template clones, VMs restored from sleep, guests with host swap,
+and processes reattached after a runtime restart use a full capture. The runtime
+deallocates blocks only after confirming every byte in the block is zero. The
+file retains its original length, and Firecracker reads holes as zeroes when
+restoring. No guest changes are required.
+
+Before a wake, format 2 checks the memory file length, allocated ranges and
+their bytes, and verifies the complete VM state file. Inserting allocated
+zeroes in a hole also invalidates the checkpoint. The runtime checks the file
+identities again after Firecracker loads the paused guest. Older releases
+refuse format 2. The new reader still accepts format 1, including checkpoints
+from alpha.24 and alpha.25. Filesystems without extent reporting continue to
+use format 1 and the whole-file verification path.
+
+The full guest memory size and VM state allowance are reserved before each
+capture. Once the checkpoint is durable, the runtime charges the allocated
+memory blocks and VM state. Wake uses a private mapping of the checkpoint,
+so guest writes cannot grow the file. The old allocation remains charged while
+that mapping lives, and the next capture reserves its own full allowance.
+For sparse checkpoints, the reported snapshot size includes allocated memory
+blocks and the VM state length.
+
+Configured backups clone the quiescent
 writable disk and upload it in the background. Sleeping lease expiry
 discards the memory image and retains the disk for final backup and release.
 A hosted upgrade can carry a sleeping checkpoint when both runtimes

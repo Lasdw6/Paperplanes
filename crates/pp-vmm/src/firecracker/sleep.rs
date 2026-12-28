@@ -4,6 +4,9 @@ use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState}
 use std::io::Read;
 
 pub(super) mod cutover;
+mod extents;
+
+const DENSE_CHECKPOINT_FORMAT: u32 = 1;
 
 const JOURNAL: &str = "sleep.json";
 const SLEEP_MEMORY: &str = "sleep-memory";
@@ -211,6 +214,8 @@ pub(super) struct Journal {
     phase: Phase,
     compatibility: Compatibility,
     memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored_memory_bytes: Option<u64>,
     #[serde(default)]
     pause_ms: u64,
     #[serde(default)]
@@ -297,7 +302,7 @@ impl Compatibility {
         metadata: &SnapshotMetadata,
         firecracker: &Path,
         root: &Path,
-        legacy: bool,
+        checkpoint_format: Option<u32>,
         guest_protocol: u32,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -306,12 +311,13 @@ impl Compatibility {
                 .trim()
                 .into(),
             vmm: metadata.clone(),
-            executable: legacy
+            executable: checkpoint_format
+                .is_none()
                 .then(|| FileStamp::read(Path::new("/proc/self/exe")))
                 .transpose()?,
-            checkpoint_format: (!legacy).then_some(super::SLEEP_CHECKPOINT_FORMAT),
-            guest_protocol: (!legacy).then_some(guest_protocol),
-            cpu_signature: (!legacy).then(cpu_signature).transpose()?,
+            checkpoint_format,
+            guest_protocol: checkpoint_format.map(|_| guest_protocol),
+            cpu_signature: checkpoint_format.map(|_| cpu_signature()).transpose()?,
             firecracker: FileStamp::read(firecracker)?,
             guest_kernel: FileStamp::read(&root.join(KERNEL))?,
         })
@@ -319,12 +325,14 @@ impl Compatibility {
 }
 
 fn require_wake_format(compatibility: &Compatibility, guest_protocol: u32) -> Result<(), VmmError> {
-    if compatibility
-        .checkpoint_format
-        .is_some_and(|format| format != super::SLEEP_CHECKPOINT_FORMAT)
-        || compatibility
-            .guest_protocol
-            .is_some_and(|protocol| protocol != guest_protocol)
+    if compatibility.checkpoint_format.is_some_and(|format| {
+        !matches!(
+            format,
+            DENSE_CHECKPOINT_FORMAT | super::SLEEP_CHECKPOINT_FORMAT
+        )
+    }) || compatibility
+        .guest_protocol
+        .is_some_and(|protocol| protocol != guest_protocol)
     {
         return Err(VmmError::SleepCheckpointIncompatible);
     }
@@ -418,7 +426,7 @@ pub(super) fn require_awake_jail(directory: &Path) -> io::Result<()> {
 
 enum CheckpointCall {
     Pause,
-    Save(Duration),
+    Save { timeout: Duration, diff: bool },
     AbortCapture(Duration),
     LoadPaused,
     ResumeConsumed,
@@ -530,8 +538,15 @@ impl Journal {
         Ok(())
     }
 
+    fn memory_storage_bytes(&self) -> u64 {
+        if self.memory_bytes == 0 {
+            return 0;
+        }
+        self.stored_memory_bytes.unwrap_or(self.memory_bytes)
+    }
+
     fn storage_mib(&self) -> u64 {
-        self.memory_bytes.div_ceil(MIB) + self.state_bytes.div_ceil(MIB)
+        self.memory_storage_bytes().div_ceil(MIB) + self.state_bytes.div_ceil(MIB)
     }
 }
 
@@ -874,7 +889,7 @@ impl Machine {
 
     fn checkpoint_api(&self, call: CheckpointCall, check: CreateCheck<'_>) -> io::Result<()> {
         let timeout = match call {
-            CheckpointCall::Save(timeout) | CheckpointCall::AbortCapture(timeout) => timeout,
+            CheckpointCall::Save { timeout, .. } | CheckpointCall::AbortCapture(timeout) => timeout,
             _ => Duration::from_secs(30),
         };
         let journal = read_journal(&self.directory)?.ok_or(io::ErrorKind::InvalidData)?;
@@ -882,11 +897,11 @@ impl Machine {
             (CheckpointCall::Pause, Phase::Capturing) => {
                 ("PATCH", "/vm", json!({"state":"Paused"}))
             }
-            (CheckpointCall::Save(_), Phase::Capturing) => (
+            (CheckpointCall::Save { diff, .. }, Phase::Capturing) => (
                 "PUT",
                 "/snapshot/create",
                 json!({
-                    "snapshot_type":"Full",
+                    "snapshot_type":if diff { "Diff" } else { "Full" },
                     "snapshot_path":format!("/{SLEEP_VMSTATE}"),
                     "mem_file_path":format!("/{SLEEP_MEMORY}"),
                 }),
@@ -1101,7 +1116,16 @@ impl Machine {
         }
     }
 
-    fn save_sleep_files(&self, timeout: Duration) -> io::Result<(u64, u64)> {
+    pub(super) fn mark_anonymous_sleep_memory(&self) {
+        // This process started with anonymous RAM and the jailer set
+        // memory.swap.max before exec. Every nonresident page must read as
+        // zero. File-backed clones, restored VMs and reattached processes
+        // use Full, because their nonresident pages can contain data.
+        self.anonymous_sleep_memory
+            .store(self.record.swap_mib == 0, Ordering::Release);
+    }
+
+    fn save_sleep_files(&self, timeout: Duration, diff: bool) -> io::Result<(u64, u64)> {
         let root = self.root();
         let memory = snapshot_file(&root.join(SLEEP_MEMORY), self.uid())?;
         let state = snapshot_file(&root.join(SLEEP_VMSTATE), self.uid())?;
@@ -1117,7 +1141,10 @@ impl Machine {
         } else {
             timeout
         };
-        self.checkpoint_api(CheckpointCall::Save(timeout), CreateCheck::default())?;
+        self.checkpoint_api(
+            CheckpointCall::Save { timeout, diff },
+            CreateCheck::default(),
+        )?;
         #[cfg(test)]
         if let Some(barrier) = PAUSE_SAVE_TEST.with(|slot| slot.borrow_mut().take()) {
             barrier.entered.send(()).unwrap();
@@ -1216,24 +1243,44 @@ fn activity_refusal(
     }
 }
 
-fn snapshot_digests(root: &Path) -> io::Result<[String; 2]> {
-    snapshot_digests_checked(root, || Ok(()), std::convert::identity)
+#[cfg(test)]
+pub(super) fn write_format_one_for_test(vm: &Machine) {
+    let mut journal = read_journal(&vm.directory).unwrap().unwrap();
+    assert_eq!(
+        journal.compatibility.checkpoint_format,
+        Some(super::SLEEP_CHECKPOINT_FORMAT)
+    );
+    journal.compatibility.checkpoint_format = Some(DENSE_CHECKPOINT_FORMAT);
+    journal.stored_memory_bytes = None;
+    journal.digests = Some(snapshot_digests(vm.root(), false).unwrap());
+    journal.save(&vm.directory).unwrap();
+}
+
+#[cfg(test)]
+fn snapshot_digests(root: &Path, sparse: bool) -> io::Result<[String; 2]> {
+    snapshot_digests_checked(root, sparse, || Ok(()), std::convert::identity)
+        .map(|(digests, _)| digests)
 }
 
 fn snapshot_digests_checked<E>(
     root: &Path,
+    sparse: bool,
     check: impl Fn() -> Result<(), E>,
     map_error: impl Fn(io::Error) -> E,
-) -> Result<[String; 2], E> {
+) -> Result<([String; 2], u64), E> {
     use sha2::{Digest, Sha256};
-    let mut buffer = vec![0; 256 * 1024];
-    let mut hash = |name| -> Result<String, E> {
+    let mut buffer = vec![0; extents::BUFFER];
+    let mut hash = |name, sparse| -> Result<(String, u64), E> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(root.join(name))
             .map_err(&map_error)?;
+        if sparse {
+            return extents::digest(&file, &check, &map_error);
+        }
         let mut digest = Sha256::new();
+        let mut bytes_read = 0;
         loop {
             check()?;
             let bytes = file.read(&mut buffer).map_err(&map_error)?;
@@ -1241,10 +1288,12 @@ fn snapshot_digests_checked<E>(
                 break;
             }
             digest.update(&buffer[..bytes]);
+            bytes_read += bytes as u64;
         }
-        Ok(format!("{:x}", digest.finalize()))
+        Ok((format!("{:x}", digest.finalize()), bytes_read))
     };
-    Ok([hash(SLEEP_MEMORY)?, hash(SLEEP_VMSTATE)?])
+    let (memory, bytes_read) = hash(SLEEP_MEMORY, sparse)?;
+    Ok(([memory, hash(SLEEP_VMSTATE, false)?.0], bytes_read))
 }
 
 #[derive(PartialEq, Eq)]
@@ -1254,6 +1303,13 @@ struct ImageStamp {
 }
 
 impl ImageStamp {
+    fn pair(root: &Path) -> io::Result<[Self; 2]> {
+        Ok([
+            Self::read(&root.join(SLEEP_MEMORY))?,
+            Self::read(&root.join(SLEEP_VMSTATE))?,
+        ])
+    }
+
     fn read(path: &Path) -> io::Result<Self> {
         let stat = fs::symlink_metadata(path)?;
         Ok(Self {
@@ -1271,6 +1327,7 @@ impl ImageStamp {
 pub(super) struct VerifiedImage {
     stamps: [ImageStamp; 2],
     digests: [String; 2],
+    sparse: bool,
     valid: bool,
 }
 
@@ -1278,33 +1335,35 @@ fn verified_snapshot(
     root: &Path,
     cache: &Mutex<Option<VerifiedImage>>,
     digests: Option<&[String; 2]>,
+    sparse: bool,
 ) -> io::Result<bool> {
     let Some(digests) = digests else {
         return Ok(false);
     };
-    let stamps = [
-        ImageStamp::read(&root.join(SLEEP_MEMORY))?,
-        ImageStamp::read(&root.join(SLEEP_VMSTATE))?,
-    ];
+    let stamps = ImageStamp::pair(root)?;
     let mut cached = cache.lock().map_err(lock_io_error)?;
     if let Some(cached) = cached.as_ref()
         && cached.stamps == stamps
         && &cached.digests == digests
+        && cached.sparse == sparse
     {
         return Ok(cached.valid);
     }
-    let valid = &snapshot_digests(root)? == digests;
-    if stamps
-        != [
-            ImageStamp::read(&root.join(SLEEP_MEMORY))?,
-            ImageStamp::read(&root.join(SLEEP_VMSTATE))?,
-        ]
-    {
+    let (actual, bytes_read) =
+        snapshot_digests_checked(root, sparse, || Ok(()), std::convert::identity)?;
+    let valid = &actual == digests;
+    tracing::debug!(
+        memory_verify_bytes = bytes_read,
+        valid,
+        "verified sleep image"
+    );
+    if stamps != ImageStamp::pair(root)? {
         return Ok(false);
     }
     *cached = Some(VerifiedImage {
         stamps,
         digests: digests.clone(),
+        sparse,
         valid,
     });
     Ok(valid)
@@ -1379,7 +1438,12 @@ fn check_snapshot_files(
             return Ok(false);
         }
     }
-    verified_snapshot(root, cache, journal.digests.as_ref())
+    verified_snapshot(
+        root,
+        cache,
+        journal.digests.as_ref(),
+        journal.compatibility.checkpoint_format == Some(super::SLEEP_CHECKPOINT_FORMAT),
+    )
 }
 
 impl Firecracker {
@@ -1435,13 +1499,17 @@ impl Firecracker {
         self.wake_reserve_slots = reserve_slots.min(self.limits.max_sandboxes.get());
     }
 
-    fn sleep_compatibility(&self, vm: &Machine, legacy: bool) -> io::Result<Compatibility> {
+    fn sleep_compatibility(
+        &self,
+        vm: &Machine,
+        checkpoint_format: Option<u32>,
+    ) -> io::Result<Compatibility> {
         Compatibility::current(
             self.boot_id,
             &self.metadata,
             &self.binary,
             vm.root(),
-            legacy,
+            checkpoint_format,
             vm.record.config.image.agent_protocol,
         )
     }
@@ -1461,7 +1529,9 @@ impl Firecracker {
             snapshot_bytes: journal
                 .as_ref()
                 .filter(|_| vm.releases_compute())
-                .map_or(0, |journal| journal.memory_bytes + journal.state_bytes),
+                .map_or(0, |journal| {
+                    journal.memory_storage_bytes() + journal.state_bytes
+                }),
             parked_at_ms: journal
                 .as_ref()
                 .filter(|journal| {
@@ -1830,7 +1900,9 @@ impl Firecracker {
         };
         check_abort_budget(&writer)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
-        let compatibility = self.sleep_compatibility(vm, false).map_err(driver_error)?;
+        let compatibility = self
+            .sleep_compatibility(vm, Some(super::SLEEP_CHECKPOINT_FORMAT))
+            .map_err(driver_error)?;
         let lease = current_lease()?;
         check_lease(lease)?;
         let previous = read_journal(&vm.directory).map_err(driver_error)?;
@@ -1844,6 +1916,7 @@ impl Firecracker {
             phase: Phase::Capturing,
             compatibility,
             memory_bytes: 0,
+            stored_memory_bytes: None,
             pause_ms: 0,
             mapped_mib,
             original_disk_mib: Some(vm.reserved_disk_mib.load(Ordering::Acquire)),
@@ -1896,8 +1969,9 @@ impl Firecracker {
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
             let saving = Instant::now();
+            let diff = vm.anonymous_sleep_memory.load(Ordering::Acquire);
             (journal.memory_bytes, journal.state_bytes) = vm
-                .save_sleep_files(pause_budget)
+                .save_sleep_files(pause_budget, diff)
                 .inspect_err(|error| {
                     if !matches!(
                         error.kind(),
@@ -1908,11 +1982,6 @@ impl Firecracker {
                 })
                 .map_err(storage_error)?;
             let saved = Instant::now();
-            writer.record(
-                (journal.memory_bytes + journal.state_bytes).div_ceil(MIB),
-                saved.duration_since(saving),
-                saved,
-            );
             self.check_idle_capture(vm, automatic, false)?;
             #[cfg(test)]
             if FAIL_IDLE_DIGEST.with(std::cell::Cell::get) {
@@ -1920,11 +1989,44 @@ impl Firecracker {
                     "digest must not start after cancellation".into(),
                 ));
             }
-            journal.digests = Some(snapshot_digests_checked(
-                vm.root(),
-                || self.check_capture_cancelled(vm, automatic),
-                storage_error,
-            )?);
+            let check = || self.check_capture_cancelled(vm, automatic);
+            let memory = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(vm.root().join(SLEEP_MEMORY))
+                .map_err(storage_error)?;
+            let capture_bytes =
+                extents::remove_zero_blocks(&memory, journal.memory_bytes, &check, &storage_error)?;
+            let sparse = capture_bytes.is_some();
+            let allocated_bytes = memory.metadata().map_err(storage_error)?.blocks() * 512;
+            if sparse {
+                journal.stored_memory_bytes = Some(allocated_bytes);
+            } else {
+                journal.compatibility.checkpoint_format = Some(DENSE_CHECKPOINT_FORMAT);
+            }
+            let capture_bytes = if diff {
+                capture_bytes.unwrap_or(allocated_bytes)
+            } else {
+                journal.memory_bytes
+            };
+            writer.record(
+                (capture_bytes + journal.state_bytes).div_ceil(MIB),
+                saved.duration_since(saving),
+                saved,
+            );
+            let (digests, bytes_read) =
+                snapshot_digests_checked(vm.root(), sparse, check, storage_error)?;
+            journal.digests = Some(digests);
+            tracing::debug!(
+                diff,
+                memory_capture_bytes = capture_bytes,
+                memory_storage_bytes = journal.memory_storage_bytes(),
+                memory_verify_bytes = bytes_read,
+                "captured sleep image"
+            );
+            #[cfg(test)]
+            checkpoint_test_fault("sparsified");
             if paused_since.is_some_and(|start| start.elapsed() > MAX_CAPTURE_PAUSE) {
                 return Err(VmmError::SleepStorageBusy);
             }
@@ -2023,8 +2125,12 @@ impl Firecracker {
         #[cfg(test)]
         checkpoint_test_fault("saved");
         vm.sleep_image_readable();
-        vm.sleep_image_mib
-            .store(journal.storage_mib(), Ordering::Release);
+        // Until the source exits, it can still pin the previous unlinked
+        // image in addition to the newly committed one.
+        vm.sleep_image_mib.store(
+            journal.storage_mib().saturating_add(journal.mapped_mib),
+            Ordering::Release,
+        );
         #[cfg(test)]
         if HOLD_SAVED_SOURCE.with(std::cell::Cell::get) {
             return Err(capture_failed(VmmError::Driver(
@@ -2033,6 +2139,8 @@ impl Firecracker {
         }
         self.release_sleep_compute(vm)
             .map_err(|error| capture_failed(driver_error(error)))?;
+        vm.sleep_image_mib
+            .store(journal.storage_mib(), Ordering::Release);
         self.leases.remove(id);
         vm.set_sleep_state(Some(SleepState::Asleep));
         Ok(())
@@ -2222,7 +2330,7 @@ impl Firecracker {
             return Err(VmmError::BootConfirmationRequired);
         }
         let compatibility = self
-            .sleep_compatibility(&vm, journal.compatibility.checkpoint_format.is_none())
+            .sleep_compatibility(&vm, journal.compatibility.checkpoint_format)
             .map_err(driver_error)?;
         let now = crate::unix_millis()?;
         let hosted = journal.lease.is_some();
@@ -2304,7 +2412,9 @@ impl Firecracker {
             // A partially started disk boot may change the writable drive.
             journal.invalidate_backup_epoch(now);
             // The cold VM belongs to this boot, not to the one that saved it.
-            journal.compatibility = self.sleep_compatibility(&vm, false).map_err(driver_error)?;
+            journal.compatibility = self
+                .sleep_compatibility(&vm, Some(super::SLEEP_CHECKPOINT_FORMAT))
+                .map_err(driver_error)?;
             Phase::Waking
         };
         // A crash during load can return to Asleep after killing the paused loader.
@@ -2337,6 +2447,19 @@ impl Firecracker {
             }
             if memory_restored {
                 vm.checkpoint_api(CheckpointCall::LoadPaused, check)?;
+                let stamps = ImageStamp::pair(vm.root())?;
+                if !vm
+                    .verified_sleep_image
+                    .lock()
+                    .map_err(lock_io_error)?
+                    .as_ref()
+                    .is_some_and(|image| image.valid && image.stamps == stamps)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sleep snapshot changed while loading",
+                    ));
+                }
                 #[cfg(test)]
                 checkpoint_test_fault("loaded");
                 vm.update_disk_rate_limit(vm.disk_rate_limit()?, true, check)?;
@@ -2382,6 +2505,7 @@ impl Firecracker {
                 }
                 vm.configure_cold_boot(false, self.logical_cpus, check)?;
                 vm.checkpoint_api(CheckpointCall::BootDisk, check)?;
+                vm.mark_anonymous_sleep_memory();
                 vm.finish_boot(None, check)?;
             }
             Ok(())
@@ -2751,6 +2875,7 @@ impl Firecracker {
                 reserved_disk_mib: AtomicU64::new(reserved),
                 sleep_image_mib: AtomicU64::new(journal.storage_mib()),
                 verified_sleep_image: Mutex::new(None),
+                anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(journal.lease.is_some()),
                 hosted: AtomicBool::new(journal.lease.is_some()),
@@ -2917,7 +3042,11 @@ impl Firecracker {
             self.release_sleep_compute(vm).map_err(driver_error)?;
             self.leases.remove(journal.id);
             match journal.phase {
-                Phase::Asleep => vm.set_sleep_state(Some(SleepState::Asleep)),
+                Phase::Asleep => {
+                    vm.sleep_image_mib
+                        .store(journal.storage_mib(), Ordering::Release);
+                    vm.set_sleep_state(Some(SleepState::Asleep));
+                }
                 Phase::Loading => {
                     journal.phase = Phase::Asleep;
                     journal.save(&vm.directory).map_err(driver_error)?;
@@ -2999,28 +3128,31 @@ mod tests {
             vmm_version: FIRECRACKER_VERSION.into(),
             cpu_model: "fixture".into(),
         };
-        let current = |legacy| {
-            Compatibility::current(Uuid::nil(), &vmm, &firecracker, root.path(), legacy, 4).unwrap()
+        let current = |format| {
+            Compatibility::current(Uuid::nil(), &vmm, &firecracker, root.path(), format, 4).unwrap()
         };
-        let modern = current(false);
+        let modern = current(Some(super::super::SLEEP_CHECKPOINT_FORMAT));
         let modern_json = serde_json::to_value(&modern).unwrap();
         assert!(modern_json.get("executable").is_none());
-        assert_eq!(modern.checkpoint_format, Some(1));
+        assert_eq!(modern.checkpoint_format, Some(2));
 
-        let mut legacy = serde_json::to_value(current(true)).unwrap();
+        let mut legacy = serde_json::to_value(current(None)).unwrap();
         assert!(legacy.get("checkpoint_format").is_none());
         assert_eq!(
             serde_json::from_value::<Compatibility>(legacy.clone()).unwrap(),
-            current(true)
+            current(None)
         );
         legacy["executable"]["inode"] = 0.into();
         assert_ne!(
             serde_json::from_value::<Compatibility>(legacy).unwrap(),
-            current(true)
+            current(None)
         );
         let mut incompatible = modern;
         incompatible.vmm.cpu_model = "changed".into();
-        assert_ne!(incompatible, current(false));
+        assert_ne!(
+            incompatible,
+            current(Some(super::super::SLEEP_CHECKPOINT_FORMAT))
+        );
     }
 
     #[test]
@@ -3278,15 +3410,15 @@ mod tests {
         let root = directory.path();
         fs::write(root.join(SLEEP_MEMORY), b"memory").unwrap();
         fs::write(root.join(SLEEP_VMSTATE), b"state").unwrap();
-        let expected = snapshot_digests(root).unwrap();
+        let expected = snapshot_digests(root, false).unwrap();
         let cache = Mutex::new(None);
-        assert!(verified_snapshot(root, &cache, Some(&expected)).unwrap());
+        assert!(verified_snapshot(root, &cache, Some(&expected), false).unwrap());
         let original = cache.lock().unwrap().as_ref().unwrap().stamps[0]
             .metadata
             .inode;
         fs::write(root.join("replacement"), b"tamper").unwrap();
         fs::rename(root.join("replacement"), root.join(SLEEP_MEMORY)).unwrap();
-        assert!(!verified_snapshot(root, &cache, Some(&expected)).unwrap());
+        assert!(!verified_snapshot(root, &cache, Some(&expected), false).unwrap());
         assert_ne!(
             cache.lock().unwrap().as_ref().unwrap().stamps[0]
                 .metadata

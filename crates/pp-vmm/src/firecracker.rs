@@ -17,7 +17,7 @@ mod sleep;
 /// A runtime author changing the journal, published evidence, saved CPU/device
 /// state interpretation, or the guest resume protocol must check the format-1
 /// fixture and bump this version for an incompatible reader or writer.
-pub const SLEEP_CHECKPOINT_FORMAT: u32 = 1;
+pub const SLEEP_CHECKPOINT_FORMAT: u32 = 2;
 
 /// Verify the stopped sleep inventory using this build's checkpoint reader.
 pub fn verify_sleep_cutover(
@@ -232,6 +232,7 @@ struct Machine {
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
+    anonymous_sleep_memory: AtomicBool,
     // Boot-clock times of the current outage while reading the saved memory.
     sleep_unreadable: Mutex<Option<sleep::Unreadable>>,
     retain_disk: AtomicBool,
@@ -713,6 +714,7 @@ impl Firecracker {
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
                 verified_sleep_image: Mutex::new(None),
+                anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(false),
                 hosted: AtomicBool::new(false),
@@ -972,6 +974,7 @@ impl Firecracker {
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
+            anonymous_sleep_memory: AtomicBool::new(false),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
@@ -1284,6 +1287,9 @@ impl Firecracker {
             }
             machine.terminate()?;
         }
+        machine
+            .anonymous_sleep_memory
+            .store(false, Ordering::Release);
         let config = &machine.record.config;
         let limits = cgroup_limits(&config.resources, machine.record.swap_mib);
         let numa_limits = machine
@@ -2966,6 +2972,7 @@ impl Machine {
             json!({"action_type": "InstanceStart"}),
             check,
         )?;
+        self.mark_anonymous_sleep_memory();
         Ok(())
     }
 
@@ -4653,6 +4660,7 @@ mod tests {
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
+            anonymous_sleep_memory: AtomicBool::new(false),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
