@@ -193,6 +193,7 @@ pub(crate) enum NodeReply {
     WakeMemoryLossRequired,
     ColdWakeExhausted,
     BootConfirmationRequired,
+    SleepCheckpointIncompatible,
     Inventory {
         machines: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -500,6 +501,7 @@ impl NodeClient {
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
             NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
+            NodeReply::SleepCheckpointIncompatible => Err(VmmError::SleepCheckpointIncompatible),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
             NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
             NodeReply::VmMissing(id) => Err(VmmError::NotFound(id)),
@@ -917,6 +919,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
         Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
+        Err(VmmError::SleepCheckpointIncompatible) => NodeReply::SleepCheckpointIncompatible,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
         Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,
         Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),

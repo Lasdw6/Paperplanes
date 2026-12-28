@@ -220,13 +220,15 @@ recovery because Pilot uses them as receipts for spent operation IDs.
 An owner-approved same-host upgrade can carry a committed sleeping sandbox
 with its saved memory and writable disk when both installed and candidate
 runtimes support the sleep checkpoint hold and the schema, Firecracker
-build, CPU, and guest assets remain compatible. Requests that would wake a
-held sandbox receive a retryable response. Lease time continues during
-cutover, and expired leases are retired once the hold is released. If saved
-memory for a still-leased sandbox expires during verification, the upgrade
-rolls back and reports the affected sandbox. Incompatible upgrades list
-the affected sleepers. Wake or delete them
-before retrying. A hosted cutover can interrupt host API service.
+build, CPU, and guest assets remain compatible. The staged runtime verifies
+the same checkpoint evidence before the hold is written. Requests that
+would wake a held sandbox receive a retryable response. Keep enough lease
+and checkpoint time for verification. Expired leases are retired once the
+hold is released. If saved memory expires during verification, the upgrade
+rolls back and reports the affected sandbox. A host reboot before commit
+also rolls back. Hosted wakes then require placement confirmation. Resolve
+an incompatible checkpoint while the runtime is online. A hosted cutover
+can interrupt host API service.
 
 ### Clear a recovery-required operation
 

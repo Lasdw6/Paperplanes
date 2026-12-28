@@ -155,6 +155,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::GuestQueueTimeout,
                 "sandbox could not start from disk after three attempts",
             ),
+            RuntimeError::Driver(VmmError::SleepCheckpointIncompatible) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "sleep checkpoint format or guest protocol is incompatible with this runtime",
+            ),
             RuntimeError::Driver(VmmError::BootConfirmationRequired) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,

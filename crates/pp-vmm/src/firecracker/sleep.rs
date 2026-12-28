@@ -270,6 +270,8 @@ struct Compatibility {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint_format: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    guest_protocol: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_signature: Option<String>,
     firecracker: FileStamp,
     guest_kernel: FileStamp,
@@ -290,6 +292,7 @@ impl Compatibility {
         firecracker: &Path,
         root: &Path,
         legacy: bool,
+        guest_protocol: u32,
     ) -> io::Result<Self> {
         Ok(Self {
             boot_id,
@@ -301,11 +304,25 @@ impl Compatibility {
                 .then(|| FileStamp::read(Path::new("/proc/self/exe")))
                 .transpose()?,
             checkpoint_format: (!legacy).then_some(super::SLEEP_CHECKPOINT_FORMAT),
+            guest_protocol: (!legacy).then_some(guest_protocol),
             cpu_signature: (!legacy).then(cpu_signature).transpose()?,
             firecracker: FileStamp::read(firecracker)?,
             guest_kernel: FileStamp::read(&root.join(KERNEL))?,
         })
     }
+}
+
+fn require_wake_format(compatibility: &Compatibility, guest_protocol: u32) -> Result<(), VmmError> {
+    if compatibility
+        .checkpoint_format
+        .is_some_and(|format| format != super::SLEEP_CHECKPOINT_FORMAT)
+        || compatibility
+            .guest_protocol
+            .is_some_and(|protocol| protocol != guest_protocol)
+    {
+        return Err(VmmError::SleepCheckpointIncompatible);
+    }
+    Ok(())
 }
 
 fn cpu_signature() -> io::Result<String> {
@@ -1247,6 +1264,7 @@ impl Firecracker {
             &self.binary,
             vm.root(),
             legacy,
+            vm.record.config.image.agent_protocol,
         )
     }
 
@@ -1886,6 +1904,10 @@ impl Firecracker {
                 "sleep journal belongs to a different sandbox".into(),
             ));
         }
+        require_wake_format(
+            &journal.compatibility,
+            vm.record.config.image.agent_protocol,
+        )?;
         journal.refresh_lease(&vm.directory).map_err(driver_error)?;
         normalize_departed_journal(&vm.directory, vm.root(), &mut journal).map_err(driver_error)?;
         if journal
@@ -2422,7 +2444,7 @@ mod tests {
             cpu_model: "fixture".into(),
         };
         let current = |legacy| {
-            Compatibility::current(Uuid::nil(), &vmm, &firecracker, root.path(), legacy).unwrap()
+            Compatibility::current(Uuid::nil(), &vmm, &firecracker, root.path(), legacy, 4).unwrap()
         };
         let modern = current(false);
         let modern_json = serde_json::to_value(&modern).unwrap();

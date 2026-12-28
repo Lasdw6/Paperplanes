@@ -38,6 +38,9 @@ enum Command {
         sandbox_dir: PathBuf,
         #[arg(long)]
         metadata_only: bool,
+        /// Verify previous-boot evidence during rollback with the original binary.
+        #[arg(long)]
+        rollback: bool,
         #[arg(long, default_value = "/usr/local/bin/firecracker")]
         firecracker: PathBuf,
     },
@@ -294,15 +297,28 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             sandbox_dir,
             firecracker,
             metadata_only,
+            rollback,
         } => {
-            println!(
-                "{}",
-                pp_vmm::firecracker::verify_sleep_cutover(
-                    &sandbox_dir,
-                    &firecracker,
-                    !metadata_only
-                )?
-            );
+            match pp_vmm::firecracker::verify_sleep_cutover_for_rollback(
+                &sandbox_dir,
+                &firecracker,
+                !metadata_only,
+                rollback,
+            ) {
+                Ok(evidence) => println!("{evidence}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(
+                        if pp_vmm::firecracker::sleep_cutover_storage_error(&error) {
+                            75
+                        } else if error.kind() == io::ErrorKind::WouldBlock {
+                            76
+                        } else {
+                            1
+                        },
+                    );
+                }
+            }
         }
         Command::Server {
             bind,

@@ -13,6 +13,9 @@ mod rootfs;
 mod sleep;
 
 /// On-disk format understood by both sides of a held hosted cutover.
+/// A runtime author changing the journal, published evidence, saved CPU/device
+/// state interpretation, or the guest resume protocol must check the format-1
+/// fixture and bump this version for an incompatible reader or writer.
 pub const SLEEP_CHECKPOINT_FORMAT: u32 = 1;
 
 /// Verify the stopped sleep inventory using this build's checkpoint reader.
@@ -21,8 +24,23 @@ pub fn verify_sleep_cutover(
     firecracker: &Path,
     verify_data: bool,
 ) -> io::Result<String> {
-    sleep::cutover::verify(sandbox_dir, firecracker, verify_data)
+    verify_sleep_cutover_for_rollback(sandbox_dir, firecracker, verify_data, false)
 }
+
+/// During a fenced rollback the original reader can verify a previous boot's
+/// files. The node still requires boot confirmation before starting the guest.
+pub fn verify_sleep_cutover_for_rollback(
+    sandbox_dir: &Path,
+    firecracker: &Path,
+    verify_data: bool,
+    rollback: bool,
+) -> io::Result<String> {
+    sleep::cutover::verify(sandbox_dir, firecracker, verify_data, rollback)
+}
+pub fn sleep_cutover_storage_error(error: &io::Error) -> bool {
+    sleep::cutover::is_storage_error(error)
+}
+
 mod socket;
 mod storage_command;
 mod upgrade_handoff;

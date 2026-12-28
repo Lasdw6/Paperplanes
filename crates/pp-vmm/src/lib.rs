@@ -307,6 +307,8 @@ pub enum VmmError {
     ColdWakeExhausted,
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
+    #[error("sleep checkpoint format or guest protocol is incompatible with this runtime")]
+    SleepCheckpointIncompatible,
 
     #[error(transparent)]
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),

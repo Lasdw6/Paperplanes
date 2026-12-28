@@ -1144,6 +1144,21 @@ fn sleep_cutover_fixture(test: &str, rollback: bool) {
                     .unwrap();
                 vmm.sleep(id, sleep_policy()).unwrap();
             }
+            "park-executor" => {
+                setup_sleep_guest(&vmm, id);
+                vmm.install_hosted_lease(id, 3600, 3600).unwrap();
+                let mut policy = sleep_policy();
+                policy.max_sleep_seconds = NonZeroU32::new(3600).unwrap();
+                vmm.sleep(id, policy).unwrap();
+            }
+            "held-executor" => {
+                assert!(crate::retained_cutover_held());
+                assert_eq!(
+                    vmm.sandbox_power(id).unwrap().power,
+                    pp_api::power::SleepState::Asleep
+                );
+                assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+            }
             "held" | "held-rollback" => {
                 assert!(crate::retained_cutover_held());
                 assert_eq!(

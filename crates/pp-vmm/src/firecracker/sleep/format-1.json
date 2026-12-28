@@ -1,0 +1,28 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "phase": "asleep",
+  "compatibility": {
+    "boot_id": "00000000-0000-4000-8000-000000000002",
+    "host_kernel": "fixture-kernel",
+    "vmm": { "format_version": "v0", "vmm": "firecracker", "vmm_version": "fixture", "cpu_model": "fixture" },
+    "checkpoint_format": 1,
+    "guest_protocol": 4,
+    "cpu_signature": "fixture",
+    "firecracker": { "dev": 1, "inode": 5, "size": 1024, "changed": [300, 0] },
+    "guest_kernel": { "dev": 1, "inode": 6, "size": 512, "changed": [300, 0] }
+  },
+  "memory_bytes": 1024,
+  "state_bytes": 64,
+  "boot": 1,
+  "asleep_until_ms": 170000,
+  "parked_at_ms": 101000,
+  "digests": [
+    "9b6ce55f379e9771551de69355a169dad574d34a4f808187b9a6e4f9d241be178",
+    "cae662172fd450bb0cd710a769079c05bfc5d8e35efa6576edc7d0377afdd4a2"
+  ],
+  "lease": {
+    "lease": { "revision": 2, "expires_at_ms": 160000 },
+    "window": { "wall_ms": 100000, "boot_ms": 1000, "maximum_seconds": 60 },
+    "boot_ms": 61000
+  }
+}

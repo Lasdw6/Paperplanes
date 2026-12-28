@@ -152,16 +152,21 @@ def sleep_checkpoint_ids(sandbox_dir: Path, *, include_isolated=False) -> set[st
         if not vmm_dir.is_dir():
             continue
         for jail in vmm_dir.iterdir():
-            if not include_isolated and (jail.name.endswith(".deleting") or ".quarantined-" in jail.name):
+            isolated = jail.name.endswith(".deleting") or ".quarantined-" in jail.name
+            if isolated and not include_isolated:
                 continue
             try:
                 journal = json.loads((jail / "sleep.json").read_text(encoding="utf-8"))
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except ValueError:
-                sleepers.add(jail.name)
-                continue
+                journal = None
             if not isinstance(journal, dict) or journal.get("phase") != "awake":
+                if isolated:
+                    raise ValueError(
+                        f"Unresolved sleep checkpoint in {jail}. Preserve the needed disk and move "
+                        "the isolated jail out of the instances directory. See docs/sleep-wake.md."
+                    )
                 sleepers.add(str(journal.get("id", jail.name)) if isinstance(journal, dict) else jail.name)
     return sleepers
 
