@@ -64,13 +64,16 @@ fn lifecycle_state(
     enrollment: HostedEnrollment,
     credentials: HostedManagementCredentials,
 ) -> Result<HostedState, RuntimeError> {
-    let app = runtime_state(store, profiles, node, max_sandboxes)?;
+    let app = new_runtime_state(store, profiles, node, max_sandboxes)?;
     app.runtime.pin_hosted(&enrollment)?;
     if enrollment.release_finished_disks
         || std::env::var("PP_HOSTED_RECLAIM_FINISHED").as_deref() == Ok("1")
     {
         app.runtime.enable_hosted_disk_release()?;
     }
+    // Only one sweep owns startup. Background tasks can reconcile after
+    // enrollment and its startup pass are finished.
+    start_runtime_maintenance(&app, None);
     Ok(HostedState {
         app,
         enrollment: Arc::new(enrollment),
