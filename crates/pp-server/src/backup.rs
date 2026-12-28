@@ -379,10 +379,10 @@ impl Manifest {
         Ok(())
     }
 
-    fn summary(self) -> StateSnapshot {
-        let source = match self.sandbox_type {
-            Some(sandbox_type) => sandbox_type.public_source(self.source),
-            None => self.source,
+    fn summary(&self) -> StateSnapshot {
+        let source = match &self.sandbox_type {
+            Some(sandbox_type) => sandbox_type.public_source(self.source.clone()),
+            None => self.source.clone(),
         };
         StateSnapshot {
             id: self.id,
@@ -936,8 +936,13 @@ impl BackupService {
         self.policy.hosted && self.policy.on_stop
     }
 
-    pub(crate) fn unfinished_disk_capture(&self, id: Uuid) -> Option<StateSnapshot> {
-        self.jobs
+    pub(crate) fn disk_capture_for_release(
+        &self,
+        id: Uuid,
+        probe_only: bool,
+    ) -> Option<StateSnapshot> {
+        let unfinished = self
+            .jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .iter()
@@ -945,7 +950,14 @@ impl BackupService {
                 job.source.id == id
                     && (job.status == BackupStatus::Pending || job.status == BackupStatus::Failed)
             })
-            .cloned()
+            .cloned();
+        // A probe must be able to find a completed stopped capture whose
+        // acknowledgement was lost, even after the node has restarted.
+        unfinished.or_else(|| {
+            probe_only
+                .then(|| self.checked(id)?.stopped_snapshot)
+                .flatten()
+        })
     }
 
     fn checked(&self, sandbox: Uuid) -> Option<Checked> {
@@ -1872,6 +1884,32 @@ mod tests {
             chunks: Vec::new(),
             uploaded_bytes: 0,
         }
+    }
+
+    #[test]
+    fn release_probe_can_find_a_stopped_upload_after_its_acknowledgement_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = BackupService::new(
+            None,
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        );
+        service.checks_dir = Some(dir.path().to_owned());
+        let mut backup = manifest();
+        backup.account_id = Some("test-account".into());
+        let id = backup.source.id;
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, 3, 2).unwrap();
+        assert!(service.disk_capture_for_release(id, true).is_none());
+
+        backup.source.state = pp_api::SandboxState::Dead;
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, 4, 3).unwrap();
+        assert!(service.disk_capture_for_release(id, false).is_none());
+        let completed = service.disk_capture_for_release(id, true).unwrap();
+        assert_eq!(completed.id, backup.id);
+        assert_eq!(completed.status, BackupStatus::Complete);
     }
 
     #[test]

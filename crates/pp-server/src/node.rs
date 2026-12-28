@@ -844,7 +844,7 @@ async fn handle_node(
                 if let Some(job) = state
                     .backup
                     .as_ref()
-                    .and_then(|backup| backup.unfinished_disk_capture(id))
+                    .and_then(|backup| backup.disk_capture_for_release(id, probe_only))
                 {
                     NodeReply::Backup(backup::Reply::Snapshot(job))
                 } else if probe_only

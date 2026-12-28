@@ -1,6 +1,7 @@
 //! Node-local index of completed backup checks. Disk identity is always verified separately.
 
 use super::{BackupError, MIB, Manifest};
+use pp_api::{SandboxState, StateSnapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -16,6 +17,8 @@ pub(super) struct Checked {
     pub(super) at_ms: u64,
     #[serde(default)]
     pub(super) verified_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stopped_snapshot: Option<StateSnapshot>,
 }
 
 impl Checked {
@@ -53,6 +56,9 @@ impl Checked {
                     snapshot: snapshot.id,
                     at_ms,
                     verified_at_ms: Some(verified_at_ms),
+                    stopped_snapshot: (snapshot.account_id.is_some()
+                        && snapshot.source.state == SandboxState::Dead)
+                        .then(|| snapshot.summary()),
                 },
             )?;
             file.flush()?;

@@ -882,11 +882,14 @@ impl Runtime {
                     deadline,
                 )?
             {
-                if stopped_capture(&snapshot) {
+                let stopped = stopped_capture(&snapshot);
+                if stopped {
                     self.store()?
                         .set_hosted_disk(target, HostedDisk::Capture(Some(snapshot.id)))?;
                 }
-                if snapshot.status == BackupStatus::Pending {
+                if snapshot.status == BackupStatus::Pending
+                    || (stopped && snapshot.status == BackupStatus::Complete)
+                {
                     return Ok(false);
                 }
             }
