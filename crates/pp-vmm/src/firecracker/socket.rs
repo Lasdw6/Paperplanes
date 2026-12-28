@@ -268,7 +268,10 @@ pub fn guest<T: serde::de::DeserializeOwned>(
         // Firecracker parses the CONNECT line from a nonblocking socket as soon as it is readable.
         stream.write_all(format!("CONNECT {}\n", pp_guest::PORT).as_bytes())?;
         let mut reader = BufReader::new(stream);
-        if !line(&mut reader)?.starts_with("OK ") {
+        let response = line(&mut reader).map_err(|error| {
+            io::Error::new(error.kind(), format!("Firecracker vsock CONNECT: {error}"))
+        })?;
+        if !response.starts_with("OK ") {
             return Err(io::Error::other(
                 "Firecracker rejected the guest vsock connection",
             ));

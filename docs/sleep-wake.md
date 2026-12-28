@@ -67,8 +67,9 @@ profile's stored policy with `PUT /hosted/v1/sleep-policy`.
 Sleep flushes the writable disk, pauses the VM, and syncs the image and
 journal before ending the Firecracker process. If the disk fills during
 capture, the node removes the partial image and returns a disk capacity
-error after resuming the guest. A lost Firecracker response can be retried
-once the node has confirmed the guest is awake. The sandbox keeps its disk
+error after resuming the guest. The node retries an interrupted readiness
+check within its deadline. If a capture response is lost, it confirms the
+guest is awake before returning a retryable error. The sandbox keeps its disk
 and network slot identity. Wake restores a single-use memory image on the
 same boot. Hosted sandboxes automatically start from disk if the memory
 checkpoint is unusable. Standalone callers give explicit consent. The

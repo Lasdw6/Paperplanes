@@ -438,11 +438,38 @@ thread_local! {
     pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// A guest that is too busy to answer in time stays awake.
+fn reply_interrupted(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
+
+// Repeat idempotent state and guest checks after an interrupted response.
+// Pause and save requests may have acted and must go through capture rollback.
+fn retry_sleep_check<T>(
+    timeout: Duration,
+    check: impl Fn(Duration) -> io::Result<T>,
+) -> io::Result<T> {
+    let deadline = Instant::now() + timeout;
+    let result = check(timeout);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if result.as_ref().is_err_and(reply_interrupted) && !remaining.is_zero() {
+        return check(remaining);
+    }
+    result
+}
+
 fn probe_error(error: io::Error) -> VmmError {
-    match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => VmmError::SleepBusy,
-        _ => driver_error(error),
+    if reply_interrupted(&error)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        )
+    {
+        VmmError::SleepBusy
+    } else {
+        driver_error(error)
     }
 }
 
@@ -919,13 +946,20 @@ impl Machine {
     // succeeds, so a guest that does not advertise sleep receives neither.
     fn sleep_probe(&self, sync_disks: bool, timeout: Duration) -> io::Result<SandboxActivity> {
         let deadline = Instant::now() + timeout;
-        let health: pp_guest::HealthReply = guest(
-            &self.root().join("run/guest.sock"),
-            self.uid(),
-            Request::Health,
-            timeout.min(Duration::from_secs(5)),
-            None,
-        )?;
+        let health: pp_guest::HealthReply =
+            retry_sleep_check(timeout.min(Duration::from_secs(5)), |remaining| {
+                guest(
+                    &self.root().join("run/guest.sock"),
+                    self.uid(),
+                    Request::Health,
+                    remaining,
+                    None,
+                )
+                .inspect_err(|error| {
+                    tracing::warn!(instance = %self.record.id, phase = "guest_health", %error,
+                        "sleep guest check failed");
+                })
+            })?;
         if !health.supports_sleep() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -933,7 +967,13 @@ impl Machine {
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let reply = self.guest(Request::SleepActivity { sync_disks }, remaining, None)?;
+        let reply = retry_sleep_check(remaining, |remaining| {
+            self.guest(Request::SleepActivity { sync_disks }, remaining, None)
+                .inspect_err(|error| {
+                    tracing::warn!(instance = %self.record.id, phase = "guest_activity",
+                        sync_disks, %error, "sleep guest check failed");
+                })
+        })?;
         match reply {
             Reply::SleepActivity {
                 background_processes,
@@ -1575,11 +1615,7 @@ impl Firecracker {
                     current,
                 })
             }
-            io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::TimedOut => VmmError::SleepBusy,
-            _ => driver_error(error),
+            _ => probe_error(error),
         };
         let check_abort_budget = |rates: &SaveRates| {
             if automatic.is_some()
@@ -1601,9 +1637,14 @@ impl Firecracker {
                 .map_err(|_| VmmError::SleepBusy)?;
             check_abort_budget(&writer)?;
         }
-        if vm
-            .state(CreateCheck::default(), Duration::from_secs(3))
-            .map_err(driver_error)?
+        if retry_sleep_check(Duration::from_secs(3), |remaining| {
+            vm.state(CreateCheck::default(), remaining)
+                .inspect_err(|error| {
+                    tracing::warn!(sandbox = %id, phase = "preflight", method = "GET", path = "/",
+                        %error, "Firecracker checkpoint request failed");
+                })
+        })
+        .map_err(probe_error)?
             != "Running"
         {
             return Err(VmmError::InvalidState {
@@ -1895,13 +1936,16 @@ impl Firecracker {
             if let Err(error) = result {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero()
-                    || !vm
-                        .state(
-                            CreateCheck::default(),
-                            remaining.min(Duration::from_secs(3)),
-                        )
-                        .as_deref()
-                        .is_ok_and(|state| state == "Running")
+                    || !retry_sleep_check(remaining.min(Duration::from_secs(3)), |remaining| {
+                        vm.state(CreateCheck::default(), remaining)
+                            .inspect_err(|error| {
+                                tracing::warn!(sandbox = %journal.id, phase = "abort_capture",
+                                    method = "GET", path = "/", %error,
+                                    "Firecracker checkpoint request failed");
+                            })
+                    })
+                    .as_deref()
+                    .is_ok_and(|state| state == "Running")
                 {
                     self.fail_sleep(vm, journal)?;
                     return Err(error);
@@ -2769,6 +2813,31 @@ mod tests {
             sample,
             sample + IDLE_PROBE_FRESHNESS + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn sleep_read_checks_retry_only_interrupted_replies() {
+        use std::cell::Cell;
+
+        for (kind, expected) in [
+            (io::ErrorKind::UnexpectedEof, 2),
+            (io::ErrorKind::ConnectionReset, 2),
+            (io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let attempts = Cell::new(0);
+            let error = retry_sleep_check(Duration::from_secs(1), |remaining| {
+                assert!(remaining <= Duration::from_secs(1));
+                attempts.set(attempts.get() + 1);
+                Err::<(), _>(io::Error::from(kind))
+            })
+            .unwrap_err();
+            assert_eq!(attempts.get(), expected);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                matches!(probe_error(error), VmmError::SleepBusy),
+                expected == 2
+            );
+        }
     }
 
     #[test]
