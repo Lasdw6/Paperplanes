@@ -1,5 +1,6 @@
 pub(crate) mod backup;
 pub(crate) mod hosted;
+mod idle_sleep;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
@@ -115,6 +116,7 @@ pub(crate) struct Runtime {
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
     sleep_support: Mutex<Option<(Instant, bool)>>,
+    idle_sleep: idle_sleep::IdleSleep,
     release_hosted_disks: AtomicBool,
     release_cursor: Mutex<Uuid>,
 }
@@ -300,6 +302,15 @@ impl Runtime {
                 protocol_version: NODE_PROTOCOL_VERSION.into(),
             },
         )?;
+        let idle_sleep_status = idle_sleep::begin_idle_sleep(&backend);
+        let idle_sleep = idle_sleep::IdleSleep::new(
+            idle_sleep_status,
+            if idle_sleep_status != pp_api::power::IdleSleepStatus::Disabled {
+                store.idle_sleep_candidates(backend.id(), now_ms()?, None)?
+            } else {
+                HashMap::new()
+            },
+        );
         let reader = store.open_reader()?.map(Mutex::new);
         let profiles = store
             .profile_definitions()?
@@ -329,6 +340,7 @@ impl Runtime {
             storage,
             hosted_enabled,
             sleep_support: Mutex::new(None),
+            idle_sleep,
             release_hosted_disks: AtomicBool::new(false),
             release_cursor: Mutex::new(Uuid::nil()),
         };
@@ -403,6 +415,7 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        health.idle_sleep = self.idle_sleep.health();
         health.degraded = health.reconciliation.degraded
             || health.unexpected_paused_sandboxes > 0
             || health.warm_pools.values().any(|pool| pool.degraded)
@@ -936,6 +949,9 @@ impl Runtime {
 
     fn finish_reservation(&self, id: Uuid) -> Result<(), RuntimeError> {
         let started = Instant::now();
+        if self.idle_sleep.enabled() {
+            self.idle_sleep.track(&*self.read_store()?, id, false);
+        }
         let committed = self.reservation_writer.write(Write::Ready(id))?;
         CreatePhase::record(id, "ready_store_wait", committed.wait);
         CreatePhase::record(id, "ready_commit", committed.commit);
@@ -1052,18 +1068,25 @@ impl Runtime {
             .sandbox_sleep_policy(sandbox.id)?
             .filter(|policy| policy.enabled)
             .ok_or(VmmError::SleepUnavailable)?;
+        self.wait_for_idle_sleep(id, Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
         drop(_guard);
         self.call_live_vm(NodeRequest::Sleep { id, policy })?;
         let power = self.power(id)?;
-        let backup = self.backup_policy();
-        if power.parked_at_ms.is_some()
-            && backup.retention_days.is_some()
-            && backup.hosted == hosted
-            && let Err(error) = self.capture_newly_parked(sandbox, hosted)
-        {
-            tracing::warn!(sandbox = %id, %error, "parked disk backup will retry during maintenance");
+        if power.parked_at_ms.is_some() {
+            self.idle_sleep.check_power_on_request(id);
+            self.backup_after_sleep(sandbox, hosted);
         }
         Ok(power)
+    }
+
+    fn backup_after_sleep(&self, sandbox: Sandbox, hosted: bool) {
+        let backup = self.backup_policy();
+        if backup.retention_days.is_some()
+            && backup.hosted == hosted
+            && self.capture_newly_parked(sandbox, hosted).is_err()
+        {
+            tracing::warn!("parked disk backup will retry during maintenance");
+        }
     }
 
     pub(crate) fn wake(
@@ -1076,19 +1099,51 @@ impl Runtime {
         let lock = self.sandbox_lock(id, "wake")?;
         let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
         let sandbox = self.power_target(id, hosted)?;
-        let reply = self
-            .call_live_vm(NodeRequest::Wake {
-                id,
-                allow_memory_loss: hosted || allow_memory_loss,
-                management: hosted,
-            })
-            .map_err(|error| match error {
-                RuntimeError::Driver(VmmError::HostCapacity { .. }) => RuntimeError::WakeCapacity,
-                other => other,
-            })?;
-        let NodeReply::Woke(memory_restored) = reply else {
-            return Err(VmmError::Driver("unexpected wake response".into()).into());
+        self.wait_for_idle_sleep(id, Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
+        self.wake_locked(sandbox, hosted, allow_memory_loss, None)
+    }
+
+    fn wake_locked(
+        &self,
+        sandbox: Sandbox,
+        hosted: bool,
+        allow_memory_loss: bool,
+        deadline: Option<Instant>,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        let id = sandbox.id;
+        let request = NodeRequest::Wake {
+            id,
+            allow_memory_loss: hosted || allow_memory_loss,
+            management: hosted,
         };
+        let result = match (deadline, &self.backend) {
+            (Some(deadline), Backend::Node(node)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(VmmError::SleepBusy.into());
+                }
+                node.call_with_timeout(request, Some(remaining))
+                    .map_err(RuntimeError::from)
+                    .map_err(|error| {
+                        if Instant::now() >= deadline {
+                            VmmError::SleepBusy.into()
+                        } else {
+                            error
+                        }
+                    })
+            }
+            _ => self.call_live_vm(request),
+        };
+        let reply = result.map_err(|error| match error {
+            RuntimeError::Driver(VmmError::HostCapacity { .. }) => RuntimeError::WakeCapacity,
+            other => other,
+        })?;
+        let memory_restored = match reply {
+            NodeReply::Woke(memory_restored) => memory_restored,
+            NodeReply::HostCapacity { .. } => return Err(RuntimeError::WakeCapacity),
+            _ => return Err(VmmError::Driver("unexpected wake response".into()).into()),
+        };
+        self.idle_sleep_woke(id);
         let power = self.power(id)?;
         Ok(pp_api::power::WakeResult {
             sandbox,
@@ -1119,24 +1174,38 @@ impl Runtime {
     }
 
     pub(crate) fn sleep_enabled(&self) -> bool {
-        if !matches!(&self.backend, Backend::Node(_)) {
-            return false;
+        self.check_sleep_support(Duration::from_secs(2))
+            .unwrap_or(false)
+    }
+
+    fn check_sleep_support(&self, remaining: Duration) -> Result<bool, RuntimeError> {
+        let Backend::Node(node) = &self.backend else {
+            return Ok(false);
+        };
+        if remaining.is_zero() {
+            return Err(VmmError::SleepBusy.into());
         }
-        let mut cache = self
-            .sleep_support
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let deadline = Instant::now() + remaining;
+        let mut cache = idle_sleep::lock_sleep_operation(&self.sleep_support, deadline)?;
         if let Some((checked, supported)) = *cache
             && checked.elapsed() < Duration::from_secs(2)
         {
-            return supported;
+            return Ok(supported);
         }
-        let supported = matches!(
-            self.backend.call(NodeRequest::SleepSupported),
-            Ok(NodeReply::SleepSupported(true))
-        );
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2));
+        if timeout.is_zero() {
+            return Err(VmmError::SleepBusy.into());
+        }
+        let supported = match node.call_with_timeout(NodeRequest::SleepSupported, Some(timeout)) {
+            Ok(NodeReply::SleepSupported(supported)) => supported,
+            Err(VmmError::SleepUnavailable) => false,
+            Ok(_) => return Err(VmmError::SleepUnavailable.into()),
+            Err(error) => return Err(error.into()),
+        };
         *cache = Some((Instant::now(), supported));
-        supported
+        Ok(supported)
     }
 
     fn sleeping_slot_credit(&self, profile: &str) -> Result<(u32, u32, u32), RuntimeError> {
@@ -1212,6 +1281,7 @@ impl Runtime {
         else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
         };
+        self.idle_sleep_woke(id);
         let power = self.power(id)?;
         Ok((power.boot, power.wake_reason.is_some()))
     }
@@ -1230,12 +1300,17 @@ impl Runtime {
     pub(crate) fn set_state(&self, id: Uuid, state: SandboxState) -> Result<Sandbox, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "set_state")?;
-        let _sandbox_lock = match lock.try_lock() {
-            Ok(lock) => lock,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(RuntimeError::Conflict("sandbox is changing state"));
+        let deadline = Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP;
+        let _sandbox_lock = if self.idle_sleep.enabled() {
+            idle_sleep::lock_sleep_operation(&lock, deadline)?
+        } else {
+            match lock.try_lock() {
+                Ok(lock) => lock,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(RuntimeError::Conflict("sandbox is changing state"));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(RuntimeError::Poisoned),
             }
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(RuntimeError::Poisoned),
         };
         let mut sandbox = self.get(id)?;
         ensure_unprotected(&sandbox)?;
@@ -1251,6 +1326,22 @@ impl Runtime {
         }
 
         self.storage.require_available()?;
+        self.wait_for_idle_sleep(id, deadline)?;
+        if state == SandboxState::Paused
+            && self.idle_sleep.enabled()
+            && (self.idle_may_need_wake(id) || self.sleep_enabled())
+            && self.power(id)?.power != pp_api::power::SleepState::Awake
+        {
+            loop {
+                match self.wake_locked(sandbox.clone(), false, false, Some(deadline)) {
+                    Ok(_) => break,
+                    Err(RuntimeError::Driver(VmmError::SleepBusy) | RuntimeError::WakeCapacity) => {
+                        idle_sleep::retry_sleep_before(deadline)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         self.set_vm_state(id, state)?;
         let updated = self
             .store()?
@@ -1278,7 +1369,12 @@ impl Runtime {
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "delete")?;
-        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let deadline = Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP;
+        let _guard = if self.idle_sleep.enabled() {
+            idle_sleep::lock_sleep_operation(&lock, deadline)?
+        } else {
+            lock.lock().map_err(|_| RuntimeError::Poisoned)?
+        };
         let (sandbox, deleted) = self
             .read_store()?
             .sandbox(id)?
@@ -1292,8 +1388,9 @@ impl Runtime {
         if self.has_hosted() {
             self.resolve_hosted_lease(id)?;
         }
+        self.quiesce_for_delete(id, deadline)?;
         if sandbox.state != SandboxState::Dead && self.backup_policy().on_stop {
-            self.capture_on_transition(&sandbox);
+            self.capture_before_stop(&sandbox, deadline)?;
         }
         self.backend.delete(id)?;
         match self.store()?.mark_sandbox_deleted(id) {
@@ -1463,6 +1560,8 @@ impl Runtime {
         store.clear_expired_teardown_fence(now)?;
         let (fence, inventory) =
             store.acquire_teardown_fence(&request.operation_id, lease_ms, now, &token)?;
+        drop(store);
+        self.cancel_idle_sleeps();
         Ok(teardown_fence_view(fence, inventory.items))
     }
 

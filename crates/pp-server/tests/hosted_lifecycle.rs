@@ -1421,6 +1421,7 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                 let input = &frame["message"];
                 let step = stage.load(Ordering::SeqCst);
                 let result = match input["operation"].as_str().unwrap() {
+                    "begin_idle_sleep" => json!({"result":"sleep_supported","value":false}),
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
@@ -1605,6 +1606,11 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
             async move {
                 let input = &frame["message"];
                 let result = match input["operation"].as_str().unwrap() {
+                    "begin_idle_sleep" => json!({"result":"sleep_supported","value":false}),
+                    "cancel_idle_sleep" => {
+                        assert_eq!(input["wait"], true);
+                        json!({"result":"ok"})
+                    }
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "sleep_supported" => json!({"result":"sleep_supported","value":true}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
@@ -1759,6 +1765,7 @@ async fn a_running_capture_leaves_the_final_backup_owed() {
             async move {
                 let input = &frame["message"];
                 let result = match input["operation"].as_str().unwrap() {
+                    "begin_idle_sleep" | "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),

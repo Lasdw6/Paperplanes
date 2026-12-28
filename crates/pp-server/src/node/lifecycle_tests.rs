@@ -36,7 +36,110 @@ struct DeleteGate {
     released: AtomicBool,
 }
 
+#[derive(Clone, Copy, Default)]
+enum FixtureSleepSupport {
+    #[default]
+    Enabled,
+    Disabled,
+    Legacy,
+}
+
+#[derive(Default)]
+struct IdleSleepFixture {
+    sleep_support: FixtureSleepSupport,
+    operations: Mutex<Option<Vec<String>>>,
+    upload_busy: AtomicBool,
+    unconfirmed_backup: AtomicBool,
+    stopped: AtomicBool,
+    probes: Mutex<Vec<Uuid>>,
+    refuse: Mutex<Option<Uuid>>,
+    hold: Mutex<Option<IdleSleepGate>>,
+    explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
+    wake_gate: Mutex<Option<IdleSleepGate>>,
+    backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    busy_wakes: AtomicUsize,
+    busy_backups: AtomicUsize,
+    retired: Mutex<std::collections::HashSet<Uuid>>,
+    waiter: tokio::sync::Notify,
+    cancelled: Mutex<HashMap<Uuid, u64>>,
+    cancellation: tokio::sync::Notify,
+    parked: Mutex<HashMap<Uuid, u64>>,
+    park_epoch: std::sync::atomic::AtomicU64,
+    preparing: Mutex<std::collections::HashSet<Uuid>>,
+    completed: std::sync::Condvar,
+    events: Mutex<Vec<(Uuid, &'static str)>>,
+    backup_policy: Mutex<Option<backup::Policy>>,
+    fail_begin: AtomicBool,
+    fail_after_commit: AtomicBool,
+}
+
+impl IdleSleepFixture {
+    fn hold(&self, id: Uuid) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        Self::hold_next(&self.hold, id)
+    }
+
+    fn hold_next(
+        slot: &Mutex<Option<IdleSleepGate>>,
+        id: Uuid,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, probe) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        *slot.lock().unwrap() = Some(IdleSleepGate {
+            id,
+            entered,
+            release: gate,
+        });
+        (probe, release)
+    }
+
+    fn hold_backup(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        *self.backup_gate.lock().unwrap() = Some((entered, proceed));
+        (started, release)
+    }
+
+    fn run_gate(
+        &self,
+        gate: IdleSleepGate,
+        event: &'static str,
+        finish: impl FnOnce() -> Result<(), VmmError>,
+    ) -> Result<(), VmmError> {
+        let id = gate.id;
+        self.preparing.lock().unwrap().insert(id);
+        let result = gate
+            .entered
+            .send(())
+            .map_err(|_| driver_error("idle test exited before the probe"))
+            .and_then(|()| {
+                gate.release
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(driver_error)
+            })
+            .and_then(|()| finish());
+        self.events.lock().unwrap().push((id, event));
+        self.preparing.lock().unwrap().remove(&id);
+        self.completed.notify_all();
+        result
+    }
+
+    fn cancelled(&self, id: Uuid, attempt: u64) -> bool {
+        self.cancelled
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|number| *number >= attempt)
+    }
+}
+
+struct IdleSleepGate {
+    id: Uuid,
+    entered: oneshot::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
 struct TestVmm {
+    idle_sleep: Option<Arc<IdleSleepFixture>>,
     driver: FakeVmm,
     inventory_gap: Arc<AtomicBool>,
     accepted_disk_wake: Option<Arc<AtomicBool>>,
@@ -64,6 +167,7 @@ impl TestVmm {
     fn new(artifacts: PathBuf) -> Self {
         Self {
             driver: FakeVmm::default(),
+            idle_sleep: None,
             inventory_gap: Arc::default(),
             accepted_disk_wake: None,
             artifacts,
@@ -133,6 +237,21 @@ impl Vmm for TestVmm {
     }
 
     fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
+        if self
+            .idle_sleep
+            .as_ref()
+            .is_some_and(|control| control.retired.lock().unwrap().contains(&id))
+        {
+            return Ok(LeaseStatus::Retired {
+                lease: None,
+                expired: !self
+                    .idle_sleep
+                    .as_ref()
+                    .unwrap()
+                    .stopped
+                    .load(Ordering::Acquire),
+            });
+        }
         self.driver.hosted_lease_status(id)
     }
 
@@ -196,7 +315,164 @@ impl Vmm for TestVmm {
         self.driver.pause(id)
     }
 
-    fn wake(&self, _id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+    fn begin_idle_sleep(&self) -> bool {
+        self.idle_sleep.is_some()
+    }
+
+    fn idle_sleep(
+        &self,
+        id: Uuid,
+        _: pp_profile::SleepPolicy,
+        attempt: pp_vmm::IdleSleepAttempt,
+    ) -> Result<(), VmmError> {
+        use pp_api::power::IdleSleepRefusal::*;
+        let fixture = self.idle_sleep.as_ref().unwrap();
+        fixture.probes.lock().unwrap().push(id);
+        let mut refuse = fixture.refuse.lock().unwrap();
+        if *refuse == Some(id) {
+            *refuse = None;
+            return Err(VmmError::IdleSleepRefused(DiskSpace));
+        }
+        drop(refuse);
+        let gate = fixture.hold.lock().unwrap().take_if(|gate| gate.id == id);
+        if let Some(gate) = gate {
+            fixture.run_gate(gate, "attempt_finished", || Ok(()))?;
+        }
+        if fixture.cancelled(id, attempt.number) {
+            return Err(VmmError::IdleSleepRefused(Request));
+        }
+        if fixture.parked.lock().unwrap().contains_key(&id) {
+            return Err(VmmError::IdleSleepRefused(AlreadyParked));
+        }
+        self.driver.pause(id)?;
+        fixture
+            .parked
+            .lock()
+            .unwrap()
+            .insert(id, fixture.park_epoch.fetch_add(1, Ordering::AcqRel) + 1);
+        if fixture.fail_after_commit.swap(false, Ordering::AcqRel) {
+            return Err(VmmError::Driver(
+                "lost acknowledgement after capture".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sleep(&self, id: Uuid, _: pp_profile::SleepPolicy) -> Result<(), VmmError> {
+        let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
+        let started = pp_vmm::create_clock_us();
+        let finish = || {
+            if fixture.cancelled(id, started) {
+                return Err(VmmError::SleepBusy);
+            }
+            self.driver.pause(id)?;
+            fixture
+                .parked
+                .lock()
+                .unwrap()
+                .insert(id, fixture.park_epoch.fetch_add(1, Ordering::AcqRel) + 1);
+            Ok(())
+        };
+        let gate = fixture
+            .explicit_sleep_gate
+            .lock()
+            .unwrap()
+            .take_if(|gate| gate.id == id);
+        match gate {
+            Some(gate) => fixture.run_gate(gate, "explicit_sleep_finished", finish),
+            None => finish(),
+        }
+    }
+
+    fn cancel_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
+        let fixture = self.idle_sleep.as_ref().unwrap();
+        let mut cancellations = fixture.cancelled.lock().unwrap();
+        let previous = cancellations.entry(id).or_default();
+        *previous = (*previous).max(attempt);
+        if fixture.preparing.lock().unwrap().contains(&id) {
+            fixture.cancellation.notify_one();
+        }
+        Ok(())
+    }
+
+    fn wait_idle_sleep(&self, id: Uuid, attempt: u64, _deleting: bool) -> Result<(), VmmError> {
+        self.cancel_idle_sleep(id, attempt)?;
+        let fixture = self.idle_sleep.as_ref().unwrap();
+        let preparing = fixture.preparing.lock().unwrap();
+        fixture.waiter.notify_one();
+        let _guard = fixture
+            .completed
+            .wait_while(preparing, |running| running.contains(&id))
+            .unwrap();
+        Ok(())
+    }
+
+    fn sleep_available(&self) -> bool {
+        self.idle_sleep.is_some()
+    }
+
+    fn power_inventory(&self) -> Result<pp_vmm::PowerInventory, VmmError> {
+        let mut awake = self.inventory()?;
+        let sleeping = self
+            .idle_sleep
+            .as_ref()
+            .map_or_else(BTreeMap::new, |fixture| {
+                use pp_api::power::SleepState;
+                let mut sleeping: BTreeMap<_, _> = fixture
+                    .parked
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|id| (*id, SleepState::Asleep))
+                    .collect();
+                sleeping.extend(
+                    fixture
+                        .preparing
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|id| (*id, SleepState::Sleeping)),
+                );
+                let retired = fixture.retired.lock().unwrap();
+                sleeping.retain(|id, _| !retired.contains(id));
+                awake.retain(|id| !sleeping.contains_key(id) && !retired.contains(id));
+                sleeping
+            });
+        Ok(pp_vmm::PowerInventory { awake, sleeping })
+    }
+
+    fn wake(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
+        if let Some(fixture) = self.idle_sleep.as_ref() {
+            if fixture.preparing.lock().unwrap().contains(&id) {
+                return Err(VmmError::SleepBusy);
+            }
+            if fixture
+                .busy_wakes
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(VmmError::SleepBusy);
+            }
+            let gate = fixture
+                .wake_gate
+                .lock()
+                .unwrap()
+                .take_if(|gate| gate.id == id);
+            let finish = || {
+                if fixture.parked.lock().unwrap().remove(&id).is_some() {
+                    self.driver.resume(id)?;
+                }
+                Ok(())
+            };
+            if let Some(gate) = gate {
+                fixture.run_gate(gate, "wake_finished", finish)?;
+            } else {
+                finish()?;
+            }
+            return Ok(true);
+        }
         let accepted = self
             .accepted_disk_wake
             .as_ref()
@@ -208,7 +484,27 @@ impl Vmm for TestVmm {
         Ok(false)
     }
 
-    fn sandbox_power(&self, _id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+    fn sandbox_power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        use pp_api::power::{SandboxPower, SleepState};
+        if let Some(fixture) = self.idle_sleep.as_ref() {
+            let parked_at_ms = fixture.parked.lock().unwrap().get(&id).copied();
+            return Ok(SandboxPower {
+                generation: 1,
+                boot: 1,
+                power: if parked_at_ms.is_some() {
+                    SleepState::Asleep
+                } else if fixture.preparing.lock().unwrap().contains(&id) {
+                    SleepState::Sleeping
+                } else {
+                    SleepState::Awake
+                },
+                snapshot_bytes: 0,
+                wake_reason: None,
+                pause_ms: 0,
+                parked_at_ms,
+                waiting_for_boot_confirmation: false,
+            });
+        }
         if self.accepted_disk_wake.is_none() {
             return Err(VmmError::SleepUnavailable);
         }
@@ -274,6 +570,14 @@ impl Vmm for TestVmm {
                 "injected warm template cleanup failure".into(),
             ));
         }
+        if let Some(fixture) = &self.idle_sleep {
+            let running = fixture.preparing.lock().unwrap();
+            let _guard = fixture
+                .completed
+                .wait_while(running, |running| running.contains(&id))
+                .unwrap();
+            fixture.events.lock().unwrap().push((id, "delete"));
+        }
         self.driver.delete(id)?;
         match fs::remove_dir_all(self.artifacts.join(id.to_string())) {
             Ok(()) => Ok(()),
@@ -314,6 +618,12 @@ impl Vmm for TestVmm {
 
     fn guest_async(&self, id: Uuid, request: GuestRequest, _: u64) -> pp_vmm::GuestFuture<'_> {
         Box::pin(async move {
+            if let Some(fixture) = &self.idle_sleep
+                && (fixture.parked.lock().unwrap().contains_key(&id)
+                    || fixture.preparing.lock().unwrap().contains(&id))
+            {
+                return Err(VmmError::SleepBusy);
+            }
             if let Some(disconnect) = &self.guest_disconnect {
                 disconnect.entered.notify_one();
                 disconnect.release.notified().await;
@@ -376,15 +686,7 @@ impl Vmm for TestVmm {
         let live = self.inventory()?;
         Ok(fs::read_dir(&self.artifacts)
             .map_err(driver_error)?
-            .map(|entry| {
-                entry
-                    .unwrap()
-                    .file_name()
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap()
-            })
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
             .filter(|id| !live.contains(id))
             .collect())
     }
@@ -404,15 +706,134 @@ fn client(address: std::net::SocketAddr) -> NodeClient {
 async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let control = fixture.idle_sleep.clone();
+    let mut router = node_router(fixture, RuntimeToken::new(TOKEN).unwrap());
+    if let Some(control) = control {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            control,
+            idle_fixture_node,
+        ));
+    }
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            node_router(fixture, RuntimeToken::new(TOKEN).unwrap()),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, router).await.unwrap();
     });
     (address, server)
+}
+
+async fn idle_fixture_node(
+    State(control): State<Arc<IdleSleepFixture>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::{
+        body::{Body, to_bytes},
+        response::IntoResponse,
+    };
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, pp_guest::MAX_FRAME + 4096).await.unwrap();
+    if let Some(operations) = control.operations.lock().unwrap().as_mut()
+        && let Ok(frame) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(operation) = frame["message"]["operation"].as_str()
+    {
+        if let Some(suboperation) = frame["message"]["request"]["operation"].as_str() {
+            operations.push(format!("{operation}/{suboperation}"));
+        } else {
+            operations.push(operation.to_owned());
+        }
+    }
+    let request = serde_json::from_slice::<Envelope<NodeRequest>>(&bytes);
+    let reply = |message| Json(Envelope::new(message)).into_response();
+    match request.map(|request| request.message) {
+        Ok(NodeRequest::BeginIdleSleep | NodeRequest::SleepSupported)
+            if !matches!(control.sleep_support, FixtureSleepSupport::Enabled) =>
+        {
+            return match control.sleep_support {
+                FixtureSleepSupport::Legacy => StatusCode::BAD_REQUEST.into_response(),
+                _ => reply(NodeReply::SleepSupported(false)),
+            };
+        }
+        Ok(NodeRequest::BeginIdleSleep) if control.fail_begin.swap(false, Ordering::AcqRel) => {
+            return reply(NodeReply::Error(
+                "idle support check was interrupted".into(),
+            ));
+        }
+        Ok(NodeRequest::Backup {
+            request:
+                backup::Request::Capture {
+                    sandbox,
+                    distinguish_capture_busy,
+                    ..
+                },
+        }) if control.backup_policy.lock().unwrap().is_some() => {
+            let id = sandbox.id;
+            let busy = if distinguish_capture_busy {
+                backup::Reply::CaptureBusy
+            } else {
+                backup::Reply::Error(BackupError::Busy)
+            };
+            if control.preparing.lock().unwrap().contains(&id) {
+                control.events.lock().unwrap().push((id, "backup_failed"));
+                return reply(NodeReply::Backup(busy));
+            }
+            if control.upload_busy.load(Ordering::Acquire) {
+                control.events.lock().unwrap().push((id, "upload_busy"));
+                return reply(NodeReply::Backup(backup::Reply::Error(BackupError::Busy)));
+            }
+            if control
+                .busy_backups
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                control.events.lock().unwrap().push((id, "backup_busy"));
+                return reply(NodeReply::Backup(busy));
+            }
+            let gate = control.backup_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = tokio::time::timeout(Duration::from_secs(5), release).await;
+            }
+            if control.unconfirmed_backup.swap(false, Ordering::AcqRel) {
+                control
+                    .events
+                    .lock()
+                    .unwrap()
+                    .push((id, "backup_unconfirmed"));
+                return StatusCode::GATEWAY_TIMEOUT.into_response();
+            }
+            control.events.lock().unwrap().push((id, "backup"));
+            return reply(NodeReply::Backup(backup::Reply::Snapshot(
+                pp_api::StateSnapshot {
+                    id: Uuid::new_v4(),
+                    status: pp_api::BackupStatus::Pending,
+                    source: sandbox,
+                    captured_at_ms: 1,
+                    checked_at_ms: None,
+                    uploaded_bytes: None,
+                    error: None,
+                },
+            )));
+        }
+        Ok(NodeRequest::Inventory) => {
+            let policy = *control.backup_policy.lock().unwrap();
+            if let Some(policy) = policy {
+                let response = next
+                    .run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+                    .await;
+                let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+                let envelope: Envelope<NodeReply> = serde_json::from_slice(&bytes).unwrap();
+                let mut inventory = envelope.message;
+                if let NodeReply::Inventory { backup, .. } = &mut inventory {
+                    *backup = Some((policy, BackupHealth::default()));
+                }
+                return reply(inventory);
+            }
+        }
+        _ => {}
+    }
+    next.run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1925,4 +2346,1345 @@ fn an_ownerless_jail_does_not_block_concurrent_hosted_creates() {
         }
     });
     assert_eq!(fixture.starts.load(Ordering::Relaxed), concurrent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_sleep_runtime_restarts_tracks_requests_and_bypasses_a_slow_probe() {
+    use axum::{body::Body, http::Request};
+    use pp_api::power::IdleSleepRefusal;
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let control = Arc::new(IdleSleepFixture::default());
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.idle_sleep = Some(Arc::clone(&control));
+    let (address, server) = serve_fixture(fixture).await;
+    let database = artifacts.path().join("idle.sqlite");
+    let mut profiles = pp_profile::built_in_profiles().unwrap();
+    profiles[0].start = StartMode::Cold;
+    let mut disabled = profiles[0].clone();
+    disabled.id = "idle-off".into();
+    let policy = pp_profile::SleepPolicy {
+        enabled: true,
+        idle_seconds: NonZeroU32::MIN,
+        allow_background: false,
+        allow_connections: false,
+        max_sleep_seconds: NonZeroU32::new(3600).unwrap(),
+    };
+    profiles[0].sleep = Some(policy);
+    disabled.sleep = Some(pp_profile::SleepPolicy {
+        enabled: false,
+        ..policy
+    });
+    let profile = profiles[0].id.clone();
+    let disabled_profile = disabled.id.clone();
+    profiles.push(disabled);
+
+    // Leave the clock under test control by constructing the runtime outside Tokio.
+    let open = move || {
+        crate::runtime_state(
+            Store::open(&database, "idle-test").unwrap(),
+            &profiles,
+            Some(client(address)),
+            NonZeroU32::new(3).unwrap(),
+        )
+        .unwrap()
+    };
+    let (state, oldest, newer, disabled) = thread::spawn(move || {
+        let state = open();
+        let create = |profile_id: String, labels| {
+            let request = CreateSandbox { profile_id, labels };
+            let CreateOutcome::Ready(sandbox, _) = state
+                .runtime
+                .create(&request, None, Instant::now(), Instant::now())
+                .unwrap()
+            else {
+                panic!("expected a new sandbox");
+            };
+            state.runtime.publish_sandbox(sandbox.id).unwrap();
+            sandbox.id
+        };
+        let oldest = create(profile.clone(), Default::default());
+        let newer = create(profile.clone(), Default::default());
+        let disabled = create(disabled_profile, Default::default());
+        let extra = CreateSandbox {
+            profile_id: profile,
+            labels: Default::default(),
+        };
+        assert!(matches!(
+            state
+                .runtime
+                .create(&extra, None, Instant::now(), Instant::now()),
+            Err(RuntimeError::Capacity(_))
+        ));
+        drop(state);
+        (open(), oldest, newer, disabled)
+    })
+    .join()
+    .unwrap();
+
+    let runtime = Arc::clone(&state.runtime);
+    let select = |at| {
+        let runtime = Arc::clone(&runtime);
+        spawn_blocking(move || runtime.select_idle_sleep(at).unwrap())
+    };
+    let run = |(id, candidate, attempt)| {
+        let runtime = Arc::clone(&runtime);
+        spawn_blocking(move || runtime.run_idle_sleep(id, candidate, attempt, None))
+    };
+    assert!(
+        select(Instant::now()).await.unwrap().is_none(),
+        "restart must reset idle"
+    );
+    assert!(runtime.track_idle_request(disabled, false).is_none());
+    assert!(
+        control.probes.lock().unwrap().is_empty(),
+        "admission pressure cannot trigger sleep"
+    );
+
+    let active = runtime.track_idle_request(newer, false).unwrap();
+    *control.refuse.lock().unwrap() = Some(oldest);
+    let future = || Instant::now() + Duration::from_secs(10);
+    let first = select(future()).await.unwrap().unwrap();
+    assert_eq!(first.0, oldest);
+    run(first).await.unwrap();
+    let idle_boundary = Duration::from_millis(1100 + u64::from(oldest.as_bytes()[15]) * 12);
+    assert!(
+        select(Instant::now() + idle_boundary)
+            .await
+            .unwrap()
+            .is_none(),
+        "refusal must back off"
+    );
+    assert_eq!(
+        runtime.recovery_health().idle_sleep.unwrap().refusals
+            [IdleSleepRefusal::DiskSpace.as_str()],
+        1
+    );
+
+    drop(active);
+    let second = select(future()).await.unwrap().unwrap();
+    assert_eq!(second.0, oldest, "the oldest due sandbox goes first");
+    let (entered, wait_for_probe) = oneshot::channel();
+    let (release, probe_gate) = mpsc::channel();
+    *control.hold.lock().unwrap() = Some(IdleSleepGate {
+        id: oldest,
+        entered,
+        release: probe_gate,
+    });
+    let slow = run(second);
+    tokio::time::timeout(Duration::from_secs(3), wait_for_probe)
+        .await
+        .unwrap()
+        .unwrap();
+    let third = select(future()).await.unwrap().unwrap();
+    assert_eq!(third.0, newer);
+    run(third).await.unwrap();
+    assert!(control.parked.lock().unwrap().contains_key(&newer));
+    assert!(!slow.is_finished(), "the slow probe must still be waiting");
+
+    let app = crate::v0_router(state, RuntimeToken::new(TOKEN).unwrap());
+    for suffix in ["", "/power"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v0/sandboxes/{oldest}{suffix}"))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert!(control.cancelled.lock().unwrap().is_empty());
+    let file_read = tokio::spawn(
+        app.clone().oneshot(
+            Request::builder()
+                .uri(format!("/v0/sandboxes/{oldest}/files?path=/test"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(3), control.cancellation.notified())
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    slow.await.unwrap();
+    assert_eq!(file_read.await.unwrap().unwrap().status(), StatusCode::OK);
+    let health = runtime.recovery_health().idle_sleep.unwrap();
+    assert_eq!(health.sleeps, 1);
+    assert_eq!(health.refusals[IdleSleepRefusal::Request.as_str()], 1);
+    assert!(!control.parked.lock().unwrap().contains_key(&oldest));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v0/sandboxes/{newer}/files?path=/test"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!control.parked.lock().unwrap().contains_key(&newer));
+    assert_eq!(runtime.recovery_health().idle_sleep.unwrap().wakes, 1);
+    assert!(
+        select(Instant::now()).await.unwrap().is_none(),
+        "wake restarts the idle interval"
+    );
+    let (id, candidate, attempt) = select(future()).await.unwrap().unwrap();
+    let marker = artifacts.path().join("upgrade");
+    fs::write(&marker, b"").unwrap();
+    spawn_blocking(move || runtime.run_idle_sleep(id, candidate, attempt, Some(&marker)))
+        .await
+        .unwrap();
+    assert_eq!(
+        *control.probes.lock().unwrap(),
+        [oldest, oldest, newer],
+        "an upgrade blocks capture"
+    );
+    server.abort();
+}
+
+struct IdleTestRuntime {
+    state: crate::AppState,
+    control: Arc<IdleSleepFixture>,
+    profile_id: String,
+    server: tokio::task::JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl Drop for IdleTestRuntime {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl IdleTestRuntime {
+    async fn new(policy: Option<backup::Policy>, retry_support: bool) -> Self {
+        Self::with_support(policy, retry_support, FixtureSleepSupport::Enabled).await
+    }
+
+    async fn with_support(
+        policy: Option<backup::Policy>,
+        retry_support: bool,
+        sleep_support: FixtureSleepSupport,
+    ) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let control = Arc::new(IdleSleepFixture {
+            sleep_support,
+            ..Default::default()
+        });
+        *control.backup_policy.lock().unwrap() = policy;
+        control.fail_begin.store(retry_support, Ordering::Release);
+        let mut fixture = TestVmm::new(directory.path().to_owned());
+        fixture.idle_sleep = Some(Arc::clone(&control));
+        fixture.allow_hosted_leases = true;
+        let (address, server) = serve_fixture(fixture).await;
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.start = StartMode::Cold;
+        profile.sleep = Some(pp_profile::SleepPolicy {
+            enabled: true,
+            idle_seconds: NonZeroU32::MIN,
+            allow_background: false,
+            allow_connections: false,
+            max_sleep_seconds: NonZeroU32::new(3600).unwrap(),
+        });
+        let profile_id = profile.id.clone();
+        let open = move || {
+            let state = crate::runtime_state(
+                Store::in_memory("idle-review").unwrap(),
+                &[profile],
+                Some(client(address)),
+                NonZeroU32::new(32).unwrap(),
+            )
+            .unwrap();
+            if policy.is_some() {
+                state.runtime.reconcile_node().unwrap();
+            }
+            state
+        };
+        let state = if retry_support {
+            // The production scheduler starts inside a Tokio runtime.
+            spawn_blocking(open).await.unwrap()
+        } else {
+            thread::spawn(open).join().unwrap()
+        };
+        Self {
+            state,
+            control,
+            profile_id,
+            server,
+            _directory: directory,
+        }
+    }
+
+    async fn create(&self) -> Uuid {
+        let runtime = Arc::clone(&self.state.runtime);
+        let profile_id = self.profile_id.clone();
+        spawn_blocking(move || {
+            let CreateOutcome::Ready(sandbox, _) = runtime
+                .create(
+                    &CreateSandbox {
+                        profile_id,
+                        labels: Default::default(),
+                    },
+                    None,
+                    Instant::now(),
+                    Instant::now(),
+                )
+                .unwrap()
+            else {
+                panic!("expected fresh sandbox");
+            };
+            runtime.publish_sandbox(sandbox.id).unwrap();
+            sandbox.id
+        })
+        .await
+        .unwrap()
+    }
+
+    fn call(
+        &self,
+        method: &'static str,
+        id: Uuid,
+        suffix: &str,
+    ) -> tokio::task::JoinHandle<StatusCode> {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let app = crate::v0_router(self.state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/v0/sandboxes/{id}{suffix}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        tokio::spawn(async move { app.oneshot(request).await.unwrap().status() })
+    }
+
+    async fn claim(&self) -> (Uuid, pp_store::IdleSleepCandidate, pp_vmm::IdleSleepAttempt) {
+        let runtime = Arc::clone(&self.state.runtime);
+        spawn_blocking(move || {
+            runtime
+                .select_idle_sleep(Instant::now() + Duration::from_secs(3700))
+                .unwrap()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    fn run(
+        &self,
+        (id, candidate, attempt): (Uuid, pp_store::IdleSleepCandidate, pp_vmm::IdleSleepAttempt),
+    ) -> tokio::task::JoinHandle<()> {
+        let runtime = Arc::clone(&self.state.runtime);
+        spawn_blocking(move || runtime.run_idle_sleep(id, candidate, attempt, None))
+    }
+
+    async fn prepare(&self, id: Uuid) -> (tokio::task::JoinHandle<()>, mpsc::Sender<()>) {
+        let claim = self.claim().await;
+        assert_eq!(claim.0, id);
+        let (entered, release) = self.control.hold(id);
+        let sleep = self.run(claim);
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        (sleep, release)
+    }
+
+    async fn cancellation(&self) {
+        tokio::time::timeout(Duration::from_secs(2), self.control.cancellation.notified())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_pause_wakes_the_vm_and_delete_waits_before_final_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    fixture.run(fixture.claim().await).await.unwrap();
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert_eq!(
+        fixture.call("POST", id, "/pause").await.unwrap(),
+        StatusCode::OK
+    );
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert_eq!(
+        fixture.call("POST", id, "/resume").await.unwrap(),
+        StatusCode::OK
+    );
+
+    let (sleep, release) = fixture.prepare(id).await;
+    let delete = fixture.call("DELETE", id, "");
+    fixture.cancellation().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let before_release = fixture.control.events.lock().unwrap().clone();
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(before_release.is_empty(), "{before_release:?}");
+    assert_eq!(delete.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup"), (id, "delete"),]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            schedule_seconds: NonZeroU32::new(3600),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    let (sleep, release) = fixture.prepare(id).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || runtime.tick_backup())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+    let capture = fixture.call("POST", id, "/snapshots");
+    fixture.cancellation().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let before_release = fixture.control.events.lock().unwrap().clone();
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(before_release.is_empty(), "{before_release:?}");
+    assert_eq!(capture.await.unwrap(), StatusCode::ACCEPTED);
+    fixture.run(fixture.claim().await).await.unwrap();
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || runtime.tick_backup())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup"), (id, "backup"),]
+    );
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert_eq!(
+        fixture.call("POST", id, "/snapshots").await.unwrap(),
+        StatusCode::ACCEPTED
+    );
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_guest_wakes_after_a_lost_sleep_response() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    assert_eq!(
+        fixture.call("GET", id, "/files?path=/test").await.unwrap(),
+        StatusCode::OK
+    );
+    fixture
+        .control
+        .fail_after_commit
+        .store(true, Ordering::Release);
+    fixture.run(fixture.claim().await).await.unwrap();
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert_eq!(
+        fixture.call("GET", id, "/files?path=/test").await.unwrap(),
+        StatusCode::OK
+    );
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_scheduler_starts_after_a_missed_support_check() {
+    let fixture = IdleTestRuntime::new(None, true).await;
+    let id = fixture.create().await;
+    assert_eq!(
+        fixture
+            .state
+            .runtime
+            .recovery_health()
+            .idle_sleep
+            .unwrap()
+            .status,
+        pp_api::power::IdleSleepStatus::Starting
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if fixture.control.parked.lock().unwrap().contains_key(&id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture
+            .state
+            .runtime
+            .recovery_health()
+            .idle_sleep
+            .unwrap()
+            .status,
+        pp_api::power::IdleSleepStatus::Ready
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_create_tracks_activity_and_rechecks_a_claim() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    let token = fixture
+        .state
+        .runtime
+        .track_idle_request(id, false)
+        .expect("tracked before the first scan");
+    let start = fixture.state.runtime.idle_last_activity(id);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(token);
+    assert!(fixture.state.runtime.idle_last_activity(id) > start);
+    let claim = fixture.claim().await;
+    let active = fixture.state.runtime.track_idle_request(id, false).unwrap();
+    fixture.run(claim).await.unwrap();
+    assert!(fixture.control.probes.lock().unwrap().is_empty());
+    drop(active);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_already_asleep_does_not_keep_retrying() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    fixture
+        .control
+        .fail_after_commit
+        .store(true, Ordering::Release);
+    fixture.run(fixture.claim().await).await.unwrap();
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+    fixture.run(fixture.claim().await).await.unwrap();
+    let runtime = Arc::clone(&fixture.state.runtime);
+    assert!(
+        spawn_blocking(
+            move || runtime.select_idle_sleep(Instant::now() + Duration::from_secs(7500))
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_hosted_publish_drain_and_delete_keep_final_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    assert!(fixture.state.runtime.track_idle_request(id, true).is_some());
+    assert!(
+        fixture
+            .state
+            .runtime
+            .track_idle_request(id, false)
+            .is_none()
+    );
+
+    let (sleep, release) = fixture.prepare(id).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || {
+        runtime.hosted_drain(hosted::SetDrain {
+            account_id: "acct".into(),
+            host_id: "host".into(),
+            mutation_id: "drain".into(),
+            draining: true,
+            budget: idle_request_budget(),
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    fixture.cancellation().await;
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+    fixture.control.events.lock().unwrap().clear();
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || {
+        runtime.hosted_drain(hosted::SetDrain {
+            account_id: "acct".into(),
+            host_id: "host".into(),
+            mutation_id: "undrain".into(),
+            draining: false,
+            budget: idle_request_budget(),
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let (sleep, release) = fixture.prepare(id).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let delete = spawn_blocking(move || {
+        runtime.hosted_delete(hosted::Delete {
+            target,
+            operation_id: "delete".into(),
+            originating_key_id: "key".into(),
+            budget: idle_request_budget(),
+        })
+    });
+    fixture.cancellation().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let before_release = fixture.control.events.lock().unwrap().clone();
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(before_release.is_empty(), "{before_release:?}");
+    assert!(matches!(
+        delete.await.unwrap().unwrap(),
+        hosted::DeleteOutcome::Absent { .. }
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup"), (id, "delete"),]
+    );
+}
+
+async fn create_idle_hosted(fixture: &IdleTestRuntime) -> hosted::Target {
+    create_idle_hosted_attempt(fixture, "op".into()).await
+}
+
+async fn create_idle_hosted_attempt(
+    fixture: &IdleTestRuntime,
+    operation: String,
+) -> hosted::Target {
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let profile_id = fixture.profile_id.clone();
+    spawn_blocking(move || {
+        let enrollment = HostedEnrollment {
+            account_id: "acct".into(),
+            host_id: "host".into(),
+            data_origin: "https://host.example".into(),
+            trust_root_id: "root".into(),
+            profiles: BTreeMap::from([(
+                profile_id.clone(),
+                HostedProfile {
+                    revision: "1".into(),
+                    lease: hosted::LeasePolicy {
+                        default_seconds: 120,
+                        maximum_seconds: 120,
+                    },
+                },
+            )]),
+            retained_disk_limit_mib: NonZeroU32::MAX,
+            release_finished_disks: false,
+        };
+        runtime.pin_hosted(&enrollment).unwrap();
+        let hosted::CreateOutcome::Ready { sandbox, .. } = runtime
+            .hosted_create(
+                &enrollment,
+                hosted::Create {
+                    attempt: hosted::Attempt {
+                        account_id: enrollment.account_id.clone(),
+                        host_id: enrollment.host_id.clone(),
+                        attempt_key: operation.clone(),
+                        operation_id: operation,
+                    },
+                    budget: idle_request_budget(),
+                    profile_id,
+                    profile_revision: "1".into(),
+                    metadata: BTreeMap::new(),
+                    timeout_seconds: None,
+                    binding: None,
+                },
+                None,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+        else {
+            panic!("expected hosted sandbox");
+        };
+        sandbox.target
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_hosted_delete_rechecks_the_cutover_hold_after_waiting() {
+    const HOLD: &str = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
+    const CHILD: &str = "PP_IDLE_DELETE_HOLD_TEST";
+    const CASE: &str =
+        "node::lifecycle_tests::idle_hosted_delete_rechecks_the_cutover_hold_after_waiting";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let report = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env(CHILD, "1")
+            .env(HOLD, directory.path().join("hold"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&report.stdout);
+        assert!(
+            report.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&report.stderr),
+        );
+        return;
+    }
+    let marker = PathBuf::from(std::env::var_os(HOLD).unwrap());
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    let delete = || {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let request = hosted::Delete {
+            target: target.clone(),
+            operation_id: "cutover-delete".into(),
+            originating_key_id: "key".into(),
+            budget: idle_request_budget(),
+        };
+        spawn_blocking(move || runtime.hosted_delete(request))
+    };
+
+    let (sleep, resume) = fixture.prepare(id).await;
+    fs::write(&marker, b"cutover").unwrap();
+    let rejected = tokio::time::timeout(Duration::from_secs(2), delete())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        Err(RuntimeError::Conflict(
+            "retained disk cutover hold is active"
+        ))
+    ));
+    assert!(fixture.control.cancelled.lock().unwrap().is_empty());
+    assert!(fixture.control.preparing.lock().unwrap().contains(&id));
+
+    fs::remove_file(&marker).unwrap();
+    let rejected = delete();
+    fixture.cancellation().await;
+    fs::write(&marker, b"cutover").unwrap();
+    resume.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(matches!(
+        rejected.await.unwrap(),
+        Err(RuntimeError::Conflict(
+            "retained disk cutover hold is active"
+        ))
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished")]
+    );
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let lookup = target.clone();
+    spawn_blocking(move || {
+        let store = runtime.read_store().unwrap();
+        assert!(store.hosted_record(&lookup).unwrap().is_some());
+        let (_, deleted) = store.sandbox(id).unwrap().unwrap();
+        assert!(!deleted);
+        let receipt = store
+            .hosted_receipt::<hosted::DeleteOutcome>(pp_store::HostedMutation {
+                account_id: &lookup.account_id,
+                host_id: &lookup.host_id,
+                purpose: "delete",
+                resource: "",
+                id: "cutover-delete",
+                fingerprint: &[0; 32],
+            })
+            .unwrap();
+        assert!(matches!(receipt, pp_store::HostedReceipt::Missing));
+    })
+    .await
+    .unwrap();
+
+    fs::remove_file(&marker).unwrap();
+    fixture.control.events.lock().unwrap().clear();
+    let (sleep, resume) = fixture.prepare(id).await;
+    let deleted = delete();
+    fixture.cancellation().await;
+    resume.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(matches!(
+        deleted.await.unwrap().unwrap(),
+        hosted::DeleteOutcome::Absent { .. }
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup"), (id, "delete"),]
+    );
+}
+
+fn idle_request_budget() -> hosted::Budget {
+    hosted::Budget {
+        deadline_ms: crate::runtime::now_ms().unwrap() + 10_000,
+        remaining_ms: 10_000,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_delete_after_api_restart_waits_for_the_node_before_backup() {
+    let policy = Some(backup::Policy {
+        on_stop: true,
+        ..Default::default()
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let artifacts = directory.path().join("vms");
+    fs::create_dir(&artifacts).unwrap();
+    let control = Arc::new(IdleSleepFixture::default());
+    *control.backup_policy.lock().unwrap() = policy;
+    let mut vmm = TestVmm::new(artifacts);
+    vmm.idle_sleep = Some(Arc::clone(&control));
+    let (address, server) = serve_fixture(vmm).await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = StartMode::Cold;
+    profile.sleep = Some(pp_profile::SleepPolicy {
+        enabled: true,
+        idle_seconds: NonZeroU32::MIN,
+        allow_background: false,
+        allow_connections: false,
+        max_sleep_seconds: NonZeroU32::new(3600).unwrap(),
+    });
+    let profile_id = profile.id.clone();
+    let source = directory.path().join("idle.sqlite");
+    let database = source.clone();
+    let open = move |database: PathBuf| {
+        let state = crate::runtime_state(
+            Store::open(&database, "idle-review").unwrap(),
+            std::slice::from_ref(&profile),
+            Some(client(address)),
+            NonZeroU32::new(16).unwrap(),
+        )
+        .unwrap();
+        state.runtime.reconcile_node().unwrap();
+        state
+    };
+    let (first, open) = thread::spawn(move || (open(database), open))
+        .join()
+        .unwrap();
+    let fixture = IdleTestRuntime {
+        state: first,
+        control,
+        profile_id,
+        server,
+        _directory: directory,
+    };
+    let id = fixture.create().await;
+    let (sleep, release) = fixture.prepare(id).await;
+
+    // The live worker in the old API still owns its store lock. The second
+    // runtime gets the durable catalog and has no in-memory idle attempt.
+    let copy = source.with_file_name("restarted.sqlite");
+    for suffix in ["", "-wal"] {
+        let from = PathBuf::from(format!("{}{suffix}", source.display()));
+        if from.exists() {
+            fs::copy(from, format!("{}{suffix}", copy.display())).unwrap();
+        }
+    }
+    let second = thread::spawn(move || open(copy)).join().unwrap();
+    let delete = spawn_blocking(move || second.runtime.delete(id));
+    wait_for_fixture_join(&fixture.control).await;
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    delete.await.unwrap().unwrap();
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup"), (id, "delete")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_hosted_delete_waits_for_the_request_wake_before_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    fixture.run(fixture.claim().await).await.unwrap();
+    let (started, release) = IdleSleepFixture::hold_next(&fixture.control.wake_gate, id);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let wake = spawn_blocking(move || runtime.wake_for_request(id));
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let delete = spawn_blocking(move || {
+        runtime.hosted_delete(hosted::Delete {
+            target,
+            operation_id: "wake-delete".into(),
+            originating_key_id: "key".into(),
+            budget: idle_request_budget(),
+        })
+    });
+    wait_for_fixture_join(&fixture.control).await;
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    wake.await.unwrap().unwrap();
+    assert!(matches!(
+        delete.await.unwrap().unwrap(),
+        hosted::DeleteOutcome::Absent { .. }
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "wake_finished"), (id, "backup"), (id, "delete")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_delete_cancels_explicit_sleep_before_final_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    let (started, release) = IdleSleepFixture::hold_next(&fixture.control.explicit_sleep_gate, id);
+    let sleep = fixture.call("POST", id, "/sleep");
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let delete = fixture.call("DELETE", id, "");
+    fixture.cancellation().await;
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    assert_eq!(sleep.await.unwrap(), StatusCode::CONFLICT);
+    assert_eq!(delete.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [
+            (id, "explicit_sleep_finished"),
+            (id, "backup"),
+            (id, "delete")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_delete_keeps_disk_if_final_backup_stays_busy_until_deadline() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    let delete = |budget| {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let target = target.clone();
+        spawn_blocking(move || {
+            runtime.hosted_delete(hosted::Delete {
+                target,
+                operation_id: "busy-delete".into(),
+                originating_key_id: "key".into(),
+                budget,
+            })
+        })
+    };
+    fixture
+        .control
+        .busy_backups
+        .store(usize::MAX, Ordering::Release);
+    let result = delete(hosted::Budget {
+        deadline_ms: crate::runtime::now_ms().unwrap() + 250,
+        remaining_ms: 250,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(RuntimeError::Backup(BackupError::Busy))
+    ));
+    let events = fixture.control.events.lock().unwrap().clone();
+    assert!(events.len() > 1);
+    assert!(events.iter().all(|event| *event == (id, "backup_busy")));
+    fixture.control.busy_backups.store(2, Ordering::Release);
+    fixture.control.events.lock().unwrap().clear();
+    assert!(matches!(
+        delete(idle_request_budget()).await.unwrap().unwrap(),
+        hosted::DeleteOutcome::Absent { .. }
+    ));
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [
+            (id, "backup_busy"),
+            (id, "backup_busy"),
+            (id, "backup"),
+            (id, "delete")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_pause_and_snapshot_wait_for_parked_backup_and_wake_slots() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            retention_days: std::num::NonZeroU16::new(7),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    for action in ["/snapshots", "/pause"] {
+        let (started, release) = fixture.control.hold_backup();
+        let sleep = fixture.run(fixture.claim().await);
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        if action == "/pause" {
+            fixture.control.busy_wakes.store(2, Ordering::Release);
+        }
+        let operation = fixture.call("POST", id, action);
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let waited = !operation.is_finished();
+        release.send(()).unwrap();
+        sleep.await.unwrap();
+        let status = operation.await.unwrap();
+        assert!(waited, "{action} returned before the backup with {status}");
+        if action == "/snapshots" {
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(
+                fixture.call("GET", id, "/files?path=/test").await.unwrap(),
+                StatusCode::OK
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(fixture.control.busy_wakes.load(Ordering::Acquire), 0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_teardown_fence_cancels_capture() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    let (sleep, release) = fixture.prepare(id).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || {
+        runtime.acquire_teardown_fence(pp_api::TeardownFenceAcquire {
+            operation_id: "idle-teardown".into(),
+            lease_ms: 30_000,
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    fixture.cancellation().await;
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert!(fixture.control.cancelled.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_hosted_lease_expiry_waits_for_final_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    let (sleep, release) = fixture.prepare(id).await;
+    fixture.control.retired.lock().unwrap().insert(id);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let reconcile = spawn_blocking(move || runtime.reconcile_node());
+    wait_for_fixture_join(&fixture.control).await;
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+    assert!(reconcile.await.unwrap().unwrap().is_none());
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "attempt_finished"), (id, "backup")]
+    );
+    let store = fixture.state.runtime.read_store().unwrap();
+    let record = store.hosted_record(&target).unwrap().unwrap();
+    assert_eq!(record.sandbox.state, hosted::SandboxState::Expired);
+}
+
+async fn wait_for_fixture_join(control: &IdleSleepFixture) {
+    tokio::time::timeout(Duration::from_secs(2), control.waiter.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_delete_allows_a_slow_final_capture_and_keeps_an_unconfirmed_disk() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    fixture
+        .control
+        .unconfirmed_backup
+        .store(true, Ordering::Release);
+    assert_eq!(
+        fixture.call("DELETE", id, "").await.unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "backup_unconfirmed")]
+    );
+
+    let (started, release) = fixture.control.hold_backup();
+    let delete = fixture.call("DELETE", id, "");
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let returned = delete.is_finished();
+    release.send(()).unwrap();
+    assert_eq!(delete.await.unwrap(), StatusCode::NO_CONTENT);
+    assert!(
+        !returned,
+        "delete returned while the final capture was still running"
+    );
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "backup_unconfirmed"), (id, "backup"), (id, "delete"),]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_delete_does_not_wait_for_an_unrelated_upload() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    fixture.control.upload_busy.store(true, Ordering::Release);
+    let status = tokio::time::timeout(Duration::from_secs(2), fixture.call("DELETE", id, ""))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "upload_busy"), (id, "delete")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_twenty_expired_leases_do_not_wait_for_an_unrelated_upload() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let mut targets = Vec::new();
+    for n in 0..20 {
+        targets.push(create_idle_hosted_attempt(&fixture, format!("op-{n}")).await);
+    }
+    fixture
+        .control
+        .retired
+        .lock()
+        .unwrap()
+        .extend(targets.iter().map(|target| target.sandbox_id));
+    fixture.control.upload_busy.store(true, Ordering::Release);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        spawn_blocking(move || runtime.reconcile_node()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, None);
+    {
+        let store = fixture.state.runtime.read_store().unwrap();
+        for target in &targets {
+            assert_eq!(
+                store.hosted_record(target).unwrap().unwrap().sandbox.state,
+                hosted::SandboxState::Expired
+            );
+            assert_eq!(
+                store.hosted_disk(target).unwrap(),
+                pp_store::HostedDisk::Capture(None)
+            );
+        }
+    }
+    let mut events = fixture.control.events.lock().unwrap().clone();
+    events.sort_unstable();
+    let mut expected: Vec<_> = targets
+        .iter()
+        .map(|target| (target.sandbox_id, "upload_busy"))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(events, expected);
+
+    fixture.control.upload_busy.store(false, Ordering::Release);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    assert_eq!(
+        spawn_blocking(move || runtime.release_finished_hosted_disks())
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let store = fixture.state.runtime.read_store().unwrap();
+    for target in targets {
+        assert!(matches!(
+            store.hosted_disk(&target).unwrap(),
+            pp_store::HostedDisk::Capture(Some(_))
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sleep_disabled_and_legacy_nodes_follow_main_lifecycle_calls() {
+    for support in [FixtureSleepSupport::Disabled, FixtureSleepSupport::Legacy] {
+        let fixture = IdleTestRuntime::with_support(
+            Some(backup::Policy {
+                on_stop: true,
+                ..Default::default()
+            }),
+            false,
+            support,
+        )
+        .await;
+        let id = fixture.create().await;
+        *fixture.control.operations.lock().unwrap() = Some(Vec::new());
+        for (method, path, status) in [
+            ("POST", "/pause", StatusCode::OK),
+            ("POST", "/snapshots", StatusCode::ACCEPTED),
+            ("POST", "/resume", StatusCode::OK),
+            ("DELETE", "", StatusCode::NO_CONTENT),
+        ] {
+            assert_eq!(
+                fixture.call(method, id, path).await.unwrap(),
+                status,
+                "{path}"
+            );
+        }
+        let mut calls = fixture.control.operations.lock().unwrap().take().unwrap();
+        // Snapshot capability negotiation may already be cached by create on main.
+        calls.retain(|operation| operation != "sleep_supported");
+        assert_eq!(
+            calls,
+            [
+                "set_paused",
+                "backup/capture",
+                "set_paused",
+                "backup/capture",
+                "delete"
+            ]
+        );
+
+        for (expired, state) in [
+            (true, hosted::SandboxState::Expired),
+            (false, hosted::SandboxState::Stopped),
+        ] {
+            let fixture = IdleTestRuntime::with_support(
+                Some(backup::Policy {
+                    on_stop: true,
+                    hosted: true,
+                    ..Default::default()
+                }),
+                false,
+                support,
+            )
+            .await;
+            let target = create_idle_hosted(&fixture).await;
+            fixture
+                .control
+                .retired
+                .lock()
+                .unwrap()
+                .insert(target.sandbox_id);
+            fixture.control.stopped.store(!expired, Ordering::Release);
+            *fixture.control.operations.lock().unwrap() = Some(Vec::new());
+            let runtime = Arc::clone(&fixture.state.runtime);
+            spawn_blocking(move || runtime.reconcile_node())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.control.operations.lock().unwrap().take().unwrap(),
+                ["inventory", "hosted_lease_status", "backup/capture",]
+            );
+            assert_eq!(
+                fixture
+                    .state
+                    .runtime
+                    .read_store()
+                    .unwrap()
+                    .hosted_record(&target)
+                    .unwrap()
+                    .unwrap()
+                    .sandbox
+                    .state,
+                state
+            );
+        }
+    }
 }

@@ -114,7 +114,8 @@ fn fixture_driver(path: &Path) -> Firecracker {
             cpu_model: String::new(),
         },
         sleep_enabled: false,
-        sleep_writer: Mutex::new(()),
+        sleep_writer: Mutex::new(sleep::SaveRates::default()),
+        idle_sleep_epoch: Mutex::new(0),
         wake_slots: AtomicUsize::new(0),
         wake_reserve_slots: 0,
         _lock: tempfile::tempfile().unwrap(),
@@ -243,4 +244,57 @@ fn uncertain_archive_inventory_blocks_delete_under_the_hold() {
             assert!(node.machines().unwrap().contains_key(&id));
         },
     );
+}
+
+fn fixture_sleeper(driver: &Firecracker, directory: &Path, phase: u8) -> Uuid {
+    let process = Process::new(std::process::Command::new("true").spawn().unwrap()).unwrap();
+    let vm = crate::firecracker::tests::test_machine_with_process(directory, process);
+    let id = vm.record.id;
+    *vm.process.lock().unwrap() = None;
+    vm.sleep_phase.store(phase, Ordering::Release);
+    driver.machines().unwrap().insert(id, Arc::new(vm));
+    id
+}
+
+#[test]
+fn retry_of_a_partly_removed_sleeper_skips_disk_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    let blocked = root.path().join("blocked");
+    fs::write(&blocked, b"").unwrap();
+    let id = fixture_sleeper(&driver, &blocked, 2);
+
+    assert!(driver.remove_vm(id, true).is_err());
+    assert!(driver.machine(id).unwrap().removing.load(Ordering::Acquire));
+    assert!(matches!(
+        driver.capture_backup_disk(id),
+        Err(VmmError::InvalidState { .. })
+    ));
+    assert!(driver.wait_idle_sleep(id, 1, true).is_ok());
+    fs::remove_file(blocked.with_extension("deleting")).unwrap();
+    driver.remove_vm(id, true).unwrap();
+    assert!(matches!(driver.machine(id), Err(VmmError::NotFound(_))));
+}
+
+#[test]
+fn missing_sleep_journal_blocks_automatic_cleanup_but_not_explicit_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    let directory = root.path().join("vm");
+    fs::create_dir(&directory).unwrap();
+    let id = fixture_sleeper(&driver, &directory, 1);
+    let vm = driver.machine(id).unwrap();
+
+    assert!(driver.expire_sleep(&vm).is_err());
+    assert!(matches!(
+        driver.wait_idle_sleep(id, 1, false),
+        Err(VmmError::SleepBusy)
+    ));
+    assert!(driver.wait_idle_sleep(id, 1, true).is_ok());
+    assert!(matches!(
+        driver.capture_backup_disk(id),
+        Err(VmmError::InvalidState { .. })
+    ));
+    driver.remove_vm(id, true).unwrap();
+    assert!(matches!(driver.machine(id), Err(VmmError::NotFound(_))));
 }

@@ -297,6 +297,10 @@ pub enum VmmError {
     SleepUnavailable,
     #[error("sandbox has active guest work")]
     SleepBusy,
+    #[error("the node did not confirm whether disk capture finished")]
+    CaptureUnconfirmed,
+    #[error("automatic sleep refused: {0:?}")]
+    IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,
     #[error("sandbox could not start from disk after three attempts")]
@@ -332,6 +336,13 @@ pub enum VmmError {
     },
     #[error("{0}")]
     Driver(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct IdleSleepAttempt {
+    // Monotonic host clock, shared by the API and node processes.
+    pub number: u64,
+    pub lease_cutoff_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -432,6 +443,24 @@ pub trait Vmm: Send + Sync {
     fn resume(&self, id: Uuid) -> Result<(), VmmError>;
     fn sleep(&self, _id: Uuid, _policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
         Err(VmmError::SleepUnavailable)
+    }
+    fn begin_idle_sleep(&self) -> bool {
+        false
+    }
+    fn idle_sleep(
+        &self,
+        _id: Uuid,
+        _policy: pp_profile::SleepPolicy,
+        _attempt: IdleSleepAttempt,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn cancel_idle_sleep(&self, _id: Uuid, _attempt: u64) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn wait_idle_sleep(&self, id: Uuid, attempt: u64, deleting: bool) -> Result<(), VmmError> {
+        let _ = deleting;
+        self.cancel_idle_sleep(id, attempt)
     }
     fn wake(&self, _id: Uuid, _allow_memory_loss: bool) -> Result<bool, VmmError> {
         Err(VmmError::SleepUnavailable)

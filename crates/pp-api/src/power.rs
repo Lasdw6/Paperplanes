@@ -73,6 +73,69 @@ pub struct PowerCapacity {
     pub wake_reserve: usize,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleSleepRefusal {
+    ActivityUnknown,
+    Background,
+    Connections,
+    CpuBusy,
+    Busy,
+    DiskSpace,
+    Lease,
+    Unavailable,
+    Request,
+    AlreadyParked,
+    AbortTooSlow,
+    CaptureFailed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleSleepStatus {
+    #[default]
+    Ready,
+    Starting,
+    Disabled,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct IdleSleepHealth {
+    #[serde(default)]
+    pub status: IdleSleepStatus,
+    pub sleeps: u64,
+    pub wakes: u64,
+    pub refusals: std::collections::BTreeMap<String, u64>,
+}
+
+impl IdleSleepRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActivityUnknown => "activity_unknown",
+            Self::Background => "background",
+            Self::Connections => "connections",
+            Self::CpuBusy => "cpu_busy",
+            Self::Busy => "busy",
+            Self::DiskSpace => "disk_space",
+            Self::Lease => "lease",
+            Self::Unavailable => "unavailable",
+            Self::Request => "request",
+            Self::AlreadyParked => "already_parked",
+            Self::AbortTooSlow => "abort_too_slow",
+            Self::CaptureFailed => "capture_failed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[test]
+fn idle_health_accepts_new_refusal_reasons() {
+    let health: IdleSleepHealth =
+        serde_json::from_str(r#"{"sleeps":1,"wakes":0,"refusals":{"future_reason":2}}"#).unwrap();
+    assert_eq!(health.refusals["future_reason"], 2);
+}
+
 #[derive(Debug, Serialize)]
 pub struct HostedCapacity {
     #[serde(flatten)]

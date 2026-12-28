@@ -325,6 +325,10 @@ async fn capture_snapshot(
     if request.snapshot_id.is_some() || request.cursor.is_some() {
         return Err(HostedFailure::invalid());
     }
+    let _activity = state
+        .app
+        .runtime
+        .track_idle_request(source.sandbox_id, true);
     Ok(Json(
         state
             .app
@@ -506,6 +510,10 @@ async fn sleep(
 ) -> HostedResponse<pp_api::power::SandboxPower> {
     let request = payload(&state.lifecycle, &headers, input)?;
     check_power_target(&state, &request.target)?;
+    let _activity = state
+        .app
+        .runtime
+        .track_idle_request(request.target.sandbox_id, true);
     Ok(Json(
         state
             .app
@@ -524,6 +532,10 @@ async fn wake(
 ) -> HostedResponse<pp_api::power::WakeResult> {
     let request = payload(&state.lifecycle, &headers, input)?;
     check_power_target(&state, &request.target)?;
+    let _activity = state
+        .app
+        .runtime
+        .track_idle_request(request.target.sandbox_id, true);
     Ok(Json(
         state
             .app
@@ -739,6 +751,14 @@ async fn patch(
         }));
     }
     cap_budget(&mut request.budget)?;
+    let _activity = if request.metadata.is_some() {
+        state
+            .app
+            .runtime
+            .track_idle_request(request.target.sandbox_id, true)
+    } else {
+        None
+    };
     Ok(Json(
         state
             .app
@@ -769,6 +789,14 @@ async fn delete(
         }));
     }
     cap_budget(&mut request.budget)?;
+    let _activity = if pp_vmm::retained_cutover_held() {
+        None
+    } else {
+        state
+            .app
+            .runtime
+            .track_idle_request(request.target.sandbox_id, true)
+    };
     Ok(Json(
         state
             .app

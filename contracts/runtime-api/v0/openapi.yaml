@@ -1604,6 +1604,37 @@ components:
       - ok
       - storage_unavailable
       - upgrade_recovery_degraded
+    IdleSleepHealth:
+      type: object
+      required:
+      - sleeps
+      - wakes
+      - refusals
+      properties:
+        refusals:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+          propertyNames:
+            type: string
+        sleeps:
+          type: integer
+          format: int64
+          minimum: 0
+        status:
+          $ref: '#/components/schemas/IdleSleepStatus'
+        wakes:
+          type: integer
+          format: int64
+          minimum: 0
+    IdleSleepStatus:
+      type: string
+      enum:
+      - ready
+      - starting
+      - disabled
     InitialExec:
       oneOf:
       - type: object
@@ -1884,6 +1915,10 @@ components:
         degraded:
           type: boolean
           description: A reconciliation, warm-pool, backup, or reattachment check is degraded.
+        idle_sleep:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/IdleSleepHealth'
         reconciliation:
           $ref: '#/components/schemas/RecoveryCheck_ReconciliationStatus'
         unexpected_paused_sandboxes:

@@ -148,9 +148,20 @@ impl Runtime {
     ) -> Result<StateSnapshot, RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "capture_backup")?;
-        let _guard = lock
-            .try_lock()
-            .map_err(|_| RuntimeError::Backup(BackupError::Busy))?;
+        let deadline = Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP;
+        let _guard = if trigger == Trigger::Request && self.idle_sleep.enabled() {
+            super::idle_sleep::lock_sleep_operation(&lock, deadline).map_err(
+                |error| match error {
+                    RuntimeError::Driver(VmmError::SleepBusy) => {
+                        RuntimeError::Backup(BackupError::Busy)
+                    }
+                    error => error,
+                },
+            )?
+        } else {
+            lock.try_lock()
+                .map_err(|_| RuntimeError::Backup(BackupError::Busy))?
+        };
         let sandbox = {
             let store = self.read_store()?;
             let sandbox = match &account {
@@ -169,6 +180,11 @@ impl Runtime {
         self.ensure_current_node(&sandbox)?;
         if sandbox.state == pp_api::SandboxState::Dead {
             return Err(RuntimeError::SandboxDead);
+        }
+        if trigger == Trigger::Request {
+            self.wait_for_idle_sleep(id, deadline)?;
+        } else if self.idle_capture_pending(id) {
+            return Err(RuntimeError::Backup(BackupError::Busy));
         }
         let reuse_unchanged = trigger != Trigger::Request;
         if let Some(epoch) = self.parked_backup_epoch(id)? {
@@ -221,7 +237,14 @@ impl Runtime {
         if !self.sleep_enabled() {
             return Ok(None);
         }
-        Ok(self.power(id)?.parked_at_ms)
+        let power = self.power(id)?;
+        if matches!(
+            power.power,
+            pp_api::power::SleepState::Sleeping | pp_api::power::SleepState::Waking
+        ) {
+            return Err(RuntimeError::Backup(BackupError::Busy));
+        }
+        Ok(power.parked_at_ms)
     }
 
     // The sleep call runs without the sandbox lock. Take it again so a wake,
@@ -306,6 +329,22 @@ impl Runtime {
     }
 
     pub(super) fn capture_on_transition(&self, sandbox: &Sandbox) {
+        let _ = self.capture_lifecycle_disk(sandbox, None);
+    }
+
+    pub(super) fn capture_before_stop(
+        &self,
+        sandbox: &Sandbox,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        self.capture_lifecycle_disk(sandbox, Some(deadline))
+    }
+
+    fn capture_lifecycle_disk(
+        &self,
+        sandbox: &Sandbox,
+        deadline: Option<Instant>,
+    ) -> Result<(), RuntimeError> {
         let result = (|| {
             let account = self.read_store()?.hosted_backup_account(sandbox.id)?;
             if account.is_some() != self.backup_policy().hosted {
@@ -314,11 +353,60 @@ impl Runtime {
             if ensure_unprotected(sandbox).is_err() {
                 return Ok(());
             }
-            self.submit_capture(sandbox.clone(), account, true, true, None)
-                .map(drop)
+            if let Some(deadline) = deadline {
+                self.submit_final_capture(sandbox.clone(), account, deadline)
+                    .map(drop)
+            } else {
+                self.submit_capture(sandbox.clone(), account, true, true, None)
+                    .map(drop)
+            }
         })();
-        if let Err(error) = result {
-            tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
+        match result {
+            Err(RuntimeError::Driver(VmmError::SleepBusy)) if deadline.is_some() => {
+                Err(RuntimeError::Backup(BackupError::Busy))
+            }
+            Err(error @ RuntimeError::Driver(VmmError::CaptureUnconfirmed))
+                if deadline.is_some() =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                tracing::warn!(sandbox = %sandbox.id, %error, "lifecycle backup skipped");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    fn submit_final_capture(
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        deadline: Instant,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            match self.submit_capture_request(
+                sandbox.clone(),
+                account.clone(),
+                false,
+                true,
+                None,
+                true,
+            ) {
+                Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(VmmError::SleepBusy.into());
+                    }
+                    std::thread::sleep(backoff.min(remaining));
+                    if Instant::now() >= deadline {
+                        return Err(VmmError::SleepBusy.into());
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                }
+                result => return result,
+            }
         }
     }
 
@@ -329,6 +417,25 @@ impl Runtime {
         report_busy: bool,
         reuse_unchanged: bool,
         deadline: Option<Instant>,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.submit_capture_request(
+            sandbox,
+            account,
+            report_busy,
+            reuse_unchanged,
+            deadline,
+            false,
+        )
+    }
+
+    fn submit_capture_request(
+        &self,
+        sandbox: Sandbox,
+        account: Option<String>,
+        report_busy: bool,
+        reuse_unchanged: bool,
+        deadline: Option<Instant>,
+        distinguish_capture_busy: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let guest = self
             .profiles
@@ -357,6 +464,7 @@ impl Runtime {
                 sandbox,
                 guest,
                 report_busy,
+                distinguish_capture_busy,
                 account,
                 placement,
                 reuse_unchanged,
@@ -364,6 +472,7 @@ impl Runtime {
             deadline,
         )? {
             Reply::Snapshot(snapshot) => Ok(snapshot),
+            Reply::CaptureBusy => Err(VmmError::SleepBusy.into()),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }
     }
@@ -422,6 +531,14 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn retry_stop_next_sweep(&self, id: Uuid) {
+        self.backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .stop_retries
+            .remove(&id);
     }
 
     pub(super) fn take_stop_retry(&self, id: Uuid) -> bool {

@@ -90,6 +90,20 @@ pub(crate) enum NodeRequest {
         paused: bool,
     },
     SleepSupported,
+    BeginIdleSleep,
+    IdleSleep {
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+        attempt: pp_vmm::IdleSleepAttempt,
+    },
+    CancelIdleSleep {
+        id: Uuid,
+        attempt: u64,
+        #[serde(default)]
+        wait: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        deleting: bool,
+    },
     Sleep {
         id: Uuid,
         policy: pp_profile::SleepPolicy,
@@ -175,6 +189,7 @@ pub(crate) enum NodeReply {
     Activity(pp_api::power::SandboxActivity),
     SleepUnavailable,
     SleepBusy,
+    IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
     ColdWakeExhausted,
     BootConfirmationRequired,
@@ -283,7 +298,13 @@ impl NodeClient {
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
-        let timeout = matches!(request, NodeRequest::RestoreDisk { .. }).then_some(RESTORE_WINDOW);
+        let timeout = match &request {
+            NodeRequest::RestoreDisk { .. } => Some(RESTORE_WINDOW),
+            NodeRequest::Backup {
+                request: backup::Request::Capture { .. },
+            } => Some(NODE_REQUEST_TIMEOUT),
+            _ => None,
+        };
         self.call_with_timeout(request, timeout)
     }
 
@@ -309,13 +330,38 @@ impl NodeClient {
                 .timeout_connect(Some(timeout.min(Duration::from_secs(3))))
                 .build();
         }
-        let response = http.send_json(Envelope::new(request)).map_err(driver_error);
+        let sleep_probe = matches!(
+            request,
+            NodeRequest::SleepSupported | NodeRequest::BeginIdleSleep
+        );
+        let capture = matches!(
+            request,
+            NodeRequest::Backup {
+                request: backup::Request::Capture { .. }
+            }
+        );
+        let response = http
+            .send_json(Envelope::new(request))
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(400) if sleep_probe => VmmError::SleepUnavailable,
+                _ if capture => VmmError::CaptureUnconfirmed,
+                error => driver_error(error),
+            });
         let reply: Envelope<NodeReply> = response?
             .body_mut()
             .with_config()
             .limit(pp_guest::MAX_FRAME as u64 + 4096)
             .read_json()
-            .map_err(driver_error)?;
+            .map_err(|error| {
+                if capture {
+                    VmmError::CaptureUnconfirmed
+                } else {
+                    driver_error(error)
+                }
+            })?;
+        if capture && reply.node_protocol_version != NODE_PROTOCOL_VERSION {
+            return Err(VmmError::CaptureUnconfirmed);
+        }
         Self::decode_reply(reply)
     }
 
@@ -450,6 +496,7 @@ impl NodeClient {
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
+            NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
             NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
@@ -866,6 +913,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
+        Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
         Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
@@ -978,6 +1026,26 @@ pub(crate) fn apply(
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
         NodeRequest::SleepSupported => return Ok(NodeReply::SleepSupported(vmm.sleep_available())),
         NodeRequest::Sleep { id, policy } => vmm.sleep(id, policy)?,
+        NodeRequest::BeginIdleSleep => {
+            return Ok(NodeReply::SleepSupported(vmm.begin_idle_sleep()));
+        }
+        NodeRequest::IdleSleep {
+            id,
+            policy,
+            attempt,
+        } => vmm.idle_sleep(id, policy, attempt)?,
+        NodeRequest::CancelIdleSleep {
+            id,
+            attempt,
+            wait,
+            deleting,
+        } => {
+            if wait {
+                vmm.wait_idle_sleep(id, attempt, deleting)?;
+            } else {
+                vmm.cancel_idle_sleep(id, attempt)?;
+            }
+        }
         NodeRequest::Wake {
             id,
             allow_memory_loss,

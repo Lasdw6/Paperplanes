@@ -1,7 +1,7 @@
 # Same-host sandbox sleep
 
-Sleep is an explicit operation. Start the node with `--sleep-enabled` or
-`PP_NODE_SLEEP_ENABLED=true` and set the sandbox profile's `sleep` policy.
+For explicit or automatic sleep, start the node with `--sleep-enabled` or
+`PP_NODE_SLEEP_ENABLED=true` and enable the sandbox profile's `sleep` policy.
 The defaults keep sleep disabled. Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
 needs agent protocol 7 and must report sleep support in its health reply. The
@@ -20,14 +20,39 @@ requires the guest's reseed confirmation regardless of that binding.
 }
 ```
 
-The idle time is a policy for automatic scheduling. Explicit sleep checks
-current activity. It refuses active guest requests, including commands and
-file operations. The guest samples CPU usage, counts live userspace
-processes, and checks TCP connections. An unknown CPU or process report
-blocks sleep. An unknown TCP report also blocks sleep. Background timers and future UDP traffic cannot be inferred from a
-short sample. Use conservative settings for sandboxes that run unattended
-work. A TCP connection may need reconnecting after the network namespace
-is rebuilt.
+Automatic sleep starts after the sandbox has been idle for `idle_seconds`.
+Guest operations reset the clock when they finish. Status, activity, metrics
+and snapshot lookup reads leave the clock alone. The clock also restarts
+after a wake or an API restart. The node tries the longest-idle eligible sandbox
+first and checks a few guests at a time. A refusal delays the next check.
+Sleep depends only on the sandbox's own activity and works when the
+Console or manager is unavailable.
+
+A running command or file operation keeps the sandbox awake. The guest also
+checks CPU use, background processes and TCP connections. Unknown or stale
+reports keep it awake. Enable `allow_background` or `allow_connections`
+only if that work can stop while the sandbox sleeps. Guest timers and
+future UDP traffic are outside the activity report. A TCP connection may
+need to reconnect after wake.
+
+The runtime skips protected, unready, dead, paused and near-expiry
+sandboxes. It skips automatic sleep during upgrades or drain, and checks
+disk space before pausing. Automatic sleep is refused if the node estimates
+it would take more than 20 seconds to abort. The estimate starts at 125 MiB/s.
+It uses the slowest recent save. A save smaller than 512 MiB can lower
+the estimate, but cannot raise it. A faster rate applies only within 25% of
+the largest measured save. A failed save lowers the rate. A request can
+cancel a capture before it commits. A request that arrives after commit
+uses the wake path. Standalone data
+requests can restore memory automatically. Starting a standalone sandbox
+from disk still requires an explicit wake with consent.
+
+`GET /v0/healthz` reports process-local counters under `recovery.idle_sleep`
+for automatic sleeps, wakes observed by the scheduler and refusals by reason.
+Health also shows whether the support check is starting, ready, or disabled.
+Restart the API if the node gains sleep support after reporting sleep disabled.
+Saved memory is discarded after `max_sleep_seconds`. After that, a standalone
+sandbox can start from disk once its owner accepts memory loss.
 
 On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `POST /v0/sandboxes/{id}/wake` with `{"allow_memory_loss":false}`, and
@@ -75,7 +100,8 @@ VM. Firecracker can still map the unlinked memory file until it exits.
 Sleeping images are local only. Configured backups clone the quiescent
 writable disk and upload it in the background. Sleeping lease expiry
 discards the memory image and retains the disk for final backup and release.
-Wake or delete sleeping sandboxes before replacing the runtime.
+A sleeping sandbox blocks a runtime upgrade. Wake or delete sleeping
+sandboxes before upgrading the runtime.
 
 At startup, a jail with damaged records is renamed to
 `<id>.quarantined-<id>` in the instances directory instead of being deleted.

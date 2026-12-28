@@ -1149,17 +1149,18 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     });
     let original = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
     let disk_reservation = vm.reserved_disk_mib.load(Ordering::Acquire);
-    {
-        let _other_capture = vmm.sleep_writer.lock().unwrap();
-        assert!(matches!(
-            vmm.sleep(id, sleep_policy()),
-            Err(VmmError::SleepBusy)
-        ));
-        assert_eq!(
-            vmm.sandbox_power(id).unwrap().power,
-            pp_api::power::SleepState::Awake
-        );
-    }
+    thread::scope(|scope| {
+        let other_capture = vmm.sleep_writer.lock().unwrap();
+        let explicit = scope.spawn(|| vmm.sleep(id, sleep_policy()));
+        wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Sleeping);
+        // Both activity samples finish before this competing capture releases
+        // the writer. Explicit sleep must wait instead of refusing.
+        thread::sleep(Duration::from_secs(2));
+        assert!(!explicit.is_finished());
+        drop(other_capture);
+        explicit.join().unwrap().unwrap();
+    });
+    assert!(vmm.wake(id, false).unwrap());
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(true));
     assert!(vmm.sleep(id, sleep_policy()).is_err());
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
@@ -1228,6 +1229,99 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
             "cmp /etc/machine-id /root/before-sleep && grep -qx present /dev/shm/sleep-marker && kill -0 $(cat /root/sleep-pid)",
         );
     }
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
+    use pp_api::power::{IdleSleepRefusal, SleepState};
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    let attempt = || crate::IdleSleepAttempt {
+        number: crate::create_clock_us(),
+        lease_cutoff_ms: None,
+    };
+
+    vmm.snapshot_disk_mib.store(u64::MAX / 2, Ordering::Release);
+    assert!(matches!(
+        vmm.idle_sleep(id, sleep_policy(), attempt()),
+        Err(VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace))
+    ));
+    vmm.snapshot_disk_mib.store(0, Ordering::Release);
+    assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
+    assert!(!crate::firecracker::sleep::has_marker(&vmm.machine(id).unwrap().directory).unwrap());
+
+    use crate::firecracker::sleep::{
+        FAIL_IDLE_DIGEST, PAUSE_COMMIT_TEST, PAUSE_SAVE_TEST, STALE_IDLE_REPORT, SaveTestGate,
+    };
+    STALE_IDLE_REPORT.with(|value| value.set(true));
+    let stale = vmm.idle_sleep(id, sleep_policy(), attempt());
+    STALE_IDLE_REPORT.with(|value| value.set(false));
+    assert!(matches!(
+        stale,
+        Err(VmmError::IdleSleepRefused(
+            IdleSleepRefusal::ActivityUnknown
+        ))
+    ));
+
+    for before_commit in [false, true] {
+        let (entered, capture_paused) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let attempt = attempt();
+        thread::scope(|scope| {
+            let capture = scope.spawn(|| {
+                let gate = SaveTestGate {
+                    entered,
+                    release: proceed,
+                };
+                if before_commit {
+                    PAUSE_COMMIT_TEST.with(|slot| *slot.borrow_mut() = Some(gate));
+                } else {
+                    FAIL_IDLE_DIGEST.with(|value| value.set(true));
+                    PAUSE_SAVE_TEST.with(|slot| *slot.borrow_mut() = Some(gate));
+                }
+                vmm.idle_sleep(id, sleep_policy(), attempt)
+            });
+            capture_paused
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap();
+            vmm.cancel_idle_sleep(id, attempt.number).unwrap();
+            release.send(()).unwrap();
+            assert!(matches!(
+                capture.join().unwrap(),
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request))
+            ));
+        });
+        assert_eq!(vmm.power(id).unwrap().power, SleepState::Awake);
+    }
+
+    exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
+    let (entered, saving) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            PAUSE_SAVE_TEST.with(|slot| {
+                *slot.borrow_mut() = Some(SaveTestGate {
+                    entered,
+                    release: proceed,
+                })
+            });
+            vmm.idle_sleep(id, sleep_policy(), attempt())
+        });
+        saving.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Another sandbox starts waking after this capture has paused.
+        vmm.wake_slots.store(1, Ordering::Release);
+        release.send(()).unwrap();
+        let result = capture.join().unwrap();
+        vmm.wake_slots.store(0, Ordering::Release);
+        result.unwrap();
+    });
+    assert_eq!(vmm.power(id).unwrap().power, SleepState::Asleep);
+    assert!(vmm.wake(id, false).unwrap());
+    exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
     vmm.delete(id).unwrap();
 }
 
