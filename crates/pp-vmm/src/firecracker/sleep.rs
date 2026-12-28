@@ -431,6 +431,8 @@ thread_local! {
     pub(super) static FAIL_SLEEP_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SLOW_SLEEP_VERIFY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LOSE_SLEEP_SAVE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FILL_SLEEP_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_COLD_WAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static HOLD_SAVED_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -813,7 +815,24 @@ impl Machine {
                 ));
             }
         };
-        self.raw_api_with_timeout(method, path, body, check, timeout)
+        let result = self.raw_api_with_timeout(method, path, body, check, timeout);
+        #[cfg(test)]
+        let result =
+            if path == "/snapshot/create" && LOSE_SLEEP_SAVE_REPLY.with(std::cell::Cell::get) {
+                result.and_then(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "injected truncated Firecracker socket response",
+                    ))
+                })
+            } else {
+                result
+            };
+        result
+            .inspect_err(|error| {
+                tracing::warn!(sandbox = %journal.id, phase = ?journal.phase, method, path,
+                kind = ?error.kind(), %error, "Firecracker checkpoint request failed");
+            })
             .map(drop)
     }
 
@@ -937,6 +956,12 @@ impl Machine {
         let root = self.root();
         let memory = snapshot_file(&root.join(SLEEP_MEMORY), self.uid())?;
         let state = snapshot_file(&root.join(SLEEP_VMSTATE), self.uid())?;
+        #[cfg(test)]
+        if FILL_SLEEP_DISK.with(std::cell::Cell::get) {
+            use std::io::Write;
+            (&memory).write_all(b"partial memory image")?;
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         #[cfg(test)]
         let timeout = if FAIL_SLEEP_SAVE.with(std::cell::Cell::get) {
             timeout.min(Duration::from_millis(1))
@@ -1537,6 +1562,25 @@ impl Firecracker {
             } if automatic.is_some() => VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace),
             error => error,
         };
+        let capture_error = |error: io::Error| match error.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                let current = self.machines().map_or(0, |machines| {
+                    disk_commitment_mib(&machines, &self.snapshot_disk_mib, &self.retained_disk_mib)
+                        .try_into()
+                        .unwrap_or(u32::MAX)
+                });
+                space_error(VmmError::HostCapacity {
+                    resource: "disk",
+                    limit: current,
+                    current,
+                })
+            }
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut => VmmError::SleepBusy,
+            _ => driver_error(error),
+        };
         let check_abort_budget = |rates: &SaveRates| {
             if automatic.is_some()
                 && idle_abort_budget(image_mib, write_limit, rates, Instant::now())
@@ -1640,7 +1684,19 @@ impl Firecracker {
             retry_cold_at_ms: 0,
             cold_boot: previous.as_ref().and_then(Journal::cold_boot),
         };
-        journal.save(&vm.directory).map_err(driver_error)?;
+        // Reserve a synced awake record before pausing. Replacing the marker
+        // during rollback must not require writing a new file on a full volume.
+        let mut awake = journal.clone();
+        awake.phase = Phase::Awake;
+        let rollback = tempfile::Builder::new()
+            .prefix(".sleep-rollback-")
+            .tempfile_in(&vm.directory)
+            .map_err(capture_error)?;
+        serde_json::to_writer(rollback.as_file(), &awake)
+            .map_err(io::Error::from)
+            .map_err(capture_error)?;
+        rollback.as_file().sync_all().map_err(capture_error)?;
+        journal.save(&vm.directory).map_err(capture_error)?;
         let mut paused_since = None;
         let mut committed_lease = None;
         let capture = (|| {
@@ -1660,15 +1716,22 @@ impl Firecracker {
             check_lease(lease)?;
             paused_since = Some(Instant::now());
             vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
-                .map_err(driver_error)?;
+                .map_err(capture_error)?;
             #[cfg(test)]
             checkpoint_test_fault("paused");
-            discard_files(vm.root()).map_err(driver_error)?;
+            discard_files(vm.root()).map_err(capture_error)?;
             let saving = Instant::now();
             (journal.memory_bytes, journal.state_bytes) = vm
                 .save_sleep_files(pause_budget)
-                .inspect_err(|_| writer.failed(image_mib, Instant::now()))
-                .map_err(driver_error)?;
+                .inspect_err(|error| {
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    ) {
+                        writer.failed(image_mib, Instant::now());
+                    }
+                })
+                .map_err(capture_error)?;
             let saved = Instant::now();
             writer.record(
                 (journal.memory_bytes + journal.state_bytes).div_ceil(MIB),
@@ -1685,7 +1748,7 @@ impl Firecracker {
             journal.digests = Some(snapshot_digests_checked(
                 vm.root(),
                 || self.check_capture_cancelled(vm, automatic),
-                driver_error,
+                capture_error,
             )?);
             if paused_since.is_some_and(|start| start.elapsed() > MAX_CAPTURE_PAUSE) {
                 return Err(VmmError::SleepBusy);
@@ -1742,11 +1805,16 @@ impl Firecracker {
             }
         };
         if let Err(error) = capture {
-            self.abort_sleep_capture(vm, &mut journal, paused_since.is_some())
+            self.abort_sleep_capture(vm, &mut journal, paused_since.is_some(), rollback)
                 .map_err(|error| capture_failed(driver_error(error)))?;
             return Err(
                 if paused_since.is_some()
-                    && !matches!(error, VmmError::IdleSleepRefused(IdleSleepRefusal::Request))
+                    && !matches!(
+                        error,
+                        VmmError::IdleSleepRefused(
+                            IdleSleepRefusal::Request | IdleSleepRefusal::DiskSpace
+                        )
+                    )
                 {
                     capture_failed(error)
                 } else {
@@ -1763,9 +1831,19 @@ impl Firecracker {
         let saved = journal.save(&vm.directory);
         drop(committed_lease);
         if let Err(error) = saved {
-            self.abort_sleep_capture(vm, &mut journal, true)
+            self.abort_sleep_capture(vm, &mut journal, true, rollback)
                 .map_err(|error| capture_failed(driver_error(error)))?;
-            return Err(capture_failed(driver_error(error)));
+            let error = capture_error(error);
+            return Err(
+                if matches!(
+                    error,
+                    VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace)
+                ) {
+                    error
+                } else {
+                    capture_failed(error)
+                },
+            );
         }
         #[cfg(test)]
         checkpoint_test_fault("saved");
@@ -1790,10 +1868,14 @@ impl Firecracker {
         vm: &Machine,
         journal: &mut Journal,
         pause_sent: bool,
+        rollback: tempfile::NamedTempFile,
     ) -> io::Result<()> {
         if journal.phase != Phase::Capturing {
             journal.phase = Phase::Capturing;
-            journal.save(&vm.directory)?;
+            // A failed commit write usually left the old capture marker in place.
+            if !read_journal(&vm.directory)?.is_some_and(|saved| saved.phase == Phase::Capturing) {
+                journal.save(&vm.directory)?;
+            }
         }
         if pause_sent {
             // Firecracker serializes VMM actions. The first resume waits behind
@@ -1827,11 +1909,10 @@ impl Firecracker {
             }
         }
         discard_files(vm.root())?;
-        journal.phase = Phase::Awake;
-        journal.memory_bytes = 0;
-        journal.state_bytes = 0;
-        journal.digests = None;
-        journal.save(&vm.directory)?;
+        let marker = vm.directory.join(JOURNAL);
+        unlink(&marker.with_extension("tmp"))?;
+        rollback.persist(marker).map_err(|error| error.error)?;
+        File::open(&vm.directory)?.sync_all()?;
         vm.set_sleep_state(None);
         vm.admit_guests();
         Ok(())
@@ -2078,7 +2159,6 @@ impl Firecracker {
                 if DROP_WAKE_ACK.with(std::cell::Cell::get) {
                     return Err(io::Error::other("injected lost guest Wake confirmation"));
                 }
-                wake_unconfirmed = false;
             } else {
                 discard_files(vm.root())?;
                 journal.memory_bytes = 0;
@@ -2097,6 +2177,13 @@ impl Firecracker {
                 vm.checkpoint_api(CheckpointCall::BootDisk, check)?;
                 vm.finish_boot(None, check)?;
             }
+            vm.record
+                .network
+                .verify_restored_egress(&self.host_network, &vm.record.config.egress)
+                .inspect_err(
+                    |error| tracing::warn!(sandbox = %id, %error, "wake network was not verified"),
+                )?;
+            wake_unconfirmed = false;
             if vm.lease_expired.load(Ordering::Acquire) || !vm.alive()? {
                 return Err(io::Error::other("VM exited during wake"));
             }

@@ -65,13 +65,20 @@ stays `running`. Hosted lifecycle clients can update a
 profile's stored policy with `PUT /hosted/v1/sleep-policy`.
 
 Sleep flushes the writable disk, pauses the VM, and syncs the image and
-journal before ending the Firecracker process. The sandbox keeps its disk
+journal before ending the Firecracker process. If the disk fills during
+capture, the node removes the partial image and returns a disk capacity
+error after resuming the guest. A lost Firecracker response can be retried
+once the node has confirmed the guest is awake. The sandbox keeps its disk
 and network slot identity. Wake restores a single-use memory image on the
 same boot. Hosted sandboxes automatically start from disk if the memory
-checkpoint is unusable. Standalone callers give explicit consent. The restored guest must acknowledge a forced kernel reseed with fresh
+checkpoint is unusable. Standalone callers give explicit consent. The
+restored guest must acknowledge a forced kernel reseed with fresh
 host entropy and a synchronized clock before network and guest access
-reopen. If that acknowledgment fails, the runtime terminates the restored
-VM before allowing a disk boot. Hosted disk boots retry up to three times
+reopen. For internet-enabled sandboxes the node also checks an IPv4
+round trip through the guest's gateway while its uplink is still down.
+The probe stays on the sandbox TAP and leaves the egress rules in place. New TAPs keep the same gateway MAC,
+and the probe refreshes old cached gateway addresses. If wake cannot be
+confirmed, the runtime stops the restored VM before allowing a disk boot. Hosted disk boots retry up to three times
 with growing delays. An explicit management wake can start a new attempt
 after those retries are exhausted. A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`

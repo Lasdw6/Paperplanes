@@ -2079,3 +2079,209 @@ fn sleep_wake_archives_hosted_disk_with_a_corrupt_journal_at_startup() {
     assert!(!half_deleted.exists());
     assert!(vmm.release_hosted_disk(id).unwrap());
 }
+
+struct WakeTestPeer {
+    namespace: String,
+    server: CrashChild,
+    port: u16,
+}
+
+impl WakeTestPeer {
+    // A public-looking address routed solely inside the isolated test network.
+    const ADDRESS: &str = "11.203.17.2";
+
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        assert_ne!(
+            fs::metadata("/proc/self/ns/net").unwrap().ino(),
+            fs::metadata("/proc/1/ns/net").unwrap().ino(),
+            "the TCP peer requires a private network namespace"
+        );
+        let suffix = Uuid::new_v4().simple().to_string();
+        let namespace = format!("wk-{}", &suffix[..8]);
+        let host_link = format!("wk{}", &suffix[..8]);
+        let ip = |args: &[&str]| {
+            let output = Command::new("ip").args(args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "ip {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        ip(&["netns", "add", &namespace]);
+        ip(&[
+            "link", "add", &host_link, "type", "veth", "peer", "name", "peer", "netns", &namespace,
+        ]);
+        ip(&["address", "add", "11.203.17.1/30", "dev", &host_link]);
+        ip(&["link", "set", &host_link, "up"]);
+        ip(&[
+            "-n",
+            &namespace,
+            "address",
+            "add",
+            "11.203.17.2/30",
+            "dev",
+            "peer",
+        ]);
+        ip(&["-n", &namespace, "link", "set", "peer", "up"]);
+        ip(&[
+            "-n",
+            &namespace,
+            "route",
+            "add",
+            "default",
+            "via",
+            "11.203.17.1",
+        ]);
+        let mut server = CrashChild(
+            Command::new("ip")
+                .args([
+                    "netns", "exec", &namespace, "python3", "-u", "-c",
+                    "import socket\nwith socket.socket() as s:\n s.bind(('11.203.17.2',0)); s.listen(); print(s.getsockname()[1])\n while True:\n  c,_=s.accept()\n  with c: c.sendall(b'paperplanes')",
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut port = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        Self {
+            namespace,
+            server,
+            port: port.trim().parse().unwrap(),
+        }
+    }
+
+    fn can_connect(&self, node: &Firecracker, id: Uuid) -> bool {
+        let output = exec_with_timeout(
+            node,
+            id,
+            &format!(
+                "python3 - <<'PY'\nimport socket\ntry:\n with socket.create_connection(('{}', {}), 2) as sock:\n  print(sock.recv(12).decode())\nexcept OSError as error:\n print(error)\nPY",
+                Self::ADDRESS,
+                self.port,
+            ),
+            4_000,
+        );
+        if output.trim() != "paperplanes" {
+            eprintln!("Wake TCP probe: {}", output.trim());
+        }
+        output.trim() == "paperplanes"
+    }
+}
+
+impl Drop for WakeTestPeer {
+    fn drop(&mut self) {
+        self.server.kill();
+        let _ = Command::new("ip")
+            .args(["netns", "delete", &self.namespace])
+            .status();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_wake_restores_tcp_egress() {
+    let fixture = Fixture::from_env();
+    let peer = WakeTestPeer::start();
+    let mut node = sleep_enabled_fixture(&fixture);
+    for internet in [true, false] {
+        let (_, mut config) = profile_and_config(&node);
+        config.egress.allowlist.clear();
+        config.egress.mode = if internet {
+            pp_profile::EgressMode::Internet
+        } else {
+            pp_profile::EgressMode::DenyByDefault
+        };
+        let id = Uuid::new_v4();
+        node.create(id, &config).unwrap();
+        node.start(id).unwrap();
+        if internet {
+            // Model a checkpoint made before the TAP had a stable MAC.
+            let ns = node
+                .machine(id)
+                .unwrap()
+                .record
+                .network
+                .identity()
+                .namespace;
+            assert!(
+                Command::new("ip")
+                    .args([
+                        "-n",
+                        &ns,
+                        "link",
+                        "set",
+                        "dev",
+                        "tap0",
+                        "address",
+                        "02:00:00:01:02:03"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert_eq!(peer.can_connect(&node, id), internet, "before sleep");
+        for cycle in 1..=3 {
+            node.sleep(id, sleep_policy()).unwrap();
+            if cycle == 2 {
+                drop(node);
+                node = sleep_enabled_fixture(&fixture);
+            }
+            assert!(node.wake(id, false).unwrap());
+            assert_eq!(peer.can_connect(&node, id), internet, "wake {cycle}");
+        }
+        node.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_capture_errors_leave_the_guest_awake_and_retryable() {
+    use crate::firecracker::sleep::{FILL_SLEEP_DISK, LOSE_SLEEP_SAVE_REPLY};
+    use pp_api::power::SleepState;
+
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    let (_, config) = profile_and_config(&node);
+    node.create(id, &config).unwrap();
+    node.start(id).unwrap();
+    exec(&node, id, "echo before-sleep >/dev/shm/sleep-marker");
+    let vm = node.machine(id).unwrap();
+
+    for disk_full in [true, false] {
+        FILL_SLEEP_DISK.with(|value| value.set(disk_full));
+        LOSE_SLEEP_SAVE_REPLY.with(|value| value.set(!disk_full));
+        let result = node.sleep(id, sleep_policy());
+        FILL_SLEEP_DISK.with(|value| value.set(false));
+        LOSE_SLEEP_SAVE_REPLY.with(|value| value.set(false));
+        assert!(
+            matches!(
+                (disk_full, &result),
+                (
+                    true,
+                    Err(VmmError::HostCapacity {
+                        resource: "disk",
+                        ..
+                    })
+                ) | (false, Err(VmmError::SleepBusy))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
+        assert!(!vm.root().join("sleep-memory").exists());
+        assert!(!vm.root().join("sleep-vmstate").exists());
+        assert!(!crate::firecracker::sleep::has_marker(&vm.directory).unwrap());
+        exec(&node, id, "grep -qx before-sleep /dev/shm/sleep-marker");
+    }
+    node.sleep(id, sleep_policy()).unwrap();
+    assert!(node.wake(id, false).unwrap());
+    exec(&node, id, "grep -qx before-sleep /dev/shm/sleep-marker");
+    node.delete(id).unwrap();
+}

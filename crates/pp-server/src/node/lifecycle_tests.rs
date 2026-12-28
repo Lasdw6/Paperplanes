@@ -67,6 +67,7 @@ struct IdleSleepFixture {
     refuse: Mutex<Option<Uuid>>,
     hold: Mutex<Option<IdleSleepGate>>,
     explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
+    sleep_reply: Mutex<Option<NodeReply>>,
     wake_gate: Mutex<Option<IdleSleepGate>>,
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -811,6 +812,11 @@ async fn idle_fixture_node(
     let request = serde_json::from_slice::<Envelope<NodeRequest>>(&bytes);
     let reply = |message| Json(Envelope::new(message)).into_response();
     match request.map(|request| request.message) {
+        Ok(NodeRequest::Sleep { .. }) => {
+            if let Some(message) = control.sleep_reply.lock().unwrap().take() {
+                return reply(message);
+            }
+        }
         Ok(NodeRequest::BeginIdleSleep | NodeRequest::SleepSupported)
             if !matches!(control.sleep_support, FixtureSleepSupport::Enabled) =>
         {
@@ -3839,6 +3845,65 @@ async fn idle_twenty_expired_leases_do_not_wait_for_an_unrelated_upload() {
             pp_store::HostedDisk::Capture(Some(_))
         ));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_sleep_requires_an_acknowledgement_and_maps_disk_capacity() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    let app = crate::v0_router(fixture.state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    for (reply, expected) in [
+        (
+            NodeReply::HostCapacity {
+                resource: Some("disk".into()),
+                limit: 1024,
+                current: 1024,
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            NodeReply::SleepSupported(true),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        *fixture.control.sleep_reply.lock().unwrap() = Some(reply);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v0/sandboxes/{id}/sleep"))
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::CONFLICT {
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "capacity_exceeded");
+            assert_eq!(body["error"]["details"]["scope"], "host");
+            assert_eq!(body["error"]["details"]["resource"], "disk");
+        }
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let power = spawn_blocking(move || runtime.power(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(power.power, pp_api::power::SleepState::Awake);
+    }
+    assert_eq!(
+        fixture.call("POST", id, "/sleep").await.unwrap(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

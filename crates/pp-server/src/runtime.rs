@@ -1108,7 +1108,10 @@ impl Runtime {
             .ok_or(VmmError::SleepUnavailable)?;
         self.wait_for_idle_sleep(id, Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
         drop(_guard);
-        self.call_live_vm(NodeRequest::Sleep { id, policy })?;
+        let reply = self.call_live_vm(NodeRequest::Sleep { id, policy })?;
+        if !matches!(Self::check_host_capacity(reply)?, NodeReply::Ok) {
+            return Err(VmmError::Driver("unexpected sleep response".into()).into());
+        }
         let power = self.power(id)?;
         if power.parked_at_ms.is_some() {
             self.idle_sleep.check_power_on_request(id);

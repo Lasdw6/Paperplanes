@@ -2898,7 +2898,7 @@ impl Machine {
             json!({"iface_id": "eth0"})
         };
         interface["host_dev_name"] = json!(self.record.network.tap());
-        interface["guest_mac"] = json!("02:00:00:00:00:02");
+        interface["guest_mac"] = json!(network::GUEST_MAC);
         self.api_checked("PUT", Network::API_PATH, interface, check)?;
         self.api_checked(
             "PUT",

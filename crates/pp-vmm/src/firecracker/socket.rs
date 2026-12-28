@@ -205,6 +205,19 @@ fn read_api_response(socket: &mut DeadlineStream, method: &str, path: &str) -> i
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes)?;
     if !(200..300).contains(&code) {
+        // Firecracker represents snapshot write failures as a textual fault,
+        // including the underlying Rust I/O error and its errno.
+        if method == "PUT"
+            && path == "/snapshot/create"
+            && let Ok(fault) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(message) = fault["fault_message"].as_str()
+        {
+            for error in [libc::ENOSPC, libc::EDQUOT] {
+                if message.contains(&io::Error::from_raw_os_error(error).to_string()) {
+                    return Err(io::Error::from_raw_os_error(error));
+                }
+            }
+        }
         return Err(io::Error::other(format!(
             "Firecracker {method} {path} returned {code}: {}",
             String::from_utf8_lossy(&bytes)
@@ -652,6 +665,38 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn snapshot_create_distinguishes_disk_full_from_a_truncated_response() {
+        let parse = |path, wire: &[u8]| {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            server.write_all(wire).unwrap();
+            drop(server);
+            let mut client = DeadlineStream {
+                stream: client,
+                deadline: Instant::now() + Duration::from_secs(1),
+            };
+            read_api_response(&mut client, "PUT", path).unwrap_err()
+        };
+        let payload = serde_json::json!({"fault_message":
+            "Cannot create snapshot: No space left on device (os error 28)"});
+        let wire = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.to_string().len(),
+        );
+        assert_eq!(
+            parse("/snapshot/create", wire.as_bytes()).raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        assert_eq!(
+            parse("/snapshot/load", wire.as_bytes()).kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(
+            parse("/snapshot/create", b"HTTP/1.1 204 No").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn readiness_socket_replaces_a_symlink_without_touching_its_target() {
