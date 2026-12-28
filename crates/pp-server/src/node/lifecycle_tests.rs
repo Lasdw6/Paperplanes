@@ -51,6 +51,7 @@ struct IdleSleepFixture {
     upload_busy: AtomicBool,
     reported_upload_busy: AtomicUsize,
     snapshots: Mutex<HashMap<Uuid, pp_api::StateSnapshot>>,
+    completed_probe: Mutex<Option<Uuid>>,
     unconfirmed_backup: AtomicBool,
     stopped: AtomicBool,
     probes: Mutex<Vec<Uuid>>,
@@ -863,6 +864,19 @@ async fn idle_fixture_node(
                 backup::Reply::Error(BackupError::Missing),
                 backup::Reply::Snapshot,
             )));
+        }
+        Ok(NodeRequest::ReleaseHostedDisk {
+            id,
+            probe_only: true,
+            ..
+        }) => {
+            let completed = *control.completed_probe.lock().unwrap();
+            if let Some(snapshot) = completed
+                .and_then(|capture| control.snapshots.lock().unwrap().get(&capture).cloned())
+                .filter(|snapshot| snapshot.source.id == id)
+            {
+                return reply(NodeReply::Backup(backup::Reply::Snapshot(snapshot)));
+            }
         }
         Ok(NodeRequest::Inventory) => {
             let policy = *control.backup_policy.lock().unwrap();
@@ -3954,6 +3968,15 @@ async fn customer_delete_attempts_the_owed_backup_of_an_expired_sandbox() {
             pp_store::HostedDisk::Capture(None)
         );
 
+        *fixture.control.backup_policy.lock().unwrap() = Some(backup::Policy {
+            hosted: true,
+            ..Default::default()
+        });
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.reconcile_node())
+            .await
+            .unwrap()
+            .unwrap();
         fixture.control.upload_busy.store(false, Ordering::Release);
         let runtime = Arc::clone(&fixture.state.runtime);
         let deleted = spawn_blocking(move || {
@@ -4005,10 +4028,11 @@ async fn retained_expired_disk_retries_failed_upload_without_sleep_or_disk_relea
 
     // Emulate the receipt and failed upload left by an earlier capture.
     let failed = Uuid::new_v4();
-    let disk = HostedDisk::Capture(Some(failed));
     let sandbox = {
         let store = fixture.state.runtime.store().unwrap();
-        store.set_hosted_disk(&target, disk).unwrap();
+        store
+            .set_hosted_final_capture(&target, Some(failed))
+            .unwrap();
         store.sandbox(id).unwrap().unwrap().0
     };
     fixture.control.snapshots.lock().unwrap().insert(
@@ -4155,4 +4179,145 @@ async fn unconfirmed_expiry_capture_keeps_its_retry_delay_with_sleep_disabled() 
             .unwrap(),
         pp_store::HostedDisk::Capture(None)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_capture_does_not_create_a_final_backup_obligation_when_on_stop_is_off() {
+    for expired in [false, true] {
+        let fixture = IdleTestRuntime::with_support(
+            Some(backup::Policy {
+                hosted: true,
+                ..Default::default()
+            }),
+            false,
+            FixtureSleepSupport::Disabled,
+        )
+        .await;
+        let target = create_idle_hosted(&fixture).await;
+        let id = target.sandbox_id;
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let account = target.account_id.clone();
+        spawn_blocking(move || runtime.capture_scoped(id, Some(account)))
+            .await
+            .unwrap()
+            .unwrap();
+        // A spurious final capture would also make the explicit delete fail.
+        fixture
+            .control
+            .unconfirmed_backup
+            .store(true, Ordering::Release);
+        if expired {
+            fixture.control.retired.lock().unwrap().insert(id);
+            let runtime = Arc::clone(&fixture.state.runtime);
+            spawn_blocking(move || {
+                runtime.reconcile_node().unwrap();
+                assert_eq!(runtime.release_finished_hosted_disks().unwrap(), 0);
+            })
+            .await
+            .unwrap();
+            assert_eq!(*fixture.control.events.lock().unwrap(), [(id, "backup")]);
+        }
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let deleted = spawn_blocking(move || {
+            runtime.hosted_delete(hosted::Delete {
+                target,
+                operation_id: "live-backup-delete".into(),
+                originating_key_id: "key".into(),
+                budget: idle_request_budget(),
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(deleted, hosted::DeleteOutcome::Absent { .. }));
+        assert_eq!(
+            *fixture.control.events.lock().unwrap(),
+            [(id, "backup"), (id, "delete")]
+        );
+        assert!(fixture.control.unconfirmed_backup.load(Ordering::Acquire));
+    }
+}
+
+async fn stopped_disk_with_owed_backup() -> (IdleTestRuntime, hosted::Target, Sandbox) {
+    let fixture = IdleTestRuntime::with_support(
+        Some(backup::Policy {
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+        FixtureSleepSupport::Disabled,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    fixture.control.retired.lock().unwrap().insert(id);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || runtime.reconcile_node())
+        .await
+        .unwrap()
+        .unwrap();
+    let source = {
+        let store = fixture.state.runtime.store().unwrap();
+        store.set_hosted_final_capture(&target, None).unwrap();
+        store.sandbox(id).unwrap().unwrap().0
+    };
+    (fixture, target, source)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_reports_upload_contention() {
+    let (fixture, target, _) = stopped_disk_with_owed_backup().await;
+    fixture.control.upload_busy.store(true, Ordering::Release);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    assert_eq!(
+        spawn_blocking(move || runtime.release_finished_hosted_disks().unwrap())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        fixture.control.reported_upload_busy.load(Ordering::Acquire),
+        1
+    );
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(target.sandbox_id, "upload_busy")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_recovers_an_already_completed_final_upload() {
+    use pp_api::BackupStatus;
+    use pp_store::HostedDisk;
+    let (fixture, target, source) = stopped_disk_with_owed_backup().await;
+    let sweep = || {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.release_finished_hosted_disks().unwrap())
+    };
+
+    let saved = Uuid::new_v4();
+    fixture.control.snapshots.lock().unwrap().insert(
+        saved,
+        pp_api::StateSnapshot {
+            id: saved,
+            status: BackupStatus::Complete,
+            source,
+            captured_at_ms: 1,
+            checked_at_ms: None,
+            uploaded_bytes: None,
+            error: None,
+        },
+    );
+    *fixture.control.completed_probe.lock().unwrap() = Some(saved);
+    assert_eq!(sweep().await.unwrap(), 0);
+    assert_eq!(sweep().await.unwrap(), 0);
+    let store = fixture.state.runtime.read_store().unwrap();
+    let receipt = HostedDisk::Capture(Some(saved));
+    assert_eq!(store.hosted_disk(&target).unwrap(), receipt);
+    assert!(
+        store
+            .hosted_disk_backup_confirmed(&target, receipt)
+            .unwrap()
+    );
+    assert!(fixture.control.events.lock().unwrap().is_empty());
 }

@@ -47,7 +47,7 @@ const DEFAULT_COORDINATION_STALE_SECONDS: NonZeroU32 = NonZeroU32::new(6 * 60 * 
 const DEFAULT_FULL_VERIFY: Duration = Duration::from_secs(3600);
 pub(crate) const RESTORE_WINDOW: Duration = Duration::from_secs(1800);
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Policy {
     pub schedule_seconds: Option<NonZeroU32>,
     pub on_pause: bool,
@@ -763,7 +763,7 @@ impl BackupService {
                         if distinguish_capture_busy {
                             self.record_missed_final_capture();
                         } else {
-                            self.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
+                            tracing::debug!("backup deferred while the upload worker is occupied");
                         }
                         Err(BackupError::Busy)
                     }
@@ -1793,27 +1793,6 @@ mod tests {
     }
 
     #[test]
-    fn a_final_capture_skipped_for_upload_contention_reports_one_failure() {
-        let service = BackupService::new(
-            None,
-            Policy::default(),
-            MIB,
-            MIB,
-            DEFAULT_FULL_VERIFY,
-            DEFAULT_COORDINATION_STALE_SECONDS,
-        );
-        service.record(Ok(()), RecoveryErrorClass::Backup);
-        service.record_missed_final_capture();
-        let (_, health) = service.status(false);
-        assert_eq!(health.check.status, BackupStatus::Failed);
-        assert_eq!(
-            health.check.last_error_class,
-            Some(RecoveryErrorClass::Capacity)
-        );
-        assert_eq!(health.check.consecutive_failures, 1);
-    }
-
-    #[test]
     fn continued_storage_contention_degrades_backup_health_until_recovery() {
         let service = BackupService::new(
             None,
@@ -1826,7 +1805,9 @@ mod tests {
         service.record(Ok(()), RecoveryErrorClass::Backup);
         service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
         let now = Instant::now();
-        service.recovery.lock().unwrap().busy = Some((now - Duration::from_secs(6), now));
+        // Two remote contention reports six seconds apart are one streak.
+        service.recovery.lock().unwrap().busy =
+            Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
         service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
         let (_, health) = service.status(false);
         assert_eq!(health.check.status, BackupStatus::Failed);

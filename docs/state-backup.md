@@ -157,10 +157,16 @@ through completion and check the sandbox inventory if a response is lost.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
-| Customer delete | Tries the configured final backup, including an owed backup on an expired sandbox. If another upload is busy or capture fails, delete proceeds and the missed backup is reported. A transition on the same sandbox gets up to 30 seconds to clear. An unconfirmed capture leaves the disk for a retry. |
-| Hosted stop, lease or lifetime expiry | The node stops the VM on time. A final backup stays owed until the upload is confirmed, including when sleep or automatic disk release is disabled. The sweep keeps the disk while retrying. A busy worker can be retried on the next sweep. An unconfirmed capture keeps its 30-second retry delay. |
+| Customer delete | Tries the configured final backup and honors an existing final-backup obligation on a stopped or expired sandbox. A live export alone does not trigger a final capture when stop backups are off. If another upload is busy or capture fails, delete proceeds and the missed backup is reported. A transition on the same sandbox gets up to 30 seconds to clear. An unconfirmed capture leaves the disk for a retry. |
+| Hosted stop, lease or lifetime expiry | The node stops the VM on time. A final backup stays owed until the upload is confirmed, including when sleep or automatic disk release is disabled. The sweep keeps the disk while retrying. An occupied worker can be retried on the next sweep without degrading backup health. An unconfirmed capture keeps its retry delay. Repeated failed attempts increase the delay with jitter, up to five minutes per disk. |
 | Failed create | Cleans up the unpublished sandbox. No final backup is required. |
 | Drain and upgrade | Keep the existing admission fences and retained disk cutover hold. An active hold defers automatic disk cleanup. |
+
+After an upgrade, hosts with automatic disk release enabled continue to
+process their existing retained disks. With disk release off, recorded
+final-backup obligations still retry. Legacy capture receipts are picked up
+only when stop backups are enabled. With both options off, an older live
+export does not cause a new final capture.
 
 An object-store outage does not prevent the VM from stopping. An owed backup
 can retry when the store recovers.

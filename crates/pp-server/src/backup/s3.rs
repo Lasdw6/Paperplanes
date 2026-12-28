@@ -1700,6 +1700,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_captures_stay_healthy_and_a_skipped_final_capture_reports_once() {
+        use super::super::{Reply, Request};
+        use std::time::Instant;
+        let service = Arc::new(BackupService::new(
+            Some(test_store("127.0.0.1:0".parse().unwrap())),
+            Policy::default(),
+            MIB,
+            MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        ));
+        let _upload = service.transfer.try_acquire().unwrap();
+        let vmm = pp_vmm::FakeVmm::default();
+        let capture = |distinguish_capture_busy| {
+            let sample = manifest();
+            service.call(
+                &vmm,
+                Request::Capture {
+                    sandbox: sample.source,
+                    guest: sample.guest,
+                    report_busy: true,
+                    distinguish_capture_busy,
+                    account: None,
+                    placement: None,
+                    reuse_unchanged: true,
+                },
+            )
+        };
+        service.record(Ok(()), RecoveryErrorClass::Backup);
+        let now = Instant::now();
+        service.recovery.lock().unwrap().busy =
+            Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
+        assert!(matches!(capture(false), Reply::Error(BackupError::Busy)));
+        let (_, healthy) = service.status(false);
+        assert_eq!(healthy.check.status, BackupStatus::Complete);
+        assert!(!healthy.check.degraded);
+        assert_eq!(healthy.check.consecutive_failures, 0);
+        assert!(matches!(capture(true), Reply::Error(BackupError::Busy)));
+        let (_, missed) = service.status(false);
+        assert_eq!(missed.check.status, BackupStatus::Failed);
+        assert_eq!(
+            missed.check.last_error_class,
+            Some(RecoveryErrorClass::Capacity)
+        );
+        assert_eq!(missed.check.consecutive_failures, 1);
+    }
+
+    #[tokio::test]
     async fn restore_downloads_concurrently_and_writes_at_manifest_offsets() {
         let first = vec![41; CHUNK as usize];
         let last = vec![73; MIB as usize];

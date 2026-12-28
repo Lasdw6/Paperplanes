@@ -44,15 +44,32 @@ enum Trigger {
 pub(super) struct Schedule {
     policy: Policy,
     next_due: HashMap<Uuid, Instant>,
-    stop_retries: HashMap<Uuid, Instant>,
+    stop_retries: HashMap<Uuid, StopRetry>,
+}
+
+struct StopRetry {
+    next: Instant,
+    attempts: u32,
+}
+
+impl StopRetry {
+    fn delay(&self, id: Uuid) -> Duration {
+        let seconds = (30_u64 << self.attempts.min(4)).min(290) + u64::from(id.as_bytes()[15] % 11);
+        Duration::from_secs(if self.attempts == 0 { 30 } else { seconds })
+    }
 }
 
 impl Runtime {
     pub(super) fn update_backup_policy(&self, policy: Option<Policy>) {
-        self.backup
+        let mut schedule = self
+            .backup
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .policy = policy.unwrap_or_default();
+            .unwrap_or_else(|error| error.into_inner());
+        let policy = policy.unwrap_or_default();
+        if schedule.policy != policy {
+            schedule.policy = policy;
+            schedule.stop_retries.clear();
+        }
     }
 
     pub(crate) fn backup_policy(&self) -> Policy {
@@ -556,6 +573,30 @@ impl Runtime {
     }
 
     pub(super) fn retry_stop_next_sweep(&self, id: Uuid) {
+        if let Some(retry) = self
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .stop_retries
+            .get_mut(&id)
+        {
+            retry.next = Instant::now();
+        }
+    }
+
+    pub(super) fn record_stop_attempt(&self, id: Uuid) {
+        if let Some(retry) = self
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .stop_retries
+            .get_mut(&id)
+        {
+            retry.attempts = retry.attempts.saturating_add(1);
+        }
+    }
+
+    pub(super) fn reset_stop_retry(&self, id: Uuid) {
         self.backup
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -564,20 +605,23 @@ impl Runtime {
     }
 
     pub(super) fn take_stop_retry(&self, id: Uuid) -> bool {
-        const RETRY_DELAY: Duration = Duration::from_secs(30);
         let now = Instant::now();
         let mut backup = self
             .backup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        backup.stop_retries.retain(|_, retry| *retry > now);
-        match backup.stop_retries.entry(id) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(now + RETRY_DELAY);
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
+        backup.stop_retries.retain(|_, retry| {
+            now.saturating_duration_since(retry.next) < Duration::from_secs(600)
+        });
+        let retry = backup.stop_retries.entry(id).or_insert(StopRetry {
+            next: now,
+            attempts: 0,
+        });
+        if now < retry.next {
+            return false;
         }
+        retry.next = now + retry.delay(id);
+        true
     }
 
     pub(crate) fn get_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
@@ -655,6 +699,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stop_retry_grows_with_jitter_and_resets_after_policy_changes() {
+        let mut retry = StopRetry {
+            next: Instant::now(),
+            attempts: 0,
+        };
+        let first = Uuid::nil();
+        let second = Uuid::from_u128(5);
+        assert_eq!(retry.delay(first), Duration::from_secs(30));
+        retry.attempts = 1;
+        assert_eq!(retry.delay(first), Duration::from_secs(60));
+        assert_eq!(retry.delay(second), Duration::from_secs(65));
+        retry.attempts = u32::MAX;
+        assert_eq!(retry.delay(second), Duration::from_secs(295));
+
+        let store = pp_store::Store::in_memory("backup").unwrap();
+        let runtime = Runtime::new(
+            store,
+            &pp_profile::built_in_profiles().unwrap(),
+            None,
+            2.try_into().unwrap(),
+        )
+        .unwrap();
+        assert!(runtime.take_stop_retry(first));
+        runtime.record_stop_attempt(first);
+        assert!(!runtime.take_stop_retry(first));
+        runtime.update_backup_policy(Some(Policy::default()));
+        assert!(!runtime.take_stop_retry(first));
+        runtime.update_backup_policy(Some(Policy {
+            hosted: true,
+            ..Policy::default()
+        }));
+        assert!(runtime.take_stop_retry(first));
+        assert_eq!(
+            runtime.backup.lock().unwrap().stop_retries[&first].attempts,
+            0
+        );
+    }
+
+    #[test]
     fn stop_capture_retry_has_an_independent_backoff_per_sandbox() {
         let store = pp_store::Store::in_memory("backup").unwrap();
         let runtime = Runtime::new(
@@ -674,7 +757,9 @@ mod tests {
             .lock()
             .unwrap()
             .stop_retries
-            .insert(first, Instant::now());
+            .get_mut(&first)
+            .unwrap()
+            .next = Instant::now();
         assert!(runtime.take_stop_retry(first));
         assert!(!runtime.take_stop_retry(second));
     }
