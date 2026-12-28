@@ -1,6 +1,7 @@
 pub(crate) mod backup;
 pub(crate) mod hosted;
 mod idle_sleep;
+pub(crate) mod sandbox_types;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
@@ -20,7 +21,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::{NonZeroU32, NonZeroUsize},
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -68,6 +69,8 @@ pub enum RuntimeError {
     Clock,
     #[error("runtime lock was poisoned")]
     Poisoned,
+    #[error(transparent)]
+    SandboxType(sandbox_types::TypeError),
     #[error("state backup operation failed: {0:?}")]
     Backup(pp_api::BackupError),
 }
@@ -104,7 +107,10 @@ pub(crate) struct Runtime {
     store: Arc<Mutex<Store>>,
     reservation_writer: ReservationWriter,
     reader: Option<Mutex<Store>>,
-    profiles: HashMap<String, Profile>,
+    profiles: RwLock<HashMap<String, Arc<Profile>>>,
+    installed_profiles: HashSet<String>,
+    #[allow(dead_code)] // Used by the sandbox types management routes.
+    hosted_type_updates: Mutex<()>,
     backend: Backend,
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
@@ -312,10 +318,16 @@ impl Runtime {
             },
         );
         let reader = store.open_reader()?.map(Mutex::new);
-        let profiles = store
+        let catalog_ids: HashSet<_> = store.hosted_type_profile_ids()?.into_iter().collect();
+        let profiles: HashMap<_, _> = store
             .profile_definitions()?
             .into_iter()
-            .map(|profile| (profile.id.clone(), profile))
+            .map(|profile| (profile.id.clone(), Arc::new(profile)))
+            .collect();
+        let installed_profiles = profiles
+            .keys()
+            .filter(|id| !catalog_ids.contains(*id))
+            .cloned()
             .collect();
         let hosted_enabled = AtomicBool::new(store.has_hosted_enrollment()?);
         let store = Arc::new(Mutex::new(store));
@@ -326,7 +338,9 @@ impl Runtime {
             store,
             reservation_writer,
             reader,
-            profiles,
+            profiles: RwLock::new(profiles),
+            installed_profiles,
+            hosted_type_updates: Mutex::new(()),
             backend,
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
@@ -371,16 +385,23 @@ impl Runtime {
                 continue;
             }
             let profile = self
-                .profiles
-                .get(&sandbox.profile_id)
-                .cloned()
+                .profile(&sandbox.profile_id)?
                 .ok_or_else(|| RuntimeError::MissingProfile(sandbox.profile_id.clone()))?;
-            self.start_vm(sandbox.id, profile)?;
+            self.start_vm(sandbox.id, (*profile).clone())?;
             if sandbox.state == SandboxState::Paused {
                 self.set_vm_state(sandbox.id, SandboxState::Paused)?;
             }
         }
         self.purge_keys()
+    }
+
+    fn profile(&self, id: &str) -> Result<Option<Arc<Profile>>, RuntimeError> {
+        Ok(self
+            .profiles
+            .read()
+            .map_err(|_| RuntimeError::Poisoned)?
+            .get(id)
+            .cloned())
     }
 
     pub(crate) fn has_hosted(&self) -> bool {
@@ -825,7 +846,9 @@ impl Runtime {
             created_at_ms: now_ms()?,
         };
 
-        let profile = self.profiles.get(&sandbox.profile_id);
+        let profile = self
+            .profile(&sandbox.profile_id)?
+            .filter(|_| self.installed_profiles.contains(&sandbox.profile_id));
         let prepared = PreparedReservation::new(&sandbox)?;
         CreatePhase::record(id, "admit_prepare", preparation.elapsed());
 
@@ -899,8 +922,10 @@ impl Runtime {
             .register(sandbox.id)
             .and_then(|()| self.storage.require_available())
             .and_then(|()| match snapshot {
-                Some(snapshot) => self.start_restored_disk(sandbox.id, snapshot, profile.clone()),
-                None => self.start_vm(sandbox.id, profile.clone()),
+                Some(snapshot) => {
+                    self.start_restored_disk(sandbox.id, snapshot, (*profile).clone())
+                }
+                None => self.start_vm(sandbox.id, (*profile).clone()),
             })
             .and_then(|()| cancellation.complete_staging())
             .and_then(|()| self.finish_reservation(sandbox.id))

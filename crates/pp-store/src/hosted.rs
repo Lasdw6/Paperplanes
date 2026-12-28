@@ -174,6 +174,18 @@ impl Store {
         limits: HostedLimits,
         rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
     ) -> Result<HostedAdmission, StoreError> {
+        self.admit_hosted_for_type(attempt, fingerprint, reservation, limits, None, rejection)
+    }
+
+    pub fn admit_hosted_for_type(
+        &mut self,
+        attempt: &Attempt,
+        fingerprint: &[u8],
+        reservation: &PreparedReservation,
+        limits: HostedLimits,
+        sandbox_type: Option<HostedTypeAdmission<'_>>,
+        rejection: impl FnOnce() -> Result<Option<RejectionReason>, StoreError>,
+    ) -> Result<HostedAdmission, StoreError> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -209,13 +221,33 @@ impl Store {
             None if fenced => Some(RejectionReason::TeardownDraining),
             None if draining => Some(RejectionReason::Draining),
             None if !hosted_disk_fits(&tx, attempt, &limits)? => Some(RejectionReason::Capacity),
+            None if sandbox_type
+                .as_ref()
+                .is_some_and(|_| limits.max_per_node == 0) =>
+            {
+                Some(RejectionReason::Capacity)
+            }
+            None if let Some(sandbox_type) = &sandbox_type
+                && hosted_type_count(
+                    &tx,
+                    &self.account_id,
+                    &reservation.sandbox.node_id,
+                    sandbox_type,
+                )? >= limits.max_per_node =>
+            {
+                Some(RejectionReason::Capacity)
+            }
             None => match reserve(
                 &tx,
                 &self.account_id,
                 &mut AdmissionCounts::default(),
                 reservation,
                 None,
-                limits.max_per_node,
+                if sandbox_type.is_some() {
+                    u32::MAX
+                } else {
+                    limits.max_per_node
+                },
                 limits.max_sandboxes,
                 now_ms,
             ) {
@@ -243,6 +275,42 @@ impl Store {
                 fingerprint, self.account_id, launch.then_some(reservation.sandbox.id),
                 if launch { limits.disk_mib } else { 0 }, serde_json::to_string(&outcome)?],
         )?;
+        if launch
+            && let Some(sandbox_type) = &sandbox_type
+            && let Some((snapshot_id, source_revision)) = sandbox_type.restore_from
+        {
+            tx.execute(
+                "INSERT INTO hosted_type_restores
+                    (account_id, sandbox_id, snapshot_id, type_id, source_revision, target_revision)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    self.account_id,
+                    reservation.sandbox.id,
+                    snapshot_id,
+                    sandbox_type.type_id,
+                    source_revision,
+                    sandbox_type.revision
+                ],
+            )?;
+        }
+        if launch
+            && let Some(sandbox_type) = sandbox_type.filter(|sandbox_type| sandbox_type.versioned)
+        {
+            tx.execute(
+                "INSERT INTO hosted_sandbox_types (account_id, sandbox_id, type_id, revision)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    self.account_id,
+                    reservation.sandbox.id,
+                    sandbox_type.type_id,
+                    sandbox_type.revision
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM sandbox_sleep_policies WHERE account_id = ?1 AND sandbox_id = ?2",
+                params![self.account_id, reservation.sandbox.id],
+            )?;
+        }
         tx.commit()?;
         Ok(if launch {
             HostedAdmission::Launch
@@ -996,4 +1064,25 @@ mod generation_tests {
         assert_eq!(record.sandbox.target, target);
         assert_eq!(record.boot_id, None);
     }
+}
+
+fn hosted_type_count(
+    db: &Connection,
+    account: &str,
+    node: &str,
+    sandbox_type: &HostedTypeAdmission<'_>,
+) -> Result<u32, StoreError> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*) FROM sandboxes s
+         LEFT JOIN hosted_sandbox_types t ON t.account_id = s.account_id AND t.sandbox_id = s.id
+         WHERE s.account_id = ?1 AND s.node_id = ?2 AND s.deleted = 0 AND s.dead = 0
+           AND (t.type_id = ?3 OR (?3 = 'agent' AND t.type_id IS NULL AND s.profile_id = 'agent'
+               AND (?4 = 0 OR EXISTS (SELECT 1 FROM hosted_attempts a
+                   WHERE a.runtime_account_id = s.account_id AND a.sandbox_id = s.id))))",
+        )?
+        .query_row(
+            params![account, node, sandbox_type.type_id, sandbox_type.versioned],
+            |row| row.get(0),
+        )?)
 }

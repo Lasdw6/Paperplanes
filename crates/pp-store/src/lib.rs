@@ -2,12 +2,14 @@
 
 mod hosted;
 mod hosted_data;
+mod hosted_types;
 mod teardown_fence;
 pub use hosted::{
     BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
     HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
+pub use hosted_types::{HostedTypeAdmission, HostedTypeState, HostedTypeUpdate, HostedTypeVersion};
 pub use teardown_fence::{
     TEARDOWN_FENCE_MAX_LEASE_MS, TEARDOWN_FENCE_MIN_LEASE_MS, TeardownFence, TeardownFenceInventory,
 };
@@ -27,7 +29,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 13;
+pub const SCHEMA_VERSION: u32 = 14;
 
 pub struct IdleSleepCandidate {
     pub policy: pp_profile::SleepPolicy,
@@ -74,6 +76,8 @@ pub enum StoreError {
     TeardownFence(&'static str),
     #[error("hosted admissions are draining")]
     HostedDraining,
+    #[error("hosted sandbox type catalog is full")]
+    TooManyHostedTypes,
 }
 
 impl StoreError {
@@ -287,7 +291,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=12 => {
+            0..=13 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -339,7 +343,10 @@ impl Store {
                 if version < 12 {
                     tx.execute_batch(include_str!("../migrations/0012_pause_backup.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0013_sleep_policy.sql"))?;
+                if version < 13 {
+                    tx.execute_batch(include_str!("../migrations/0013_sleep_policy.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0014_sandbox_types.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
@@ -382,36 +389,7 @@ impl Store {
             params![account_id, node.id, node.protocol_version],
         )?;
         for profile in profiles {
-            let mut definition = profile.clone();
-            definition.sleep = None;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT definition FROM profiles WHERE account_id = ?1 AND id = ?2",
-                    params![account_id, profile.id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                if serde_json::from_str::<Profile>(&existing)? != definition {
-                    return Err(StoreError::ProfileChanged(profile.id.clone()));
-                }
-            } else {
-                tx.execute(
-                    "INSERT INTO templates (account_id, id, image_ref, kernel_ref) VALUES (?1, ?2, ?3, ?4)",
-                    params![account_id, profile.id, profile.guest.image_ref, profile.guest.kernel_ref],
-                )?;
-                tx.execute(
-                    "INSERT INTO profiles (account_id, id, template_id, definition) VALUES (?1, ?2, ?2, ?3)",
-                    params![account_id, profile.id, serde_json::to_string(&definition)?],
-                )?;
-            }
-            if let Some(policy) = profile.sleep {
-                tx.execute(
-                    "INSERT INTO profile_sleep_policies (account_id, profile_id, policy)
-                     VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                    params![account_id, profile.id, serde_json::to_string(&policy)?],
-                )?;
-            }
+            register_profile(&tx, account_id, profile)?;
         }
         tx.commit()?;
         Ok(())
@@ -548,14 +526,14 @@ impl Store {
 
     pub fn profiles(&self) -> Result<Vec<ProfileInfo>, StoreError> {
         self.list(
-            "SELECT id, template_id FROM profiles WHERE account_id = ?1 ORDER BY id",
+            "SELECT id, template_id FROM profiles WHERE account_id = ?1 AND NOT EXISTS (SELECT 1 FROM hosted_type_profiles i WHERE i.account_id = profiles.account_id AND i.catalog_id = profiles.id) ORDER BY id",
             profile_row,
         )
     }
 
     pub fn profile(&self, id: &str) -> Result<Option<ProfileInfo>, StoreError> {
         self.find(
-            "SELECT id, template_id FROM profiles WHERE account_id = ?1 AND id = ?2",
+            "SELECT id, template_id FROM profiles WHERE account_id = ?1 AND id = ?2 AND NOT EXISTS (SELECT 1 FROM hosted_type_profiles i WHERE i.account_id = profiles.account_id AND i.catalog_id = profiles.id)",
             id,
             profile_row,
         )
@@ -563,14 +541,14 @@ impl Store {
 
     pub fn templates(&self) -> Result<Vec<Template>, StoreError> {
         self.list(
-            "SELECT id, image_ref, kernel_ref FROM templates WHERE account_id = ?1 ORDER BY id",
+            "SELECT id, image_ref, kernel_ref FROM templates WHERE account_id = ?1 AND NOT EXISTS (SELECT 1 FROM hosted_type_profiles i WHERE i.account_id = templates.account_id AND i.catalog_id = templates.id) ORDER BY id",
             template_row,
         )
     }
 
     pub fn template(&self, id: &str) -> Result<Option<Template>, StoreError> {
         self.find(
-            "SELECT id, image_ref, kernel_ref FROM templates WHERE account_id = ?1 AND id = ?2",
+            "SELECT id, image_ref, kernel_ref FROM templates WHERE account_id = ?1 AND id = ?2 AND NOT EXISTS (SELECT 1 FROM hosted_type_profiles i WHERE i.account_id = templates.account_id AND i.catalog_id = templates.id)",
             id,
             template_row,
         )
@@ -1074,6 +1052,49 @@ fn reserve<'a>(
     *total += 1;
     *on_node += 1;
     Ok(Reservation::New)
+}
+
+pub(crate) fn register_profile(
+    db: &Connection,
+    account_id: &str,
+    profile: &Profile,
+) -> Result<(), StoreError> {
+    let mut definition = profile.clone();
+    definition.sleep = None;
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT definition FROM profiles WHERE account_id = ?1 AND id = ?2",
+            params![account_id, profile.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        if serde_json::from_str::<Profile>(&existing)? != definition {
+            return Err(StoreError::ProfileChanged(profile.id.clone()));
+        }
+    } else {
+        db.execute(
+            "INSERT INTO templates (account_id, id, image_ref, kernel_ref) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                account_id,
+                profile.id,
+                profile.guest.image_ref,
+                profile.guest.kernel_ref
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO profiles (account_id, id, template_id, definition) VALUES (?1, ?2, ?2, ?3)",
+            params![account_id, profile.id, serde_json::to_string(&definition)?],
+        )?;
+    }
+    if let Some(policy) = profile.sleep {
+        db.execute(
+            "INSERT INTO profile_sleep_policies (account_id, profile_id, policy)
+             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            params![account_id, profile.id, serde_json::to_string(&policy)?],
+        )?;
+    }
+    Ok(())
 }
 
 fn idempotent_reservation(

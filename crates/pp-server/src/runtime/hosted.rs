@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pp_api::hosted as wire;
 use pp_store::{
     HostedAdmission, HostedDisk, HostedLeaseChange, HostedLimits, HostedMutation, HostedReceipt,
-    HostedRecord,
+    HostedRecord, HostedTypeAdmission,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -168,12 +168,15 @@ impl Runtime {
                 .get_key_value("default")
                 .map(|(id, _)| id.as_str())
         };
-        let Some(profile) = profile_id.and_then(|id| self.profiles.get(id)) else {
+        let Some(profile_id) = profile_id else {
+            return Ok(None);
+        };
+        let Some(profile) = self.profile(profile_id)? else {
             return Ok(None);
         };
         let NodeReply::AdmissionCapacity(Some(mut report)) =
             self.backend.call(NodeRequest::AdmissionCapacity {
-                profile: Box::new(profile.clone()),
+                profile: Box::new((*profile).clone()),
             })?
         else {
             return Ok(None);
@@ -299,39 +302,81 @@ impl Runtime {
             Some(snapshot) => fingerprint(&(&request, snapshot))?,
             None => fingerprint(&request)?,
         };
-        let policy = enrollment
-            .profiles
-            .get(&request.profile_id)
-            .filter(|profile| profile.revision == request.profile_revision);
-        let profile = self.profiles.get(&request.profile_id);
         let id = Uuid::new_v4();
+        let lock = self.sandbox_lock(id, "hosted_create")?;
+        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let (parked, parked_profile, _) = self.sleeping_slot_credit(&request.profile_id)?;
+        let mut store = self.store()?;
+        self.storage.require_available()?;
+        let restoring = snapshot.is_some();
+        let selection = self.select_hosted_type(
+            &store,
+            enrollment,
+            &request.profile_id,
+            &request.profile_revision,
+            restoring,
+        )?;
+        let (policy, profile, max_per_node, versioned) = if let Some(selection) = selection {
+            (
+                Some(selection.lease),
+                Some(selection.profile),
+                selection.limit,
+                true,
+            )
+        } else {
+            let policy = self.hosted_baseline(
+                &store,
+                enrollment,
+                &request.profile_id,
+                &request.profile_revision,
+                restoring,
+            )?;
+            let profile = self
+                .profile(&request.profile_id)?
+                .filter(|_| self.installed_profiles.contains(&request.profile_id));
+            let mut max_per_node = profile
+                .as_ref()
+                .map_or(0, |profile| profile.admission.max_per_node.get())
+                .saturating_add(parked_profile);
+            if restoring
+                && request.profile_id == "agent"
+                && let Some(limit) =
+                    self.hosted_type_restore_limit(&store, enrollment, &request.profile_id)?
+            {
+                max_per_node = limit;
+            }
+            (policy, profile, max_per_node, false)
+        };
+        let catalog_id = profile
+            .as_ref()
+            .map_or(request.profile_id.as_str(), |profile| profile.id.as_str());
         let local = PreparedReservation::new(&Sandbox {
             id,
-            template_id: request.profile_id.clone(),
-            profile_id: request.profile_id.clone(),
+            template_id: catalog_id.into(),
+            profile_id: catalog_id.into(),
             node_id: self.backend.id().into(),
             state: SandboxState::Running,
             labels: request.metadata.clone(),
             created_at_ms: now,
         })?;
-        let lease_seconds = policy.map_or(0, |profile| {
-            request
-                .timeout_seconds
-                .unwrap_or(profile.lease.default_seconds)
+        let lease_seconds = policy.as_ref().map_or(0, |policy| {
+            request.timeout_seconds.unwrap_or(policy.default_seconds)
         });
-        let lock = self.sandbox_lock(id, "hosted_create")?;
-        let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
-        let (parked, parked_profile, _) = self.sleeping_slot_credit(&request.profile_id)?;
         let limits = HostedLimits {
-            max_per_node: profile
-                .map_or(0, |profile| profile.admission.max_per_node.get())
-                .saturating_add(parked_profile),
+            max_per_node,
             max_sandboxes: self.max_sandboxes.get().saturating_add(parked),
-            disk_mib: profile.map_or(0, |profile| profile.resources.disk_mb.get()),
+            disk_mib: profile
+                .as_ref()
+                .map_or(0, |profile| profile.resources.disk_mb.get()),
             max_disk_mib: enrollment.retained_disk_limit_mib.get(),
         };
-        let mut store = self.store()?;
-        self.storage.require_available()?;
+        let sandbox_type =
+            (versioned || request.profile_id == "agent").then_some(HostedTypeAdmission {
+                type_id: &request.profile_id,
+                revision: &request.profile_revision,
+                versioned,
+                restore_from: None,
+            });
         let binding_revoked = match &request.binding {
             Some(binding) => store.hosted_grant_revoked(
                 &continuation(enrollment, id, binding.clone(), String::new()),
@@ -339,28 +384,29 @@ impl Runtime {
             )?,
             None => false,
         };
-        let admission = store.admit_hosted(attempt, &digest, &local, limits, || {
-            use wire::RejectionReason::*;
-            let reason = if Instant::now() >= deadline {
-                Some(DeadlineExceeded)
-            } else if binding_revoked
-                || !metadata_valid(&request.metadata)
-                || request
-                    .binding
-                    .as_ref()
-                    .is_some_and(|binding| !binding_valid(binding))
-            {
-                Some(PolicyDenied)
-            } else {
-                let (Some(policy), Some(profile)) = (policy, profile) else {
-                    return Ok(Some(ProfileUnavailable));
+        let admission =
+            store.admit_hosted_for_type(attempt, &digest, &local, limits, sandbox_type, || {
+                use wire::RejectionReason::*;
+                let reason = if Instant::now() >= deadline {
+                    Some(DeadlineExceeded)
+                } else if binding_revoked
+                    || !metadata_valid(&request.metadata)
+                    || request
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| !binding_valid(binding))
+                {
+                    Some(PolicyDenied)
+                } else {
+                    let (Some(policy), Some(profile)) = (policy.as_ref(), profile.as_ref()) else {
+                        return Ok(Some(ProfileUnavailable));
+                    };
+                    profile.resources.validate_vcpu()?;
+                    (lease_seconds == 0 || lease_seconds > policy.maximum_seconds)
+                        .then_some(InvalidLease)
                 };
-                profile.resources.validate_vcpu()?;
-                (lease_seconds == 0 || lease_seconds > policy.lease.maximum_seconds)
-                    .then_some(InvalidLease)
-            };
-            Ok(reason)
-        })?;
+                Ok(reason)
+            })?;
         drop(store);
         if let HostedAdmission::Outcome(outcome) = admission {
             return Ok(outcome);
@@ -372,7 +418,7 @@ impl Runtime {
             }
             Backend::Fake(_) => 0,
         };
-        let max = policy.expect("admitted lease policy").lease.maximum_seconds;
+        let max = policy.expect("admitted lease policy").maximum_seconds;
         let started = match (snapshot, &self.backend) {
             (Some(snapshot), Backend::Node(node)) => node
                 .call(NodeRequest::RestoreDisk {
@@ -384,7 +430,7 @@ impl Runtime {
                         host_id: Some(enrollment.host_id.clone()),
                     }),
                     lease: Some((lease_seconds, max)),
-                    profile: Box::new(profile.clone()),
+                    profile: Box::new((*profile).clone()),
                     register_by_us: node.create_deadline_us(),
                     expires_at_us: node.bounded_restore_deadline_us(
                         deadline.saturating_duration_since(Instant::now()),
@@ -395,7 +441,7 @@ impl Runtime {
             (Some(_), Backend::Fake(_)) => Err(RuntimeError::Backup(pp_api::BackupError::Disabled)),
             (None, _) => self.start_vm_with_deadline(
                 id,
-                profile.clone(),
+                (*profile).clone(),
                 expires_at_us,
                 Some((lease_seconds, max)),
             ),
