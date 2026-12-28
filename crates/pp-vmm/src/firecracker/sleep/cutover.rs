@@ -326,14 +326,7 @@ impl CheckpointCheck {
             } else {
                 Ok(self.metadata.cpu_model.clone())
             };
-            if journal.compatibility.checkpoint_format.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "held cutover requires a versioned sleep checkpoint",
-                ));
-            }
-            require_wake_format(&journal.compatibility, record.config.image.agent_protocol)
-                .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
+            require_cutover_format(&journal.compatibility, record.config.image.agent_protocol)?;
             let compatibility = cpu_model.and_then(|cpu_model| {
                 Compatibility::current(
                     boot,
@@ -455,6 +448,17 @@ fn file_evidence(file: &Path, private: bool) -> io::Result<(FileStamp, Option<(i
     ))
 }
 
+fn require_cutover_format(compatibility: &Compatibility, guest_protocol: u32) -> io::Result<()> {
+    if compatibility.checkpoint_format.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "held cutover requires a versioned sleep checkpoint",
+        ));
+    }
+    require_wake_format(compatibility, guest_protocol)
+        .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +566,16 @@ mod tests {
             require_wake_format(&journal.compatibility, 5),
             Err(VmmError::SleepCheckpointIncompatible)
         ));
+
+        assert!(require_cutover_format(&journal.compatibility, 4).is_ok());
+        assert!(require_cutover_format(&future, 4).is_err());
+        let mut unversioned = journal.compatibility.clone();
+        unversioned.checkpoint_format = None;
+        assert!(require_wake_format(&unversioned, 4).is_ok());
+        assert_eq!(
+            require_cutover_format(&unversioned, 4).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
 
         let record = fixture_record(Uuid::nil(), journal.id, Path::new("/fixture"));
         let evidence = checkpoint_evidence(&journal, lease.lease, &record, 1088, vec![]);

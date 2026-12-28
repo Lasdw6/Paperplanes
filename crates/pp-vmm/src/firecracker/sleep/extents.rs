@@ -123,6 +123,7 @@ fn unsupported(error: &io::Error) -> bool {
 pub(super) fn remove_zero_blocks<E>(
     file: &File,
     len: u64,
+    out_of_time: &impl Fn() -> bool,
     check: &impl Fn() -> Result<(), E>,
     map_error: &impl Fn(io::Error) -> E,
 ) -> Result<Option<u64>, E> {
@@ -165,6 +166,11 @@ pub(super) fn remove_zero_blocks<E>(
         };
         while offset < end {
             check()?;
+            // Allocated zeroes are valid too, so stopping early is safe.
+            if out_of_time() {
+                can_punch = false;
+                return Ok(());
+            }
             let size = (end - offset).min(buffer.len() as u64) as usize;
             file.read_exact_at(&mut buffer[..size], offset)
                 .map_err(map_error)?;
@@ -224,13 +230,19 @@ pub(super) fn digest<E>(
 mod tests {
     use super::*;
 
+    // The default temporary directory can be tmpfs, which has no extents.
+    fn disk_file() -> File {
+        let test_binary = std::env::current_exe().unwrap();
+        tempfile::tempfile_in(test_binary.parent().unwrap()).unwrap()
+    }
+
     fn digest_file(file: &File) -> (String, u64) {
         digest(file, &|| Ok(()), &std::convert::identity).unwrap()
     }
 
     #[test]
     fn holes_preserve_bytes_and_the_digest_reads_only_data() {
-        let file = tempfile::tempfile().unwrap();
+        let file = disk_file();
         let len = 4 * BUFFER;
         file.set_len(len as u64).unwrap();
         let mut expected = vec![0; len];
@@ -245,7 +257,14 @@ mod tests {
         }
         file.write_all_at(&expected, 0).unwrap();
         assert_eq!(
-            remove_zero_blocks(&file, len as u64, &|| Ok(()), &std::convert::identity).unwrap(),
+            remove_zero_blocks(
+                &file,
+                len as u64,
+                &|| false,
+                &|| Ok(()),
+                &std::convert::identity
+            )
+            .unwrap(),
             Some(len as u64)
         );
         let (_, bytes_read) = digest_file(&file);
@@ -257,7 +276,7 @@ mod tests {
 
     #[test]
     fn allocation_content_and_length_are_all_covered() {
-        let file = tempfile::tempfile().unwrap();
+        let file = disk_file();
         file.set_len(3 * BLOCK as u64).unwrap();
         file.write_all_at(&[0; BLOCK], 0).unwrap();
         file.write_all_at(&[11; BLOCK], BLOCK as u64).unwrap();
@@ -268,7 +287,14 @@ mod tests {
         // though the logical byte stream is identical.
         file.write_all_at(&[0; BLOCK], 2 * BLOCK as u64).unwrap();
         assert_ne!(digest_file(&file).0, original);
-        remove_zero_blocks(&file, 3 * BLOCK as u64, &|| Ok(()), &std::convert::identity).unwrap();
+        remove_zero_blocks(
+            &file,
+            3 * BLOCK as u64,
+            &|| false,
+            &|| Ok(()),
+            &std::convert::identity,
+        )
+        .unwrap();
         let (sparse, bytes_read) = digest_file(&file);
         assert_ne!(sparse, original);
         assert_eq!(bytes_read, BLOCK as u64);
@@ -283,11 +309,78 @@ mod tests {
 
     #[test]
     fn an_all_zero_image_keeps_its_logical_length_but_reads_no_memory() {
-        let file = tempfile::tempfile().unwrap();
+        let file = disk_file();
         let len = 2 * BUFFER;
         file.write_all_at(&vec![0; len], 0).unwrap();
-        remove_zero_blocks(&file, len as u64, &|| Ok(()), &std::convert::identity).unwrap();
+        remove_zero_blocks(
+            &file,
+            len as u64,
+            &|| false,
+            &|| Ok(()),
+            &std::convert::identity,
+        )
+        .unwrap();
         assert_eq!(file.metadata().unwrap().len(), len as u64);
         assert_eq!(digest_file(&file).1, 0);
+    }
+
+    #[test]
+    fn the_digest_covers_where_the_data_is() {
+        let digest_at = |block: usize| {
+            let file = disk_file();
+            file.set_len(4 * BLOCK as u64).unwrap();
+            file.write_all_at(&[7; BLOCK], (block * BLOCK) as u64)
+                .unwrap();
+            digest_file(&file)
+        };
+        let (first, first_bytes) = digest_at(1);
+        let (moved, moved_bytes) = digest_at(2);
+        assert_eq!(first_bytes, BLOCK as u64);
+        assert_eq!(moved_bytes, BLOCK as u64);
+        assert_ne!(first, moved);
+        assert_eq!(first, digest_at(1).0);
+    }
+
+    #[test]
+    fn extents_are_read_after_delayed_allocation_settles() {
+        const UNKNOWN_OR_DELAYED: u32 = 2 | 4;
+        let file = disk_file();
+        file.write_all_at(&vec![9; BUFFER], 0).unwrap();
+        let map = Fiemap::at(&file, 0).unwrap();
+        assert!(map.mapped > 0);
+        for extent in &map.extents[..map.mapped as usize] {
+            assert_eq!(extent.flags & UNKNOWN_OR_DELAYED, 0);
+        }
+    }
+
+    #[test]
+    fn running_out_of_time_keeps_a_valid_partly_sparse_image() {
+        let file = disk_file();
+        let len = 4 * BUFFER;
+        file.write_all_at(&vec![0; len], 0).unwrap();
+        file.write_all_at(&[5; BLOCK], BLOCK as u64).unwrap();
+        file.write_all_at(&[6; BLOCK], (len - BLOCK) as u64)
+            .unwrap();
+        let mut expected = vec![0; len];
+        file.read_exact_at(&mut expected, 0).unwrap();
+        let scans = std::cell::Cell::new(0);
+        let out_of_time = || {
+            scans.set(scans.get() + 1);
+            scans.get() > 1
+        };
+        remove_zero_blocks(
+            &file,
+            len as u64,
+            &out_of_time,
+            &|| Ok(()),
+            &std::convert::identity,
+        )
+        .unwrap();
+        let mut actual = vec![1; len];
+        file.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual, expected);
+        let (first, bytes_read) = digest_file(&file);
+        assert!(bytes_read > 3 * BUFFER as u64 && bytes_read < len as u64);
+        assert_eq!(digest_file(&file).0, first);
     }
 }

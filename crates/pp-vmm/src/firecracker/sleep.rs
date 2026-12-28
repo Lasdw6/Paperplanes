@@ -25,6 +25,7 @@ const INITIAL_SAVE_MIB_PER_SEC: u64 = 125;
 const SAVE_RATE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 // Short checkpoints often finish while the disk is still using burst credits.
 const MIN_SAVE_SAMPLE_MIB: u64 = 512;
+const SMALL_SAVE_FIXED_COST: Duration = Duration::from_secs(1);
 const SAVE_RATE_SAMPLES: usize = 8;
 pub(super) const SLEEP_OPERATION_WAIT: Duration = Duration::from_secs(30);
 
@@ -42,7 +43,14 @@ pub(super) struct SaveRates {
 
 impl SaveRates {
     fn record(&mut self, mib: u64, elapsed: Duration, at: Instant) {
-        let millis = elapsed.as_millis().max(1);
+        // Fixed sync costs dominate a small save and say little about disk
+        // throughput. A slow disk still shows in the remaining time.
+        let writing = if mib < MIN_SAVE_SAMPLE_MIB {
+            elapsed.saturating_sub(SMALL_SAVE_FIXED_COST)
+        } else {
+            elapsed
+        };
+        let millis = writing.as_millis().max(1);
         let rate = (u128::from(mib) * 1000 / millis).clamp(1, u128::from(u64::MAX));
         if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= u128::from(self.rate(mib, at))) {
             return;
@@ -91,6 +99,24 @@ impl SaveRates {
     }
 }
 
+// Firecracker 1.14.1 writes a Diff image at the wrong offsets when the last
+// pages of one memory slot are untouched and another slot follows. x86 guests
+// get a second slot above 3 GiB. Fixed upstream in 1.14.2 (#5705).
+const MAX_DIFF_MEMORY_MIB: u32 = 3072;
+
+// Whether every guest page without host memory must read as zero. The caller
+// has established that guest RAM started as anonymous memory in this process.
+// With no swap in use and none allowed, a page that was written is resident.
+fn untouched_memory_is_zero(memory_mib: u32, cgroup: &Path) -> bool {
+    let is_zero =
+        |name| fs::read_to_string(cgroup.join(name)).is_ok_and(|value| value.trim() == "0");
+    memory_mib <= MAX_DIFF_MEMORY_MIB
+        && is_zero("memory.swap.max")
+        && is_zero("memory.swap.current")
+}
+
+// The save time a request must wait for. The resume allowance also covers the
+// fixed cost of syncing the disk and saving the device state.
 fn idle_abort_budget(
     image_mib: u64,
     write_limit: u32,
@@ -180,13 +206,23 @@ fn only_one_continuous_outage_discards_saved_memory() {
     assert!(lost(Some(Unreadable::after_failure(first, 6_000, 900_000))));
 }
 
+const CAPTURE_HEADROOM: Duration = Duration::from_secs(10);
+
 fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec: u32) -> Duration {
     // Snapshot write and sync, then one full verification read, with fixed RPC headroom.
-    Duration::from_secs(
-        image_mib.div_ceil(u64::from(write_mib_per_sec))
-            + image_mib.div_ceil(u64::from(read_mib_per_sec))
-            + 10,
-    )
+    Duration::from_secs(image_mib.div_ceil(u64::from(write_mib_per_sec)))
+        + verify_time(image_mib, read_mib_per_sec)
+        + CAPTURE_HEADROOM
+}
+
+fn verify_time(image_mib: u64, read_mib_per_sec: u32) -> Duration {
+    Duration::from_secs(image_mib.div_ceil(u64::from(read_mib_per_sec)))
+}
+
+// Removing zero blocks only saves space, so it may use at most the time left
+// after setting aside a full verification read and half of the headroom.
+fn zero_scan_deadline(pause_limit: Duration, verify: Duration) -> Duration {
+    pause_limit.saturating_sub(verify + CAPTURE_HEADROOM / 2)
 }
 
 #[cfg(test)]
@@ -451,6 +487,9 @@ thread_local! {
     pub(super) static SLOW_SLEEP_VERIFY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LOSE_SLEEP_SAVE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LAST_CAPTURE_DIFF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static CAPTURE_TIME_USED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    pub(super) static CHANGE_LOADED_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FILL_SLEEP_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_COLD_WAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static HOLD_SAVED_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -509,6 +548,16 @@ fn guest_wake_attempts_zero(attempts: &u8) -> bool {
 impl Journal {
     fn resumes_checkpoint(&self) -> bool {
         self.phase == Phase::Waking && self.resume_checkpoint && self.memory_bytes != 0
+    }
+
+    // Without a memory image nothing depends on its format, so an older
+    // runtime can still start this sandbox from its disk after a rollback.
+    fn forget_memory(&mut self) {
+        self.memory_bytes = 0;
+        self.state_bytes = 0;
+        if let Some(format) = &mut self.compatibility.checkpoint_format {
+            *format = DENSE_CHECKPOINT_FORMAT;
+        }
     }
 
     fn invalidate_backup_epoch(&mut self, now: u64) {
@@ -822,8 +871,7 @@ fn recover_one(
         // Let startup prove the recovered network before admitting or resuming the peer.
         discard_files(&record.root, RemoveCheckpoint::Incomplete)?;
         journal.phase = Phase::AbortingCapture;
-        journal.memory_bytes = 0;
-        journal.state_bytes = 0;
+        journal.forget_memory();
         journal.save(directory)?;
         return Ok(None);
     }
@@ -864,8 +912,7 @@ fn normalize_departed_journal(
             }
             journal.phase = Phase::Failed;
             journal.resume_checkpoint = false;
-            journal.memory_bytes = 0;
-            journal.state_bytes = 0;
+            journal.forget_memory();
         }
         _ => return Ok(()),
     }
@@ -1119,10 +1166,26 @@ impl Machine {
     pub(super) fn mark_anonymous_sleep_memory(&self) {
         // This process started with anonymous RAM and the jailer set
         // memory.swap.max before exec. Every nonresident page must read as
-        // zero. File-backed clones, restored VMs and reattached processes
+        // zero, and each capture checks the swap limit and use again. File-backed clones, restored VMs and reattached processes
         // use Full, because their nonresident pages can contain data.
         self.anonymous_sleep_memory
             .store(self.record.swap_mib == 0, Ordering::Release);
+    }
+
+    // Whether this capture may skip untouched memory, and how much it writes.
+    fn capture_plan(&self) -> (bool, u64) {
+        let memory_mib = self.record.config.resources.memory_mb.get();
+        let cgroup = host::cgroup_root().join(self.record.id.to_string());
+        let diff = self.anonymous_sleep_memory.load(Ordering::Acquire)
+            && untouched_memory_is_zero(memory_mib, &cgroup);
+        let resident_mib = fs::read_to_string(cgroup.join("memory.stat"))
+            .ok()
+            .filter(|_| diff)
+            .and_then(|stat| host::cgroup_counter(&stat, "anon"))
+            .map_or(u64::from(memory_mib), |bytes| {
+                bytes.div_ceil(MIB).min(memory_mib.into())
+            });
+        (diff, resident_mib + STATE_BUDGET_MIB)
     }
 
     fn save_sleep_files(&self, timeout: Duration, diff: bool) -> io::Result<(u64, u64)> {
@@ -1744,13 +1807,10 @@ impl Firecracker {
         let write_limit = budget
             .write_mib_per_sec
             .map_or(bandwidth, |limit| limit.get());
-        let pause_budget = capture_pause_budget(
-            image_mib,
-            write_limit,
-            budget
-                .read_mib_per_sec
-                .map_or(bandwidth, |limit| limit.get()),
-        );
+        let read_limit = budget
+            .read_mib_per_sec
+            .map_or(bandwidth, |limit| limit.get());
+        let pause_budget = capture_pause_budget(image_mib, write_limit, read_limit);
         if pause_budget > MAX_CAPTURE_PAUSE {
             return Err(VmmError::SleepUnavailable);
         }
@@ -1810,9 +1870,9 @@ impl Firecracker {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => VmmError::SleepStorageBusy,
             _ => capture_error(error),
         };
-        let check_abort_budget = |rates: &SaveRates| {
+        let check_abort_budget = |rates: &SaveRates, save_mib| {
             if automatic.is_some()
-                && idle_abort_budget(image_mib, write_limit, rates, Instant::now())
+                && idle_abort_budget(save_mib, write_limit, rates, Instant::now())
                     > IDLE_ABORT_LIMIT
             {
                 return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow));
@@ -1828,7 +1888,7 @@ impl Firecracker {
                 .sleep_writer
                 .try_lock()
                 .map_err(|_| VmmError::SleepBusy)?;
-            check_abort_budget(&writer)?;
+            check_abort_budget(&writer, vm.capture_plan().1)?;
         }
         if retry_sleep_check(Duration::from_secs(3), |remaining| {
             vm.state(CreateCheck::default(), remaining)
@@ -1898,7 +1958,8 @@ impl Firecracker {
                 || self.check_idle_capture(vm, automatic, true),
             )?
         };
-        check_abort_budget(&writer)?;
+        let (diff, save_mib) = vm.capture_plan();
+        check_abort_budget(&writer, save_mib)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self
             .sleep_compatibility(vm, Some(super::SLEEP_CHECKPOINT_FORMAT))
@@ -1969,7 +2030,15 @@ impl Firecracker {
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
             let saving = Instant::now();
-            let diff = vm.anonymous_sleep_memory.load(Ordering::Acquire);
+            // The guest is paused, so this answer holds until the save ends.
+            let still_diff = vm.capture_plan().0;
+            if automatic.is_some() && diff && !still_diff {
+                // The abort budget did not allow for a full save.
+                return Err(VmmError::SleepBusy);
+            }
+            let diff = still_diff;
+            #[cfg(test)]
+            LAST_CAPTURE_DIFF.with(|value| value.set(Some(diff)));
             (journal.memory_bytes, journal.state_bytes) = vm
                 .save_sleep_files(pause_budget, diff)
                 .inspect_err(|error| {
@@ -1977,7 +2046,7 @@ impl Firecracker {
                         error.kind(),
                         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
                     ) {
-                        writer.failed(image_mib, Instant::now());
+                        writer.failed(if diff { save_mib } else { image_mib }, Instant::now());
                     }
                 })
                 .map_err(storage_error)?;
@@ -1989,15 +2058,43 @@ impl Firecracker {
                     "digest must not start after cancellation".into(),
                 ));
             }
-            let check = || self.check_capture_cancelled(vm, automatic);
+            // A leased capture must finish within the time its lease allowed.
+            let pause_limit = if lease.is_some() {
+                pause_budget
+            } else {
+                MAX_CAPTURE_PAUSE
+            };
+            let paused_for = || {
+                let elapsed = paused_since.map_or(Duration::ZERO, |start| start.elapsed());
+                #[cfg(test)]
+                let elapsed = elapsed + CAPTURE_TIME_USED.with(std::cell::Cell::get);
+                elapsed
+            };
+            let check_pause = || {
+                if paused_for() > pause_limit {
+                    return Err(VmmError::SleepStorageBusy);
+                }
+                Ok(())
+            };
+            let check = || {
+                check_pause()?;
+                self.check_capture_cancelled(vm, automatic)
+            };
+            let scan_deadline = zero_scan_deadline(pause_limit, verify_time(image_mib, read_limit));
+            let out_of_time = || paused_for() >= scan_deadline;
             let memory = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(vm.root().join(SLEEP_MEMORY))
                 .map_err(storage_error)?;
-            let capture_bytes =
-                extents::remove_zero_blocks(&memory, journal.memory_bytes, &check, &storage_error)?;
+            let capture_bytes = extents::remove_zero_blocks(
+                &memory,
+                journal.memory_bytes,
+                &out_of_time,
+                &check,
+                &storage_error,
+            )?;
             let sparse = capture_bytes.is_some();
             let allocated_bytes = memory.metadata().map_err(storage_error)?.blocks() * 512;
             if sparse {
@@ -2027,9 +2124,7 @@ impl Firecracker {
             );
             #[cfg(test)]
             checkpoint_test_fault("sparsified");
-            if paused_since.is_some_and(|start| start.elapsed() > MAX_CAPTURE_PAUSE) {
-                return Err(VmmError::SleepStorageBusy);
-            }
+            check_pause()?;
             self.check_idle_capture(vm, automatic, false)?;
             self.check_sleep_upgrade(id)?;
             if vm.lease_expired.load(Ordering::Acquire) {
@@ -2247,8 +2342,7 @@ impl Firecracker {
         }
         journal.phase = Phase::Failed;
         journal.resume_checkpoint = false;
-        journal.memory_bytes = 0;
-        journal.state_bytes = 0;
+        journal.forget_memory();
         journal.save(&vm.directory)?;
         vm.sleep_image_mib.store(0, Ordering::Release);
         vm.set_sleep_state(Some(SleepState::Failed));
@@ -2413,7 +2507,7 @@ impl Firecracker {
             journal.invalidate_backup_epoch(now);
             // The cold VM belongs to this boot, not to the one that saved it.
             journal.compatibility = self
-                .sleep_compatibility(&vm, Some(super::SLEEP_CHECKPOINT_FORMAT))
+                .sleep_compatibility(&vm, Some(DENSE_CHECKPOINT_FORMAT))
                 .map_err(driver_error)?;
             Phase::Waking
         };
@@ -2447,6 +2541,13 @@ impl Firecracker {
             }
             if memory_restored {
                 vm.checkpoint_api(CheckpointCall::LoadPaused, check)?;
+                #[cfg(test)]
+                if CHANGE_LOADED_IMAGE.with(std::cell::Cell::get) {
+                    File::options()
+                        .write(true)
+                        .open(vm.root().join(SLEEP_MEMORY))?
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+                }
                 let stamps = ImageStamp::pair(vm.root())?;
                 if !vm
                     .verified_sleep_image
@@ -2491,8 +2592,7 @@ impl Firecracker {
                 self.confirm_restored_guest(&vm, check, probe)?;
             } else {
                 discard_files(vm.root(), RemoveCheckpoint::Authorized)?;
-                journal.memory_bytes = 0;
-                journal.state_bytes = 0;
+                journal.forget_memory();
                 journal.boot = journal
                     .boot
                     .checked_add(1)
@@ -3362,6 +3462,59 @@ mod tests {
     }
 
     #[test]
+    fn small_sparse_saves_do_not_disturb_the_speed_estimate() {
+        let now = Instant::now();
+        // A 125 MiB/s disk with 600 ms of fixed work per save.
+        let took = |mib: u64| Duration::from_millis(600 + mib * 1000 / 125);
+        for saved in [16, 60, 200, 500] {
+            let mut rates = SaveRates::default();
+            rates.record(saved, took(saved), now);
+            assert_eq!(rates.rate(1040, now), 125, "{saved} MiB");
+            assert!(idle_abort_budget(1040, 1000, &rates, now) <= IDLE_ABORT_LIMIT);
+        }
+        // A disk that really is slow still lowers the estimate.
+        let mut rates = SaveRates::default();
+        rates.record(60, Duration::from_secs(7), now);
+        assert_eq!(rates.rate(1040, now), 10);
+        // A 2 GiB guest is judged by the memory its save will write.
+        let rates = SaveRates::default();
+        assert!(idle_abort_budget(2064, 1000, &rates, now) > IDLE_ABORT_LIMIT);
+        assert!(idle_abort_budget(216, 1000, &rates, now) <= IDLE_ABORT_LIMIT);
+    }
+
+    #[test]
+    fn untouched_memory_is_skipped_only_without_swap_or_a_second_slot() {
+        let cgroup = tempfile::tempdir().unwrap();
+        let set = |name: &str, value: &str| fs::write(cgroup.path().join(name), value).unwrap();
+        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        set("memory.swap.max", "0\n");
+        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        set("memory.swap.current", "0\n");
+        assert!(untouched_memory_is_zero(1024, cgroup.path()));
+        assert!(untouched_memory_is_zero(3072, cgroup.path()));
+        assert!(!untouched_memory_is_zero(3073, cgroup.path()));
+        set("memory.swap.current", "4096\n");
+        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        set("memory.swap.current", "0\n");
+        set("memory.swap.max", "max\n");
+        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+    }
+
+    #[test]
+    fn a_journal_without_memory_can_be_read_by_the_previous_release() {
+        let mut journal: Journal =
+            serde_json::from_str(include_str!("sleep/format-1.json")).unwrap();
+        journal.compatibility.checkpoint_format = Some(super::super::SLEEP_CHECKPOINT_FORMAT);
+        journal.forget_memory();
+        assert_eq!((journal.memory_bytes, journal.state_bytes), (0, 0));
+        assert_eq!(journal.compatibility.checkpoint_format, Some(1));
+        // Releases before versioned checkpoints compare the executable.
+        journal.compatibility.checkpoint_format = None;
+        journal.forget_memory();
+        assert_eq!(journal.compatibility.checkpoint_format, None);
+    }
+
+    #[test]
     fn idle_sleep_old_reports_cannot_authorize_a_pause() {
         let sample = Instant::now();
         assert!(idle_report_is_fresh(sample, sample + IDLE_PROBE_FRESHNESS));
@@ -3402,6 +3555,11 @@ mod tests {
         assert_eq!(budget, Duration::from_secs(76));
         assert!(capture_pause_budget(4 * 1024 + STATE_BUDGET_MIB, 125, 75) > budget);
         assert!(capture_pause_budget(4 * 1024, 25, 125) > MAX_CAPTURE_PAUSE);
+        // The zero scan gets what the write left over, never verification time.
+        let verify = verify_time(4 * 1024 + STATE_BUDGET_MIB, 125);
+        assert_eq!(verify, Duration::from_secs(33));
+        assert_eq!(zero_scan_deadline(budget, verify), Duration::from_secs(38));
+        assert_eq!(zero_scan_deadline(verify, verify), Duration::ZERO);
     }
 
     #[test]
