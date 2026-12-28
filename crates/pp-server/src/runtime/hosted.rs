@@ -282,9 +282,20 @@ impl Runtime {
     pub(crate) fn hosted_create(
         &self,
         enrollment: &HostedEnrollment,
+        request: wire::Create,
+        snapshot: Option<super::backup::SnapshotSource>,
+        deadline: Instant,
+    ) -> Result<wire::CreateOutcome, RuntimeError> {
+        self.hosted_create_inner(enrollment, request, snapshot, deadline, None)
+    }
+
+    pub(super) fn hosted_create_inner(
+        &self,
+        enrollment: &HostedEnrollment,
         mut request: wire::Create,
         snapshot: Option<super::backup::SnapshotSource>,
         deadline: Instant,
+        placement: Option<&super::placement::PlacementStart>,
     ) -> Result<wire::CreateOutcome, RuntimeError> {
         self.storage.require_available()?;
         // Sample before starting the VM. A failed read cannot leave an untracked VM.
@@ -302,11 +313,16 @@ impl Runtime {
         if let Some(binding) = &mut request.binding {
             binding.operations.sort();
         }
-        let digest = match &snapshot {
-            Some(snapshot) => fingerprint(&(&request, snapshot))?,
-            None => fingerprint(&request)?,
+        let digest = match (&snapshot, placement) {
+            (_, Some(placement)) => fingerprint(&(&request, placement))?,
+            (Some(snapshot), None) => fingerprint(&(&request, snapshot))?,
+            (None, None) => fingerprint(&request)?,
         };
-        let id = Uuid::new_v4();
+        let id = placement.map_or_else(Uuid::new_v4, |placement| placement.target.sandbox_id);
+        let target = placement.map_or_else(
+            || enrollment.initial_target(id),
+            |placement| placement.target.clone(),
+        );
         let lock = self.sandbox_lock(id, "hosted_create")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         let (parked, _) = self.sleeping_slots()?;
@@ -317,7 +333,10 @@ impl Runtime {
         let parked_ids: Vec<_> = parked.iter().map(|sandbox| sandbox.id).collect();
         let mut store = self.store()?;
         self.storage.require_available()?;
-        let restoring = snapshot.is_some();
+        if let Some(placement) = placement {
+            placement.check_retained_lease(&store)?;
+        }
+        let restoring = snapshot.is_some() || placement.is_some();
         let restore_from = snapshot.as_ref().and_then(|snapshot| {
             snapshot
                 .profile_revision
@@ -420,37 +439,69 @@ impl Runtime {
             });
         let binding_revoked = match &request.binding {
             Some(binding) => store.hosted_grant_revoked(
-                &continuation(enrollment, id, binding.clone(), String::new()),
+                &continuation(enrollment, target.clone(), binding.clone(), String::new()),
                 None,
             )?,
             None => false,
         };
-        let admission =
-            store.admit_hosted_for_type(attempt, &digest, &local, limits, sandbox_type, || {
-                use wire::RejectionReason::*;
-                let reason = if Instant::now() >= deadline {
-                    Some(DeadlineExceeded)
-                } else if binding_revoked
-                    || !metadata_valid(&request.metadata)
-                    || request
-                        .binding
-                        .as_ref()
-                        .is_some_and(|binding| !binding_valid(binding))
-                {
-                    Some(PolicyDenied)
-                } else {
-                    let (Some(policy), Some(profile)) = (policy.as_ref(), profile.as_ref()) else {
-                        return Ok(Some(ProfileUnavailable));
-                    };
-                    profile.resources.validate_vcpu()?;
-                    (lease_seconds == 0 || lease_seconds > policy.maximum_seconds)
-                        .then_some(InvalidLease)
+        let reject = || {
+            use wire::RejectionReason::*;
+            let reason = if Instant::now() >= deadline {
+                Some(DeadlineExceeded)
+            } else if binding_revoked
+                || !metadata_valid(&request.metadata)
+                || request
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| !binding_valid(binding))
+            {
+                Some(PolicyDenied)
+            } else {
+                let (Some(policy), Some(profile)) = (policy.as_ref(), profile.as_ref()) else {
+                    return Ok(Some(ProfileUnavailable));
                 };
-                Ok(reason)
-            })?;
+                profile.resources.validate_vcpu()?;
+                let valid_lease = placement.map_or(
+                    lease_seconds > 0 && lease_seconds <= policy.maximum_seconds,
+                    |placement| placement.valid_lease(now, policy.maximum_seconds),
+                );
+                (!valid_lease).then_some(InvalidLease)
+            };
+            Ok(reason)
+        };
+        let admission = match placement {
+            Some(placement) => store
+                .admit_hosted_placement(
+                    attempt,
+                    &digest,
+                    &local,
+                    limits,
+                    sandbox_type,
+                    placement.admission(),
+                    reject,
+                )
+                .map_err(super::placement::placement_conflict)?,
+            None => store.admit_hosted_for_type(
+                attempt,
+                &digest,
+                &local,
+                limits,
+                sandbox_type,
+                reject,
+            )?,
+        };
         drop(store);
-        if let HostedAdmission::Outcome(outcome) = admission {
+        if let HostedAdmission::Outcome(outcome) = admission
+            && !(placement.is_some() && matches!(outcome, wire::CreateOutcome::Pending { .. }))
+        {
             return Ok(outcome);
+        }
+        if let Some(placement) = placement {
+            let profile =
+                profile.ok_or(RuntimeError::Conflict("placement profile is unavailable"))?;
+            return self.launch_placement(
+                enrollment, request, placement, &profile, versioned, deadline,
+            );
         }
         let profile = profile.expect("admitted profile");
         let expires_at_us = match &self.backend {
@@ -554,9 +605,14 @@ impl Runtime {
                 maximum_expires_at: from_ms(ready_ms + u64::from(max) * 1000)?,
             },
         };
-        let grant = request
-            .binding
-            .map(|binding| continuation(enrollment, id, binding, sandbox.lease.expires_at.clone()));
+        let grant = request.binding.map(|binding| {
+            continuation(
+                enrollment,
+                sandbox.target.clone(),
+                binding,
+                sandbox.lease.expires_at.clone(),
+            )
+        });
         let mut store = self.store()?;
         if let Some(grant) = &grant
             && store.hosted_grant_revoked(grant, None)?
@@ -797,6 +853,16 @@ impl Runtime {
         use crate::backup::Reply;
         use pp_api::{BackupError, BackupStatus};
         use pp_vmm::LeaseStatus;
+        {
+            let store = self.read_store()?;
+            if store.placement_fenced(target)?
+                || store
+                    .hosted_record(target)?
+                    .is_some_and(|record| !super::placement::placement_boot_current(&record))
+            {
+                return Ok(false);
+            }
+        }
         let id = target.sandbox_id;
         let Some(policy) = self
             .loaded_backup_policy()
@@ -1392,6 +1458,33 @@ impl Runtime {
         let deadline = deadline(&request.budget, now_ms()?);
         request.budget = EMPTY_BUDGET;
         let digest = fingerprint(&request)?;
+        let target = &request.target;
+        let receipt = mutation(target, "delete", "", &request.operation_id, &digest);
+        // Fence the exact pending generation before joining its worker.
+        // Bind the operation ID first so a conflicting retry cannot fence a
+        // different target as a side effect.
+        let cancel_pending = if target.generation > 1 && Instant::now() < deadline {
+            let store = self.store()?;
+            if store.pending_placement(id)?.as_ref() == Some(target) {
+                let admitted = match store.hosted_receipt::<wire::DeleteOutcome>(receipt)? {
+                    HostedReceipt::Complete(outcome) => return Ok(outcome),
+                    HostedReceipt::Conflict => false,
+                    HostedReceipt::Missing => store.begin_hosted_delete(receipt)?,
+                    HostedReceipt::InProgress => true,
+                };
+                if admitted {
+                    store.delete_placement(target)?;
+                }
+                admitted
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cancel_pending {
+            self.delete_placement_node(target)?;
+        }
         let lock = self.sandbox_lock(id, "hosted_delete")?;
         let wait_deadline = deadline.min(Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP);
         let _guard = if self.idle_sleep.enabled() {
@@ -1401,31 +1494,56 @@ impl Runtime {
         };
         ensure_hosted_delete_unheld()?;
         self.storage.require_available()?;
-        self.resolve_hosted_lease(id)?;
-        let store = self.store()?;
+        let mut store = self.store()?;
         let reject = |reason: &str| wire::DeleteOutcome::Rejected {
             operation_id: request.operation_id.clone(),
             reason: reason.into(),
         };
-        let Some(record) = store.hosted_record(&request.target)? else {
-            return Ok(reject("not_found"));
-        };
-        let receipt = mutation(
-            &request.target,
-            "delete",
-            "",
-            &request.operation_id,
-            &digest,
-        );
         let needs_receipt = match store.hosted_receipt(receipt)? {
             HostedReceipt::Complete(outcome) => return Ok(outcome),
             HostedReceipt::Conflict => return Ok(reject("operation_conflict")),
             HostedReceipt::Missing => true,
             HostedReceipt::InProgress => false,
         };
-        if Instant::now() >= deadline {
+        if !cancel_pending && Instant::now() >= deadline {
             return Ok(reject("deadline_exceeded"));
         }
+        if store.hosted_record(target)?.is_none() {
+            if target.generation <= 1
+                || target.generation > 9_007_199_254_740_991
+                || store
+                    .hosted_target(id)?
+                    .is_some_and(|current| current.generation >= target.generation)
+            {
+                return Ok(reject("not_found"));
+            }
+            if needs_receipt && !store.begin_hosted_delete(receipt)? {
+                return Ok(reject("operation_conflict"));
+            }
+            store.delete_placement(target)?;
+            let pending = store.pending_placement(id)?.as_ref() == Some(target);
+            drop(store);
+            if pending && !cancel_pending {
+                self.delete_placement_node(target)?;
+            }
+            let outcome = wire::DeleteOutcome::Absent {
+                target: target.clone(),
+                operation_id: request.operation_id.clone(),
+                observed_at: from_ms(now_ms()?)?,
+            };
+            store = self.store()?;
+            if pending {
+                store.fail_hosted(id, "deleted_during_placement", from_ms(now_ms()?)?)?;
+            }
+            store.finish_placement_delete(receipt, &outcome)?;
+            return Ok(outcome);
+        }
+        drop(store);
+        self.resolve_hosted_lease(id)?;
+        let store = self.store()?;
+        let record = store
+            .hosted_record(target)?
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
         let policy = self.loaded_backup_policy();
         let disk = store.hosted_disk(&request.target)?;
         let owed = matches!(
@@ -1469,7 +1587,15 @@ impl Runtime {
                 );
             }
             ensure_hosted_delete_unheld()?;
-            self.backend.delete(id).map_err(|error| {
+            // Fence the predecessor before dispatching even the legacy delete.
+            // A lost reply must not allow a retained-disk placement to race it.
+            self.store()?.delete_placement(target)?;
+            let deleted = if target.generation > 1 {
+                self.delete_placement_node(target)
+            } else {
+                self.backend.delete(id)
+            };
+            deleted.map_err(|error| {
                 if matches!(error, RuntimeError::Driver(VmmError::SleepBusy)) {
                     RuntimeError::Backup(pp_api::BackupError::Busy)
                 } else {
@@ -1485,6 +1611,18 @@ impl Runtime {
         };
         self.store()?.finish_hosted_delete(id, receipt, &outcome)?;
         Ok(outcome)
+    }
+
+    fn delete_placement_node(&self, target: &wire::Target) -> Result<(), RuntimeError> {
+        match self.backend.call(NodeRequest::DeletePlacement {
+            id: target.sandbox_id,
+            generation: target.generation,
+        })? {
+            NodeReply::Ok => Ok(()),
+            _ => Err(RuntimeError::Conflict(
+                "node did not confirm placement deletion",
+            )),
+        }
     }
 
     pub(crate) fn hosted_drain(
@@ -1580,14 +1718,14 @@ fn mutation<'a>(
     }
 }
 
-fn continuation(
+pub(super) fn continuation(
     enrollment: &HostedEnrollment,
-    id: Uuid,
+    target: wire::Target,
     binding: wire::BindingRequest,
     lease_expires_at: String,
 ) -> wire::ContinuationGrant {
     wire::ContinuationGrant {
-        target: enrollment.initial_target(id),
+        target,
         grant_id: binding.grant_id,
         originating_key_id: binding.originating_key_id,
         client_key_thumbprint: binding.client_key_thumbprint,

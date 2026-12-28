@@ -496,6 +496,17 @@ impl Runtime {
                 .hosted_target(sandbox.id)?
                 .filter(|target| &target.account_id == account)
                 .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+            let record = store
+                .hosted_record(&target)?
+                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+            // A customer delete can retry its final backup after the node
+            // refuses deletion. Superseded placements must never export.
+            if store.placement_superseded(&target)? {
+                return Err(RuntimeError::Conflict("placement is superseded"));
+            }
+            if !super::placement::placement_boot_current(&record) {
+                return Err(VmmError::BootConfirmationRequired.into());
+            }
             let sandbox_type = store
                 .hosted_sandbox_type(sandbox.id)?
                 .map(|(id, revision)| crate::backup::SnapshotType { id, revision });

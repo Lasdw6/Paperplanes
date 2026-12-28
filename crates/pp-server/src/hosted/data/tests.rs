@@ -165,7 +165,7 @@ fn seed(store: &mut Store, fixture: &Value, target: &wire::Target, jkt: Option<S
         .publish_hosted(
             &attempt,
             &HostedRecord {
-                boot_id: None,
+                boot_id: crate::machine_boot_id(),
                 sandbox,
                 grant: Some(grant),
                 expires_at_ms,
@@ -530,6 +530,93 @@ fn signed_negative_payloads_reach_the_production_verifier() {
     invalid_proof.htu = file_path.clone();
     let proof = client.sign(&proof_header, &invalid_proof).unwrap();
     assert_eq!(code(&mut store, &valid_token, &proof), None);
+}
+
+#[test]
+fn boot_confirmation_fences_data_until_the_current_boot_is_acknowledged() {
+    let Some(current) = crate::machine_boot_id() else {
+        return;
+    };
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let mut store = Store::in_memory("local").unwrap();
+    seed(&mut store, &fixtures, &grant.target, None, EPOCH * 1000);
+    assert!(
+        store
+            .confirm_placement(&grant.target, Uuid::new_v4())
+            .unwrap()
+    );
+    let failure = live_record(&store, &grant.target, EPOCH * 1000)
+        .err()
+        .unwrap();
+    assert_eq!(failure.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failure.3.as_deref(), Some("waiting_for_boot_confirmation"));
+    assert!(store.confirm_placement(&grant.target, current).unwrap());
+    assert!(live_record(&store, &grant.target, EPOCH * 1000).is_ok());
+}
+
+#[test]
+fn superseded_host_reveals_the_move_only_to_a_valid_key() {
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let target = grant.target;
+    let (_, signer, jwk) = new_key();
+    let (_, client, client_jwk) = new_key();
+    let verifier = Verifier::new(trust(new_key().2)).unwrap();
+    let mut store = Store::in_memory("local").unwrap();
+    let jkt = jws::thumbprint(&client_jwk);
+    seed(
+        &mut store,
+        &fixtures,
+        &target,
+        Some(jkt.clone()),
+        EPOCH * 1000,
+    );
+    install(&mut store, &target, jwk);
+    let header: wire::BootstrapHeader = sample(&fixtures, "BootstrapHeader");
+    let mut claims: wire::TokenClaims = sample(&fixtures, "TokenClaims");
+    claims.cnf.jkt = jkt;
+    let token = signer.sign(&header, &claims).unwrap();
+    let path = format!("{ORIGIN}{PREFIX}{}/files", target.sandbox_id);
+    let successor = wire::Target {
+        generation: target.generation + 1,
+        host_id: "successor-host".into(),
+        ..target.clone()
+    };
+    store.supersede_placement(&target, &successor).unwrap();
+    let proof = sign_proof(
+        &client,
+        &client_jwk,
+        "GET",
+        &path,
+        EPOCH,
+        Some(&token),
+        None,
+    );
+    let authorize = |store: &mut Store, proof| {
+        verifier
+            .authorize(
+                store,
+                &target,
+                DataProof {
+                    token: &token,
+                    proof,
+                    destination: Destination {
+                        method: "GET",
+                        htu: &path,
+                    },
+                    operation: wire::DataOperation::FilesRead,
+                    nonce: None,
+                },
+                EPOCH * 1000,
+            )
+            .err()
+            .unwrap()
+            .1
+    };
+    assert_eq!(authorize(&mut store, "invalid"), "not_found");
+    assert_eq!(authorize(&mut store, &proof), "sandbox_moved");
+    assert_eq!(authorize(&mut store, &proof), "not_found");
 }
 
 fn test_routers() -> HostedRouters {

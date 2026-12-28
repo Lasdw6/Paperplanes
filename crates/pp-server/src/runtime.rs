@@ -1,6 +1,7 @@
 pub(crate) mod backup;
 pub(crate) mod hosted;
 mod idle_sleep;
+pub(crate) mod placement;
 pub(crate) mod sandbox_types;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
@@ -47,6 +48,8 @@ pub enum RuntimeError {
     StorageUnavailable,
     #[error("{0}")]
     BadRequest(&'static str),
+    #[error("{0}")]
+    Forbidden(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
     #[error("sandbox wake capacity exhausted")]
@@ -718,6 +721,11 @@ impl Runtime {
             return Ok(());
         }
         let result = if pending {
+            if self.read_store()?.pending_placement(sandbox.id)?.is_some() {
+                // A repeated signed order can recover the node's result. Generic
+                // create cleanup would discard the kept placement disk.
+                return Ok(());
+            }
             self.backend.delete(sandbox.id)?;
             self.cancel_pending_after_cleanup(sandbox.id)
         } else {
@@ -1141,6 +1149,21 @@ impl Runtime {
         self.wake_locked(sandbox, hosted, allow_memory_loss, None)
     }
 
+    pub(crate) fn wake_hosted(
+        &self,
+        target: &pp_api::hosted::Target,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        self.require_storage()?;
+        let id = target.sandbox_id;
+        let lock = self.sandbox_lock(id, "wake")?;
+        let _guard = lock.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        self.require_placement_boot(target)?;
+        let sandbox = self.power_target(id, true)?;
+        self.wait_for_idle_sleep(id, Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
+        self.wake_locked(sandbox, true, allow_memory_loss, None)
+    }
+
     fn wake_locked(
         &self,
         sandbox: Sandbox,
@@ -1149,8 +1172,16 @@ impl Runtime {
         deadline: Option<Instant>,
     ) -> Result<pp_api::power::WakeResult, RuntimeError> {
         let id = sandbox.id;
+        let generation = if hosted {
+            self.read_store()?
+                .hosted_target(id)?
+                .map(|target| target.generation)
+        } else {
+            None
+        };
         let request = NodeRequest::Wake {
             id,
+            generation: generation.filter(|generation| *generation > 1),
             allow_memory_loss: hosted || allow_memory_loss,
             management: hosted,
         };
@@ -1312,11 +1343,16 @@ impl Runtime {
         })
     }
 
-    pub(crate) fn wake_for_request(&self, id: Uuid) -> Result<(u64, bool), RuntimeError> {
+    pub(crate) fn wake_for_request(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<(u64, bool), RuntimeError> {
         let NodeReply::Woke(_) = self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss: true,
             management: false,
+            generation: (generation > 1).then_some(generation),
         })?
         else {
             return Err(VmmError::Driver("unexpected wake response".into()).into());
@@ -1487,6 +1523,7 @@ impl Runtime {
         &self,
         id: Uuid,
         request: Request,
+        generation: u64,
         queue_deadline_us: u64,
     ) -> Result<Reply, RuntimeError> {
         let result = match &self.backend {
@@ -1494,7 +1531,15 @@ impl Runtime {
                 .guest_async(id, request, queue_deadline_us)
                 .await
                 .map(NodeReply::Guest),
-            Backend::Node(node) => node.call_guest(id, request, queue_deadline_us).await,
+            Backend::Node(node) => {
+                node.call_guest(
+                    id,
+                    request,
+                    (generation > 1).then_some(generation),
+                    queue_deadline_us,
+                )
+                .await
+            }
         };
         match result? {
             NodeReply::Guest(Reply::NotFound) => {

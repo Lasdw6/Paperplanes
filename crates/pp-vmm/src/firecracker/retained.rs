@@ -23,6 +23,14 @@ struct BootDeadline {
     expires_at_ms: u64,
 }
 
+pub(super) fn placement_source_charge(path: &Path, id: Uuid) -> io::Result<u64> {
+    let record: RetainedDisk = read_json(&path.join(MARKER))?;
+    if record.sandbox_id != id {
+        return Err(io::Error::other("invalid retained placement source"));
+    }
+    Ok(record.disk_mib)
+}
+
 pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
     let path = jail.join(MARKER);
     match fs::symlink_metadata(&path) {
@@ -142,6 +150,66 @@ pub(super) fn held_recovery_lease(instances: &Path, sandbox: Uuid) -> io::Result
 }
 
 impl Firecracker {
+    pub(super) fn mark_placement_lease(
+        &self,
+        id: Uuid,
+        machine: &Arc<Machine>,
+        order: crate::PlacementLease,
+    ) -> Result<(), VmmError> {
+        if order.boot_id != self.boot_id || unix_millis()? >= order.lease.expires_at_ms {
+            return Err(VmmError::BootConfirmationRequired);
+        }
+        let record = RetainedDisk {
+            sandbox_id: id,
+            disk_mib: disk_mib(&machine.record.config.resources),
+            lease: Some(order.lease),
+            expired: false,
+            expiry_observed: false,
+            boot_deadline: None,
+        };
+        // Startup must recognize and fence this jail even if the node dies
+        // between starting Firecracker and attaching the watchdog.
+        write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
+        machine.hosted.store(true, Ordering::Release);
+        machine.retain_disk.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn arm_placement_lease(
+        &self,
+        id: Uuid,
+        machine: &Arc<Machine>,
+        order: crate::PlacementLease,
+    ) -> Result<(), VmmError> {
+        let remaining = order.maximum_expires_at_ms.saturating_sub(unix_millis()?);
+        let maximum = u32::try_from(remaining.div_ceil(1000))
+            .map_err(|error| driver_error(io::Error::other(error)))?;
+        let window = leases::LeaseWindow::new(maximum).map_err(driver_error)?;
+        let Some(cutoff) = window.deadline(order.lease) else {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "install placement lease",
+            });
+        };
+        if !self
+            .leases
+            .install(id, machine, window, order.lease)
+            .map_err(driver_error)?
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "install placement lease",
+            });
+        }
+        let path = machine.directory.join(MARKER);
+        let mut record: RetainedDisk = read_json(&path).map_err(driver_error)?;
+        record.boot_deadline = Some(BootDeadline {
+            boot_id: self.boot_id,
+            expires_at_ms: cutoff,
+        });
+        write_json(&path, &record).map_err(driver_error)
+    }
+
     pub(super) fn persist_initial_lease(
         &self,
         id: Uuid,
@@ -322,6 +390,23 @@ impl Firecracker {
         verify_disk_missing(id, &self.retained_dir, &self.instances(), tracked.as_ref())
             .map_err(driver_error)?;
         Ok(LeaseStatus::Missing)
+    }
+
+    pub(super) fn verify_no_placement_jail(&self, id: Uuid) -> Result<(), VmmError> {
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        let tracked = {
+            let machines = self.machines()?;
+            if machines.contains_key(&id) {
+                return Err(VmmError::InvalidState {
+                    id,
+                    operation: "verify placement retirement",
+                });
+            }
+            machines.values().map(|machine| machine.record.id).collect()
+        };
+        let instances = self.instances();
+        verify_quarantined_disk_missing(id, &instances, true).map_err(driver_error)?;
+        verify_no_untracked_jail(id, &instances, &tracked).map_err(driver_error)
     }
 
     fn archived_disk(&self, id: Uuid) -> Result<Option<RetainedDisk>, VmmError> {
@@ -521,6 +606,7 @@ fn verify_disk_missing(
         &dir,
         &dir.with_extension("deleting"),
         &dir.with_extension("delete.json"),
+        &dir.with_extension("placement-source"),
         &instances.join(name),
     ] {
         match fs::symlink_metadata(path) {
@@ -533,6 +619,10 @@ fn verify_disk_missing(
     let Some(tracked) = tracked else {
         return Ok(());
     };
+    verify_no_untracked_jail(id, instances, tracked)
+}
+
+fn verify_no_untracked_jail(id: Uuid, instances: &Path, tracked: &HashSet<Uuid>) -> io::Result<()> {
     // A recovered jail can have a different physical UUID from the sandbox.
     // An untracked jail with a missing owner cannot establish absent storage.
     for (physical, jail) in vm_entries(instances)? {
@@ -649,6 +739,7 @@ pub(super) fn recover_retained(
             )?;
         }
     }
+    super::placement::recover_sources(retained)?;
     disk_usage(retained)
 }
 

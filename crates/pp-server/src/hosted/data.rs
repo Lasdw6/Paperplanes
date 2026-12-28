@@ -179,7 +179,11 @@ pub fn hosted_routers(
         ));
     }
     let verifier = Verifier::new(config.trust)?;
-    let state = lifecycle_state(
+    let placements = node
+        .as_ref()
+        .and_then(NodeClient::placement_boot_id)
+        .is_some_and(|boot| crate::machine_boot_id() == Some(boot));
+    let mut state = lifecycle_state(
         store,
         profiles,
         node,
@@ -187,6 +191,7 @@ pub fn hosted_routers(
         config.enrollment,
         config.management,
     )?;
+    state.placements = placements;
     let pin = runtime::hosted::fingerprint(&(
         &state.enrollment.trust_root_id,
         &verifier.bootstrap_issuer,
@@ -318,7 +323,7 @@ impl DataState {
                 if pp_vmm::retained_cutover_held() {
                     return Err(DataFailure::wake_queue("runtime_upgrade"));
                 }
-                match runtime.wake_for_request(id) {
+                match runtime.wake_for_request(id, access.grant.target.generation) {
                     Ok(ready) => Ok(Ok(ready)),
                     Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(Err("waking")),
                     Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => Ok(Err("no_room")),
@@ -389,6 +394,7 @@ impl DataState {
         let id = access.grant.target.sandbox_id;
         let exec = matches!(request, GuestRequest::Exec { .. });
         let token_deadline = access.expires_at_ms;
+        let generation = access.grant.target.generation;
         let token_until = tokio::time::Instant::now()
             + Duration::from_millis(token_deadline.saturating_sub(now_ms()?));
         let dispatch_by = wake
@@ -480,6 +486,7 @@ impl DataState {
             self.host.app.runtime.authorized_guest(
                 id,
                 request,
+                generation,
                 permit.deadline_us.min(dispatch_deadline_us),
             ),
         )
@@ -524,6 +531,9 @@ fn check_live_access(
 ) -> Result<u64, DataFailure> {
     if require_token && now >= access.expires_at_ms {
         return Err(DataFailure::TOKEN);
+    }
+    if store.placement_superseded(&access.grant.target)? {
+        return Err(DataFailure::MOVED);
     }
     let record = live_record(store, &access.grant.target, now)?;
     if store.hosted_grant_revoked(&access.grant, access.signer.as_deref())? {
@@ -910,6 +920,7 @@ impl DataFailure {
         "Resource not found",
         None,
     );
+    const MOVED: Self = Self(StatusCode::GONE, "sandbox_moved", "Sandbox moved", None);
     const EXPIRED: Self = Self(StatusCode::GONE, "lease_expired", "Lease expired", None);
     const INVALID: Self = Self(
         StatusCode::BAD_REQUEST,

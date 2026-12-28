@@ -145,7 +145,10 @@ impl Firecracker {
         Ok((disk, layout, captured_at_ms))
     }
 
-    fn capture_retained_backup(&self, id: Uuid) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
+    pub(super) fn capture_retained_backup(
+        &self,
+        id: Uuid,
+    ) -> Result<(BackupDisk, DiskLayout, u64), VmmError> {
         if crate::retained_cutover_held() {
             return Err(VmmError::Driver(
                 "retained disk cutover hold is active".into(),
@@ -174,9 +177,21 @@ impl Firecracker {
         &self,
         id: Uuid,
         config: &MachineConfig,
+        disk: BackupDisk,
+        layout: &DiskLayout,
+        check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        self.allocate_portable_disk(id, config, disk, layout, check, None)
+    }
+
+    pub(super) fn allocate_portable_disk(
+        &self,
+        id: Uuid,
+        config: &MachineConfig,
         mut disk: BackupDisk,
         layout: &DiskLayout,
         check: CreateCheck<'_>,
+        order: Option<crate::PlacementLease>,
     ) -> Result<(), VmmError> {
         let config = if layout.base_sha256.is_some() {
             self.configure_warm_root(config.clone())?
@@ -199,7 +214,7 @@ impl Firecracker {
             None,
             check,
         )?;
-        self.start_checked(id, check)
+        self.start_disk_machine(id, check, order)
     }
 }
 

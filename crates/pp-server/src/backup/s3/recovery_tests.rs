@@ -232,6 +232,9 @@ impl pp_vmm::Vmm for RetainedCaptureNode {
 }
 
 #[cfg(target_os = "linux")]
+mod placement;
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_replaces_a_lost_bucket_after_retained_cutover() {
@@ -722,7 +725,7 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
         assert!(entry.owner.is_none());
         entry.owner = Some(BackupOwner {
             host_id: DEAD_HOST.into(),
-            boot_id: None,
+            boot_id: crate::machine_boot_id(),
             process: None,
         });
         let proof = signed_evidence(&store, &entry, json!({"kind":"stopped"}), &key);

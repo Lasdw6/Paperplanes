@@ -1,0 +1,318 @@
+use super::*;
+use crate::{HostedEnrollment, HostedProfile, RuntimeToken, node::NodeClient, runtime::Runtime};
+use pp_api::{hosted as wire, placement as order};
+use pp_store::Store;
+use pp_vmm::{
+    Vmm,
+    firecracker::{DiskBudget, Firecracker, HostLimits},
+};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+    sync::Arc,
+    time::Instant,
+};
+
+fn exec(vmm: &dyn Vmm, id: Uuid, script: &str) -> String {
+    let pp_guest::Reply::Exec(reply) = vmm
+        .guest(
+            id,
+            pp_guest::Request::exec(pp_api::ExecRequest {
+                argv: vec!["/bin/sh".into(), "-ec".into(), script.into()],
+                timeout_ms: Some(5_000),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected guest result")
+    };
+    assert_eq!(reply.result.exit_code, 0, "{}", reply.result.stderr);
+    reply.result.stdout
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local MinIO, Firecracker, KVM and an isolated root-owned test fixture"]
+async fn minio_same_id_restore_from_committed_snapshot() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory =
+        PathBuf::from(std::env::var_os("PP_WARM_POOL_TEST_DIR").expect("isolated fixture"));
+    let store = create_bucket().await;
+    let service = Arc::new(BackupService::new(
+        Some(store.clone()),
+        Policy::default(),
+        500 * crate::backup::MIB,
+        500 * crate::backup::MIB,
+        DEFAULT_FULL_VERIFY,
+        DEFAULT_COORDINATION_STALE_SECONDS,
+    ));
+    let vmm = Arc::new(
+        Firecracker::open(
+            &directory.join("assets"),
+            &directory.join("state"),
+            &directory.join("s"),
+            &directory.join("db"),
+            &PathBuf::from(std::env::var_os("PP_WARM_POOL_TEST_JAILER").unwrap()),
+            &PathBuf::from(std::env::var_os("PP_WARM_POOL_TEST_FIRECRACKER").unwrap()),
+            HostLimits {
+                max_sandboxes: NonZeroU32::new(2).unwrap(),
+                oversubscription: Default::default(),
+                memory_reserve_mib: 0,
+                disk_reserve_mib: 0,
+                disk_budget: DiskBudget {
+                    bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
+                    read_mib_per_sec: None,
+                    write_mib_per_sec: None,
+                    read_iops: None,
+                    write_iops: None,
+                    burst_credit_mib: 3_072,
+                    peak_mib_per_sec: None,
+                    ops_per_sec: None,
+                    active_sandboxes: NonZeroU32::new(2).unwrap(),
+                    max_weight_vcpus: NonZeroU16::MIN,
+                },
+                network_setup_concurrency: NonZeroUsize::MIN,
+            },
+        )
+        .unwrap(),
+    );
+    let mut profile = pp_profile::built_in_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "agent")
+        .unwrap();
+    profile.start = pp_profile::StartMode::Cold;
+    profile.resources.memory_mb = NonZeroU32::new(512).unwrap();
+    let image_mib = std::fs::metadata(directory.join("assets/agent-rootfs.ext4"))
+        .unwrap()
+        .len()
+        .div_ceil(crate::backup::MIB);
+    profile.resources.disk_mb = NonZeroU32::new(u32::try_from(image_mib).unwrap()).unwrap();
+    let id = Uuid::new_v4();
+    let (snapshot, profile) = tokio::task::spawn_blocking({
+        let vmm = Arc::clone(&vmm);
+        let service = Arc::clone(&service);
+        move || {
+            let config = crate::node::machine_config(vmm.as_ref(), &profile).unwrap();
+            vmm.create(id, &config).unwrap();
+            vmm.start(id).unwrap();
+            exec(
+                vmm.as_ref(),
+                id,
+                "printf from-snapshot > /root/placement-file; sync",
+            );
+            let (mut disk, layout, captured_at_ms) = vmm.capture_disk(id).unwrap();
+            let mut manifest = manifest();
+            manifest.account_id = Some(ACCOUNT.into());
+            manifest.source.id = id;
+            manifest.source.profile_id = profile.id.clone();
+            manifest.guest = profile.guest.clone();
+            manifest.disk = layout;
+            manifest.captured_at_ms = captured_at_ms;
+            manifest.chunks.clear();
+            service
+                .upload(
+                    disk.file.as_file_mut(),
+                    &mut manifest,
+                    None,
+                    Some(&crate::backup::CapturePlacement {
+                        generation: NonZeroU64::new(2).unwrap(),
+                        host_id: DEAD_HOST.into(),
+                    }),
+                )
+                .unwrap();
+            vmm.delete(id).unwrap();
+            (manifest.id, profile)
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .manifest_for_generation(snapshot, Some(id), NonZeroU64::MIN)
+            .await,
+        Err(BackupError::Missing)
+    ));
+    let (saved, _) = store
+        .manifest_for_generation(snapshot, Some(id), NonZeroU64::new(2).unwrap())
+        .await
+        .unwrap();
+    assert!(!saved.chunks.is_empty());
+
+    let path = directory.join("node.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let router = crate::node::node_router_with_backup(
+        vmm.clone(),
+        RuntimeToken::new("node-fixture").unwrap(),
+        Some(service),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let node = NodeClient::new(path, uid, "node-fixture".into()).unwrap();
+        let profile_id = profile.id.clone();
+        let runtime = Runtime::new(
+            Store::open(&directory.join("db/placements.sqlite"), "local").unwrap(),
+            &[profile],
+            Some(node),
+            NonZeroU32::new(2).unwrap(),
+        )
+        .unwrap();
+        let enrollment = HostedEnrollment {
+            account_id: ACCOUNT.into(),
+            host_id: "replacement".into(),
+            data_origin: "https://host.example".into(),
+            trust_root_id: "root".into(),
+            profiles: BTreeMap::from([(
+                profile_id.clone(),
+                HostedProfile {
+                    revision: "rev-1".into(),
+                    lease: wire::LeasePolicy {
+                        default_seconds: 120,
+                        maximum_seconds: 300,
+                    },
+                },
+            )]),
+            retained_disk_limit_mib: NonZeroU32::MAX,
+            release_finished_disks: false,
+        };
+        runtime.pin_hosted(&enrollment).unwrap();
+        let target = wire::Target {
+            account_id: ACCOUNT.into(),
+            host_id: "replacement".into(),
+            sandbox_id: id,
+            generation: 3,
+        };
+        let now = crate::runtime::now_ms().unwrap();
+        let timestamp = crate::runtime::hosted::from_ms;
+        let claims = order::Claims {
+            iss: "https://authority.example".into(),
+            aud: order::AUDIENCE.into(),
+            iat: now / 1000,
+            exp: now / 1000 + 180,
+            target: target.clone(),
+            boot_id: crate::machine_boot_id().unwrap(),
+            order: order::Place {
+                operation_id: "restore-snapshot".into(),
+                profile_id: profile_id.clone(),
+                profile_revision: "rev-1".into(),
+                source: order::Source::Snapshot {
+                    snapshot_id: snapshot,
+                    generation: 2,
+                },
+                predecessor: wire::Target {
+                    host_id: DEAD_HOST.into(),
+                    generation: 2,
+                    ..target.clone()
+                },
+                fence: order::Fence::RuntimeReleased {
+                    evidence_id: "retired-receipt".into(),
+                },
+                revision_floor: 8,
+                lease_expires_at: timestamp(now + 180_000).unwrap(),
+                lease_maximum_at: timestamp(now + 240_000).unwrap(),
+                metadata: BTreeMap::new(),
+                binding: None,
+            },
+        };
+        let run = |claims| {
+            runtime
+                .place(
+                    &enrollment,
+                    claims,
+                    wire::Budget {
+                        deadline_ms: now + 120_000,
+                        remaining_ms: 120_000,
+                    },
+                    Instant::now() + Duration::from_secs(120),
+                )
+                .unwrap()
+        };
+        let first = run(claims.clone());
+        assert!(
+            matches!(&first, wire::CreateOutcome::Ready { sandbox, .. }
+            if sandbox.target == target && sandbox.revision == 9),
+            "{first:?}"
+        );
+        assert_eq!(run(claims), first);
+        assert_eq!(
+            exec(vmm.as_ref(), id, "cat /root/placement-file"),
+            "from-snapshot"
+        );
+        assert!(vmm.check_placement_guest(id, 2).is_err());
+        runtime
+            .supersede_placement(
+                &target,
+                &wire::Target {
+                    host_id: "next-host".into(),
+                    generation: 4,
+                    ..target.clone()
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            vmm.hosted_lease_status(id).unwrap(),
+            pp_vmm::LeaseStatus::Retired { .. }
+        ));
+        let budget = wire::Budget {
+            deadline_ms: crate::runtime::now_ms().unwrap() + 120_000,
+            remaining_ms: 120_000,
+        };
+        assert!(matches!(runtime.hosted_delete(wire::Delete {
+            target: target.clone(), operation_id: "delete-placement".into(),
+            originating_key_id: "fixture-key".into(), budget: budget.clone(),
+        }).unwrap(), wire::DeleteOutcome::Absent { target: deleted, .. } if deleted == target));
+        let copy = runtime
+            .hosted_create(
+                &enrollment,
+                wire::Create {
+                    attempt: wire::Attempt {
+                        account_id: ACCOUNT.into(),
+                        host_id: "replacement".into(),
+                        attempt_key: "copy-snapshot".into(),
+                        operation_id: "copy-snapshot".into(),
+                    },
+                    profile_id,
+                    profile_revision: "rev-1".into(),
+                    budget,
+                    metadata: BTreeMap::new(),
+                    timeout_seconds: None,
+                    binding: None,
+                },
+                Some(crate::runtime::backup::SnapshotSource {
+                    snapshot_id: snapshot,
+                    sandbox_id: id,
+                    profile_revision: None,
+                }),
+                Instant::now() + Duration::from_secs(120),
+            )
+            .unwrap();
+        let wire::CreateOutcome::Ready { sandbox, .. } = copy else {
+            panic!("copy failed: {copy:?}")
+        };
+        assert_ne!(sandbox.target.sandbox_id, id);
+        assert_eq!(sandbox.target.generation, 1);
+        assert_eq!(
+            exec(
+                vmm.as_ref(),
+                sandbox.target.sandbox_id,
+                "cat /root/placement-file"
+            ),
+            "from-snapshot"
+        );
+        vmm.delete(sandbox.target.sandbox_id).unwrap();
+    })
+    .await
+    .unwrap();
+    let pin = format!(
+        "{}/{id}/{snapshot}",
+        store.placement_key(PINS, &placement(id, 3))
+    );
+    assert!(
+        store.get(&pin, 1).await.is_ok(),
+        "source is pinned by the restored generation"
+    );
+    server.abort();
+}

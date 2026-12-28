@@ -103,6 +103,9 @@ impl From<RuntimeError> for HttpError {
                 "sandbox VM exited",
             ),
             RuntimeError::BadRequest(message) => Self::bad_request(message),
+            RuntimeError::Forbidden(message) => {
+                Self::new(StatusCode::FORBIDDEN, ErrorCode::Forbidden, message)
+            }
             RuntimeError::Store(pp_store::StoreError::InvalidVcpu(_)) => {
                 Self::bad_request(pp_profile::INVALID_VCPU_MESSAGE)
             }

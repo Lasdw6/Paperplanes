@@ -1,9 +1,12 @@
+mod placement;
+
 use super::*;
 use pp_store::JournalUpdate;
 use std::collections::HashSet;
 
 pub(super) fn router(state: DataState) -> Router {
     Router::new()
+        .merge(placement::router())
         .route("/hosted/v1/revocations", post(revoke))
         .route("/hosted/v1/signer-set", put(install))
         .route("/hosted/v1/local-revocations", post(local_revoke))

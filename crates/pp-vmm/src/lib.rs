@@ -353,6 +353,20 @@ pub struct VmLease {
     pub expires_at_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PlacementLease {
+    pub generation: u64,
+    pub boot_id: Uuid,
+    pub lease: VmLease,
+    pub maximum_expires_at_ms: u64,
+}
+
+pub enum PlacementPreparation {
+    New,
+    Ready(u64),
+    Stopped,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub enum LeaseStatus {
     Live,
@@ -512,6 +526,54 @@ pub trait Vmm: Send + Sync {
     fn has_failed_backup_resume(&self) -> bool {
         false
     }
+    fn placement_boot_id(&self) -> Option<Uuid> {
+        None
+    }
+
+    fn check_placement_guest(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+        if generation != 1 {
+            return Err(VmmError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    fn fence_placement(&self, _id: Uuid, _generation: u64) -> Result<(), VmmError> {
+        Err(VmmError::GuestUnavailable)
+    }
+
+    fn prepare_placement(
+        &self,
+        _id: Uuid,
+        _order: PlacementLease,
+        _retained: bool,
+    ) -> Result<PlacementPreparation, VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
+    fn stage_retained_placement(&self, _id: Uuid) -> Result<(BackupDisk, DiskLayout), VmmError> {
+        Err(VmmError::Driver("retained placement is unavailable".into()))
+    }
+
+    fn boot_placement_disk(
+        &self,
+        _id: Uuid,
+        _config: &MachineConfig,
+        _disk: BackupDisk,
+        _layout: &DiskLayout,
+        _order: PlacementLease,
+        _check: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
+    fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
+    fn supersede_placement(&self, _id: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::Driver("hosted placement is unavailable".into()))
+    }
+
     fn stage_backup_disk(&self, _bytes: u64) -> Result<BackupDisk, VmmError> {
         Err(VmmError::Driver(
             "portable disk restore is unavailable".into(),

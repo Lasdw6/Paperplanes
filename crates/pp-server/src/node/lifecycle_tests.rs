@@ -1739,6 +1739,7 @@ async fn node_admission_respects_the_guest_image_concurrency_limit() {
                             timeout_ms: None,
                             vm_stats: false,
                         },
+                        None,
                         create_clock_us() + 2_000_000,
                     )
                     .await
@@ -1753,7 +1754,7 @@ async fn node_admission_respects_the_guest_image_concurrency_limit() {
         };
         let reply = tokio::time::timeout(
             within,
-            client.call_guest(id, file(), create_clock_us() + 500_000),
+            client.call_guest(id, file(), None, create_clock_us() + 500_000),
         )
         .await
         .unwrap();
@@ -1770,7 +1771,7 @@ async fn node_admission_respects_the_guest_image_concurrency_limit() {
             .unwrap();
         assert!(matches!(
             client
-                .call_guest(id, file(), create_clock_us() + 500_000)
+                .call_guest(id, file(), None, create_clock_us() + 500_000)
                 .await,
             Ok(NodeReply::Guest(GuestReply::File(_))),
         ));
@@ -2273,7 +2274,10 @@ async fn hosted_data_wake_allows_disk_fallback_and_reports_boot() {
             NonZeroU32::MIN,
         )
         .unwrap();
-        assert_eq!(runtime.wake_for_request(Uuid::new_v4()).unwrap(), (2, true));
+        assert_eq!(
+            runtime.wake_for_request(Uuid::new_v4(), 1).unwrap(),
+            (2, true)
+        );
         assert!(accepted.load(Ordering::Acquire));
     })
     .await
@@ -3470,7 +3474,7 @@ async fn idle_hosted_delete_waits_for_the_request_wake_before_backup() {
     fixture.run(fixture.claim().await).await.unwrap();
     let (started, release) = IdleSleepFixture::hold_next(&fixture.control.wake_gate, id);
     let runtime = Arc::clone(&fixture.state.runtime);
-    let wake = spawn_blocking(move || runtime.wake_for_request(id));
+    let wake = spawn_blocking(move || runtime.wake_for_request(id, 1));
     tokio::time::timeout(Duration::from_secs(2), started)
         .await
         .unwrap()

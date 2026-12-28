@@ -1,3 +1,5 @@
+mod placement;
+
 use super::*;
 use crate::firecracker::{
     DiskBudget, HostLimits,

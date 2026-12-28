@@ -1429,9 +1429,23 @@ impl BackupService {
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
     ) -> Result<(), RestoreError> {
+        self.restore_with_placement(vmm, id, snapshot, hosted, profile, check, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_with_placement(
+        &self,
+        vmm: &dyn Vmm,
+        id: Uuid,
+        snapshot: Uuid,
+        hosted: Option<&HostedSource>,
+        profile: pp_profile::Profile,
+        check: CreateCheck<'_>,
+        placement: Option<(NonZeroU64, pp_vmm::PlacementLease)>,
+    ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
         let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
-        let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check);
+        let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check, placement);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
             Err(RestoreError::Backup(
@@ -1444,6 +1458,7 @@ impl BackupService {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restore_inner(
         &self,
         vmm: &dyn Vmm,
@@ -1452,6 +1467,7 @@ impl BackupService {
         hosted: Option<&HostedSource>,
         profile: pp_profile::Profile,
         check: CreateCheck<'_>,
+        placement: Option<(NonZeroU64, pp_vmm::PlacementLease)>,
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
@@ -1459,7 +1475,14 @@ impl BackupService {
             handle.block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))?;
         let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
-            let manifest = handle.block_on(store.manifest(snapshot, source))?;
+            let manifest = match placement {
+                Some((generation, _)) => {
+                    handle
+                        .block_on(store.manifest_for_generation(snapshot, source, generation))?
+                        .0
+                }
+                None => handle.block_on(store.manifest(snapshot, source))?,
+            };
             let compatible_type = match hosted {
                 Some(host) if let Some(revision) = &host.revision_switch => {
                     let target_matches = host.sandbox_type.as_ref().map_or_else(
@@ -1512,7 +1535,10 @@ impl BackupService {
                 handle.block_on(guard.pin_source(
                     &Placement {
                         sandbox_id: id,
-                        generation: INITIAL_GENERATION,
+                        generation: placement.map_or(INITIAL_GENERATION, |(_, order)| {
+                            NonZeroU64::new(order.generation)
+                                .expect("validated placement generation")
+                        }),
                     },
                     source,
                     snapshot,
@@ -1524,13 +1550,14 @@ impl BackupService {
         let (config, disk, layout) = staged?;
         release?;
         check.check()?;
-        vmm.create_from_disk(id, &config, disk, &layout, check)
-            .map_err(|error| match error {
-                VmmError::IncompatibleSnapshot(_) => {
-                    RestoreError::Backup(BackupError::Incompatible)
-                }
-                error => RestoreError::Driver(error),
-            })
+        match placement {
+            Some((_, order)) => vmm.boot_placement_disk(id, &config, disk, &layout, order, check),
+            None => vmm.create_from_disk(id, &config, disk, &layout, check),
+        }
+        .map_err(|error| match error {
+            VmmError::IncompatibleSnapshot(_) => RestoreError::Backup(BackupError::Incompatible),
+            error => RestoreError::Driver(error),
+        })
     }
 
     fn download(
@@ -1641,6 +1668,7 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
     Ok(())
 }
 
+#[derive(Debug)]
 pub(crate) enum RestoreError {
     DiskSizeMismatch,
     Backup(BackupError),
