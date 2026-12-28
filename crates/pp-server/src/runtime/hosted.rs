@@ -786,7 +786,7 @@ impl Runtime {
         deadline: Instant,
         release: bool,
     ) -> Result<bool, RuntimeError> {
-        use crate::backup::{Reply, Request};
+        use crate::backup::Reply;
         use pp_api::{BackupError, BackupStatus};
         use pp_vmm::LeaseStatus;
         let id = target.sandbox_id;
@@ -836,6 +836,8 @@ impl Runtime {
                 return Ok(false);
             }
             if store.hosted_backup_undecided(target)? {
+                // The policy at the first decision governs an undecided disk.
+                // Existing owed receipts survive later policy changes.
                 store.settle_hosted_backup_policy(target, on_stop)?;
             }
             (
@@ -861,20 +863,7 @@ impl Runtime {
         };
         let owed = on_stop || final_capture || (release && disk != HostedDisk::Retained);
         let captured = if let HostedDisk::Capture(Some(capture)) = disk {
-            let hosted = Some(crate::backup::HostedSource {
-                account_id: target.account_id.clone(),
-                sandbox_id: id,
-                sandbox_type: None,
-                revision_switch: None,
-                host_id: None,
-            });
-            match self.backup_call_until(
-                Request::Get {
-                    id: capture,
-                    hosted,
-                },
-                Some(deadline),
-            ) {
+            match self.get_hosted_capture(target, capture, deadline) {
                 Ok(Reply::Snapshot(snapshot))
                     if snapshot.status == BackupStatus::Complete && stopped_capture(&snapshot) =>
                 {
@@ -1000,7 +989,9 @@ impl Runtime {
         let target = store
             .hosted_target(id)?
             .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-        if store.has_hosted_final_capture(&target)? {
+        // An expiry recorded during a policy gap or cutover waits for the
+        // sweep's policy, even if policy has loaded by the time the VM retires.
+        if store.hosted_backup_undecided(&target)? || store.has_hosted_final_capture(&target)? {
             return Ok(());
         }
         drop(store);
@@ -1246,87 +1237,80 @@ impl Runtime {
         Ok(outcome)
     }
 
-    // A lost acknowledgement does not say whether the original disk is still
-    // being read. The node's delete also fences the read, including if the
-    // probe cannot return an answer.
-    fn wait_for_hosted_delete_capture(
+    fn get_hosted_capture(
         &self,
         target: &wire::Target,
-        mut capture: Option<Uuid>,
+        capture: Uuid,
         deadline: Instant,
-    ) -> Result<DeleteCapture, RuntimeError> {
-        use crate::backup::{HostedSource, Reply, Request};
+    ) -> Result<crate::backup::Reply, RuntimeError> {
+        use crate::backup::{HostedSource, Request};
+        self.backup_call_until(
+            Request::Get {
+                id: capture,
+                hosted: Some(HostedSource {
+                    account_id: target.account_id.clone(),
+                    sandbox_id: target.sandbox_id,
+                    sandbox_type: None,
+                    revision_switch: None,
+                    host_id: None,
+                }),
+            },
+            Some(deadline),
+        )
+    }
+
+    fn lookup_delete_capture(
+        &self,
+        target: &wire::Target,
+        capture: Uuid,
+        deadline: Instant,
+    ) -> DeleteCapture {
+        use crate::backup::Reply;
         use pp_api::{BackupError, BackupStatus};
-        let id = target.sandbox_id;
-        let mut probed = false;
-        let mut in_progress = false;
-        loop {
-            // Even a timed-out capture on the full RPC budget gets one short probe.
-            let rpc_deadline = if capture.is_none() && !probed {
-                probed = true;
-                deadline.max(Instant::now() + DISK_NODE_TIMEOUT)
-            } else {
-                deadline
-            };
-            let reply = match capture {
-                Some(capture) => self
-                    .backup_call_until(
-                        Request::Get {
-                            id: capture,
-                            hosted: Some(HostedSource {
-                                account_id: target.account_id.clone(),
-                                sandbox_id: id,
-                                host_id: None,
-                            }),
-                        },
-                        Some(rpc_deadline),
-                    )
-                    .map(NodeReply::Backup),
-                None => self.hosted_disk_node(
-                    NodeRequest::ReleaseHostedDisk {
-                        id,
-                        captured: false,
-                        probe_only: true,
-                    },
-                    rpc_deadline,
-                ),
-            };
-            match reply {
-                Ok(NodeReply::Backup(Reply::Snapshot(snapshot))) if snapshot.source.id == id => {
-                    match snapshot.status {
-                        BackupStatus::Complete if snapshot.source.state == SandboxState::Dead => {
-                            return Ok(DeleteCapture::Complete);
-                        }
-                        BackupStatus::Pending => {
-                            in_progress = true;
-                            capture = Some(snapshot.id);
-                        }
-                        _ => return Ok(DeleteCapture::Missing),
+        match self.get_hosted_capture(target, capture, deadline) {
+            Ok(Reply::Snapshot(snapshot)) if snapshot.source.id == target.sandbox_id => {
+                match snapshot.status {
+                    BackupStatus::Complete if snapshot.source.state == SandboxState::Dead => {
+                        DeleteCapture::Complete
                     }
+                    BackupStatus::Pending => DeleteCapture::Pending(capture),
+                    _ => DeleteCapture::Missing,
                 }
-                Ok(NodeReply::LeaseUpdated(false))
-                | Err(RuntimeError::Backup(BackupError::Missing)) => {
-                    return Ok(DeleteCapture::Missing);
-                }
-                Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
-                    in_progress = true;
-                    capture = None;
-                }
-                _ if capture.is_some() => {
-                    capture = None;
-                    continue;
-                }
-                _ if in_progress => {}
-                _ => return Ok(DeleteCapture::Unknown),
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RuntimeError::Backup(BackupError::Busy));
+            Err(RuntimeError::Backup(BackupError::Missing)) => DeleteCapture::Missing,
+            _ => DeleteCapture::Unknown,
+        }
+    }
+
+    fn probe_delete_capture(&self, target: &wire::Target, deadline: Instant) -> DeleteCapture {
+        use crate::backup::Reply;
+        use pp_api::BackupStatus;
+        let id = target.sandbox_id;
+        match self.hosted_disk_node(
+            NodeRequest::ReleaseHostedDisk {
+                id,
+                captured: false,
+                probe_only: true,
+            },
+            deadline,
+        ) {
+            Ok(NodeReply::Backup(Reply::Snapshot(snapshot))) if snapshot.source.id == id => {
+                match snapshot.status {
+                    BackupStatus::Pending => DeleteCapture::Pending(snapshot.id),
+                    BackupStatus::Complete => {
+                        // The probe can return a local index entry. Read the manifest
+                        // separately before trusting that the backup still exists.
+                        match self.lookup_delete_capture(target, snapshot.id, deadline) {
+                            DeleteCapture::Missing => DeleteCapture::MissingManifest,
+                            status => status,
+                        }
+                    }
+                    _ => DeleteCapture::Missing,
+                }
             }
-            thread::sleep((deadline - now).min(Duration::from_millis(200)));
-            if Instant::now() >= deadline {
-                return Err(RuntimeError::Backup(BackupError::Busy));
-            }
+            Ok(NodeReply::LeaseUpdated(false)) => DeleteCapture::Missing,
+            Err(RuntimeError::Driver(VmmError::SleepBusy)) => DeleteCapture::Reading,
+            _ => DeleteCapture::Unknown,
         }
     }
 
@@ -1337,32 +1321,51 @@ impl Runtime {
         disk: HostedDisk,
         deadline: Instant,
         owed: bool,
-    ) -> Result<(), RuntimeError> {
-        if sandbox.state != SandboxState::Dead {
-            return self.capture_before_stop(sandbox, deadline, owed);
-        }
-        let capture = match disk {
-            HostedDisk::Capture(id) => id,
-            _ => None,
-        };
-        match self.wait_for_hosted_delete_capture(target, capture, deadline)? {
-            DeleteCapture::Complete => return Ok(()),
-            DeleteCapture::Unknown => {
-                tracing::warn!(sandbox = %sandbox.id, "could not verify final backup before delete");
-                return Ok(());
+    ) {
+        let id = sandbox.id;
+        if sandbox.state == SandboxState::Dead {
+            let mut status = match disk {
+                HostedDisk::Capture(Some(capture)) => {
+                    self.lookup_delete_capture(target, capture, deadline)
+                }
+                _ => self.probe_delete_capture(target, deadline),
+            };
+            while let DeleteCapture::Pending(capture) = status {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    // Upload uses the staged copy. The node still checks for a
+                    // reader of the live disk when it handles Delete.
+                    return;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(200)));
+                if Instant::now() >= deadline {
+                    return;
+                }
+                status = self.lookup_delete_capture(target, capture, deadline);
+                if status == DeleteCapture::Missing {
+                    status = DeleteCapture::Unknown;
+                }
             }
-            DeleteCapture::Missing => {}
+            match status {
+                DeleteCapture::Complete | DeleteCapture::Reading => return,
+                DeleteCapture::MissingManifest | DeleteCapture::Unknown => {
+                    status.warn_unverified(id);
+                    return;
+                }
+                DeleteCapture::Missing | DeleteCapture::Pending(_) => {}
+            }
         }
         match self.capture_before_stop(sandbox, deadline, owed) {
             Err(RuntimeError::Driver(VmmError::CaptureUnconfirmed)) => {
-                if self.wait_for_hosted_delete_capture(target, None, deadline)?
-                    != DeleteCapture::Complete
-                {
-                    tracing::warn!(sandbox = %sandbox.id, "final backup unconfirmed before delete");
-                }
-                Ok(())
+                // Get one answer even when the capture used the request budget.
+                // Delete itself decides whether a reader still holds this disk.
+                self.probe_delete_capture(target, Instant::now() + DISK_NODE_TIMEOUT)
+                    .warn_unverified(id);
             }
-            result => result,
+            Err(RuntimeError::Backup(pp_api::BackupError::Busy)) | Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(sandbox = %id, %error, "could not verify final backup before delete");
+            }
         }
     }
 
@@ -1409,21 +1412,18 @@ impl Runtime {
         if Instant::now() >= deadline {
             return Ok(reject("deadline_exceeded"));
         }
-        if store.hosted_backup_undecided(&request.target)? {
-            let policy = self
-                .loaded_backup_policy()
-                .ok_or(RuntimeError::Backup(pp_api::BackupError::Busy))?;
-            store.settle_hosted_backup_policy(&request.target, policy.hosted && policy.on_stop)?;
-        }
+        let policy = self.loaded_backup_policy();
         let disk = store.hosted_disk(&request.target)?;
-        let policy = self.backup_policy();
         let owed = matches!(
             record.sandbox.state,
             wire::SandboxState::Expired | wire::SandboxState::Stopped
         ) && matches!(disk, HostedDisk::Capture(_))
             && store.has_hosted_final_capture(&request.target)?;
+        if policy.is_none() && !disk.is_released() {
+            tracing::warn!(sandbox = %id, "backup policy unavailable before delete; final backup skipped");
+        }
         let backup_due = !disk.is_released()
-            && (owed || (policy.hosted && policy.on_stop))
+            && policy.is_some_and(|policy| owed || (policy.hosted && policy.on_stop))
             && !store.hosted_disk_backup_confirmed(&request.target, disk)?;
         let sandbox = if backup_due {
             store.sandbox(id)?.map(|(sandbox, _)| sandbox)
@@ -1452,7 +1452,7 @@ impl Runtime {
                     disk,
                     wait_deadline,
                     owed,
-                )?;
+                );
             }
             ensure_hosted_delete_unheld()?;
             self.backend.delete(id).map_err(|error| {
@@ -1518,8 +1518,25 @@ impl Runtime {
 #[derive(PartialEq)]
 enum DeleteCapture {
     Complete,
+    Reading,
+    Pending(Uuid),
     Missing,
+    MissingManifest,
     Unknown,
+}
+
+impl DeleteCapture {
+    fn warn_unverified(self, id: Uuid) {
+        match self {
+            Self::Missing | Self::MissingManifest => {
+                tracing::warn!(sandbox = %id, "final backup missing before delete");
+            }
+            Self::Unknown => {
+                tracing::warn!(sandbox = %id, "could not verify final backup before delete");
+            }
+            Self::Complete | Self::Reading | Self::Pending(_) => {}
+        }
+    }
 }
 
 fn ensure_hosted_delete_unheld() -> Result<(), RuntimeError> {

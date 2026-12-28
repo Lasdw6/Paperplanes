@@ -458,3 +458,31 @@ fn node_startup_recovers_after_the_damaged_archive_is_moved_aside() {
     assert_eq!(fs::read(moved.join(MARKER)).unwrap(), b"corrupt");
     assert_eq!(fs::read(good_archive.join("disk")).unwrap(), DISK);
 }
+
+#[test]
+fn deleting_retained_disk_keeps_the_staged_backup_readable() {
+    use std::io::{Read, Seek, Write};
+
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    fs::create_dir_all(driver.instances()).unwrap();
+    fs::create_dir(&driver.snapshots).unwrap();
+    let id = Uuid::new_v4();
+    let archive = driver.retained_dir.join(id.to_string());
+    seed_archive(&archive, id);
+    let mut staged = driver.backup_disk(DISK.len() as u64).unwrap();
+    // Populate the same staging directory used for captures without requiring
+    // reflink support from the unit test filesystem.
+    staged
+        .file
+        .write_all(&fs::read(archive.join("disk")).unwrap())
+        .unwrap();
+    staged.file.rewind().unwrap();
+
+    driver.delete(id).unwrap();
+    assert!(!archive.exists());
+    assert_eq!(fs::read(staged.file.path()).unwrap(), DISK);
+    let mut upload = Vec::new();
+    staged.file.read_to_end(&mut upload).unwrap();
+    assert_eq!(upload, DISK);
+}
