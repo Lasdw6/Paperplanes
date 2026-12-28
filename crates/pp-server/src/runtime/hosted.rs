@@ -1273,6 +1273,7 @@ impl Runtime {
                     BackupStatus::Complete if snapshot.source.state == SandboxState::Dead => {
                         DeleteCapture::Complete
                     }
+                    BackupStatus::Complete => DeleteCapture::NonFinal,
                     BackupStatus::Pending => DeleteCapture::Pending(capture),
                     _ => DeleteCapture::Missing,
                 }
@@ -1352,7 +1353,8 @@ impl Runtime {
                     status.warn_unverified(id);
                     return;
                 }
-                DeleteCapture::Missing | DeleteCapture::Pending(_) => {}
+                DeleteCapture::NonFinal if Instant::now() >= deadline => return,
+                DeleteCapture::Missing | DeleteCapture::NonFinal | DeleteCapture::Pending(_) => {}
             }
         }
         match self.capture_before_stop(sandbox, deadline, owed) {
@@ -1518,6 +1520,7 @@ impl Runtime {
 #[derive(PartialEq)]
 enum DeleteCapture {
     Complete,
+    NonFinal,
     Reading,
     Pending(Uuid),
     Missing,
@@ -1528,7 +1531,7 @@ enum DeleteCapture {
 impl DeleteCapture {
     fn warn_unverified(self, id: Uuid) {
         match self {
-            Self::Missing | Self::MissingManifest => {
+            Self::Missing | Self::MissingManifest | Self::NonFinal => {
                 tracing::warn!(sandbox = %id, "final backup missing before delete");
             }
             Self::Unknown => {
