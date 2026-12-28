@@ -79,7 +79,11 @@ pub(in crate::firecracker) fn verify(
             format_version: SNAPSHOT_FORMAT_VERSION.into(),
             vmm: "firecracker".into(),
             vmm_version: FIRECRACKER_VERSION.into(),
-            cpu_model: host_cpu_model()?,
+            cpu_model: if rollback {
+                String::new()
+            } else {
+                host_cpu_model()?
+            },
         },
         firecracker,
         verify_data,
@@ -94,9 +98,22 @@ pub(in crate::firecracker) fn verify(
         let entry = entry?;
         let path = entry.path();
         let filename = entry.file_name();
-        if filename.to_string_lossy().contains(".quarantined-")
-            || filename.to_string_lossy().ends_with(".deleting")
-        {
+        if filename.to_string_lossy().ends_with(".held-recovery") {
+            continue;
+        }
+        if filename.to_string_lossy().ends_with(".deleting") {
+            match fs::symlink_metadata(path.join(JOURNAL)) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        format!("sleeping jail removal in progress: {}", path.display()),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if filename.to_string_lossy().contains(".quarantined-") {
             if read_journal(&path)?.is_some_and(|journal| journal.phase != Phase::Awake) {
                 return Err(io::Error::other(format!(
                     "unresolved sleep checkpoint in {}; see the isolated-jail recovery steps in docs/sleep-wake.md",
@@ -184,26 +201,43 @@ impl CheckpointCheck {
         let lease = journal
             .lease
             .ok_or_else(|| io::Error::other("missing hosted lease"))?;
-        let boot = if self.rollback {
+        let rebooted = self.rollback && journal.compatibility.boot_id != self.boot;
+        let boot = if rebooted {
             journal.compatibility.boot_id
         } else {
             self.boot
         };
-        if retained::held_sleep_lease(path, boot)?
-            != Some((journal.id, lease.lease, lease.boot_ms, reserved_mib))
+        let marker = retained::held_sleep_lease(path, boot)?;
+        if marker.is_some_and(|(id, record, _, disk)| {
+            id == journal.id && disk == reserved_mib && record.revision != lease.lease.revision
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "hosted lease update in progress",
+            ));
+        }
+        if marker != Some((journal.id, lease.lease, lease.boot_ms, reserved_mib))
             || lease.window.deadline(lease.lease) != Some(lease.boot_ms)
         {
             return Err(io::Error::other("checkpoint and lease marker disagree"));
         }
-        if journal.compatibility
-            != Compatibility::current(
-                boot,
-                &self.metadata,
-                &self.firecracker,
-                &record.root,
-                false,
-                record.config.image.agent_protocol,
-            )?
+        if !rebooted
+            && journal.compatibility
+                != Compatibility::current(
+                    boot,
+                    &SnapshotMetadata {
+                        cpu_model: if self.rollback {
+                            host_cpu_model()?
+                        } else {
+                            self.metadata.cpu_model.clone()
+                        },
+                        ..self.metadata.clone()
+                    },
+                    &self.firecracker,
+                    &record.root,
+                    false,
+                    record.config.image.agent_protocol,
+                )?
         {
             return Err(io::Error::other(
                 "checkpoint reader, Firecracker, CPU, boot or guest kernel differs",
@@ -219,10 +253,22 @@ impl CheckpointCheck {
             (path.join("vm.json"), true),
             (path.join("retain.json"), true),
             (disk, true),
+        ];
+        if rebooted {
+            // The old image cannot resume. Keep its journal and boot ID for
+            // placement confirmation. Verify the writable disk and its owner.
+            let files = directory_paths
+                .iter()
+                .map(|(file, private)| file_evidence(file, *private))
+                .collect::<io::Result<_>>()?;
+            let proof = checkpoint_evidence(journal, lease.lease, &record, 0, files);
+            return Ok((record, proof));
+        }
+        directory_paths.extend([
             (record.root.join(KERNEL), false),
             (record.root.join(SLEEP_MEMORY), true),
             (record.root.join(SLEEP_VMSTATE), true),
-        ];
+        ]);
         if let Some(digest) = &record.config.image.rootfs_sha256 {
             let lower = record.root.join(rootfs::base_name(digest)?);
             let meta = fs::symlink_metadata(&lower)?;
@@ -470,6 +516,85 @@ mod tests {
         }
         .save(&jail)
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a root-owned sleep journal"]
+    fn wake_rejects_a_future_format_even_with_memory_loss_allowed() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let node = retained::hold_tests::fixture_driver(temp.path());
+        let mut journal: Journal = serde_json::from_str(include_str!("format-1.json")).unwrap();
+        journal.compatibility.checkpoint_format =
+            Some(super::super::super::SLEEP_CHECKPOINT_FORMAT + 1);
+        journal.compatibility.boot_id = node.boot_id;
+        journal.lease = None;
+        let id = journal.id;
+        let physical = Uuid::new_v4();
+        let directory = node.instances().join(physical.to_string());
+        let record = fixture_record(physical, id, &directory);
+        fs::create_dir_all(&record.root).unwrap();
+        journal.save(&directory).unwrap();
+        node.load_sleepers(vec![(record, journal)]).unwrap();
+        assert!(matches!(
+            node.wake(id, true),
+            Err(VmmError::SleepCheckpointIncompatible)
+        ));
+        assert_eq!(
+            read_journal(&directory).unwrap().unwrap().phase,
+            Phase::Asleep
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a root-owned sleeper recovery record"]
+    fn quarantined_sleeper_does_not_report_missing_or_release_its_disk() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let node = retained::hold_tests::fixture_driver(temp.path());
+        let id = Uuid::new_v4();
+        let directory = node.instances().join(format!("{id}.held-recovery"));
+        fs::create_dir_all(&directory).unwrap();
+        let lease = VmLease {
+            revision: 2,
+            expires_at_ms: crate::unix_millis().unwrap() + 60_000,
+        };
+        write_json(
+            &directory.join("held-recovery.json"),
+            &json!({"sandbox_id": id, "lease": lease}),
+        )
+        .unwrap();
+        assert_eq!(
+            node.hosted_lease_status(id).unwrap(),
+            LeaseStatus::Quarantined { expired: false }
+        );
+        assert!(!node.confirm_hosted_disk_missing(id).unwrap());
+        assert!(!node.release_hosted_disk(id).unwrap());
+        assert!(node.delete(id).is_err());
+        let expired = VmLease {
+            revision: 2,
+            expires_at_ms: 1,
+        };
+        write_json(
+            &directory.join("held-recovery.json"),
+            &json!({"sandbox_id": id, "lease": expired}),
+        )
+        .unwrap();
+        assert_eq!(
+            node.hosted_lease_status(id).unwrap(),
+            LeaseStatus::Quarantined { expired: true }
+        );
+        assert!(directory.is_dir());
+    }
+
+    #[test]
+    fn os_read_failure_from_the_sleep_journal_is_retryable() {
+        let io = io::Error::from_raw_os_error(libc::EIO);
+        let error = decode_journal(Err(io)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(is_storage_error(&error));
+        let damaged = decode_journal(Ok(b"corrupt journal".to_vec())).unwrap_err();
+        assert!(!is_storage_error(&damaged));
     }
 
     #[test]

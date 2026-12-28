@@ -235,6 +235,8 @@ enum Command {
         /// Report the verified sleep checkpoint protocol supported by this build.
         #[arg(long, conflicts_with_all = ["upgrade_compat", "retained_cutover_hold"])]
         sleep_cutover: bool,
+        #[arg(long)]
+        sleep_recovery: bool,
     },
 }
 
@@ -257,8 +259,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let targets = tracing_targets(std::env::var("RUST_LOG").as_deref().unwrap_or(""));
     let structured_stdout = matches!(&cli.command, Command::BackupGc { .. });
     #[cfg(target_os = "linux")]
-    let structured_stdout =
-        structured_stdout || matches!(&cli.command, Command::CheckSleepCutover { .. });
+    let sleep_verifier = matches!(&cli.command, Command::CheckSleepCutover { .. });
+    #[cfg(not(target_os = "linux"))]
+    let sleep_verifier = false;
+    let structured_stdout = structured_stdout || sleep_verifier;
     let log_writer = if structured_stdout {
         tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr)
     } else {
@@ -270,8 +274,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(log_writer)
-                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    .with_filter(tracing_subscriber::filter::filter_fn(move |metadata| {
                         !metadata.target().starts_with("aws_")
+                            && (!sleep_verifier || *metadata.level() <= tracing::Level::WARN)
                     })),
             )
             .with(targets),
@@ -676,7 +681,19 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             upgrade_compat,
             retained_cutover_hold,
             sleep_cutover,
+            sleep_recovery,
         } => {
+            if sleep_recovery {
+                println!(
+                    "{}",
+                    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                        1
+                    } else {
+                        0
+                    }
+                );
+                return Ok(());
+            }
             if sleep_cutover {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 println!("{}", pp_vmm::firecracker::SLEEP_CHECKPOINT_FORMAT);

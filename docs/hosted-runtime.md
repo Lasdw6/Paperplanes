@@ -230,6 +230,38 @@ also rolls back. Hosted wakes then require placement confirmation. Resolve
 an incompatible checkpoint while the runtime is online. A hosted cutover
 can interrupt host API service.
 
+### Recover a held sleeper
+
+A reboot during a held cutover rolls back the runtime. The old reader
+checks the sandbox, writable disk, and lease. It leaves the old boot ID in
+the journal, so Pilot still has to confirm placement before the disk can
+start. Changes to the host kernel, CPU microcode, or volume device number
+do not by themselves prevent rollback. If automatic recovery needs a retry,
+keep the runtime fenced and run the following with the operation ID.
+
+\`sudo paperplanes-host-ops --resume-retained-recovery OPERATION\`
+
+If a damaged checkpoint prevents restart, keep the node, API and socket
+stopped. Read the sandbox ID from the result or the host-operations journal.
+In the retained cutover hold file under `/etc/paperplanes`, find that
+`sandbox_id` in the `sleepers` map. Its key is the instance ID. Move only
+that instance directory on the sandbox filesystem. Rename \`jails/firecracker/INSTANCE\` to
+\`jails/firecracker/SANDBOX.held-recovery\`, using the logical sandbox ID in
+the new name. Preserve the directory and its files. If Firecracker has a
+different executable name, use its corresponding jail directory.
+
+Follow the operation-record and service steps below and use
+\`--clear-retained-hold\`. The command rechecks the remaining sleepers and
+validates the set-aside sandbox's disk and lease before releasing the hold.
+It names the quarantined sandbox and directory in the result and journal.
+On restart, the runtime reports that sandbox as stopped or expired and
+keeps its disk charge. Automatic disk release and hosted deletion leave
+the quarantine intact. The next upgrade reports it as an explicit
+blocker. Preserve or recover the needed disk data, then remove the
+quarantine from the instances directory and resolve the sandbox in the
+control plane before retrying an upgrade. Keep a copy outside the jail
+inventory if the disk is still needed.
+
 ### Clear a recovery-required operation
 
 The operation's `<id>.result.json` shows up to three archive blockers and

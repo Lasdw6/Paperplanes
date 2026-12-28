@@ -1827,6 +1827,14 @@ impl Vmm for Firecracker {
     }
 
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
+        if retained::held_recovery_lease(&self.instances(), id)
+            .map_err(driver_error)?
+            .is_some()
+        {
+            return Err(VmmError::Driver(
+                "quarantined sleeper needs operator recovery".into(),
+            ));
+        }
         if crate::retained_cutover_held() {
             // Under the hold, even a concurrent retirement must leave its
             // archive for a later delete after cutover.

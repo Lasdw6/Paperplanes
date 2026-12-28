@@ -676,6 +676,14 @@ impl Runtime {
                 }
                 capture
             }
+            NodeReply::LeaseStatus(LeaseStatus::Quarantined { expired }) => {
+                if expired {
+                    self.store()?.finish_hosted_expiry(id)?;
+                } else {
+                    self.mark_sandbox_dead(id)?;
+                }
+                Ok(())
+            }
             NodeReply::LeaseStatus(LeaseStatus::Missing) => {
                 match self.store()?.mark_sandbox_dead(id) {
                     Ok(()) | Err(StoreError::SandboxMissing(_)) => Ok(()),
@@ -809,7 +817,9 @@ impl Runtime {
         };
         if record.sandbox.state == wire::SandboxState::Running {
             match self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)? {
-                NodeReply::LeaseStatus(LeaseStatus::Live) => return Ok(false),
+                NodeReply::LeaseStatus(LeaseStatus::Live | LeaseStatus::Quarantined { .. }) => {
+                    return Ok(false);
+                }
                 NodeReply::LeaseStatus(LeaseStatus::Retired { expired: true, .. }) => {
                     self.store()?.finish_hosted_expiry(id)?
                 }
@@ -911,7 +921,9 @@ impl Runtime {
                     tracing::warn!(sandbox = %id, host = %target.host_id, "final hosted sandbox state lost");
                     return Ok(true);
                 }
-                NodeReply::LeaseStatus(LeaseStatus::Live) => return Ok(false),
+                NodeReply::LeaseStatus(LeaseStatus::Live | LeaseStatus::Quarantined { .. }) => {
+                    return Ok(false);
+                }
                 NodeReply::LeaseStatus(LeaseStatus::Retired { .. }) => {}
                 _ => return Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
             }

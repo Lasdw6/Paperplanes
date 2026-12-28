@@ -140,6 +140,10 @@ def installed_kernel_digest(assets: Path) -> str:
     return digest_file(path)
 
 
+class SleepCheckpointRemovalPending(ValueError):
+    """A node-owned jail removal can finish on the next drain check."""
+
+
 def sleep_checkpoint_ids(sandbox_dir: Path, *, include_isolated=False) -> set[str]:
     # Path.glob can suppress unreadable directories and falsely report no checkpoints.
     try:
@@ -162,6 +166,8 @@ def sleep_checkpoint_ids(sandbox_dir: Path, *, include_isolated=False) -> set[st
             except ValueError:
                 journal = None
             if not isinstance(journal, dict) or journal.get("phase") != "awake":
+                if jail.name.endswith(".deleting"):
+                    raise SleepCheckpointRemovalPending(f"Sleeping jail removal in progress: {jail}")
                 if isolated:
                     raise ValueError(
                         f"Unresolved sleep checkpoint in {jail}. Preserve the needed disk and move "

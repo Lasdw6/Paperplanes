@@ -937,25 +937,165 @@ class CutoverTest(unittest.TestCase):
         self.assertGreater(json.loads(self.result.read_bytes())["blockers"]["active"], 0)
         self.systemctl.assert_not_called()
 
-    def test_sleep_upgrade_refuses_a_checkpoint_near_expiry_before_cordon(self):
+    def test_sleep_upgrade_waits_for_a_checkpoint_near_expiry(self):
         _, _, proof = self.seed_sleeping_sandbox()
         next(iter(proof.values()))["checkpoint_expires_at_ms"] = int(time.time() * 1000) + 15_000
         self.execute()
-        self.assertEqual(self.phase(), "failed")
+        self.assertEqual(self.phase(), "draining")
         self.assertIn("will expire", json.loads(self.result.read_bytes())["reason"])
-        self.cordon.assert_not_called()
         self.systemctl.assert_not_called()
 
-    def test_isolated_checkpoint_names_the_path_and_recovery_step(self):
+    def test_isolated_checkpoint_distinguishes_deletion_from_operator_recovery(self):
         _, jail, _ = self.seed_sleeping_sandbox()
-        for suffix in (".deleting", f".quarantined-{uuid4()}"):
+        for suffix, reason in (
+            (".deleting", "removal in progress"),
+            (f".quarantined-{uuid4()}", "isolated jail out of the instances directory"),
+        ):
             with self.subTest(suffix=suffix):
                 isolated = jail.with_name(jail.name + suffix)
                 jail.rename(isolated)
-                with self.assertRaisesRegex(ValueError, "isolated jail out of the instances directory") as error:
+                with self.assertRaisesRegex(ValueError, reason) as error:
                     ops.read_sleep_inventory()
                 self.assertIn(str(isolated), str(error.exception))
+                if suffix == ".deleting":
+                    self.execute()
+                    self.assertEqual(self.phase(), "draining")
+                    self.systemctl.assert_not_called()
                 isolated.rename(jail)
+
+    def test_drain_uses_one_inventory_and_survives_one_node_failure(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        ops.node_call.side_effect = [ValueError("node returned HTTP 503"), EMPTY_NODE]
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertIn("HTTP 503", json.loads(self.result.read_text())["reason"])
+        self.assertEqual(ops.node_call.call_count, 1)
+        self.systemctl.assert_not_called()
+        ops.node_call.side_effect = None
+        ops.node_call.return_value = EMPTY_NODE
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+
+    def test_sleep_verification_does_not_exceed_the_service_budget(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        next(iter(proof.values()))["verify_bytes"] = 16 << 30
+        self.execute()
+        self.assertEqual(self.phase(), "failed")
+        self.assertIn("service timeout", json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+
+    def test_power_change_during_installed_full_check_waits(self):
+        _, _, evidence = self.seed_sleeping_sandbox()
+        woke = False
+
+        def verify(*, verify_data, **_):
+            nonlocal woke
+            if verify_data:
+                woke = True
+                raise ValueError("checkpoint disappeared during the installed reader check")
+            return {} if woke else evidence
+
+        ops.check_sleep_cohort.side_effect = verify
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertIn("installed sleep inventory changed", json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+
+    def test_sleep_lease_renewal_while_reading_is_a_drain_blocker(self):
+        sandbox, _, _ = self.seed_sleeping_sandbox()
+        with ops.open_db(ops.DATABASE, "rw") as db, db:
+            db.execute("UPDATE hosted_sandboxes SET expires_at_ms=expires_at_ms+1 WHERE sandbox_id=?",
+                       (sandbox.bytes,))
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertIn("lease is changing", json.loads(self.result.read_text())["reason"])
+        self.systemctl.assert_not_called()
+
+    def test_late_sleep_at_node_shutdown_blocks_the_swap(self):
+        self.request.update(protocol=2, account_id="a", host_id="h")
+        sandbox = uuid4()
+        jail = self.sandboxes / "jails" / "firecracker" / str(sandbox)
+
+        def command(*args, **_):
+            if args[:2] == ("systemctl", "stop") and ops.NODE in args:
+                jail.mkdir(parents=True)
+                ops.save(jail / "sleep.json", {"id": str(sandbox), "phase": "asleep"})
+
+        self.systemctl.side_effect = command
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertFalse(ops.retained_hold_path().exists())
+        self.migration.assert_not_called()
+
+    def test_checkpoint_metadata_is_rechecked_after_the_node_stops(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+
+        def command(*args, **_):
+            if args[:2] == ("systemctl", "stop") and ops.NODE in args:
+                ops.check_sleep_cohort.return_value = {
+                    id: {**entry, "evidence": "changed after shutdown"} for id, entry in proof.items()
+                }
+
+        self.systemctl.side_effect = command
+        self.execute()
+        self.assertEqual(self.phase(), "draining")
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+        self.assertFalse(ops.retained_hold_path().exists())
+        self.migration.assert_not_called()
+
+    def test_held_candidate_disagreement_is_rolled_back_with_the_old_reader(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+
+        def verify(*, rollback=False, **_):
+            if ops.retained_hold_owner() and self.runtime.read_bytes() == NEW:
+                raise ValueError("candidate reader no longer recognizes the held checkpoint")
+            if rollback:
+                self.assertEqual(self.runtime.read_bytes(), OLD)
+            return proof
+
+        ops.check_sleep_cohort.side_effect = verify
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertIsNone(ops.retained_hold_owner())
+        self.assertEqual(self.runtime.read_bytes(), OLD)
+
+    def test_operator_clear_still_checks_each_remaining_sleeper(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        isolated_id = str(uuid4())
+        isolated = {isolated_id: self.sandboxes / f"{uuid4()}.held-recovery"}
+        held = {**proof, isolated_id: {**next(iter(proof.values())), "sandbox_id": str(uuid4())}}
+        ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": held})
+        work = self.state / "work" / OPERATION
+        work.mkdir()
+        ops.save(work / "sleep-cutover.json", held)
+        ops.check_sleep_cohort.return_value = {
+            instance: {**entry, "evidence": "a different checkpoint"} for instance, entry in proof.items()
+        }
+        with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "checkpoint or lease evidence changed"):
+            ops.check_held_storage(work, None, rollback=True, isolated=isolated)
+        ops.check_sleep_cohort.assert_called_once_with(verify_data=True, sleepers=proof, rollback=True)
+        self.assertEqual(ops.retained_hold_owner(), OPERATION)
+
+    def test_checkpoint_that_expires_during_pilot_wait_prevents_commit(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        start = time.time()
+        entry = next(iter(proof.values()))
+        entry["checkpoint_expires_at_ms"] = int((start + 120) * 1000)
+        now = start
+        self.enterContext(patch.object(ops.time, "time", side_effect=lambda: now))
+
+        def probe(*_, **__):
+            nonlocal now
+            if self.runtime.read_bytes() == NEW:
+                now = start + 121
+            return True
+
+        ops.probe_pilot.side_effect = probe
+        self.execute()
+        self.assertEqual(self.phase(), "rolled_back")
+        self.assertIn("saved memory expired", json.loads(self.result.read_text())["reason"])
+        self.assertEqual(self.runtime.read_bytes(), OLD)
 
     def test_held_sleep_verifier_timeout_retries_with_original_reader(self):
         _, _, proof = self.seed_sleeping_sandbox()
@@ -968,6 +1108,7 @@ class CutoverTest(unittest.TestCase):
             return proof
 
         original.side_effect = verify
+        restored = self.enterContext(patch.object(ops, "restore_database", wraps=ops.restore_database))
         self.execute()
         self.assertEqual(self.phase(), "recovery_required")
         self.assertEqual(self.runtime.read_bytes(), OLD)
@@ -978,12 +1119,26 @@ class CutoverTest(unittest.TestCase):
         self.execute()
         self.assertEqual(self.phase(), "rolled_back")
         self.assertIsNone(ops.retained_hold_owner())
+        restored.assert_called_once()
 
     def run_executor_sleep_fixture(self, case):
         # Run as root inside "unshare --mount --propagation private". Supply
         # the pp-vmm test binary, a separately built compatible runtime, and a
         # staged reader that advertises format 1 but rejects the journal.
         # PP_TEST_SLEEP_KVM_DIR selects an isolated warm-pool KVM fixture.
+        if os.environ.get("PP_TEST_SLEEP_REQUIRE_KVM"):
+            required = ["PP_TEST_SLEEP_KVM_DIR", "PP_WARM_POOL_TEST_JAILER",
+                        "PP_WARM_POOL_TEST_FIRECRACKER", "PP_TEST_SLEEP_WRITER",
+                        "PP_TEST_RUNTIME_BINARY", "PP_TEST_SLEEP_CANDIDATE"]
+            if case in {"disagree", "post-swap"}:
+                required.append("PP_TEST_SLEEP_INCOMPATIBLE")
+            missing = [key for key in required if not os.environ.get(key)]
+            if missing:
+                self.skipTest("SKIPPED KVM: missing dedicated fixture settings " + ", ".join(missing))
+            if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+                self.skipTest("SKIPPED KVM: /dev/kvm is unavailable to the fixture")
+        if not os.environ.get("PP_TEST_SLEEP_WRITER"):
+            self.skipTest("SKIPPED root fixture: set PP_TEST_SLEEP_WRITER to the built pp-vmm test binary")
         self.assertEqual(os.geteuid(), 0)
         fixture = os.environ["PP_TEST_SLEEP_WRITER"]
         node_candidate = os.environ.get("PP_SLEEP_CUTOVER_PEER_TEST_BINARY", fixture)
@@ -1059,6 +1214,14 @@ class CutoverTest(unittest.TestCase):
             (work / "paperplanes").chmod(0o755)
 
         self.enterContext(patch.object(ops, "stage", stage))
+        if case == "post-swap":
+            install = ops.install
+            incompatible = Path(os.environ["PP_TEST_SLEEP_INCOMPATIBLE"])
+
+            def replace_after_preflight(path, source, mode):
+                install(path, incompatible if path == self.runtime and source.name == "paperplanes" else source, mode)
+
+            self.enterContext(patch.object(ops, "install", replace_after_preflight))
         checked = []
 
         def command(*args, **kwargs):
@@ -1068,32 +1231,103 @@ class CutoverTest(unittest.TestCase):
                     rebooted = ops.boot_time()[0] != proof["boot_id"]
                     run_node(held=True, rebooted=rebooted)
                     checked.append(rebooted)
-                return subprocess.CompletedProcess(args, 0)
+                return subprocess.CompletedProcess(args, 0, stdout="inactive\n")
             return subprocess.run(args, check=True, **kwargs)
 
         self.systemctl.side_effect = command
         original = {file: file.read_bytes() for file in (jail / "sleep.json", jail / "retain.json", jail / "vm.json")}
-        if case == "reboot":
+        if case in {"reboot", "resume", "clear-reboot", "isolate"}:
             ops.probe_pilot.side_effect = lambda *_a, **_kw: self.runtime.read_bytes() == installed.read_bytes()
         self.execute()
 
-        if case == "reboot":
+        if case in {"reboot", "resume", "clear-reboot"}:
             self.assertEqual(self.phase(), "verifying")
             self.assertEqual(checked, [False])
-            self.assertTrue((self.state / "work" / OPERATION / "waiting-for-pilot").exists())
-            boot_id = Path("/proc/sys/kernel/random/boot_id")
+            work = self.state / "work" / OPERATION
+            self.assertTrue((work / "waiting-for-pilot").exists())
             # The runner starts this test in a private mount namespace.
             self.assertNotEqual(os.readlink("/proc/self/ns/mnt"), os.readlink("/proc/1/ns/mnt"))
-            replacement = ops.STATE / "test-boot-id"
-            replacement.write_text(str(uuid4()) + "\n")
-            subprocess.run(["mount", "--bind", replacement, boot_id], check=True)
-            try:
+            boot_id = Path("/proc/sys/kernel/random/boot_id")
+            kernel = Path("/proc/sys/kernel/osrelease")
+            cpuinfo = Path("/proc/cpuinfo")
+            old_kernel = kernel.read_text()
+            old_cpuinfo = cpuinfo.read_text()
+            changed_cpuinfo = old_cpuinfo.replace("microcode", "old_microcode") + "\nmicrocode: 0x1111\n"
+            mounts = [(boot_id, str(uuid4()) + "\n"), (kernel, "6.19.123-held-recovery-fixture\n"),
+                      (cpuinfo, changed_cpuinfo)]
+            # Represent the old volume's device number in the recorded proof.
+            # The real disk still has the inode and file stamps from the writer.
+            for stamp, _ in proof["evidence"]["files"][:4]:
+                stamp["dev"] ^= 1
+            ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": evidence}, 0o644)
+            ops.save(work / "sleep-cutover.json", evidence)
+            with contextlib.ExitStack() as cleanup:
+                for target, data in mounts:
+                    replacement = ops.STATE / f"test-{target.name}"
+                    replacement.write_text(data)
+                    subprocess.run(["mount", "--bind", replacement, target], check=True)
+                    cleanup.callback(subprocess.run, ["umount", target], check=True)
                 self.assertNotEqual(ops.boot_time()[0], proof["boot_id"])
-                self.execute()
-                self.assertEqual(self.phase(), "rolled_back")
-                self.assertEqual(checked, [False, True])
-            finally:
-                subprocess.run(["umount", boot_id], check=True)
+                self.assertNotEqual(kernel.read_text(), old_kernel)
+                self.assertNotEqual(cpuinfo.read_text(), old_cpuinfo)
+                if case == "clear-reboot":
+                    ops.save(self.status, "recovery_required")
+                    ops.clear_orphaned_retained_hold(OPERATION)
+                    self.assertIsNone(ops.retained_hold_owner())
+                elif case == "resume":
+                    ops.save(self.status, "recovery_required")
+                    ops.save(self.state / "active-v2.json", {"request": self.request, "deadline_ms": 2**60})
+                    ops.resume_retained_recovery(OPERATION)
+                else:
+                    self.execute()
+                if case != "clear-reboot":
+                    self.assertEqual(self.phase(), "rolled_back")
+                    self.assertEqual(checked, [False, True])
+                if kvm_root:
+                    with subprocess.Popen([fixture, "--exact", fixture_test, "--ignored", "--nocapture"],
+                                          env=dict(env, PP_SLEEP_CUTOVER_TEST_STEP="confirm-executor"),
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as reader:
+                        output, _ = reader.communicate(timeout=180)
+                        self.assertEqual(reader.returncode, 0, output)
+        elif case == "post-swap":
+            self.assertEqual(self.phase(), "rolled_back")
+            self.assertIn("checkpoint reader", json.loads(self.result.read_bytes())["reason"])
+            self.assertEqual(checked, [False])
+        elif case == "isolate":
+            self.assertEqual(self.phase(), "verifying")
+            memory = jail / "root" / "sleep-memory"
+            with memory.open("r+b") as handle:
+                first = handle.read(1)
+                assert first
+                handle.seek(0)
+                handle.write(bytes([first[0] ^ 1]))
+            ops.probe_pilot.return_value = True
+            ops.probe_pilot.side_effect = None
+            self.execute()
+            self.assertEqual(self.phase(), "recovery_required")
+            self.assertIsNotNone(ops.retained_hold_owner())
+            isolated = jail.with_name(f"{sandbox}.held-recovery")
+            jail.rename(isolated)
+            with patch.object(ops, "run", return_value=subprocess.CompletedProcess([], 0, stdout="active\n")):
+                with self.assertRaisesRegex(RuntimeError, "before clearing the held sleeper cohort"):
+                    ops.clear_orphaned_retained_hold(OPERATION)
+            self.assertIsNotNone(ops.retained_hold_owner())
+            ops.clear_orphaned_retained_hold(OPERATION)
+            self.assertIsNone(ops.retained_hold_owner())
+            self.assertIn(str(sandbox), json.loads(self.result.read_text())["reason"])
+            self.assertIn("needs operator recovery", json.loads(self.result.read_text())["reason"])
+            self.assertEqual(json.loads((isolated / "held-recovery.json").read_text())["lease"], proof["lease"])
+            with ops.open_db(ops.DATABASE) as db:
+                self.assertEqual(db.execute("SELECT disk_mib FROM hosted_attempts WHERE sandbox_id=?",
+                                            (sandbox.bytes,)).fetchone(), (proof["disk_mib"],))
+            reasons = []
+            counts = ops.blockers(include_node=False, reasons=reasons)
+            self.assertGreater(counts["retained"], 0)
+            self.assertTrue(any("quarantined sleeper" in reason for reason in reasons))
+            if kvm_root:
+                # Only this deliberately damaged, disposable test guest.
+                shutil.rmtree(isolated)
+            return
         elif case == "disagree":
             self.assertEqual(self.phase(), "failed")
             self.assertIn("checkpoint reader", json.loads(self.result.read_bytes())["reason"])
@@ -1103,9 +1337,11 @@ class CutoverTest(unittest.TestCase):
             self.assertEqual(self.phase(), "succeeded")
             self.assertEqual(checked, [False])
 
-        self.assertEqual(self.runtime.read_bytes(), (candidate if case == "compatible" else installed).read_bytes())
+        self.assertEqual(self.runtime.read_bytes(),
+                         (candidate if case in {"compatible", "clear-reboot"} else installed).read_bytes())
         self.assertIsNone(ops.retained_hold_owner())
-        self.assertFalse(ops.already_draining())
+        if case != "clear-reboot":
+            self.assertFalse(ops.already_draining())
         for file, content in original.items():
             self.assertEqual(file.read_bytes(), content)
         if kvm_root:
@@ -1116,17 +1352,26 @@ class CutoverTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=180)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    @unittest.skipUnless(os.environ.get("PP_TEST_SLEEP_WRITER"), "requires built root sleep fixture")
     def test_executor_preserves_the_real_sleeper_with_two_runtime_readers(self):
         self.run_executor_sleep_fixture("compatible")
 
-    @unittest.skipUnless(os.environ.get("PP_TEST_SLEEP_WRITER"), "requires built root sleep fixture")
     def test_executor_rejects_a_real_incompatible_staged_reader_before_hold(self):
         self.run_executor_sleep_fixture("disagree")
 
-    @unittest.skipUnless(os.environ.get("PP_TEST_SLEEP_WRITER"), "requires built root sleep fixture")
     def test_executor_rolls_back_a_real_held_checkpoint_after_reboot_while_waiting_for_pilot(self):
         self.run_executor_sleep_fixture("reboot")
+
+    def test_executor_rolls_back_when_the_installed_candidate_disagrees_post_swap(self):
+        self.run_executor_sleep_fixture("post-swap")
+
+    def test_executor_resumes_rollback_after_reboot_in_operator_recovery(self):
+        self.run_executor_sleep_fixture("resume")
+
+    def test_executor_can_clear_a_healthy_hold_after_reboot(self):
+        self.run_executor_sleep_fixture("clear-reboot")
+
+    def test_executor_can_clear_a_damaged_sleeper_with_its_disk_charge_preserved(self):
+        self.run_executor_sleep_fixture("isolate")
 
     def test_sleeping_cutover_preserves_the_checkpoint_and_lease(self):
         sandbox, jail, proof = self.seed_sleeping_sandbox()
@@ -1270,15 +1515,6 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(json.loads((jail / "sleep.json").read_bytes())["id"], str(sandbox))
         self.assertFalse((self.state / "work" / OPERATION / "committed").exists())
 
-    def test_sleep_cutover_rejects_catalog_lease_mismatch_before_drain(self):
-        sandbox, _, _ = self.seed_sleeping_sandbox()
-        with ops.open_db(ops.DATABASE, "rw") as db, db:
-            db.execute("UPDATE hosted_sandboxes SET expires_at_ms=expires_at_ms+1 WHERE sandbox_id=?", (sandbox.bytes,))
-        self.execute()
-        self.assertEqual(self.phase(), "failed")
-        self.assertIn(str(sandbox), json.loads(self.result.read_bytes())["reason"])
-        self.assertFalse(ops.already_draining())
-        self.systemctl.assert_not_called()
 
     def test_unreadable_mount_during_preflight_reopens_without_stopping_runtime(self):
         self.request.update(protocol=2, account_id="a", host_id="h")
