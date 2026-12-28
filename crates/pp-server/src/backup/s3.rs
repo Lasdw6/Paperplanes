@@ -1540,7 +1540,7 @@ mod gc_fault_tests;
 mod recovery_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::backup::{
         BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB, Policy,
@@ -1678,7 +1678,7 @@ mod tests {
         }
     }
 
-    fn test_store(address: std::net::SocketAddr) -> S3 {
+    pub(in crate::backup) fn test_store(address: std::net::SocketAddr) -> S3 {
         let config = aws_sdk_s3::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))

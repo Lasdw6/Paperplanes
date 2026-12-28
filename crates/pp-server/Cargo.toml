@@ -37,3 +37,4 @@ socket2 = "0.6"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tracing-subscriber = "0.3"

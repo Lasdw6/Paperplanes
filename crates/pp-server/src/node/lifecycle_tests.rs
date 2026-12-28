@@ -51,6 +51,7 @@ struct IdleSleepFixture {
     upload_busy: AtomicBool,
     reported_upload_busy: AtomicUsize,
     snapshots: Mutex<HashMap<Uuid, pp_api::StateSnapshot>>,
+    after_pending_lookup: Mutex<Option<(Uuid, Option<pp_api::BackupStatus>)>>,
     captured_types: Mutex<Vec<backup::SnapshotType>>,
     completed_probe: Mutex<Option<Uuid>>,
     indexed_probe: Mutex<Option<pp_api::StateSnapshot>>,
@@ -580,6 +581,24 @@ impl Vmm for TestVmm {
         self.driver.destroy(id)
     }
 
+    fn capture_disk(
+        &self,
+        id: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout, u64), VmmError> {
+        let mut source = fs::File::open(self.artifacts.join(id.to_string()).join("disk"))
+            .map_err(driver_error)?;
+        let mut staged = tempfile::NamedTempFile::new_in(&self.artifacts).map_err(driver_error)?;
+        let bytes = io::copy(&mut source, &mut staged).map_err(driver_error)?;
+        Ok((
+            pp_vmm::BackupDisk::from_staged_file(staged),
+            pp_vmm::DiskLayout {
+                bytes,
+                base_sha256: None,
+            },
+            1,
+        ))
+    }
+
     fn delete(&self, id: Uuid) -> Result<(), VmmError> {
         if let Some(gate) = &self.delete_gate
             && !gate.released.load(Ordering::Acquire)
@@ -744,10 +763,18 @@ fn client(address: std::net::SocketAddr) -> NodeClient {
 }
 
 async fn serve_fixture(fixture: TestVmm) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    serve_fixture_with_backup(fixture, None).await
+}
+
+async fn serve_fixture_with_backup(
+    fixture: TestVmm,
+    backup: Option<Arc<backup::BackupService>>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let control = fixture.idle_sleep.clone();
-    let mut router = node_router(fixture, RuntimeToken::new(TOKEN).unwrap());
+    let mut router =
+        node_router_with_backup(Arc::new(fixture), RuntimeToken::new(TOKEN).unwrap(), backup);
     if let Some(control) = control {
         router = router.layer(axum::middleware::from_fn_with_state(
             control,
@@ -892,7 +919,17 @@ async fn idle_fixture_node(
                     BackupError::Unavailable,
                 )));
             }
-            let found = control.snapshots.lock().unwrap().get(&id).cloned();
+            let mut snapshots = control.snapshots.lock().unwrap();
+            let found = snapshots.get(&id).cloned();
+            let mut transition = control.after_pending_lookup.lock().unwrap();
+            if let Some((_, next)) = transition.take_if(|(capture, _)| *capture == id) {
+                match next {
+                    Some(status) => snapshots.get_mut(&id).unwrap().status = status,
+                    None => {
+                        snapshots.remove(&id);
+                    }
+                }
+            }
             return reply(NodeReply::Backup(found.map_or(
                 backup::Reply::Error(BackupError::Missing),
                 backup::Reply::Snapshot,
@@ -4723,6 +4760,19 @@ async fn live_hosted_delete_probes_once_after_an_unconfirmed_capture() {
     }
 }
 
+struct BackupWarningWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for BackupWarningWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
     use pp_api::BackupStatus;
@@ -4732,6 +4782,8 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         "refused",
         "reading",
         "pending",
+        "disappeared",
+        "scheduled",
         "complete",
         "indexed",
         "stale_index",
@@ -4743,22 +4795,35 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         assert!(disk.is_dir());
         if matches!(
             case,
-            "pending" | "complete" | "indexed" | "stale_index" | "unknown_store"
+            "pending"
+                | "disappeared"
+                | "scheduled"
+                | "complete"
+                | "indexed"
+                | "stale_index"
+                | "unknown_store"
         ) {
             let snapshot = pp_api::StateSnapshot {
                 id: Uuid::new_v4(),
-                source,
+                source: if case == "scheduled" {
+                    Sandbox {
+                        state: SandboxState::Running,
+                        ..source
+                    }
+                } else {
+                    source
+                },
                 captured_at_ms: 1,
                 checked_at_ms: None,
                 uploaded_bytes: None,
                 error: None,
-                status: if case == "pending" {
+                status: if matches!(case, "pending" | "disappeared" | "scheduled") {
                     BackupStatus::Pending
                 } else {
                     BackupStatus::Complete
                 },
             };
-            if matches!(case, "pending" | "complete") {
+            if matches!(case, "pending" | "disappeared" | "complete") {
                 fixture
                     .state
                     .runtime
@@ -4769,7 +4834,14 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             } else {
                 *fixture.control.indexed_probe.lock().unwrap() = Some(snapshot.clone());
             }
-            if matches!(case, "pending" | "complete" | "indexed") {
+            if matches!(case, "disappeared" | "scheduled") {
+                let next = (case == "scheduled").then_some(BackupStatus::Complete);
+                *fixture.control.after_pending_lookup.lock().unwrap() = Some((snapshot.id, next));
+            }
+            if matches!(
+                case,
+                "pending" | "disappeared" | "scheduled" | "complete" | "indexed"
+            ) {
                 fixture
                     .control
                     .snapshots
@@ -4782,7 +4854,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 .backup_lookup_unavailable
                 .store(case == "unknown_store", Ordering::Release);
             // A second capture would report a missed backup while the worker is occupied.
-            fixture.control.upload_busy.store(true, Ordering::Release);
+            fixture.control.upload_busy.store(
+                !matches!(case, "disappeared" | "scheduled"),
+                Ordering::Release,
+            );
         } else {
             fixture
                 .control
@@ -4803,24 +4878,54 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         }
         *fixture.control.operations.lock().unwrap() = Some(Vec::new());
         let runtime = Arc::clone(&fixture.state.runtime);
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&warnings);
         let result = spawn_blocking(move || {
-            runtime.hosted_delete(hosted::Delete {
-                target,
-                operation_id: "join-final-capture".into(),
-                originating_key_id: "key".into(),
-                budget: if case == "pending" {
-                    hosted::Budget {
-                        deadline_ms: crate::runtime::now_ms().unwrap() + 500,
-                        remaining_ms: 500,
-                    }
-                } else {
-                    idle_request_budget()
-                },
+            let collector = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || BackupWarningWriter(Arc::clone(&output)))
+                .finish();
+            tracing::subscriber::with_default(collector, || {
+                runtime.hosted_delete(hosted::Delete {
+                    target,
+                    operation_id: "join-final-capture".into(),
+                    originating_key_id: "key".into(),
+                    budget: if case == "pending" {
+                        hosted::Budget {
+                            deadline_ms: crate::runtime::now_ms().unwrap() + 500,
+                            remaining_ms: 500,
+                        }
+                    } else {
+                        idle_request_budget()
+                    },
+                })
             })
         })
         .await
         .unwrap();
+        let warnings = warnings.lock().unwrap();
+        let warnings = std::str::from_utf8(&warnings).unwrap();
+        if case == "stale_index" {
+            assert!(
+                warnings.contains("final backup missing before delete"),
+                "{warnings}"
+            );
+        }
+        if matches!(case, "disappeared" | "unknown_store") {
+            assert!(
+                warnings.contains("could not verify final backup before delete"),
+                "{warnings}"
+            );
+        }
         let events = fixture.control.events.lock().unwrap().clone();
+        if case == "disappeared" {
+            assert_eq!(events, [(id, "delete")]);
+        }
+        if case == "scheduled" {
+            assert_eq!(events, [(id, "backup"), (id, "delete")]);
+        }
         let retained = matches!(case, "refused" | "reading");
         assert_eq!(disk.exists(), retained, "{case}");
         if retained {
@@ -5060,4 +5165,210 @@ async fn late_owed_backup_and_retry_keep_the_sandboxes_original_type_revision() 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_keeps_backup_undecided_until_policy_loads() {
+    let fixture = IdleTestRuntime::with_support(None, false, FixtureSleepSupport::Disabled).await;
+    let target = create_idle_hosted(&fixture).await;
+    let id = target.sandbox_id;
+    fixture.control.retired.lock().unwrap().insert(id);
+    fixture
+        .control
+        .inventory_unavailable
+        .store(true, Ordering::Release);
+    {
+        let mut store = fixture.state.runtime.store().unwrap();
+        store.defer_hosted_backup_policy(&target).unwrap();
+        store.finish_hosted_expiry(id).unwrap();
+    }
+    let runtime = &fixture.state.runtime;
+    let sweep = || {
+        let runtime = Arc::clone(runtime);
+        spawn_blocking(move || runtime.release_finished_hosted_disks().unwrap())
+    };
+    assert_eq!(sweep().await.unwrap(), 0);
+    assert!(
+        runtime
+            .read_store()
+            .unwrap()
+            .hosted_backup_undecided(&target)
+            .unwrap()
+    );
+    assert!(fixture.control.events.lock().unwrap().is_empty());
+
+    *fixture.control.backup_policy.lock().unwrap() = Some(backup::Policy {
+        hosted: true,
+        on_stop: true,
+        ..Default::default()
+    });
+    fixture
+        .control
+        .inventory_unavailable
+        .store(false, Ordering::Release);
+    assert_eq!(sweep().await.unwrap(), 0);
+    let store = runtime.read_store().unwrap();
+    assert!(!store.hosted_backup_undecided(&target).unwrap());
+    assert!(store.has_hosted_final_capture(&target).unwrap());
+    assert!(matches!(
+        store.hosted_disk(&target).unwrap(),
+        pp_store::HostedDisk::Capture(Some(_))
+    ));
+    assert_eq!(*fixture.control.events.lock().unwrap(), [(id, "backup")]);
+}
+
+fn fixture_disk(root: &std::path::Path, id: Uuid) -> PathBuf {
+    let sandbox = root.join(id.to_string());
+    fs::create_dir(&sandbox).unwrap();
+    fs::write(sandbox.join("disk"), b"backup staging fixture").unwrap();
+    sandbox
+}
+
+fn call_backup_node(
+    address: std::net::SocketAddr,
+    request: NodeRequest,
+) -> tokio::task::JoinHandle<Result<NodeReply, VmmError>> {
+    spawn_blocking(move || client(address).call_with_timeout(request, Some(Duration::from_secs(5))))
+}
+
+fn fixture_disk_capture(id: Uuid) -> NodeRequest {
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    NodeRequest::Backup {
+        request: backup::Request::Capture {
+            sandbox: Sandbox {
+                id,
+                profile_id: profile.id.clone(),
+                template_id: profile.id,
+                node_id: "node".into(),
+                state: SandboxState::Running,
+                labels: Default::default(),
+                created_at_ms: 1,
+            },
+            sandbox_type: None,
+            guest: profile.guest,
+            report_busy: true,
+            distinguish_capture_busy: true,
+            account: None,
+            placement: None,
+            reuse_unchanged: false,
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_node_deletes_wait_and_keep_captures_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let sandbox = fixture_disk(directory.path(), id);
+    let (entered, started) = mpsc::channel();
+    let gate = Arc::new(DeleteGate {
+        entered,
+        released: AtomicBool::new(false),
+    });
+    let control = Arc::new(IdleSleepFixture::default());
+    *control.operations.lock().unwrap() = Some(Vec::new());
+    let mut vmm = TestVmm::new(directory.path().to_owned());
+    vmm.delete_gate = Some(Arc::clone(&gate));
+    vmm.idle_sleep = Some(Arc::clone(&control));
+    let service = backup::BackupService::with_test_store("127.0.0.1:0".parse().unwrap());
+    let (address, server) = serve_fixture_with_backup(vmm, Some(Arc::new(service))).await;
+
+    let first = call_backup_node(address, NodeRequest::Delete { id });
+    assert_eq!(
+        spawn_blocking(move || started.recv_timeout(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .unwrap(),
+        id
+    );
+    let second = call_backup_node(address, NodeRequest::Delete { id });
+    let reached = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if control
+                .operations
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|op| *op == "delete")
+                .count()
+                == 2
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let capture = call_backup_node(address, fixture_disk_capture(id))
+        .await
+        .unwrap();
+    let second_finished = second.is_finished();
+    let disk_kept = sandbox.is_dir();
+    gate.released.store(true, Ordering::Release);
+
+    reached.unwrap();
+    assert!(
+        !second_finished,
+        "the second delete did not wait for the first"
+    );
+    assert!(disk_kept);
+    assert!(
+        matches!(capture, Ok(NodeReply::Backup(backup::Reply::CaptureBusy))),
+        "unexpected capture reply"
+    );
+    assert!(matches!(first.await.unwrap(), Ok(NodeReply::Ok)));
+    assert!(matches!(second.await.unwrap(), Ok(NodeReply::Ok)));
+    assert!(!sandbox.exists());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_can_delete_while_the_staged_copy_is_uploading() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let sandbox = fixture_disk(directory.path(), id);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let storage = listener.local_addr().unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let upload = axum::Router::new().fallback({
+        let reached = Arc::clone(&reached);
+        let held = Arc::clone(&held);
+        move || {
+            let reached = Arc::clone(&reached);
+            let held = Arc::clone(&held);
+            async move {
+                reached.notify_one();
+                let _ = held.acquire().await;
+                StatusCode::FORBIDDEN
+            }
+        }
+    });
+    let object_store = tokio::spawn(async move { axum::serve(listener, upload).await.unwrap() });
+    let service = backup::BackupService::with_test_store(storage);
+    let vmm = TestVmm::new(directory.path().to_owned());
+    let (address, server) = serve_fixture_with_backup(vmm, Some(Arc::new(service))).await;
+    let capture = call_backup_node(address, fixture_disk_capture(id))
+        .await
+        .unwrap();
+    let uploading = tokio::time::timeout(Duration::from_secs(2), reached.notified()).await;
+    let deleted = call_backup_node(address, NodeRequest::Delete { id })
+        .await
+        .unwrap();
+    held.close();
+
+    assert!(
+        matches!(capture, Ok(NodeReply::Backup(backup::Reply::Snapshot(_)))),
+        "unexpected capture reply"
+    );
+    uploading.unwrap();
+    assert!(
+        matches!(deleted, Ok(NodeReply::Ok)),
+        "delete was refused during staged upload"
+    );
+    assert!(!sandbox.exists());
+    server.abort();
+    object_store.abort();
 }

@@ -1628,6 +1628,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "ureq",
  "uuid",
 ]

@@ -19,14 +19,14 @@ use s3::{Encryption, S3};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     env,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -426,22 +426,35 @@ struct CaptureOptions {
 #[derive(Default)]
 struct DiskAccess {
     capture: Option<Uuid>,
-    deleting: std::collections::HashSet<Uuid>,
+    deleting: HashMap<Uuid, DeleteQueue>,
+}
+
+#[derive(Default)]
+struct DeleteQueue {
+    count: usize,
+    active: bool,
 }
 
 struct DiskAccessGuard<'a> {
-    access: &'a Mutex<DiskAccess>,
+    service: &'a BackupService,
     deleting: Option<Uuid>,
 }
 
 impl Drop for DiskAccessGuard<'_> {
     fn drop(&mut self) {
         let mut access = self
-            .access
+            .service
+            .disk_access
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(id) = self.deleting {
-            access.deleting.remove(&id);
+            let queue = access.deleting.get_mut(&id).expect("registered delete");
+            queue.count -= 1;
+            queue.active = false;
+            if queue.count == 0 {
+                access.deleting.remove(&id);
+            }
+            self.service.delete_finished.notify_all();
         } else {
             access.capture = None;
         }
@@ -456,6 +469,7 @@ pub struct BackupService {
     full_verify: Duration,
     transfer: Arc<Semaphore>,
     disk_access: Mutex<DiskAccess>,
+    delete_finished: Condvar,
     bases: Mutex<Bases>,
     reads: Semaphore,
     self_test: Semaphore,
@@ -469,6 +483,18 @@ pub struct BackupService {
 }
 
 impl BackupService {
+    #[cfg(test)]
+    pub(crate) fn with_test_store(address: std::net::SocketAddr) -> Self {
+        Self::new(
+            Some(s3::tests::test_store(address)),
+            Policy::default(),
+            MIB,
+            MIB,
+            Duration::ZERO,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        )
+    }
+
     pub async fn load(
         state_dir: &Path,
         host_rate: u64,
@@ -575,6 +601,7 @@ impl BackupService {
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
             disk_access: Mutex::default(),
+            delete_finished: Condvar::new(),
             bases: Mutex::new(Bases::default()),
             reads: Semaphore::new(4),
             self_test: Semaphore::new(1),
@@ -877,7 +904,7 @@ impl BackupService {
                 .disk_access
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if access.deleting.contains(&source.id) || access.capture == Some(source.id) {
+            if access.deleting.contains_key(&source.id) || access.capture == Some(source.id) {
                 return Ok(Reply::CaptureBusy);
             }
             let permit = Arc::clone(&self.transfer)
@@ -887,7 +914,7 @@ impl BackupService {
             (
                 permit,
                 DiskAccessGuard {
-                    access: &self.disk_access,
+                    service: self,
                     deleting: None,
                 },
             )
@@ -996,12 +1023,23 @@ impl BackupService {
                 .disk_access
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if access.capture == Some(id) || !access.deleting.insert(id) {
+            if access.capture == Some(id) {
                 return Err(VmmError::SleepBusy);
             }
+            // Keep captures out until both the active delete and its waiters finish.
+            access.deleting.entry(id).or_default().count += 1;
+            let mut access = self
+                .delete_finished
+                .wait_while(access, |access| access.deleting[&id].active)
+                .unwrap_or_else(|error| error.into_inner());
+            access
+                .deleting
+                .get_mut(&id)
+                .expect("registered delete")
+                .active = true;
         }
         let _guard = DiskAccessGuard {
-            access: &self.disk_access,
+            service: self,
             deleting: Some(id),
         };
         delete()
