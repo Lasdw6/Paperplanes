@@ -188,9 +188,10 @@ identities again after Firecracker loads the paused guest. Older releases
 refuse format 2. A sandbox without a memory image is recorded as format 1, also
 while its first capture runs, so a rollback can still start it from its disk.
 One case remains: if the host stops just after a wake has used up the image,
-an older release refuses the sandbox until the newer runtime has opened it. The new reader still accepts format 1, including checkpoints
-from alpha.24 and alpha.25. Filesystems without extent reporting continue to
-use format 1 and the whole-file verification path.
+an older release refuses the sandbox until the newer runtime has opened it.
+The new reader still accepts format 1, including checkpoints from alpha.24 and
+alpha.25. Filesystems without extent reporting continue to use format 1 and
+the whole-file verification path.
 
 The full guest memory size and VM state allowance are reserved before each
 capture. Once the checkpoint is durable, the runtime charges the allocated

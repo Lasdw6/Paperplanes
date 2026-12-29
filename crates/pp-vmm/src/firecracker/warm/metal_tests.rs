@@ -1587,6 +1587,41 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     node.start(cold).unwrap();
     exec(&node, cold, "echo present >/dev/shm/sleep-marker");
 
+    // An automatic sleep also stops at its cutoff, long before the lease ends.
+    node.install_hosted_lease(cold, 600, 660).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let refused = loop {
+        let attempt = crate::IdleSleepAttempt {
+            number: crate::create_clock_us(),
+            lease_cutoff_ms: Some(crate::unix_millis().unwrap() + 80_000),
+        };
+        captured();
+        CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(70)));
+        let result = node.idle_sleep(cold, sleep_policy(), attempt);
+        CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
+        // Only an attempt that reached the capture tests the cutoff.
+        if captured().is_some() || Instant::now() > deadline {
+            break result;
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    assert!(
+        matches!(
+            refused,
+            Err(VmmError::IdleSleepRefused(
+                pp_api::power::IdleSleepRefusal::CaptureFailed
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
+    exec(&node, cold, marker);
+    node.delete(cold).unwrap();
+    let cold = Uuid::new_v4();
+    node.create(cold, &config).unwrap();
+    node.start(cold).unwrap();
+    exec(&node, cold, "echo present >/dev/shm/sleep-marker");
+
     // Swap allowed after launch means a missing page may hold data.
     let vm = node.machine(cold).unwrap();
     let limit = cgroup_root()
@@ -2059,7 +2094,7 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         setup_sleep_guest(&vmm, id);
         if !matches!(
             env::var("PP_SLEEP_TEST_FAULT").as_deref(),
-            Ok("paused" | "sparsified")
+            Ok("paused" | "sparsified" | "commit_abort")
         ) {
             vmm.install_hosted_lease(id, 180, 240).unwrap();
         }
@@ -2070,6 +2105,7 @@ fn sleep_wake_recovers_at_durable_boundaries() {
     for (point, power) in [
         ("paused", pp_api::power::SleepState::Awake),
         ("sparsified", pp_api::power::SleepState::Awake),
+        ("commit_abort", pp_api::power::SleepState::Awake),
         ("saved", pp_api::power::SleepState::Asleep),
         ("loaded", pp_api::power::SleepState::Asleep),
         ("consumed_names_present", pp_api::power::SleepState::Asleep),
@@ -2084,6 +2120,16 @@ fn sleep_wake_recovers_at_durable_boundaries() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(72), "{point}");
+        if power == pp_api::power::SleepState::Awake {
+            // The previous release can start this sandbox from its disk.
+            let journal = fs::read_dir(fixture.jails())
+                .unwrap()
+                .find_map(|entry| fs::read(entry.unwrap().path().join("sleep.json")).ok())
+                .expect("sleep journal");
+            let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+            assert_eq!(journal["phase"], "capturing", "{point}");
+            assert_eq!(journal["compatibility"]["checkpoint_format"], 1, "{point}");
+        }
         let vmm = sleep_enabled_fixture(&fixture);
         let _reaper = vmm.start_exit_reaper().unwrap();
         assert_eq!(vmm.sandbox_power(id).unwrap().power, power, "{point}");

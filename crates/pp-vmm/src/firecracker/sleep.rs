@@ -229,9 +229,10 @@ fn verify_time(image_mib: u64, read_mib_per_sec: u32) -> Duration {
 }
 
 // Removing zero blocks only saves space, so it may use at most the time left
-// after setting aside a full verification read and half of the headroom.
-fn zero_scan_deadline(pause_limit: Duration, verify: Duration) -> Duration {
-    pause_limit.saturating_sub(verify + CAPTURE_HEADROOM / 2)
+// after setting aside a full verification read and half of the headroom. A disk
+// that saved slower than its configured limit is expected to read as slowly.
+fn zero_scan_deadline(pause_limit: Duration, verify: Duration, save: Duration) -> Duration {
+    pause_limit.saturating_sub(verify.max(save) + CAPTURE_HEADROOM / 2)
 }
 
 #[cfg(test)]
@@ -2115,7 +2116,11 @@ impl Firecracker {
                 check_pause()?;
                 self.check_capture_cancelled(vm, automatic)
             };
-            let scan_deadline = zero_scan_deadline(pause_limit, verify_time(image_mib, read_limit));
+            let scan_deadline = zero_scan_deadline(
+                pause_limit,
+                verify_time(image_mib, read_limit),
+                saved.duration_since(saving),
+            );
             let out_of_time = || paused_for() >= scan_deadline;
             let memory = OpenOptions::new()
                 .read(true)
@@ -2230,6 +2235,13 @@ impl Firecracker {
             .elapsed()
             .as_millis() as u64;
         let saved = journal.save(&vm.directory);
+        #[cfg(test)]
+        let saved = if std::env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok("commit_abort") {
+            // The journal was renamed, but syncing its directory failed.
+            saved.and(Err(io::ErrorKind::Other.into()))
+        } else {
+            saved
+        };
         drop(committed_lease);
         if let Err(error) = saved {
             self.abort_sleep_capture(vm, &mut journal, true, rollback)
@@ -2279,9 +2291,14 @@ impl Firecracker {
     ) -> io::Result<()> {
         if journal.phase != Phase::Capturing {
             journal.phase = Phase::Capturing;
+            // As in the first capture marker, an older runtime can still start
+            // this sandbox from its disk.
+            journal.compatibility.checkpoint_format = Some(DENSE_CHECKPOINT_FORMAT);
             // A failed commit write usually left the old capture marker in place.
             if !read_journal(&vm.directory)?.is_some_and(|saved| saved.phase == Phase::Capturing) {
                 journal.save(&vm.directory)?;
+                #[cfg(test)]
+                checkpoint_test_fault("commit_abort");
             }
         }
         if pause_sent {
@@ -3587,8 +3604,11 @@ mod tests {
         // The zero scan gets what the write left over, never verification time.
         let verify = verify_time(4 * 1024 + STATE_BUDGET_MIB, 125);
         assert_eq!(verify, Duration::from_secs(33));
-        assert_eq!(zero_scan_deadline(budget, verify), Duration::from_secs(38));
-        assert_eq!(zero_scan_deadline(verify, verify), Duration::ZERO);
+        let scan = |limit, save| zero_scan_deadline(limit, verify, Duration::from_secs(save));
+        assert_eq!(scan(budget, 10), Duration::from_secs(38));
+        assert_eq!(scan(verify, 10), Duration::ZERO);
+        // A slow save means verification needs as long again.
+        assert_eq!(scan(MAX_CAPTURE_PAUSE, 45), Duration::from_secs(70));
         // A slow disk may use more than the budget, but never the lease margin.
         assert_eq!(pause_limit(None), MAX_CAPTURE_PAUSE);
         assert_eq!(
