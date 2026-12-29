@@ -65,7 +65,7 @@ impl SaveRates {
         });
     }
 
-    fn rate(&self, image_mib: u64, now: Instant) -> u64 {
+    pub(super) fn rate(&self, image_mib: u64, now: Instant) -> u64 {
         let fresh =
             |sample: &&SaveRate| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE;
         let recent = self.recent.iter().filter(fresh);
@@ -215,6 +215,15 @@ fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec
         + CAPTURE_HEADROOM
 }
 
+const LEASE_MARGIN: Duration = Duration::from_secs(15);
+
+// How long a guest may stay paused, given the lease time left at the pause.
+fn pause_limit(lease: Option<Duration>) -> Duration {
+    lease.map_or(MAX_CAPTURE_PAUSE, |left| {
+        left.saturating_sub(LEASE_MARGIN).min(MAX_CAPTURE_PAUSE)
+    })
+}
+
 fn verify_time(image_mib: u64, read_mib_per_sec: u32) -> Duration {
     Duration::from_secs(image_mib.div_ceil(u64::from(read_mib_per_sec)))
 }
@@ -289,14 +298,17 @@ struct SleepLease {
 
 impl SleepLease {
     fn can_pause(self, pause: Duration) -> bool {
-        const MARGIN_MS: u64 = 15_000;
-        let budget_ms = u64::try_from(pause.as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(MARGIN_MS);
-        !self.due(Uuid::nil(), Uuid::nil())
-            && leases::boot_millis().is_ok_and(|boot| self.boot_ms.saturating_sub(boot) > budget_ms)
-            && crate::unix_millis()
-                .is_ok_and(|wall| self.lease.expires_at_ms.saturating_sub(wall) > budget_ms)
+        !self.due(Uuid::nil(), Uuid::nil()) && self.remaining() > pause.saturating_add(LEASE_MARGIN)
+    }
+
+    fn remaining(self) -> Duration {
+        let boot = leases::boot_millis().unwrap_or(u64::MAX);
+        let wall = crate::unix_millis().unwrap_or(u64::MAX);
+        Duration::from_millis(
+            self.boot_ms
+                .saturating_sub(boot)
+                .min(self.lease.expires_at_ms.saturating_sub(wall)),
+        )
     }
 
     fn due(self, boot: Uuid, captured_boot: Uuid) -> bool {
@@ -1962,7 +1974,7 @@ impl Firecracker {
         check_abort_budget(&writer, save_mib)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self
-            .sleep_compatibility(vm, Some(super::SLEEP_CHECKPOINT_FORMAT))
+            .sleep_compatibility(vm, Some(DENSE_CHECKPOINT_FORMAT))
             .map_err(driver_error)?;
         let lease = current_lease()?;
         check_lease(lease)?;
@@ -2023,6 +2035,15 @@ impl Firecracker {
             self.check_idle_capture(vm, automatic, true)?;
             self.check_sleep_upgrade(id)?;
             check_lease(lease)?;
+            let lease_left = lease.map(|lease| {
+                let cutoff = automatic
+                    .and_then(|attempt| attempt.lease_cutoff_ms)
+                    .map_or(Duration::MAX, |cutoff| {
+                        let now = crate::unix_millis().unwrap_or(u64::MAX);
+                        Duration::from_millis(cutoff.saturating_sub(now))
+                    });
+                lease.remaining().min(cutoff)
+            });
             paused_since = Some(Instant::now());
             vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
                 .map_err(capture_error)?;
@@ -2030,7 +2051,6 @@ impl Firecracker {
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
             let saving = Instant::now();
-            // The guest is paused, so this answer holds until the save ends.
             let still_diff = vm.capture_plan().0;
             if automatic.is_some() && diff && !still_diff {
                 // The abort budget did not allow for a full save.
@@ -2051,6 +2071,24 @@ impl Firecracker {
                 })
                 .map_err(storage_error)?;
             let saved = Instant::now();
+            // A save that a request interrupts still measured the disk.
+            let written = if diff {
+                fs::metadata(vm.root().join(SLEEP_MEMORY))
+                    .map_err(storage_error)?
+                    .blocks()
+                    * 512
+            } else {
+                journal.memory_bytes
+            };
+            writer.record(
+                (written + journal.state_bytes).div_ceil(MIB),
+                saved.duration_since(saving),
+                saved,
+            );
+            // Pages moved to swap during the save would be missing from it.
+            if diff && !vm.capture_plan().0 {
+                return Err(VmmError::SleepBusy);
+            }
             self.check_idle_capture(vm, automatic, false)?;
             #[cfg(test)]
             if FAIL_IDLE_DIGEST.with(std::cell::Cell::get) {
@@ -2058,12 +2096,9 @@ impl Firecracker {
                     "digest must not start after cancellation".into(),
                 ));
             }
-            // A leased capture must finish within the time its lease allowed.
-            let pause_limit = if lease.is_some() {
-                pause_budget
-            } else {
-                MAX_CAPTURE_PAUSE
-            };
+            // The budget decides whether to start. A slower disk may then use
+            // more time, up to what the lease leaves.
+            let pause_limit = pause_limit(lease_left);
             let paused_for = || {
                 let elapsed = paused_since.map_or(Duration::ZERO, |start| start.elapsed());
                 #[cfg(test)]
@@ -2099,19 +2134,13 @@ impl Firecracker {
             let allocated_bytes = memory.metadata().map_err(storage_error)?.blocks() * 512;
             if sparse {
                 journal.stored_memory_bytes = Some(allocated_bytes);
-            } else {
-                journal.compatibility.checkpoint_format = Some(DENSE_CHECKPOINT_FORMAT);
+                journal.compatibility.checkpoint_format = Some(super::SLEEP_CHECKPOINT_FORMAT);
             }
             let capture_bytes = if diff {
                 capture_bytes.unwrap_or(allocated_bytes)
             } else {
                 journal.memory_bytes
             };
-            writer.record(
-                (capture_bytes + journal.state_bytes).div_ceil(MIB),
-                saved.duration_since(saving),
-                saved,
-            );
             let (digests, bytes_read) =
                 snapshot_digests_checked(vm.root(), sparse, check, storage_error)?;
             journal.digests = Some(digests);
@@ -3560,6 +3589,17 @@ mod tests {
         assert_eq!(verify, Duration::from_secs(33));
         assert_eq!(zero_scan_deadline(budget, verify), Duration::from_secs(38));
         assert_eq!(zero_scan_deadline(verify, verify), Duration::ZERO);
+        // A slow disk may use more than the budget, but never the lease margin.
+        assert_eq!(pause_limit(None), MAX_CAPTURE_PAUSE);
+        assert_eq!(
+            pause_limit(Some(Duration::from_secs(600))),
+            MAX_CAPTURE_PAUSE
+        );
+        assert_eq!(
+            pause_limit(Some(Duration::from_secs(100))),
+            Duration::from_secs(85)
+        );
+        assert_eq!(pause_limit(Some(Duration::from_secs(10))), Duration::ZERO);
     }
 
     #[test]

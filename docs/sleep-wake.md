@@ -41,6 +41,7 @@ sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
 it would take more than 20 seconds to abort. The runtime counts the memory this
 save will write, which is the whole guest unless it can skip untouched memory.
+Memory the guest only read, but never wrote, can add a little to that.
 The estimate starts at 125 MiB/s.
 It uses the slowest recent save. A save smaller than 512 MiB can lower
 the estimate, but cannot raise it. A faster rate applies only within 25% of
@@ -162,7 +163,7 @@ Sleeping images are local only.
 New checkpoints use a sparse memory file. On a cold boot of a guest with up to
 3 GiB of memory, the runtime skips memory the guest never touched. It does so
 only while the Firecracker cgroup allows no swap and uses none, and it checks
-both again after pausing the guest. These guests use a full capture instead:
+both again after pausing the guest and after the save. These guests use a full capture instead:
 
 - warm-template clones and VMs restored from sleep
 - guests with host swap
@@ -184,8 +185,10 @@ Before a wake, format 2 checks the memory file length, allocated ranges and
 their bytes, and verifies the complete VM state file. Inserting allocated
 zeroes in a hole also invalidates the checkpoint. The runtime checks the file
 identities again after Firecracker loads the paused guest. Older releases
-refuse format 2. A sandbox whose memory is gone is recorded as format 1, so a
-rollback can still start it from its disk. The new reader still accepts format 1, including checkpoints
+refuse format 2. A sandbox without a memory image is recorded as format 1, also
+while its first capture runs, so a rollback can still start it from its disk.
+One case remains: if the host stops just after a wake has used up the image,
+an older release refuses the sandbox until the newer runtime has opened it. The new reader still accepts format 1, including checkpoints
 from alpha.24 and alpha.25. Filesystems without extent reporting continue to
 use format 1 and the whole-file verification path.
 

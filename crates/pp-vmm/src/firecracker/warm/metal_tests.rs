@@ -1574,6 +1574,19 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
     exec(&node, cold, marker);
 
+    // A disk slower than the pause budget may use the time its lease leaves.
+    node.install_hosted_lease(cold, 600, 660).unwrap();
+    CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(60)));
+    sleep_when_ready(&node, cold, sleep_policy());
+    CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
+    assert!(node.wake(cold, false).unwrap());
+    exec(&node, cold, marker);
+    node.delete(cold).unwrap();
+    let cold = Uuid::new_v4();
+    node.create(cold, &config).unwrap();
+    node.start(cold).unwrap();
+    exec(&node, cold, "echo present >/dev/shm/sleep-marker");
+
     // Swap allowed after launch means a missing page may hold data.
     let vm = node.machine(cold).unwrap();
     let limit = cgroup_root()
@@ -1587,12 +1600,52 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     exec(&node, cold, marker);
     node.delete(cold).unwrap();
 
-    // The whole guest size is reserved while its memory is being saved.
+    // A save interrupted by a request still lowers the speed estimate, and
+    // swap allowed during a save makes its image unusable.
     let cold = Uuid::new_v4();
     node.create(cold, &config).unwrap();
     node.start(cold).unwrap();
     exec(&node, cold, "echo present >/dev/shm/sleep-marker");
     let vm = node.machine(cold).unwrap();
+    let rate = || node.sleep_writer.lock().unwrap().rate(1040, Instant::now());
+    let limit = cgroup_root()
+        .join(vm.record.id.to_string())
+        .join("memory.swap.max");
+    for swap in [true, false] {
+        assert_eq!(rate(), 125);
+        let (entered, saving) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let attempt = crate::IdleSleepAttempt {
+            number: crate::create_clock_us(),
+            lease_cutoff_ms: None,
+        };
+        thread::scope(|scope| {
+            let capture = scope.spawn(|| {
+                PAUSE_SAVE_TEST.with(|slot| {
+                    *slot.borrow_mut() = Some(SaveTestGate {
+                        entered,
+                        release: proceed,
+                    })
+                });
+                node.idle_sleep(cold, sleep_policy(), attempt)
+            });
+            saving.recv_timeout(Duration::from_secs(40)).unwrap();
+            if swap {
+                fs::write(&limit, "max").unwrap();
+            } else {
+                thread::sleep(Duration::from_secs(5));
+                node.cancel_idle_sleep(cold, attempt.number).unwrap();
+            }
+            release.send(()).unwrap();
+            assert!(capture.join().unwrap().is_err());
+        });
+        fs::write(&limit, "0").unwrap();
+        assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
+        exec(&node, cold, marker);
+    }
+    assert!(rate() < 125, "the slow save was not measured");
+
+    // The whole guest size is reserved while its memory is being saved.
     let before = node.snapshot_disk_mib.load(Ordering::Acquire);
     let (entered, saving) = std::sync::mpsc::channel();
     let (release, proceed) = std::sync::mpsc::channel();
@@ -1609,6 +1662,11 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
         });
         saving.recv_timeout(Duration::from_secs(40)).unwrap();
         let reserved = node.snapshot_disk_mib.load(Ordering::Acquire) - before;
+        // The previous release can start this sandbox if the host stops now.
+        let journal = fs::read(vm.directory.join("sleep.json")).unwrap();
+        let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+        assert_eq!(journal["phase"], "capturing");
+        assert_eq!(journal["compatibility"]["checkpoint_format"], 1);
         release.send(()).unwrap();
         assert_eq!(
             reserved,
