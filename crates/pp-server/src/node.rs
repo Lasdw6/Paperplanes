@@ -1405,7 +1405,7 @@ pub(crate) fn apply(
             }
             let image = Instant::now();
             let config = match machine_config(vmm, &profile) {
-                Err(VmmError::ImageNotInstalled) => return Ok(NodeReply::ImageNotInstalled),
+                Err(VmmError::ImageNotInstalled(_)) => return Ok(NodeReply::ImageNotInstalled),
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());

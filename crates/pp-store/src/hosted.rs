@@ -457,27 +457,6 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Cancel admission when the node confirmed that launch never began.
-    pub fn cancel_unlaunched_hosted(&mut self, id: Uuid) -> Result<(), StoreError> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.execute(
-            "DELETE FROM hosted_attempts WHERE runtime_account_id = ?1 AND sandbox_id = ?2
-               AND json_extract(outcome, '$.state') = 'pending'",
-            params![self.account_id, id],
-        )? != 1
-            || tx.execute(
-                "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2 AND ready = 0",
-                params![self.account_id, id],
-            )? != 1
-        {
-            return Err(StoreError::SandboxMissing(id));
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Complete a failed create only after the node has fenced and released it.
     pub fn fail_hosted(
         &mut self,

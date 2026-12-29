@@ -1619,29 +1619,7 @@ impl Vmm for Firecracker {
     }
 
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError> {
-        let image = resolve_asset(&self.assets, &guest.image_ref, "ext4").map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                VmmError::ImageNotInstalled
-            } else {
-                driver_error(error)
-            }
-        })?;
-        let kernel =
-            resolve_asset(&self.assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
-        let agent_protocol = match fs::read_to_string(image.with_extension("pp-guest")) {
-            Ok(version) => version.trim().parse::<u32>().map_err(|_| {
-                VmmError::Driver("invalid guest protocol version in image metadata".into())
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(driver_error(error)),
-        };
-        Ok(PreparedImage {
-            image_ref: image.to_string_lossy().into_owned(),
-            kernel_ref: kernel.to_string_lossy().into_owned(),
-            kernel_args: guest.kernel_args.clone(),
-            agent_protocol,
-            rootfs_sha256: None,
-        })
+        prepare_guest_image(&self.assets, guest)
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
@@ -3389,6 +3367,31 @@ fn retry<T>(
     }
 }
 
+fn prepare_guest_image(assets: &Path, guest: &Guest) -> Result<PreparedImage, VmmError> {
+    let image = resolve_asset(assets, &guest.image_ref, "ext4").map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            VmmError::ImageNotInstalled(guest.image_ref.clone())
+        } else {
+            driver_error(error)
+        }
+    })?;
+    let kernel = resolve_asset(assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
+    let agent_protocol = match fs::read_to_string(image.with_extension("pp-guest")) {
+        Ok(version) => version.trim().parse::<u32>().map_err(|_| {
+            VmmError::Driver("invalid guest protocol version in image metadata".into())
+        })?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(driver_error(error)),
+    };
+    Ok(PreparedImage {
+        image_ref: image.to_string_lossy().into_owned(),
+        kernel_ref: kernel.to_string_lossy().into_owned(),
+        kernel_args: guest.kernel_args.clone(),
+        agent_protocol,
+        rootfs_sha256: None,
+    })
+}
+
 fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<PathBuf> {
     if name.is_empty()
         || !name
@@ -4402,6 +4405,54 @@ fn driver_error(error: io::Error) -> VmmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_profile_image_mapping_distinguishes_other_asset_errors() {
+        let assets = tempfile::tempdir().unwrap();
+        let assets = assets.path();
+        let mut guest = Guest {
+            image_ref: "browser-rootfs".into(),
+            kernel_ref: "linux-x86_64".into(),
+            kernel_args: Vec::new(),
+        };
+        let rootfs = assets.join("browser-rootfs.ext4");
+        fs::write(&rootfs, []).unwrap();
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::Driver(message)) if message.contains("linux-x86_64.vmlinux")
+        ));
+
+        guest.image_ref = "../browser-rootfs".into();
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::Driver(message))
+                if message == "Firecracker image and kernel references must be local asset names"
+        ));
+
+        guest.image_ref = "loop".into();
+        std::os::unix::fs::symlink("loop.ext4", assets.join("loop.ext4")).unwrap();
+        assert_eq!(
+            resolve_asset(assets, &guest.image_ref, "ext4")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ELOOP),
+        );
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::Driver(_))
+        ));
+
+        fs::remove_file(rootfs).unwrap();
+        fs::write(assets.join("linux-x86_64.vmlinux"), []).unwrap();
+        guest.image_ref = "browser-rootfs".into();
+        let error = prepare_guest_image(assets, &guest).unwrap_err();
+        assert!(matches!(&error, VmmError::ImageNotInstalled(name) if name == "browser-rootfs"));
+        assert_eq!(
+            error.to_string(),
+            "guest image 'browser-rootfs' is not installed",
+        );
+    }
+
     use pp_guest::ExecTimings;
 
     #[test]

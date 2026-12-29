@@ -543,7 +543,17 @@ impl Runtime {
         let ready_ms = match started {
             Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
             Ok(NodeReply::ImageNotInstalled) => {
-                self.store()?.cancel_unlaunched_hosted(id)?;
+                self.store()?
+                    .reject_pending_hosted(id, wire::RejectionReason::ProfileUnavailable)?
+                    .ok_or(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ))?;
+                tracing::warn!(
+                    sandbox = %id,
+                    profile = %request.profile_id,
+                    image = %profile.guest.image_ref,
+                    "hosted sandbox image is not installed",
+                );
                 return Err(RuntimeError::ImageNotInstalled {
                     profile: request.profile_id,
                     image: profile.guest.image_ref.clone(),
