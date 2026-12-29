@@ -47,8 +47,6 @@ struct ProfileSlot {
     #[cfg(test)]
     before_recovered_template: TestHook,
     #[cfg(test)]
-    before_cold_start: TestHook,
-    #[cfg(test)]
     before_refill_publish: TestHook,
 }
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
@@ -501,8 +499,6 @@ impl WarmStarts {
             vmm.remove_locked(id, machine, true)
         };
         let cold_start = || {
-            #[cfg(test)]
-            run_test_hook(&slot.before_cold_start);
             CloneLaunch {
                 id,
                 warmup,

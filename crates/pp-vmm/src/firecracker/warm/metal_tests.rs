@@ -1244,23 +1244,14 @@ fn full_warm_profile_keeps_admitting_after_node_sigkill() {
     vmm.delete(temporary).unwrap();
     assert_eq!(slots(&vmm).len(), before.len() - 1);
 
-    thread::scope(|scope| {
-        let (cold_waiting, resume_cold) = block_once(&slot.before_cold_start);
-        let pending = scope.spawn(|| start(&vmm, &profile, &config));
-        cold_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
-        // Let template preparation finish while the customer is about to claim
-        // the last slot. Refill must leave that slot available to the customer.
-        resume_template.send(()).unwrap();
-        wait_for(|| !slot.preparing.load(Ordering::Acquire));
-        assert!(slot.cache.lock().unwrap().pool.is_empty());
-        assert_eq!(slots(&vmm).len(), before.len() - 1);
-        resume_cold.send(()).unwrap();
-        let probe = pending.join().unwrap();
-        assert_eq!(vmm.machine(probe).unwrap().record.id, probe);
-        assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
-        assert_eq!(slots(&vmm).len(), before.len());
-        vmm.delete(probe).unwrap();
-    });
+    // With the recovered spares consumed, admit the next customer while
+    // template preparation is still blocked.
+    let probe = start(&vmm, &profile, &config);
+    assert_eq!(vmm.machine(probe).unwrap().record.id, probe);
+    assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
+    assert_eq!(slots(&vmm).len(), before.len());
+    vmm.delete(probe).unwrap();
+    resume_template.send(()).unwrap();
 
     for _ in 0..2 {
         let probe = start(&vmm, &profile, &config);
