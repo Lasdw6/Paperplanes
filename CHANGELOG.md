@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.27
+
+- Spare sandboxes kept ready for fast starts give way to real creates and wakes.
+  A server with idle spares could refuse a create it had room for. The runtime
+  now removes a spare only when memory, vCPUs or disk are short, and a template
+  can take a spare's room too. A wake can still return a retryable HTTP 503 while
+  a template is being built.
 - A sandbox with up to 3 GiB of memory that woke from sleep can sleep again
   without saving all its memory. This lets idle 2 GiB sandboxes sleep
   automatically after a wake on storage where a full save took too long. The
