@@ -3,7 +3,7 @@ mod resleep;
 
 use super::*;
 use crate::firecracker::{
-    DiskBudget, HostLimits, MIB,
+    DiskBudget, HostLimits, MIB, WARM_PROFILE_SLOTS,
     host::{LaunchCredits, cgroup_root, remove_cgroup_at},
     rootfs,
 };
@@ -242,6 +242,215 @@ fn start(vmm: &Firecracker, profile: &Profile, config: &MachineConfig) -> Uuid {
     vmm.start_warm(id, &profile.id, warmup, config, CreateCheck::default())
         .unwrap();
     id
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sequential_warm_creates_keep_all_three_memory_slots_during_refill() {
+    full_capacity_during_refill(3, 1024, Some(5727), false);
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn concurrent_warm_creates_keep_all_seven_memory_slots_during_refill() {
+    full_capacity_during_refill(7, 256, Some(6900), true);
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn concurrent_warm_creates_keep_all_cpu_slots_during_refill() {
+    full_capacity_during_refill(6, 256, None, true);
+}
+
+fn full_capacity_during_refill(width: u32, guest_mib: u32, memory_limit: Option<u64>, burst: bool) {
+    use crate::firecracker::{Memory, memory_mib};
+    use std::sync::{Barrier, mpsc};
+
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(width + 1);
+    let host = Arc::get_mut(&mut vmm).unwrap();
+    if let Some(limit) = memory_limit {
+        let memory = Memory::read(host.limits.oversubscription).unwrap();
+        host.limits.memory_reserve_mib = memory.total.checked_sub(limit).unwrap();
+    } else {
+        host.logical_cpus = u64::from(width);
+    }
+    let (mut profile, initial) = profile_and_config(&vmm);
+    profile.resources.memory_mb = guest_mib.try_into().unwrap();
+    profile.admission.max_per_node = (width + 1).try_into().unwrap();
+    let config = profile_machine_config(&profile, initial.image);
+    let (bottleneck, limit, committed) = if let Some(limit) = memory_limit {
+        let charge = memory_mib(&config.resources);
+        assert_eq!(limit / charge, u64::from(width));
+        ("memory", limit, charge * u64::from(width))
+    } else {
+        assert_eq!(config.resources.vcpu.get(), 1);
+        ("vCPU", u64::from(width), u64::from(width))
+    };
+    let assert_host_full = |error| {
+        assert!(
+            matches!(
+                error,
+                VmmError::HostCapacity {
+                    resource,
+                    limit: actual,
+                    current,
+                } if resource == bottleneck && u64::from(actual) == limit && u64::from(current) == committed
+            ),
+            "{error:?}"
+        );
+    };
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    let pool = PoolProfile {
+        id: profile.id.clone(),
+        slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
+        target: 2,
+    };
+    let mut spare_profile = profile.clone();
+    spare_profile.id = "agent-spare".into();
+    let other_pool = PoolProfile {
+        id: spare_profile.id.clone(),
+        slot: vmm
+            .warm
+            .prepare_profile(&vmm, &spare_profile, false)
+            .unwrap(),
+        target: 2,
+    };
+    let rounds = env::var("PP_WARM_POOL_TEST_ROUNDS").map_or(2, |value| value.parse().unwrap());
+    for round in 0..rounds {
+        let pool = if round % 2 == 0 { &pool } else { &other_pool };
+        let overflow = burst && round % 2 == 1;
+        let mut guests: Vec<_> = if burst {
+            Vec::new()
+        } else {
+            (1..width).map(|_| start(&vmm, &profile, &config)).collect()
+        };
+        let (restored, ready) = mpsc::channel();
+        let (publish, release) = mpsc::channel();
+        *pool.slot.before_refill_publish.lock().unwrap() = Some(Box::new(move || {
+            restored.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        let count = if burst {
+            width + u32::from(overflow)
+        } else {
+            1
+        };
+        let barrier = Barrier::new(count as usize + 1);
+        thread::scope(|scope| {
+            let refill = scope.spawn(|| refill_one(&vmm, pool, false).unwrap());
+            ready.recv_timeout(Duration::from_secs(20)).unwrap();
+            let jobs: Vec<_> = (0..count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let id = Uuid::new_v4();
+                        barrier.wait();
+                        let result = vmm.start_warm(
+                            id,
+                            &profile.id,
+                            warmup,
+                            &config,
+                            CreateCheck::default(),
+                        );
+                        (id, result)
+                    })
+                })
+                .collect();
+            barrier.wait();
+            // The last customer must reach a full host with one unpublished spare.
+            wait_for(|| vmm.machines().unwrap().len() == width as usize);
+            thread::sleep(Duration::from_millis(300));
+            publish.send(()).unwrap();
+            assert!(matches!(refill.join().unwrap(), Refill::Added));
+            let mut rejected = 0;
+            for job in jobs {
+                let (id, result) = job.join().unwrap();
+                match result {
+                    Ok(()) => guests.push(id),
+                    Err(error) if overflow => {
+                        assert_host_full(error);
+                        rejected += 1;
+                    }
+                    Err(error) => panic!("create failed: {error:?}"),
+                }
+            }
+            assert_eq!(rejected, u32::from(overflow));
+        });
+        assert_eq!(guests.len(), width as usize);
+        assert_host_full(
+            vmm.start_warm(
+                Uuid::new_v4(),
+                &profile.id,
+                warmup,
+                &config,
+                CreateCheck::default(),
+            )
+            .unwrap_err(),
+        );
+        for id in guests {
+            assert_eq!(
+                exec(&vmm, id, "cat /root/warmup-id").trim(),
+                id.simple().to_string()
+            );
+            vmm.delete(id).unwrap();
+        }
+        assert!(vmm.inventory().unwrap().is_empty());
+    }
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_charged_template_yields_the_last_memory_slot() {
+    use crate::firecracker::{Memory, memory_mib};
+    use std::sync::mpsc;
+
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(3);
+    let (mut profile, initial) = profile_and_config(&vmm);
+    profile.resources.memory_mb = 1024_u32.try_into().unwrap();
+    let config = profile_machine_config(&profile, initial.image);
+    let host = Arc::get_mut(&mut vmm).unwrap();
+    let memory = Memory::read(host.limits.oversubscription).unwrap();
+    let charge = memory_mib(&config.resources);
+    host.limits.memory_reserve_mib = memory.total - (charge * 3 - 1);
+    let existing = Uuid::new_v4();
+    vmm.create(existing, &config).unwrap();
+    vmm.start(existing).unwrap();
+    let (allocated, ready) = mpsc::channel();
+    let (capture, release) = mpsc::channel();
+    *vmm.warm.before_template_capture.lock().unwrap() = Some(Box::new(move || {
+        allocated.send(()).unwrap();
+        release.recv_timeout(Duration::from_secs(30)).unwrap();
+    }));
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    let cancelled = AtomicBool::new(false);
+    let early = Uuid::new_v4();
+    let check = CreateCheck::new(&cancelled, crate::create_clock_us() + 250_000);
+    match vmm.start_warm(early, &profile.id, warmup, &config, check) {
+        Err(VmmError::Driver(message)) => assert!(message.contains("deadline expired")),
+        other => panic!("expected the pressure wait to expire, got {other:?}"),
+    }
+    assert!(matches!(vmm.machine(early), Err(VmmError::NotFound(_))));
+    let id = thread::scope(|scope| {
+        let launch = scope.spawn(|| start(&vmm, &profile, &config));
+        capture.send(()).unwrap();
+        launch.join().unwrap()
+    });
+    assert_eq!(
+        exec(&vmm, id, "cat /root/warmup-id").trim(),
+        id.simple().to_string()
+    );
+    vmm.delete(id).unwrap();
+    vmm.shutdown_warm_pool().unwrap();
+    vmm.delete(existing).unwrap();
 }
 
 #[test]
@@ -1039,15 +1248,15 @@ fn full_warm_profile_keeps_admitting_after_node_sigkill() {
         let (cold_waiting, resume_cold) = block_once(&slot.before_cold_start);
         let pending = scope.spawn(|| start(&vmm, &profile, &config));
         cold_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
-        // The create has missed the recovered pool. Let refill take the last
-        // slot before allowing it to attempt cold admission.
+        // Let template preparation finish while the customer is about to claim
+        // the last slot. Refill must leave that slot available to the customer.
         resume_template.send(()).unwrap();
-        wait_for(|| !slot.cache.lock().unwrap().pool.is_empty());
-        assert_eq!(slots(&vmm).len(), before.len());
-        let refilled = slot.cache.lock().unwrap().pool[0];
+        wait_for(|| !slot.preparing.load(Ordering::Acquire));
+        assert!(slot.cache.lock().unwrap().pool.is_empty());
+        assert_eq!(slots(&vmm).len(), before.len() - 1);
         resume_cold.send(()).unwrap();
         let probe = pending.join().unwrap();
-        assert_eq!(vmm.machine(probe).unwrap().record.id, refilled);
+        assert_eq!(vmm.machine(probe).unwrap().record.id, probe);
         assert_eq!(exec(&vmm, probe, "printf recovered"), "recovered");
         assert_eq!(slots(&vmm).len(), before.len());
         vmm.delete(probe).unwrap();

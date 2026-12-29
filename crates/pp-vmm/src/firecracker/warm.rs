@@ -1,6 +1,6 @@
 use super::{
-    FIRECRACKER_VERSION, Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles,
-    VM_STATE, WARM_PROFILE_SLOTS, driver_error, lock_error, lock_for_create, read_json, retry,
+    FIRECRACKER_VERSION, Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SPOT_INTERRUPTION,
+    SnapshotFiles, VM_STATE, driver_error, lock_error, lock_for_create, read_json, retry,
     unix_time_ns, write_json,
 };
 use crate::{
@@ -20,8 +20,8 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, TryLockError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -42,16 +42,18 @@ fn run_test_hook(hook: &TestHook) {
 #[derive(Default)]
 struct ProfileSlot {
     cache: Mutex<ProfileCache>,
-    refill_done: Condvar,
     preparing: AtomicBool,
     recovered: OnceLock<IdleClone>,
     #[cfg(test)]
     before_recovered_template: TestHook,
     #[cfg(test)]
     before_cold_start: TestHook,
+    #[cfg(test)]
+    before_refill_publish: TestHook,
 }
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 const PREPARE_RETRY: Duration = Duration::from_secs(5);
+const CAPACITY_WAIT: Duration = Duration::from_secs(60);
 const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 // Bump when the retained clone, snapshot, or initialization contract changes.
 const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 1;
@@ -71,76 +73,6 @@ impl ProfileSlot {
         let result = lock_for_create(&self.cache, check).map_err(driver_error);
         CreatePhase::record_debug(id, "warm_cache_lock_wait", started.elapsed());
         result
-    }
-
-    fn claim_after_refill<'a>(
-        &self,
-        vmm: &Firecracker,
-        id: Uuid,
-        base: &Arc<Base>,
-        check: CreateCheck<'_>,
-        abandon: AbandonAdoption<'a>,
-    ) -> Result<Option<Adoption<'a>>, VmmError> {
-        let mut cache = self.lock_cache(id, check)?;
-        while cache
-            .base
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, base))
-        {
-            if let Some(adoption) = cache.claim(id, &vmm.machines, check, abandon, |machines| {
-                vmm.check_create_slots(machines)?;
-                vmm.check_warm_admission()
-            })? {
-                return Ok(Some(adoption));
-            }
-            if !cache.refilling {
-                break;
-            }
-            let timeout = check
-                .io_timeout(Duration::from_millis(50))
-                .map_err(driver_error)?;
-            let started = Instant::now();
-            (cache, _) = self
-                .refill_done
-                .wait_timeout(cache, timeout)
-                .map_err(lock_error)?;
-            CreatePhase::record_debug(id, "warm_refill_wait", started.elapsed());
-        }
-        Ok(None)
-    }
-
-    fn prepared_after_cold_fallback(
-        &self,
-        result: Result<(), VmmError>,
-        id: Uuid,
-        config: &MachineConfig,
-        check: CreateCheck<'_>,
-    ) -> Result<Option<std::sync::MutexGuard<'_, ProfileCache>>, VmmError> {
-        let error = match result {
-            Ok(()) => return Ok(None),
-            Err(
-                error @ VmmError::HostCapacity {
-                    resource: WARM_PROFILE_SLOTS,
-                    ..
-                },
-            ) => error,
-            Err(error) => return Err(error),
-        };
-        // Without a recovered pool the worker holds the cache lock while it
-        // builds the template, so waiting here would turn a real capacity
-        // rejection into a deadline error.
-        if self.recovered.get().is_none() && self.preparing.load(Ordering::Acquire) {
-            return Err(error);
-        }
-        // The worker may have published a template and reserved the last slot
-        // while the request was moving from the recovered pool to cold admission.
-        let cache = self.lock_cache(id, check)?;
-        if let Some(base) = &cache.base
-            && base.signature == Signature::new(config).map_err(driver_error)?
-        {
-            return Ok(Some(cache));
-        }
-        Err(error)
     }
 
     fn recover_pool(
@@ -204,16 +136,28 @@ pub struct WarmStarts {
     health: Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>,
     failure_threshold: NonZeroU32,
     eviction: Mutex<()>,
+    evictions: AtomicU64,
+    background: Mutex<()>,
+    demand: AtomicUsize,
     worker: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
+    #[cfg(test)]
+    before_template_capture: TestHook,
+}
+
+struct CapacityDemand<'a>(&'a AtomicUsize);
+
+impl Drop for CapacityDemand<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
 struct ProfileCache {
     base: Option<Arc<Base>>,
     pool: Vec<Uuid>,
-    refilling: bool,
-    last_launch_or_eviction: Option<Instant>,
+    last_launch: Option<Instant>,
 }
 
 type AbandonAdoption<'a> = &'a (dyn Fn(Uuid, &Arc<Machine>) -> Result<(), VmmError> + Sync);
@@ -267,14 +211,10 @@ impl Drop for Adoption<'_> {
 
 impl Machine {
     pub(super) fn evictable(&self, id: Uuid, pooled: bool) -> bool {
-        (pooled || self.recovered_internal)
+        (pooled || self.recovered_internal || self.idle_warm.load(Ordering::Acquire))
             && id == self.record.id
             && self.internal.load(Ordering::Acquire)
             && !self.removing.load(Ordering::Acquire)
-    }
-
-    pub(super) fn recovered_evictable(&self, id: Uuid) -> bool {
-        self.evictable(id, false)
     }
 
     pub(super) fn can_adopt(&self) -> Result<bool, VmmError> {
@@ -292,20 +232,6 @@ pub(super) enum IdleCloneDisposition {
 }
 
 impl ProfileCache {
-    fn take_evictable(
-        &mut self,
-        machines: &Mutex<HashMap<Uuid, Arc<Machine>>>,
-    ) -> Result<Option<Uuid>, VmmError> {
-        let machines = machines.lock().map_err(lock_error)?;
-        while let Some(id) = self.pool.pop() {
-            if machines.get(&id).is_some_and(|vm| vm.evictable(id, true)) {
-                self.last_launch_or_eviction = Some(Instant::now());
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
-    }
-
     fn matching_base(&self, signature: &Signature) -> Option<&Arc<Base>> {
         self.base
             .as_ref()
@@ -485,9 +411,69 @@ impl WarmStarts {
             health: Mutex::new(BTreeMap::new()),
             failure_threshold: recovery_failure_threshold("PP_NODE_WARM_POOL_FAILURE_THRESHOLD"),
             eviction: Mutex::new(()),
+            evictions: AtomicU64::new(0),
+            background: Mutex::new(()),
+            demand: AtomicUsize::new(0),
             worker: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            #[cfg(test)]
+            before_template_capture: TestHook::default(),
         })
+    }
+
+    fn background_work(&self) -> Result<Option<MutexGuard<'_, ()>>, VmmError> {
+        let work = match self.background.try_lock() {
+            Ok(work) => work,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+        };
+        Ok((self.demand.load(Ordering::Acquire) == 0).then_some(work))
+    }
+
+    pub(super) fn prioritize<T>(
+        &self,
+        vmm: &Firecracker,
+        check: CreateCheck<'_>,
+        mut admit: impl FnMut(CreateCheck<'_>) -> Result<T, VmmError>,
+    ) -> Result<T, VmmError> {
+        let check =
+            CreateCheck {
+                expires_at_us: Some(check.expires_at_us.unwrap_or_else(|| {
+                    crate::create_clock_us() + CAPACITY_WAIT.as_micros() as u64
+                })),
+                ..check
+            };
+        self.demand.fetch_add(1, Ordering::AcqRel);
+        let _demand = CapacityDemand(&self.demand);
+        // Once demand is registered, only work already holding this lock can
+        // reserve another spare. Let it finish and recheck all commitments.
+        let mut background = match self.background.try_lock() {
+            Ok(_) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+        };
+        loop {
+            check.check()?;
+            let evictions = self.evictions.load(Ordering::Acquire);
+            let error = match admit(check) {
+                Err(
+                    error @ VmmError::HostCapacity {
+                        resource: SPOT_INTERRUPTION,
+                        ..
+                    },
+                ) => return Err(error),
+                Err(error @ VmmError::HostCapacity { .. }) => error,
+                result => return result,
+            };
+            if background {
+                drop(lock_for_create(&self.background, check).map_err(driver_error)?);
+                background = false;
+                continue;
+            }
+            if !self.evict_idle_since(vmm, evictions, check)? {
+                return Err(error);
+            }
+        }
     }
 
     pub fn launch(
@@ -500,7 +486,7 @@ impl WarmStarts {
         check: CreateCheck<'_>,
     ) -> Result<(), VmmError> {
         let check = check.for_sandbox(id);
-        let mut lookup = Some(CreatePhase::begin(id, "warm_lookup"));
+        let lookup = CreatePhase::begin(id, "warm_lookup");
         vmm.host_network
             .check_egress_capacity(&config.egress)
             .map_err(driver_error)?;
@@ -531,16 +517,16 @@ impl WarmStarts {
         };
         let preparing = slot.preparing.load(Ordering::Acquire);
         let recovered = slot.recovered.get();
-        let mut cache = if !preparing || recovered.is_some() {
-            Some(slot.lock_cache(id, check)?)
-        } else {
-            None
-        };
-        if preparing && cache.as_ref().is_none_or(|cache| cache.base.is_none()) {
-            let adopted = if let (Some(recovered), Some(cache)) = (recovered, cache.as_mut())
+        if preparing && recovered.is_none() {
+            drop(lookup);
+            return cold_start();
+        }
+        let mut cache = slot.lock_cache(id, check)?;
+        if preparing && cache.base.is_none() {
+            let adopted = if let Some(recovered) = recovered
                 && recovered.signature == Signature::new(&config).map_err(driver_error)?
             {
-                cache.last_launch_or_eviction = Some(Instant::now());
+                cache.last_launch = Some(Instant::now());
                 cache
                     .claim(id, &vmm.machines, check, &abandon, |machines| {
                         vmm.check_create_slots(machines)?;
@@ -550,8 +536,8 @@ impl WarmStarts {
             } else {
                 None
             };
-            drop(cache.take());
-            drop(lookup.take());
+            drop(cache);
+            drop(lookup);
             if let Some((adopted, recoverable_init)) = adopted {
                 CreatePhase::record(id, "warm_pool_adopt", Duration::ZERO);
                 let machine = adopted.persist(Machine::assign_sandbox)?;
@@ -566,13 +552,10 @@ impl WarmStarts {
                     return Ok(());
                 }
             }
-            cache = slot.prepared_after_cold_fallback(cold_start(), id, &config, check)?;
+            return cold_start();
         }
-        let Some(mut cache) = cache else {
-            return Ok(());
-        };
         check.check()?;
-        cache.last_launch_or_eviction = Some(Instant::now());
+        cache.last_launch = Some(Instant::now());
         let started = Instant::now();
         let base = self.base(vmm, id, &config, &mut cache, prefetch_node(warmup), check)?;
         CreatePhase::record_debug(id, "warm_template_lookup", started.elapsed());
@@ -592,20 +575,7 @@ impl WarmStarts {
             vmm.verify_snapshot(&base.directory, &base.snapshot, check)?;
             check.check()?;
             let files = SnapshotFiles::Template(&base.directory, profile);
-            match vmm.restore_at(id, &config, files, false, check) {
-                Err(VmmError::HostCapacity {
-                    resource: WARM_PROFILE_SLOTS,
-                    ..
-                }) => {
-                    // Refill may have reserved the final slot while this request
-                    // was moving from the pool lookup to host admission.
-                    match slot.claim_after_refill(vmm, id, &base, check, &abandon)? {
-                        Some(adoption) => adoption.persist(Machine::assign_sandbox)?,
-                        None => vmm.restore_at(id, &config, files, false, check)?,
-                    }
-                }
-                result => result?,
-            }
+            vmm.restore_at(id, &config, files, false, check)?
         };
         let launch = CloneLaunch {
             id,
@@ -707,6 +677,14 @@ impl WarmStarts {
                             if Instant::now() < *retry_at {
                                 continue;
                             }
+                            let background = match vmm.warm.background_work() {
+                                Ok(Some(work)) => work,
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not begin warm template preparation");
+                                    return;
+                                }
+                            };
                             let prefetch = matches!(&profile.start, StartMode::Warm { warmup, .. } if prefetch_node(warmup));
                             match vmm.warm.prepare_profile(&vmm, profile, prefetch) {
                                 Ok(_) => {
@@ -721,6 +699,7 @@ impl WarmStarts {
                                     continue;
                                 }
                             }
+                            drop(background);
                         }
                         filled |= vmm.warm.record_refill(&pool.id, refill_one(&vmm, pool, true));
                     }
@@ -952,24 +931,36 @@ impl WarmStarts {
         Ok(slot)
     }
 
-    pub(super) fn evict_idle(&self, vmm: &Firecracker) -> Result<bool, VmmError> {
-        let _eviction = self.eviction.lock().map_err(lock_error)?;
-        for (_, slot) in self.pool_slots()? {
-            let Some(mut cache) = slot.available_cache() else {
-                continue;
-            };
-            if let Some(id) = cache.take_evictable(&vmm.machines)? {
-                drop(cache);
-                vmm.delete(id)?;
-                return Ok(true);
-            }
+    pub(super) fn evict_idle(
+        &self,
+        vmm: &Firecracker,
+        check: CreateCheck<'_>,
+    ) -> Result<bool, VmmError> {
+        self.evict_idle_since(vmm, self.evictions.load(Ordering::Acquire), check)
+    }
+
+    fn evict_idle_since(
+        &self,
+        vmm: &Firecracker,
+        evictions: u64,
+        check: CreateCheck<'_>,
+    ) -> Result<bool, VmmError> {
+        let _eviction = lock_for_create(&self.eviction, check).map_err(driver_error)?;
+        if self.evictions.load(Ordering::Acquire) != evictions {
+            // Another caller freed capacity after this caller sampled it.
+            return Ok(true);
         }
-        let recovered = vmm
-            .machines()?
-            .iter()
-            .find_map(|(&id, machine)| machine.recovered_evictable(id).then_some(id));
-        if let Some(id) = recovered {
+        let idle = vmm.machines()?.iter().find_map(|(&id, machine)| {
+            machine.evictable(id, false).then(|| {
+                // Fence adoption before releasing the map lock. Keep charging
+                // this reservation until deletion has released its resources.
+                machine.removing.store(true, Ordering::Release);
+                id
+            })
+        });
+        if let Some(id) = idle {
             vmm.delete(id)?;
+            self.evictions.fetch_add(1, Ordering::Release);
             return Ok(true);
         }
         Ok(false)
@@ -1152,6 +1143,9 @@ enum Refill {
 }
 
 fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result<Refill, VmmError> {
+    let Some(_work) = vmm.warm.background_work()? else {
+        return Ok(Refill::Deferred);
+    };
     let base = {
         let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
         let machines = vmm.machines()?;
@@ -1166,7 +1160,7 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
         };
         if background
             && cache
-                .last_launch_or_eviction
+                .last_launch
                 .is_some_and(|start| start.elapsed() < REFILL_INTERVAL)
         {
             return Ok(Refill::Deferred);
@@ -1185,18 +1179,13 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
             .config
             .max_per_node
             .map_or(usize::from(MAX_SLOTS), |max| max.get() as usize);
-        if cache.refilling {
-            return Ok(Refill::Deferred);
-        }
         if !cache.can_refill(pool.target, active, max_per_node) {
             return Ok(Refill::Satisfied);
         }
         if !super::host::host_fd_headroom(base.config.resources.vcpu.get()).map_err(driver_error)? {
             return Ok(Refill::Deferred);
         }
-        let base = Arc::clone(base);
-        cache.refilling = true;
-        base
+        Arc::clone(base)
     };
 
     let id = Uuid::new_v4();
@@ -1219,22 +1208,23 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
                 vmm.delete(id)?;
                 return Err(driver_error(error));
             }
-            Ok(())
+            Ok(vm)
         });
+    #[cfg(test)]
+    run_test_hook(&pool.slot.before_refill_publish);
     let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
-    cache.refilling = false;
-    pool.slot.refill_done.notify_all();
-    match restored {
-        Ok(()) => {}
+    let machine = match restored {
+        Ok(machine) => machine,
         Err(VmmError::HostCapacity { .. }) => return Ok(Refill::Deferred),
         Err(error) => return Err(error),
-    }
+    };
     if !vmm.warm.stopping.load(Ordering::Acquire)
         && cache
             .base
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, &base))
     {
+        machine.idle_warm.store(true, Ordering::Release);
         cache.pool.push(id);
         return Ok(Refill::Added);
     }
@@ -1252,6 +1242,8 @@ fn capture(
     check: CreateCheck<'_>,
 ) -> Result<(Snapshot, bool), VmmError> {
     vmm.start_checked(id, check)?;
+    #[cfg(test)]
+    run_test_hook(&vmm.warm.before_template_capture);
     let machine = vmm.machine(id)?;
     let timeout = check
         .io_timeout(Duration::from_secs(5))
@@ -1753,6 +1745,7 @@ mod tests {
             clone_pending: AtomicBool::new(true),
             spawned: AtomicBool::new(true),
             warm_profile: Some("agent".into()),
+            idle_warm: AtomicBool::new(true),
             recovered_internal: false,
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
@@ -1761,103 +1754,6 @@ mod tests {
 
     fn ignore_abandon(_: Uuid, _: &Arc<Machine>) -> Result<(), VmmError> {
         panic!("unexpected adoption cleanup")
-    }
-
-    #[test]
-    fn cold_capacity_during_unrecovered_preparation_returns_without_the_cache_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = pooled_machine(Uuid::new_v4(), dir.path())
-            .record
-            .config
-            .clone();
-        let slot = ProfileSlot::default();
-        slot.preparing.store(true, Ordering::Release);
-        // The preparation worker holds the cache lock while it builds the template.
-        let _held = slot.cache.lock().unwrap();
-        let capacity = VmmError::HostCapacity {
-            resource: WARM_PROFILE_SLOTS,
-            limit: 4,
-            current: 4,
-        };
-        assert!(matches!(
-            slot.prepared_after_cold_fallback(
-                Err(capacity),
-                Uuid::new_v4(),
-                &config,
-                CreateCheck::default()
-            ),
-            Err(VmmError::HostCapacity {
-                resource: WARM_PROFILE_SLOTS,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn cold_capacity_race_can_claim_the_refilled_clone() {
-        let dir = tempfile::tempdir().unwrap();
-        let pooled = Uuid::new_v4();
-        let sandbox = Uuid::new_v4();
-        let machine = pooled_machine(pooled, dir.path());
-        let mut config = machine.record.config.clone();
-        let root = dir.path().join("rootfs");
-        let kernel = dir.path().join("kernel");
-        fs::write(&root, b"rootfs").unwrap();
-        fs::write(&kernel, b"kernel").unwrap();
-        config.image.image_ref = root.to_str().unwrap().into();
-        config.image.kernel_ref = kernel.to_str().unwrap().into();
-        let snapshot_dir = dir.path().join("snapshot");
-        fs::create_dir(&snapshot_dir).unwrap();
-        let slot = ProfileSlot::default();
-        assert!(slot.cache.lock().unwrap().base.is_none());
-        let capacity = || VmmError::HostCapacity {
-            resource: WARM_PROFILE_SLOTS,
-            limit: 4,
-            current: 4,
-        };
-        let check = CreateCheck::default();
-        assert!(matches!(
-            slot.prepared_after_cold_fallback(Err(capacity()), sandbox, &config, check),
-            Err(VmmError::HostCapacity {
-                resource: WARM_PROFILE_SLOTS,
-                ..
-            })
-        ));
-
-        let machines = Mutex::new(HashMap::from([(pooled, Arc::clone(&machine))]));
-        let cold_start = || {
-            // Refill publishes a base and consumes the slot after the pool miss.
-            let mut cache = slot.cache.lock().unwrap();
-            cache.base = Some(Arc::new(Base {
-                config: config.clone(),
-                signature: Signature::new(&config).unwrap(),
-                snapshot: Snapshot {
-                    id: Uuid::new_v4(),
-                    metadata: crate::SnapshotMetadata {
-                        format_version: String::new(),
-                        vmm: String::new(),
-                        vmm_version: String::new(),
-                        cpu_model: String::new(),
-                    },
-                },
-                directory: snapshot_dir,
-                recoverable_init: true,
-            }));
-            cache.pool.push(pooled);
-            Err(capacity())
-        };
-        let mut cache = slot
-            .prepared_after_cold_fallback(cold_start(), sandbox, &config, check)
-            .unwrap()
-            .unwrap();
-        let claimed = cache
-            .claim(sandbox, &machines, check, &ignore_abandon, |_| Ok(()))
-            .unwrap()
-            .unwrap()
-            .persist(|_, _| Ok(()))
-            .unwrap();
-        assert!(Arc::ptr_eq(&claimed, &machine));
-        assert!(cache.pool.is_empty());
     }
 
     #[test]
@@ -1928,7 +1824,7 @@ mod tests {
             .vcpus,
             7
         );
-        let plan = warm_capacity(&snapshot, 8192, Some("agent"), true, &idle).unwrap();
+        let plan = warm_capacity(&snapshot, 8192, true, &idle).unwrap();
         assert_eq!(
             (
                 plan.reusable,
@@ -1996,11 +1892,9 @@ mod tests {
 
         let retained = 8_192;
         for reusable in [false, true] {
-            let warm_profile = if reusable { "agent" } else { "other-profile" };
             let plan = warm_capacity(
                 &snapshot,
                 retained,
-                Some(warm_profile),
                 true,
                 &HashMap::from([(
                     idle_id,
@@ -2046,7 +1940,12 @@ mod tests {
                     (0, 1, retained + 7 * 4096)
                 );
                 assert!(fit(plan.active).is_ok());
-                let evicted = pool.take_evictable(&machines).unwrap().unwrap();
+                let evicted = machines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(&id, machine)| machine.evictable(id, false).then_some(id))
+                    .unwrap();
                 assert_eq!(evicted, idle_id);
                 let mut remaining = machines.lock().unwrap();
                 remaining.remove(&evicted).unwrap();
