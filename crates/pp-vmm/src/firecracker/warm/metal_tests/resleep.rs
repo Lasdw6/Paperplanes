@@ -1308,7 +1308,7 @@ fn a_guest_that_is_still_saving_when_the_node_restarts_keeps_its_memory() {
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
         die_in_a_save(&fixture, &ids);
     }
-    for delete in [false, true] {
+    for ending in ["finished", "deleted", "delete failed"] {
         let [other, id] = restart_in_a_save(CASE, &fixture);
         let start = Instant::now();
         let node = sleep_enabled_fixture(&fixture);
@@ -1325,7 +1325,18 @@ fn a_guest_that_is_still_saving_when_the_node_restarts_keeps_its_memory() {
         assert!(matches!(node.wake(id, false), Err(VmmError::SleepBusy)));
         thread::sleep(Duration::from_secs(3));
         assert_eq!(node.power(id).unwrap().power, SleepState::Sleeping);
-        if delete {
+        if ending == "delete failed" {
+            // As a delete leaves it whose Firecracker did not exit in time. The
+            // reaper then stops the VM without another request.
+            vm.removing.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !vm.releases_compute() {
+                assert!(Instant::now() < deadline, "{:?}", node.power(id));
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!vm.alive().unwrap());
+            node.delete(id).unwrap();
+        } else if ending == "deleted" {
             // On a disk this slow, a killed Firecracker first has to finish its
             // writes, so the owner may have to ask again. Meanwhile the VM is
             // left to the reaper.

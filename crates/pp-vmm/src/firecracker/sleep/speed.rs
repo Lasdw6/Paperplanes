@@ -8,13 +8,13 @@ use std::{
         unix::fs::{FileExt, OpenOptionsExt},
     },
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 pub(super) const FILE_MIB: u64 = 64;
-const STEP_TIME: Duration = Duration::from_millis(250);
+const STEP_TIME: Duration = Duration::from_millis(500);
+const PAUSE: Duration = Duration::from_millis(40);
 const PAGE: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
@@ -23,9 +23,9 @@ pub(super) struct DiskSpeed {
     pub(super) iops: u64,
 }
 
-// Writes past the page cache, first in large blocks and then in single pages.
-// Each step starts no write after a quarter of a second. Few writes wait at the
-// same time, so that another guest's write is not stuck behind many of them.
+// Writes past the page cache, first in large blocks and then in single pages. A
+// busy guest may share the disk, so each step writes little at a time and then
+// leaves the disk alone. Only the time spent writing counts.
 pub(super) fn measure(directory: &Path) -> io::Result<DiskSpeed> {
     let file = tempfile::tempfile_in(directory)?;
     if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, (FILE_MIB * MIB) as i64) } != 0 {
@@ -36,41 +36,51 @@ pub(super) fn measure(directory: &Path) -> io::Result<DiskSpeed> {
         .custom_flags(libc::O_DIRECT)
         .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     Ok(DiskSpeed {
-        mib_per_sec: writes_per_second(&file, 256 * 1024, 2)?,
-        iops: writes_per_second(&file, PAGE, 8)?,
+        mib_per_sec: writes_per_second(&file, 256 * 1024, 2, 4)? / 4,
+        iops: writes_per_second(&file, PAGE, 8, 32)?,
     })
 }
 
-fn writes_per_second(file: &File, size: usize, writers: usize) -> io::Result<u64> {
+// Makes `burst` writes at a time, from `writers` threads.
+fn writes_per_second(file: &File, size: usize, writers: u64, burst: u64) -> io::Result<u64> {
     let blocks = FILE_MIB * MIB / size as u64;
-    let next = AtomicU64::new(0);
+    let mut buffer = vec![0; size + PAGE];
+    let aligned = buffer.as_ptr().align_offset(PAGE);
+    for chunk in buffer.chunks_mut(16) {
+        chunk.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..chunk.len()]);
+    }
+    let data = &buffer[aligned..aligned + size];
     let start = Instant::now();
-    thread::scope(|scope| {
-        let writers: Vec<_> = (0..writers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut buffer = vec![0; size + PAGE];
-                    let aligned = buffer.as_ptr().align_offset(PAGE);
-                    let data = &mut buffer[aligned..aligned + size];
-                    for chunk in data.chunks_mut(16) {
-                        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-                    }
-                    while start.elapsed() < STEP_TIME {
-                        // The odd factor visits every block once, far apart.
-                        let block = next.fetch_add(1, Ordering::Relaxed) * 7919 % blocks;
-                        file.write_all_at(data, block * size as u64)?;
-                    }
-                    Ok(())
+    let mut writing = Duration::ZERO;
+    let mut written = 0;
+    while start.elapsed() < STEP_TIME {
+        let begun = Instant::now();
+        thread::scope(|scope| {
+            let writers: Vec<_> = (0..writers)
+                .map(|writer| {
+                    scope.spawn(move || {
+                        for index in (writer..burst).step_by(writers as usize) {
+                            // The odd factor visits every block once, far apart.
+                            let block = (written + index) * 7919 % blocks;
+                            file.write_all_at(data, block * size as u64)?;
+                        }
+                        Ok(())
+                    })
                 })
+                .collect();
+            writers.into_iter().try_for_each(|writer| {
+                writer
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("disk measurement panicked")))
             })
-            .collect();
-        writers.into_iter().try_for_each(|writer| {
-            writer
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("disk measurement panicked")))
-        })
-    })?;
+        })?;
+        let took = begun.elapsed();
+        writing += took;
+        written += burst;
+        thread::sleep(PAUSE.max(took));
+    }
+    let begun = Instant::now();
     file.sync_data()?;
-    let millis = start.elapsed().as_millis().max(1) as u64;
-    Ok(next.into_inner() * 1000 / millis)
+    writing += begun.elapsed();
+    Ok((written as f64 / writing.as_secs_f64().max(0.001)) as u64)
 }

@@ -4,7 +4,7 @@
 
 - Automatic sleep of a large, busy sandbox is no longer refused forever with
   `abort_too_slow` on a fast disk. The runtime measures the disk for about
-  half a second after such a refusal, at most once an hour and without pausing a
+  a second after such a refusal, at most once an hour and without pausing a
   guest.
 - A sleep that ran out of time no longer leaves too high a speed estimate for the
   next ones.
