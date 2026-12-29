@@ -237,3 +237,186 @@ fn template_capture_reclaims_disk_without_waiting_on_itself() {
     assert!(!before.is_subset(&idle(&vmm)));
     vmm.shutdown_warm_pool().unwrap();
 }
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_second_template_can_use_the_only_idle_cpu_slot() {
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(8);
+    Arc::get_mut(&mut vmm).unwrap().logical_cpus = 2;
+    let (mut first, initial) = profile_and_config(&vmm);
+    set_pool(&mut first, 2);
+    let mut second = first.clone();
+    second.id = "agent-other".into();
+    set_pool(&mut second, 1);
+
+    let customer = Uuid::new_v4();
+    let config = profile_machine_config(&first, initial.image.clone());
+    let second_config = profile_machine_config(&second, initial.image);
+    vmm.create(customer, &config).unwrap();
+    vmm.start(customer).unwrap();
+    let first_pool = pool_for(&vmm, &first, 2);
+    assert!(matches!(
+        refill_one(&vmm, &first_pool, false).unwrap(),
+        Refill::Added
+    ));
+    let original_spare = idle(&vmm);
+    assert_eq!(original_spare.len(), 1);
+
+    let second_slot = vmm.warm.slot(&second.id).unwrap();
+    vmm.prepare_warm_profiles(&[first, second.clone()]).unwrap();
+    wait_for(|| !second_slot.preparing.load(Ordering::Acquire));
+    assert!(original_spare.is_disjoint(&idle(&vmm)));
+    let id = start(&vmm, &second, &second_config);
+    vmm.delete(id).unwrap();
+    vmm.delete(customer).unwrap();
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_full_recovered_pool_can_rebuild_its_template() {
+    const TEST: &str =
+        "firecracker::warm::metal_tests::admission::a_full_recovered_pool_can_rebuild_its_template";
+    const CHILD: &str = "PP_FULL_IDLE_POOL_CHILD";
+    let fixture = Fixture::from_env();
+    let marker = fixture.directory.join("idle-pool-ready");
+    let open = || {
+        let mut vmm = fixture.open_with_density(8);
+        Arc::get_mut(&mut vmm).unwrap().logical_cpus = 3;
+        vmm
+    };
+    let profile = |vmm: &Firecracker| {
+        let (mut profile, initial) = profile_and_config(vmm);
+        profile.admission.max_per_node = 8_u32.try_into().unwrap();
+        set_pool(&mut profile, 3);
+        let config = profile_machine_config(&profile, initial.image);
+        (profile, config)
+    };
+
+    if env::var_os(CHILD).is_some() {
+        let vmm = open();
+        let (profile, _) = profile(&vmm);
+        vmm.prepare_warm_profiles(&[profile]).unwrap();
+        wait_for(|| idle(&vmm).len() == 3);
+        fs::write(&marker, "").unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    let mut child = CrashChild(
+        Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", TEST])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| {
+        assert!(child.0.try_wait().unwrap().is_none());
+        marker.exists()
+    });
+    child.kill();
+
+    let vmm = open();
+    let (profile, config) = profile(&vmm);
+    let recovered = idle(&vmm);
+    assert_eq!(recovered.len(), 3);
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    wait_for(|| !slot.preparing.load(Ordering::Acquire));
+    assert!(!recovered.is_subset(&idle(&vmm)));
+    let guests: Vec<_> = (0..3).map(|_| start(&vmm, &profile, &config)).collect();
+    for id in guests {
+        vmm.delete(id).unwrap();
+    }
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn profile_slot_pressure_keeps_other_pools_intact() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(8);
+    let (profile, initial) = profile_and_config(&vmm);
+    let mut other = profile.clone();
+    other.id = "agent-other".into();
+    other.admission.max_per_node = 4_u32.try_into().unwrap();
+    let pool = pool_for(&vmm, &profile, 2);
+    let other_pool = pool_for(&vmm, &other, 2);
+    for _ in 0..2 {
+        assert!(matches!(
+            refill_one(&vmm, &other_pool, false).unwrap(),
+            Refill::Added
+        ));
+    }
+    let unrelated = idle(&vmm);
+    let config = profile_machine_config(&profile, initial.image);
+    let first = start(&vmm, &profile, &config);
+    let (waiting, publish) = hold(&pool.slot.before_refill_publish);
+    let second = thread::scope(|scope| {
+        let refill = scope.spawn(|| refill_one(&vmm, &pool, false).unwrap());
+        waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        let create = scope.spawn(|| start(&vmm, &profile, &config));
+        wait_for(|| vmm.warm.demand.load(Ordering::Acquire) != 0);
+        publish.send(()).unwrap();
+        assert!(matches!(refill.join().unwrap(), Refill::Added));
+        create.join().unwrap()
+    });
+    assert_ne!(vmm.machine(second).unwrap().record.id, second);
+    assert_eq!(unrelated, idle(&vmm));
+    for id in [first, second] {
+        vmm.delete(id).unwrap();
+    }
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn refill_leaves_reclaimed_capacity_to_the_template() {
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(8);
+    Arc::get_mut(&mut vmm).unwrap().logical_cpus = 2;
+    let (mut first, initial) = profile_and_config(&vmm);
+    set_pool(&mut first, 2);
+    let mut second = first.clone();
+    second.id = "agent-other".into();
+    set_pool(&mut second, 1);
+    let config = profile_machine_config(&first, initial.image);
+    let customer = Uuid::new_v4();
+    vmm.create(customer, &config).unwrap();
+    vmm.start(customer).unwrap();
+    let pool = pool_for(&vmm, &first, 2);
+    assert!(matches!(
+        refill_one(&vmm, &pool, false).unwrap(),
+        Refill::Added
+    ));
+
+    let (refill_waiting, refill_release) = hold(&vmm.warm.before_refill_reserve);
+    let (evicted, template_release) = hold(&vmm.warm.after_spare_eviction);
+    thread::scope(|scope| {
+        let refill = scope.spawn(|| refill_one(&vmm, &pool, false).unwrap());
+        refill_waiting
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        let template = scope.spawn(|| vmm.warm.prepare_profile(&vmm, &second, false).unwrap());
+        evicted.recv_timeout(Duration::from_secs(20)).unwrap();
+        refill_release.send(()).unwrap();
+        let result = refill.join().unwrap();
+        let after_refill = idle(&vmm);
+        template_release.send(()).unwrap();
+        template.join().unwrap();
+        assert!(matches!(result, Refill::Deferred));
+        assert!(after_refill.is_empty());
+    });
+
+    vmm.prepare_warm_profiles(&[first, second]).unwrap();
+    wait_for(|| idle(&vmm).len() == 1);
+    let spare = idle(&vmm);
+    let completed = vmm.warm.background.lock().unwrap().completed;
+    wait_for(|| vmm.warm.background.lock().unwrap().completed >= completed + 6);
+    assert_eq!(spare, idle(&vmm));
+    vmm.shutdown_warm_pool().unwrap();
+    vmm.delete(customer).unwrap();
+}

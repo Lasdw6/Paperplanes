@@ -921,6 +921,10 @@ impl Firecracker {
             check.check()?;
             if !internal {
                 check_spot_drain()?;
+            } else if warm_profile.is_some() {
+                // A refill may have started before a claimant began reclaiming
+                // capacity. Check again while holding the reservation lock.
+                self.warm.check_refill_admission()?;
             }
             if machines.contains_key(&id) || machines.values().any(|vm| vm.record.id == id) {
                 return Err(VmmError::AlreadyExists(id));
@@ -939,7 +943,7 @@ impl Firecracker {
             Ok((machines, slot, memory.swap_mib(policy, config), waited))
         };
         let (mut machines, (slot, network, prepared, numa_node), swap_mib, waited) =
-            if !internal && warm_profile.is_none() {
+            if warm_profile.is_none() {
                 self.warm.prioritize(
                     self,
                     check,
@@ -947,6 +951,7 @@ impl Firecracker {
                         config,
                         profile: None,
                         disk: disk_to_reserve,
+                        template: internal,
                     },
                     |check, _| claim(check),
                 )?
@@ -1197,7 +1202,7 @@ impl Firecracker {
         check: CreateCheck<'_>,
     ) -> Result<SnapshotSpace, VmmError> {
         let config = &machine.record.config;
-        let mib = disk_mib(&config.resources) + u64::from(config.resources.memory_mb.get());
+        let mib = snapshot_disk_mib(config);
         self.warm.prioritize(
             self,
             check,
@@ -1709,6 +1714,7 @@ impl Vmm for Firecracker {
                 config: &config,
                 profile: Some(profile),
                 disk: disk_mib(&config.resources),
+                template: false,
             },
             |check, admission| {
                 self.warm
@@ -3844,6 +3850,10 @@ fn matches_profile(requested: &MachineConfig, existing: &MachineConfig) -> bool 
             .as_ref()
             .is_none_or(|current| current.profile_id == requested.profile_id)
     })
+}
+
+fn snapshot_disk_mib(config: &MachineConfig) -> u64 {
+    disk_mib(&config.resources) + u64::from(config.resources.memory_mb.get())
 }
 
 fn disk_mib(resources: &Resources) -> u64 {

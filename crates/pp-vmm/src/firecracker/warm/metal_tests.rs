@@ -442,6 +442,23 @@ fn a_charged_template_yields_the_last_memory_slot() {
             if u64::from(limit) == charge * 3 - 1 && u64::from(current) == charge * 2
     ));
     assert!(matches!(vmm.machine(early), Err(VmmError::NotFound(_))));
+    thread::scope(|scope| {
+        let cancelled_create = scope.spawn(|| {
+            vmm.start_warm(
+                Uuid::new_v4(),
+                &profile.id,
+                warmup,
+                &config,
+                CreateCheck::cancellable(&cancelled),
+            )
+        });
+        wait_for(|| vmm.warm.demand.load(Ordering::Acquire) != 0);
+        cancelled.store(true, Ordering::Release);
+        assert!(matches!(
+            cancelled_create.join().unwrap(),
+            Err(VmmError::Driver(message)) if message.contains("cancelled")
+        ));
+    });
     let id = thread::scope(|scope| {
         let launch = scope.spawn(|| start(&vmm, &profile, &config));
         wait_for(|| vmm.warm.demand.load(Ordering::Acquire) != 0);

@@ -147,6 +147,10 @@ pub struct WarmStarts {
     before_template_capture: TestHook,
     #[cfg(test)]
     before_clone_warmup: TestHook,
+    #[cfg(test)]
+    before_refill_reserve: TestHook,
+    #[cfg(test)]
+    after_spare_eviction: TestHook,
 }
 
 #[derive(Default)]
@@ -172,6 +176,7 @@ pub(super) enum CapacityRequest<'a> {
         config: &'a MachineConfig,
         profile: Option<&'a str>,
         disk: u64,
+        template: bool,
     },
     Wake(&'a Machine),
     Snapshot {
@@ -195,6 +200,7 @@ impl CapacityRequest<'_> {
                 config,
                 profile,
                 disk,
+                template,
             } => {
                 if let Some(profile) = profile
                     && vmm.check_warm_headroom(config).is_ok()
@@ -229,13 +235,23 @@ impl CapacityRequest<'_> {
                 {
                     return Ok(false);
                 }
-                disk
+                // A template also needs an in-flight snapshot reservation.
+                // Leave the pool intact if reclaiming it would still not
+                // let the template reach capture.
+                if template {
+                    disk + super::snapshot_disk_mib(config)
+                } else {
+                    disk
+                }
             }
             Self::Wake(vm) => {
                 let config = &vm.record.config;
                 let (usage, nodes) = super::commitments(&vmm.numa, machines, config);
                 let policy = vmm.limits.oversubscription;
                 let (memory, samples) = projected_memory(vmm, spare)?;
+                if memory.swap_mib(policy, config) < vm.record.swap_mib {
+                    return Ok(false);
+                }
                 return Ok(memory
                     .check_with_swap(
                         vmm.logical_cpus,
@@ -595,11 +611,26 @@ impl WarmStarts {
             before_template_capture: TestHook::default(),
             #[cfg(test)]
             before_clone_warmup: TestHook::default(),
+            #[cfg(test)]
+            before_refill_reserve: TestHook::default(),
+            #[cfg(test)]
+            after_spare_eviction: TestHook::default(),
         })
     }
 
     pub(super) fn capacity_released(&self) {
         self.releases.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn check_refill_admission(&self) -> Result<(), VmmError> {
+        if self.demand.load(Ordering::Acquire) != 0 {
+            return Err(VmmError::HostCapacity {
+                resource: "warm refill",
+                limit: 0,
+                current: 0,
+            });
+        }
+        Ok(())
     }
 
     fn background_work(&self, id: Uuid) -> Result<Option<BackgroundWork<'_>>, VmmError> {
@@ -632,11 +663,15 @@ impl WarmStarts {
         let mut original = None;
         loop {
             if let Err(error) = check.check() {
-                return Err(original.unwrap_or(error));
+                return Err(if check.is_cancelled() {
+                    error
+                } else {
+                    original.unwrap_or(error)
+                });
             }
             let releases = self.releases.load(Ordering::Acquire);
             let completed = self.background.lock().map_err(lock_error)?.completed;
-            let error = match admit(check, &admission) {
+            let (error, resource) = match admit(check, &admission) {
                 Err(
                     error @ VmmError::HostCapacity {
                         resource,
@@ -656,15 +691,20 @@ impl WarmStarts {
                         });
                         wait_limit = None;
                     }
-                    error
+                    (error, resource)
                 }
                 result => return result,
             };
             // A successful reservation releases demand before boot. Only an
             // allocation that encountered pressure can defer new warm work.
             admission.request();
-            let recovery = match self.recover(vmm, &request, releases, completed, check) {
-                Err(_) if check.check().is_err() => return Err(original.unwrap_or(error)),
+            let recovery = match self.recover(vmm, &request, resource, releases, completed, check) {
+                Err(_) if check.check().is_err() => {
+                    if check.is_cancelled() {
+                        check.check()?;
+                    }
+                    return Err(original.unwrap_or(error));
+                }
                 result => result?,
             };
             match recovery {
@@ -695,16 +735,20 @@ impl WarmStarts {
 
     fn wait_for_background(&self, id: Uuid, check: CreateCheck<'_>) -> Result<bool, VmmError> {
         let mut background = self.background.lock().map_err(lock_error)?;
-        while background.machine == Some(id) {
-            let Ok(timeout) = check.limit(Duration::from_millis(50)) else {
-                return Ok(false);
+        loop {
+            let timeout = match check.limit(Duration::from_millis(50)) {
+                Ok(timeout) => timeout,
+                Err(error) if check.is_cancelled() => return Err(error),
+                Err(_) => return Ok(false),
             };
+            if background.machine != Some(id) {
+                return Ok(true);
+            }
             (background, _) = self
                 .background_done
                 .wait_timeout(background, timeout)
                 .map_err(lock_error)?;
         }
-        Ok(check.check().is_ok())
     }
 
     pub(super) fn launch(
@@ -893,7 +937,8 @@ impl WarmStarts {
                         thread::park_timeout(REFILL_INTERVAL);
                         continue;
                     }
-                    let mut filled = false;
+                    // Build templates before filling the pools. Once a
+                    // profile has a template, refill only uses free capacity.
                     for (profile, pool, retry_at) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
@@ -930,7 +975,15 @@ impl WarmStarts {
                             }
                             drop(background);
                         }
-                        filled |= vmm.warm.record_refill(&pool.id, refill_one(&vmm, pool, true));
+                    }
+                    let mut filled = false;
+                    for (_, pool, _) in &pools {
+                        if vmm.warm.stopping.load(Ordering::Acquire) || !vmm.refill_allowed() {
+                            break;
+                        }
+                        if !pool.slot.preparing.load(Ordering::Acquire) {
+                            filled |= vmm.warm.record_refill(&pool.id, refill_one(&vmm, pool, true));
+                        }
                     }
                     drop(vmm);
                     if !filled {
@@ -1174,6 +1227,7 @@ impl WarmStarts {
         &self,
         vmm: &Firecracker,
         request: &CapacityRequest<'_>,
+        resource: &str,
         releases: u64,
         completed: u64,
         check: CreateCheck<'_>,
@@ -1183,18 +1237,34 @@ impl WarmStarts {
         if self.releases.load(Ordering::Acquire) != releases || background.completed != completed {
             return Ok(Recovery::Retry);
         }
-        // A template can reserve space for its own snapshot. It may evict
-        // idle spares, but cannot wait for the background operation.
+        // A template can hold a profile cache or the background operation
+        // itself. Reclaim idle spares without waiting for that operation.
         let work = match request {
-            CapacityRequest::Snapshot { internal: true, .. } => None,
+            CapacityRequest::Snapshot { internal: true, .. }
+            | CapacityRequest::Create { template: true, .. } => None,
             _ => background.machine,
         };
         drop(background);
+        let profile = if resource == super::WARM_PROFILE_SLOTS {
+            let CapacityRequest::Create {
+                profile: Some(profile),
+                ..
+            } = request
+            else {
+                return Ok(Recovery::Full);
+            };
+            Some(*profile)
+        } else {
+            None
+        };
         let (active, spare): (Vec<_>, Vec<_>) = vmm
             .machines()?
             .iter()
             .map(|(&id, vm)| (id, Arc::clone(vm)))
-            .partition(|(id, vm)| !vm.evictable(*id) && Some(*id) != work);
+            .partition(|(id, vm)| {
+                profile.is_some_and(|profile| vm.warm_profile.as_deref() != Some(profile))
+                    || (!vm.evictable(*id) && Some(*id) != work)
+            });
         // A template can release its VM before the worker finishes
         // publishing the snapshot. Recheck admission in that window too.
         if self.releases.load(Ordering::Acquire) != releases
@@ -1218,6 +1288,8 @@ impl WarmStarts {
         };
         if let Some(id) = idle {
             vmm.delete(id)?;
+            #[cfg(test)]
+            run_test_hook(&self.after_spare_eviction);
             return Ok(Recovery::Retry);
         }
         // A refill in this projection either still owns its reservation or
@@ -1455,6 +1527,8 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
     } else {
         CreateCheck::default()
     };
+    #[cfg(test)]
+    run_test_hook(&vmm.warm.before_refill_reserve);
     let restored = vmm
         .restore_at(
             id,
