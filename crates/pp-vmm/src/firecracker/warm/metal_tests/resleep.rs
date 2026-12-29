@@ -2,9 +2,10 @@
 use super::*;
 use crate::firecracker::sleep::{
     ADD_BALLOON, CAPTURE_TIME_USED, CHANGE_LOADED_IMAGE, Capture, FAIL_WAKE_COMMIT,
-    FAIL_WAKE_RESUME, FILL_REFLINK_DISK, LAST_CAPTURE, PAUSE_COMMIT_TEST, PAUSE_REFLINK_TEST,
-    PAUSE_SAVE_TEST, SLOW_REFLINK, SaveRates, SaveTestGate, image_bytes_for_test,
-    image_pieces_for_test, keep_sleep_base_for_test, write_format_one_for_test,
+    FAIL_WAKE_RESUME, FILL_REFLINK_DISK, LAST_CAPTURE, LAST_SAVE_TIMEOUT, PAUSE_COMMIT_TEST,
+    PAUSE_REFLINK_TEST, PAUSE_SAVE_TEST, SLOW_REFLINK, SaveRates, SaveTestGate,
+    image_bytes_for_test, image_pieces_for_test, keep_sleep_base_for_test,
+    write_format_one_for_test,
 };
 use pp_api::power::{IdleSleepRefusal, SleepState};
 use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKey};
@@ -919,6 +920,8 @@ fn a_short_lease_uses_the_capture_that_still_fits() {
         SLOW_REFLINK.with(|value| value.set(None));
         result.unwrap();
         assert_eq!(LAST_CAPTURE.with(|value| value.take()), Some(expected));
+        let timeout = LAST_SAVE_TIMEOUT.with(std::cell::Cell::get).as_secs();
+        assert!(timeout <= (left - 15).min(120), "{left} {timeout}");
         assert!(node.wake(id, false).unwrap());
     }
     let refused = automatic_within(&node, id, Some(Duration::from_secs(30)));
@@ -1036,11 +1039,13 @@ fn a_repeat_sleep_that_runs_out_of_time_is_followed_by_a_full_one() {
     node.delete(id).unwrap();
 }
 
-// Holds the test and the guest to the limits of a default gp3 volume.
-fn limit_disk(fixture: &Fixture, id: Uuid) {
+// Holds the test and the guest to the operations of a default gp3 volume, and to
+// this many bytes each way.
+fn limit_disk(fixture: &Fixture, id: Uuid, mib_per_sec: u64) {
     let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&fixture.sandbox).unwrap());
+    let bytes = mib_per_sec * MIB;
     let limit = format!(
-        "{}:{} rbps=131072000 wbps=131072000 riops=3000 wiops=3000",
+        "{}:{} rbps={bytes} wbps={bytes} riops=3000 wiops=3000",
         libc::major(device),
         libc::minor(device)
     );
@@ -1052,8 +1057,9 @@ fn limit_disk(fixture: &Fixture, id: Uuid) {
     }
 }
 
-// Puts `mib` of data in guest memory. Each signal changes one page in `share`.
-fn scatter(node: &Firecracker, id: Uuid, mib: u32, share: u32) {
+// Puts `mib` of data in guest memory. Each signal changes one page in `share`. In
+// the first and last `edge` MiB it instead changes one page in every other 64 KiB.
+fn scatter(node: &Firecracker, id: Uuid, mib: u32, share: u32, edge: u32) {
     let script = format!(
         r#"cat >/dev/shm/scatter.py <<'PY'
 import mmap, os, random, signal
@@ -1064,7 +1070,9 @@ block = os.urandom(64) * (1 << 14)
 for at in range({mib}):
     data[at << 20:(at + 1) << 20] = block
 def change(number, frame):
-    for at in random.sample(range(count), count // {share}):
+    edge = {edge} << 8
+    spread = [end for at in range(5, edge, 32) for end in (at, count - 1 - at)]
+    for at in spread + random.sample(range(edge, count - edge), (count - 2 * edge) // {share}):
         data[at * page:at * page + 8] = os.urandom(8)
     open('/dev/shm/changed', 'w').write('1')
 signal.signal(signal.SIGUSR1, change)
@@ -1098,11 +1106,11 @@ fn a_large_guest_with_scattered_changes_sleeps_on_a_slow_disk() {
     let fixture = Fixture::from_env();
     let node = gp3_node(&fixture);
     let (id, vm) = boot(&node, 3072);
-    scatter(&node, id, 1843, 5);
+    scatter(&node, id, 1843, 5, 0);
     assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
     change_scattered(&node, id);
     evict_base(&vm);
-    limit_disk(&fixture, id);
+    limit_disk(&fixture, id, 125);
     assert_eq!(sleep(&node, id), Some(Capture::Full));
     exec_after_wake(&node, id);
     drop(vm);
@@ -1115,11 +1123,11 @@ fn scattered_changes_do_not_stop_the_sleep_of_other_guests() {
     let fixture = Fixture::from_env();
     let node = gp3_node(&fixture);
     let (id, vm) = boot(&node, 2048);
-    scatter(&node, id, 1000, 20);
+    scatter(&node, id, 1000, 20, 0);
     assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
     change_scattered(&node, id);
     evict_base(&vm);
-    limit_disk(&fixture, id);
+    limit_disk(&fixture, id, 125);
     *node.sleep_writer.lock().unwrap() = SaveRates::default();
     automatic(&node, id).unwrap();
     assert_eq!(
@@ -1128,6 +1136,55 @@ fn scattered_changes_do_not_stop_the_sleep_of_other_guests() {
     );
     let rate = node.sleep_writer.lock().unwrap().rate(300, Instant::now());
     assert!(rate >= 90, "{rate}");
+    exec_after_wake(&node, id);
+    drop(vm);
+    node.delete(id).unwrap();
+}
+
+// Isolated changes at both ends of memory must not keep the rewrite from the
+// dense ones between them. A full save of this guest takes too long to abort.
+#[test]
+#[ignore = "requires Firecracker, KVM, 6 GiB of memory and an isolated root-owned test fixture"]
+fn automatic_repeat_sleeps_of_a_busy_two_gib_guest_go_on() {
+    let fixture = Fixture::from_env();
+    let node = gp3_node(&fixture);
+    let (id, vm) = boot(&node, 2048);
+    scatter(&node, id, 920, 23, 160);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    for cycle in 0..8 {
+        change_scattered(&node, id);
+        evict_base(&vm);
+        *node.sleep_writer.lock().unwrap() = SaveRates::default();
+        automatic(&node, id).unwrap();
+        assert_eq!(
+            LAST_CAPTURE.with(|value| value.take()),
+            Some(Capture::OnBase)
+        );
+        let image = fs::File::open(vm.root().join("sleep-memory")).unwrap();
+        let stored = image.metadata().unwrap().blocks() * 512;
+        let pieces = image_pieces_for_test(&image);
+        eprintln!("cycle={cycle} pieces={pieces} stored={stored}");
+        assert!(pieces * 64 * 1024 <= stored + stored / 8, "{pieces}");
+        exec_after_wake(&node, id);
+    }
+    drop(vm);
+    node.delete(id).unwrap();
+}
+
+// This node is set up for 500 MiB/s, and expects to need 16 seconds.
+#[test]
+#[ignore = "requires Firecracker, KVM, 6 GiB of memory and an isolated root-owned test fixture"]
+fn a_disk_slower_than_its_setting_can_still_finish_a_save() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    assert_eq!(node.limits.disk_budget.bandwidth_mib_per_sec.get(), 500);
+    let (id, vm) = boot(&node, 1024);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    vm.forget_sleep_base();
+    limit_disk(&fixture, id, 40);
+    let start = Instant::now();
+    assert_eq!(sleep(&node, id), Some(Capture::Full));
+    assert!(start.elapsed() > Duration::from_secs(20));
     exec_after_wake(&node, id);
     drop(vm);
     node.delete(id).unwrap();

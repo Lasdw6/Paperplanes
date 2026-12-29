@@ -225,11 +225,49 @@ pub(super) fn unshared_ranges(file: &File, len: u64) -> io::Result<Vec<Range<u64
     Ok(ranges)
 }
 
+// How part of a file is stored.
+#[derive(Default)]
+struct Layout {
+    pieces: u64,
+    bytes: u64,
+    // Each `PIECE` block that is stored in several pieces, and in how many.
+    split: Vec<(u64, u64)>,
+}
+
+fn layout<E>(
+    file: &File,
+    part: Range<u64>,
+    first: Fiemap,
+    map_error: &impl Fn(io::Error) -> E,
+) -> Result<Layout, E> {
+    let mut layout = Layout::default();
+    let split = &mut layout.split;
+    Fiemap::each(file, part.end, first, map_error, |range, _| {
+        let start = range.start.max(part.start);
+        if start >= range.end {
+            return Ok(());
+        }
+        layout.pieces += 1;
+        layout.bytes += range.end - start;
+        let (from, to) = (start / PIECE, (range.end - 1) / PIECE);
+        for block in std::iter::once(from).chain((to != from).then_some(to)) {
+            match split.last_mut() {
+                Some((last, pieces)) if *last == block => *pieces += 1,
+                Some(last) if last.1 == 1 => *last = (block, 1),
+                _ => split.push((block, 1)),
+            }
+        }
+        Ok(())
+    })?;
+    split.pop_if(|last| last.1 == 1);
+    Ok(layout)
+}
+
 /// Rewrites each `PIECE` of the file that is stored in several pieces, unless the
-/// pieces are large enough on average. It stops early, with the same contents,
-/// when `out_of_time` says so for the bytes written so far, or when free space is
-/// so broken up that rewriting does not lower the number of pieces. Returns the
-/// bytes written.
+/// pieces are large enough on average. Free space can be so broken up that a
+/// rewritten block is stored in several pieces again. It then leaves out blocks
+/// that already have as few. It stops early, with the same contents, when
+/// `out_of_time` says so for the bytes written so far. Returns the bytes written.
 pub(super) fn join_pieces<E>(
     file: &File,
     len: u64,
@@ -242,58 +280,83 @@ pub(super) fn join_pieces<E>(
         Err(error) if unsupported(&error) => return Ok(0),
         Err(error) => return Err(map_error(error)),
     };
-    let (mut pieces, mut bytes, mut last) = (0, 0, None);
-    let mut split: Vec<u64> = Vec::new();
-    Fiemap::each(file, len, first, map_error, |range, _| {
-        pieces += 1;
-        bytes += range.end - range.start;
-        let start = range.start / PIECE;
-        if last == Some(start) && split.last() != Some(&start) {
-            split.push(start);
-        }
-        last = Some((range.end - 1) / PIECE);
-        Ok(())
-    })?;
+    let Layout {
+        pieces,
+        bytes,
+        split,
+    } = layout(file, 0..len, first, map_error)?;
     if pieces * PIECE <= bytes {
         return Ok(0);
     }
     let mut buffer = vec![0; BUFFER];
     let (mut written, mut next_sync) = (0, FIRST_SYNC);
-    'rewrite: for run in split.chunk_by(|a, b| a + 1 == *b) {
-        for run in run.chunks(BUFFER / PIECE as usize) {
-            check()?;
-            if out_of_time(written) {
-                break 'rewrite;
+    // Blocks rewritten since the last sync, and in how many pieces such a block
+    // ends up.
+    let (mut rewritten, mut expected) = (Vec::new(), 1);
+    let mut rest = &split[..];
+    while let Some(&(block, pieces)) = rest.first() {
+        if pieces <= expected {
+            rest = &rest[1..];
+            continue;
+        }
+        check()?;
+        if out_of_time(written) {
+            break;
+        }
+        let count = (block..)
+            .zip(rest)
+            .take(BUFFER / PIECE as usize)
+            .take_while(|(next, (block, pieces))| next == block && *pieces > expected)
+            .count();
+        rest = &rest[count..];
+        let start = block * PIECE;
+        let end = (start + count as u64 * PIECE).min(len);
+        let data = &mut buffer[..(end - start) as usize];
+        file.read_exact_at(data, start).map_err(map_error)?;
+        // Overwriting blocks in place would keep the pieces apart.
+        if !punch(file, start, end).map_err(map_error)? {
+            return Ok(written);
+        }
+        for (index, piece) in data.chunks(PIECE as usize).enumerate() {
+            if piece.iter().any(|byte| *byte != 0) {
+                file.write_all_at(piece, start + index as u64 * PIECE)
+                    .map_err(map_error)?;
+                written += piece.len() as u64;
+                rewritten.push(block + index as u64);
             }
-            let start = run[0] * PIECE;
-            let end = ((run[run.len() - 1] + 1) * PIECE).min(len);
-            let data = &mut buffer[..(end - start) as usize];
-            file.read_exact_at(data, start).map_err(map_error)?;
-            // Overwriting blocks in place would keep the pieces apart.
-            if !punch(file, start, end).map_err(map_error)? {
-                return Ok(written);
-            }
-            for (index, piece) in data.chunks(PIECE as usize).enumerate() {
-                if piece.iter().any(|byte| *byte != 0) {
-                    file.write_all_at(piece, start + index as u64 * PIECE)
-                        .map_err(map_error)?;
-                    written += piece.len() as u64;
-                }
-            }
-            // A request that cancels the sleep waits for one sync at most.
-            if written >= next_sync {
-                file.sync_data().map_err(map_error)?;
-                next_sync = written + SYNC_EVERY;
-                let now = self::pieces(file).map_err(map_error)?;
-                if now >= pieces {
-                    break 'rewrite;
-                }
-                pieces = now;
-            }
+        }
+        // A request that cancels the sleep waits for one sync at most.
+        if written >= next_sync {
+            file.sync_data().map_err(map_error)?;
+            next_sync = written + SYNC_EVERY;
+            expected = average_pieces(file, len, &rewritten, map_error)?;
+            rewritten.clear();
         }
     }
     file.sync_all().map_err(map_error)?;
     Ok(written)
+}
+
+// In how many pieces these blocks are stored, on average and rounded.
+fn average_pieces<E>(
+    file: &File,
+    len: u64,
+    blocks: &[u64],
+    map_error: &impl Fn(io::Error) -> E,
+) -> Result<u64, E> {
+    let (Some(first), Some(last)) = (blocks.first(), blocks.last()) else {
+        return Ok(1);
+    };
+    let part = first * PIECE..((last + 1) * PIECE).min(len);
+    let start = Fiemap::at(file, part.start).map_err(map_error)?;
+    let extra: u64 = layout(file, part, start, map_error)?
+        .split
+        .iter()
+        .filter(|(block, _)| blocks.binary_search(block).is_ok())
+        .map(|(_, pieces)| pieces - 1)
+        .sum();
+    let count = blocks.len() as u64;
+    Ok(1 + (2 * extra + count) / (2 * count))
 }
 
 // Deallocates a block-aligned range. False means the filesystem cannot.
@@ -696,5 +759,41 @@ mod tests {
             copies.push(image);
         }
         assert!(stopped > 2, "{stopped}");
+    }
+
+    #[test]
+    #[ignore = "requires an XFS filesystem in a test fixture"]
+    fn a_rewrite_reaches_dense_changes_behind_isolated_ones() {
+        let dir = std::path::PathBuf::from(std::env::var("PP_WARM_POOL_TEST_DIR").unwrap());
+        let new = || tempfile::tempfile_in(dir.join("s")).unwrap();
+        let (len, isolated) = (128_u64 << 20, 32_u64 << 20);
+        let mut base = new();
+        base.write_all_at(&vec![1; len as usize], 0).unwrap();
+        base.sync_all().unwrap();
+        for value in 2..7 {
+            let image = new();
+            copy_single_blocks(&image).unwrap();
+            assert!(crate::firecracker::host::reflink(&base, &image).unwrap());
+            // Joining one changed page with its block leaves as many pieces.
+            let single = (5 * BLOCK as u64..isolated).step_by(2 * PIECE as usize);
+            let dense = (isolated + u64::from(value) * BLOCK as u64..len).step_by(5 * BLOCK);
+            for at in single.chain(dense) {
+                image.write_all_at(&[value; BLOCK], at).unwrap();
+            }
+            image.sync_all().unwrap();
+            let before = pieces(&image).unwrap();
+            let read = || {
+                let mut data = vec![0; len as usize];
+                image.read_exact_at(&mut data, 0).unwrap();
+                data
+            };
+            let data = read();
+            let ok = || Ok(());
+            join_pieces(&image, len, &|_| false, &ok, &std::convert::identity).unwrap();
+            let after = pieces(&image).unwrap();
+            assert!(before > 5000 && after <= len / PIECE, "{before} {after}");
+            assert!(read() == data);
+            base = image;
+        }
     }
 }

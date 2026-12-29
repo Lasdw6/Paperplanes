@@ -44,8 +44,9 @@ save will write, which is the whole guest unless it can skip some of it.
 For a repeat sleep it counts memory the guest changed or read since the wake,
 plus everything the last image stored, because pages still in the page cache
 are written again. It also counts scattered writes against the disk's operations
-per second, and adds time to copy the block list. If that takes too long but a
-full capture does not, it uses a full capture.
+per second, and adds time to copy the block list. If recent saves were slower
+than the disk's limits, it expects as much less from its operations. If that
+takes too long but a full capture does not, it uses a full capture.
 The estimate starts at 125 MiB/s.
 It uses the slowest recent save. A save smaller than 512 MiB can lower
 the estimate, but cannot raise it. A faster rate applies only within 25% of
@@ -181,13 +182,18 @@ runtime rewrites each 64 KiB block that is split, before it saves the image. The
 guest is paused during this, but a request can still cancel it. Such an image can
 keep short runs of zeroes that a first capture would leave out.
 
-The rewrite stops early when the remaining pause time is needed to check the
-image, or when free disk space is too broken up for it to help. The image is
-still correct, but keeps more pieces. Once an image has more than one piece for
-each 64 KiB of guest memory, the next sleep uses a full capture, which writes the
-image anew. An automatic sleep that has no time for a full capture repeats the
-rewrite instead, and is refused when copying the pieces would take too long. On a
-disk without larger free areas, a full capture can also have many pieces.
+The rewrite stops when the remaining pause time is needed to check the image. It
+also measures, every 8 MiB, in how many pieces the rewritten blocks ended up. If
+free disk space is broken up, that can be more than one, and it then leaves out
+blocks that already have as few. In both cases the image is still correct, but
+keeps more pieces. Once an image has more than one piece for each 64 KiB of guest
+memory, the next sleep uses a full capture, which writes the image anew.
+
+An automatic sleep that has no time for a full capture uses a repeat capture
+instead. If its image has so many pieces that copying them takes too long as
+well, automatic sleep of that VM is refused with `abort_too_slow` until it sleeps
+by request, or its VM process restarts. This needs a disk without larger free areas, or
+one too slow to finish the rewrite in time, again and again.
 
 Before such an image is saved, and while the guest is still paused, the runtime
 asks the kernel which pages the guest changed and compares each one with the
@@ -200,8 +206,10 @@ restarts. A Firecracker process that exits during the check does not count.
 Before pausing, the runtime estimates both captures from the disk's bandwidth and
 operations per second. It uses the shorter one that fits the lease and the pause
 limit. Without a configured limit on operations, it assumes 24 per second for
-each MiB/s of bandwidth, as on a default gp3 volume. After a repeat sleep runs
-out of time, that VM uses full captures until a sleep succeeds or 15 minutes pass.
+each MiB/s of bandwidth, as on a default gp3 volume. The estimate only decides
+which capture starts. A save on a slower disk can use all the time that the lease
+and the 120 second pause limit leave. After a repeat sleep runs out of time, that
+VM uses full captures until a sleep succeeds or 15 minutes pass.
 
 These guests use a full capture:
 

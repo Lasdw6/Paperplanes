@@ -43,7 +43,9 @@ pub(super) struct SaveRates {
 }
 
 impl SaveRates {
-    fn record(&mut self, mib: u64, elapsed: Duration, at: Instant) {
+    // `sequential` is the part of the time that the same bytes would have taken
+    // as one sequential write.
+    fn record(&mut self, mib: u64, elapsed: Duration, sequential: f64, at: Instant) {
         // Fixed sync costs dominate a small save and say little about disk
         // throughput. A slow disk still shows in the remaining time.
         let writing = if mib < MIN_SAVE_SAMPLE_MIB {
@@ -51,7 +53,7 @@ impl SaveRates {
         } else {
             elapsed
         };
-        let millis = writing.as_millis().max(1);
+        let millis = writing.mul_f64(sequential).as_millis().max(1);
         let rate = (u128::from(mib) * 1000 / millis).clamp(1, u128::from(u64::MAX));
         if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= u128::from(self.rate(mib, at))) {
             return;
@@ -88,6 +90,22 @@ impl SaveRates {
             rate = rate.min(sample.mib_per_sec);
         }
         rate
+    }
+
+    // How many times slower than its limits the disk was in recent saves. When
+    // its operations are only assumed, they depend on the speed the bytes of
+    // this save are expected to have, also before the first measurement.
+    fn slowdown(&self, write: DiskLimit, image_mib: u64, now: Instant) -> f64 {
+        let limit = f64::from(write.mib_per_sec);
+        if write.assumed_iops {
+            return (limit / self.rate(image_mib, now) as f64).max(1.0);
+        }
+        self.recent
+            .iter()
+            .chain(&self.failure)
+            .filter(|sample| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE)
+            .map(|sample| limit / sample.mib_per_sec as f64)
+            .fold(1.0, f64::max)
     }
 
     #[cfg(test)]
@@ -274,6 +292,7 @@ fn has_memory_device(config: &serde_json::Value) -> bool {
 struct DiskLimit {
     mib_per_sec: u32,
     iops: u32,
+    assumed_iops: bool,
 }
 
 impl DiskLimit {
@@ -283,6 +302,7 @@ impl DiskLimit {
         Self {
             mib_per_sec,
             iops: iops.unwrap_or(mib_per_sec.saturating_mul(24)),
+            assumed_iops: iops.is_none(),
         }
     }
 
@@ -296,15 +316,15 @@ impl DiskLimit {
         Duration::from_millis((small + 4 * mib) * 1000 / u64::from(self.iops))
     }
 
-    // The time this save would have taken as one sequential write, so that
-    // scattered writes do not make the disk look slow. A disk that is slower
-    // than its limits still does.
-    fn sequential(self, elapsed: Duration, mib: u64, pieces: u64) -> Duration {
+    // The part of this save's time that one sequential write would have taken.
+    // Without it, scattered writes make the disk look slow. A disk that is
+    // slower than its limits still does.
+    fn sequential_share(self, mib: u64, pieces: u64) -> f64 {
         let expected = self.time(mib, pieces).as_secs_f64();
         if expected == 0.0 {
-            return elapsed;
+            return 1.0;
         }
-        elapsed.mul_f64(self.time(mib, 0).as_secs_f64() / expected)
+        self.time(mib, 0).as_secs_f64() / expected
     }
 }
 
@@ -333,9 +353,12 @@ impl RepeatWork {
             + CAPTURE_HEADROOM
     }
 
-    // How long a request may wait, if writing the bytes takes `save`.
-    fn abort(self, save: Duration, write: DiskLimit) -> Duration {
-        let operations = write.operations(self.save_mib, self.changed_runs);
+    // How long a request may wait, if writing the bytes takes `save`. A disk
+    // that recently was slower than its limits is also slower for operations.
+    fn abort(self, save: Duration, write: DiskLimit, slowdown: f64) -> Duration {
+        let operations = write
+            .operations(self.save_mib, self.changed_runs)
+            .mul_f64(slowdown);
         self.reflink + save.max(operations + IDLE_RESUME_ALLOWANCE)
     }
 }
@@ -647,6 +670,7 @@ thread_local! {
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LOSE_SLEEP_SAVE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LAST_CAPTURE: std::cell::Cell<Option<Capture>> = const { std::cell::Cell::new(None) };
+    pub(super) static LAST_SAVE_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static SLOW_REFLINK: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     pub(super) static FILL_REFLINK_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static ADD_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2291,7 +2315,11 @@ impl Firecracker {
                 let work = vm.repeat_work(save_mib);
                 let bytes = plan(capture, save_mib);
                 let repeat = CapturePlan {
-                    abort: work.abort(bytes.abort, write),
+                    abort: work.abort(
+                        bytes.abort,
+                        write,
+                        rates.slowdown(write, save_mib, Instant::now()),
+                    ),
                     pause: work.pause(write, read),
                     ..bytes
                 };
@@ -2469,15 +2497,20 @@ impl Firecracker {
             self.check_idle_capture(vm, automatic, true)?;
             self.check_sleep_upgrade(id)?;
             check_lease(lease, pause_budget)?;
-            let lease_left = lease.map(|lease| {
-                let cutoff = automatic
-                    .and_then(|attempt| attempt.lease_cutoff_ms)
-                    .map_or(Duration::MAX, |cutoff| {
-                        let now = crate::unix_millis().unwrap_or(u64::MAX);
-                        Duration::from_millis(cutoff.saturating_sub(now))
-                    });
-                lease.remaining().min(cutoff)
-            });
+            let cutoff = automatic
+                .and_then(|attempt| attempt.lease_cutoff_ms)
+                .map(|cutoff| {
+                    let now = crate::unix_millis().unwrap_or(u64::MAX);
+                    Duration::from_millis(cutoff.saturating_sub(now))
+                });
+            let lease_left = lease
+                .map(|lease| lease.remaining())
+                .into_iter()
+                .chain(cutoff)
+                .min();
+            // The budget decides whether to start. A slower disk may then use
+            // more time, up to what the lease leaves.
+            let pause_limit = pause_limit(lease_left);
             paused_since = Some(Instant::now());
             vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
                 .map_err(capture_error)?;
@@ -2512,8 +2545,14 @@ impl Firecracker {
             }
             // Copying the base says nothing about the speed of the disk.
             let saving = Instant::now();
+            let paused = paused_since.map_or(Duration::ZERO, |start| saving - start);
+            // Firecracker finishes a save that times out, and the guest stays
+            // paused until then. So a slow disk may use all the time there is.
+            let timeout = pause_limit.saturating_sub(paused);
+            #[cfg(test)]
+            LAST_SAVE_TIMEOUT.with(|value| value.set(timeout));
             (journal.memory_bytes, journal.state_bytes) = vm
-                .save_sleep_files(files, pause_budget.max(full_budget), capture)
+                .save_sleep_files(files, timeout, capture)
                 .inspect_err(|error| {
                     if !matches!(
                         error.kind(),
@@ -2548,8 +2587,8 @@ impl Firecracker {
             // A save that a request interrupts still measured the disk.
             if let Some((written, pieces)) = written {
                 let mib = (written + journal.state_bytes).div_ceil(MIB);
-                let elapsed = write.sequential(saved.duration_since(saving), mib, pieces);
-                writer.record(mib, elapsed, saved);
+                let elapsed = saved.duration_since(saving);
+                writer.record(mib, elapsed, write.sequential_share(mib, pieces), saved);
             }
             // Pages moved to swap during the save would be missing from it.
             if capture != Capture::Full && vm.capture_plan().0 != capture {
@@ -2562,9 +2601,6 @@ impl Firecracker {
                     "digest must not start after cancellation".into(),
                 ));
             }
-            // The budget decides whether to start. A slower disk may then use
-            // more time, up to what the lease leaves.
-            let pause_limit = pause_limit(lease_left);
             let paused_for = || {
                 let elapsed = paused_since.map_or(Duration::ZERO, |start| start.elapsed());
                 #[cfg(test)]
@@ -3994,23 +4030,23 @@ mod tests {
         let now = Instant::now();
         let mut rates = SaveRates::default();
         assert_eq!(idle_abort_budget(2000, 500, &rates, now), IDLE_ABORT_LIMIT);
-        rates.record(144, Duration::from_millis(200), now);
+        rates.record(144, Duration::from_millis(200), 1.0, now);
         assert_eq!(rates.rate(144, now), 125);
         assert!(idle_abort_budget(6144 + 16, 500, &rates, now) > IDLE_ABORT_LIMIT);
-        rates.record(1024, Duration::from_secs(2), now);
+        rates.record(1024, Duration::from_secs(2), 1.0, now);
         assert_eq!(rates.rate(1200, now), 512);
         assert_eq!(rates.rate(1300, now), 125);
         assert!(idle_abort_budget(6144, 500, &rates, now) > IDLE_ABORT_LIMIT);
         assert!(idle_abort_budget(2048, 100, &rates, now) > IDLE_ABORT_LIMIT);
-        rates.record(1024, Duration::from_secs(4), now);
-        rates.record(1024, Duration::from_secs(2), now);
+        rates.record(1024, Duration::from_secs(4), 1.0, now);
+        rates.record(1024, Duration::from_secs(2), 1.0, now);
         assert_eq!(rates.rate(1200, now), 256);
         rates.failed(1200, now);
         assert_eq!(rates.rate(1200, now), 62);
         assert_eq!(rates.rate(6144, now), 62);
         let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
         assert_eq!(rates.rate(1200, later), 125);
-        rates.record(500, Duration::from_secs(50), later);
+        rates.record(500, Duration::from_secs(50), 1.0, later);
         assert_eq!(rates.rate(6144, later), 10);
     }
 
@@ -4021,13 +4057,13 @@ mod tests {
         let took = |mib: u64| Duration::from_millis(600 + mib * 1000 / 125);
         for saved in [16, 60, 200, 500] {
             let mut rates = SaveRates::default();
-            rates.record(saved, took(saved), now);
+            rates.record(saved, took(saved), 1.0, now);
             assert_eq!(rates.rate(1040, now), 125, "{saved} MiB");
             assert!(idle_abort_budget(1040, 1000, &rates, now) <= IDLE_ABORT_LIMIT);
         }
         // A disk that really is slow still lowers the estimate.
         let mut rates = SaveRates::default();
-        rates.record(60, Duration::from_secs(7), now);
+        rates.record(60, Duration::from_secs(7), 1.0, now);
         assert_eq!(rates.rate(1040, now), 10);
         // A 2 GiB guest is judged by the memory its save will write.
         let rates = SaveRates::default();
@@ -4056,6 +4092,7 @@ mod tests {
     const GP3: DiskLimit = DiskLimit {
         mib_per_sec: 125,
         iops: 3000,
+        assumed_iops: false,
     };
 
     fn plan(capture: Capture, pause: u64) -> CapturePlan {
@@ -4129,7 +4166,7 @@ mod tests {
             reflink: Duration::from_secs(2),
             ..RepeatWork::default()
         };
-        let abort = |work: RepeatWork| work.abort(Duration::from_secs(7), GP3).as_millis();
+        let abort = |work: RepeatWork| work.abort(Duration::from_secs(7), GP3, 1.0).as_millis();
         assert_eq!(abort(work), 21_400);
         let few = RepeatWork {
             changed_runs: 100,
@@ -4139,12 +4176,44 @@ mod tests {
     }
 
     #[test]
+    fn a_slower_disk_also_takes_longer_for_scattered_writes() {
+        let now = Instant::now();
+        for (slower, runs) in [(1, 45_000), (4, 15_000), (4, 45_000)] {
+            let work = RepeatWork {
+                save_mib: runs / 256,
+                changed_runs: runs,
+                ..RepeatWork::default()
+            };
+            let took = GP3.time(work.save_mib, runs) * slower;
+            let mut rates = SaveRates::default();
+            let share = GP3.sequential_share(work.save_mib, runs);
+            rates.record(work.save_mib, took, share, now);
+            let save = idle_abort_budget(work.save_mib, 125, &rates, now);
+            let abort = work.abort(save, GP3, rates.slowdown(GP3, work.save_mib, now));
+            let real = (took + IDLE_RESUME_ALLOWANCE).as_secs_f64();
+            assert!(
+                (abort.as_secs_f64() / real - 1.0).abs() < 0.1,
+                "{abort:?} {real}"
+            );
+            let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
+            assert_eq!(rates.slowdown(GP3, work.save_mib, later), 1.0);
+        }
+        // A node with the default bandwidth and no limit on operations.
+        let write = DiskLimit::new(500, None);
+        assert_eq!(write.operations(0, 48_000), Duration::from_secs(4));
+        let mut rates = SaveRates::default();
+        assert_eq!(rates.slowdown(write, 100, now), 4.0);
+        rates.record(1000, Duration::from_secs(2), 1.0, now);
+        assert_eq!(rates.slowdown(write, 1000, now), 1.0);
+    }
+
+    #[test]
     fn scattered_writes_do_not_look_like_a_slow_disk() {
         let now = Instant::now();
         let rate = |seconds, mib, pieces| {
             let mut rates = SaveRates::default();
-            let elapsed = GP3.sequential(Duration::from_secs(seconds), mib, pieces);
-            rates.record(mib, elapsed, now);
+            let share = GP3.sequential_share(mib, pieces);
+            rates.record(mib, Duration::from_secs(seconds), share, now);
             rates.rate(mib, now)
         };
         // 15,000 single pages take five seconds at 3,000 a second.
