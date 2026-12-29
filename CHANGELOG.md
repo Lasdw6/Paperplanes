@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.26
+
+- A sleeping sandbox stores only the memory it uses, so sleep and wake write and
+  read less. Sleeping sandboxes from alpha.24 and alpha.25 still wake. Alpha.25
+  refuses memory images made by alpha.26 without changing them. Sleep stays off
+  by default.
+- A create whose profile needs an image that is not installed returns HTTP 422
+  `image_not_installed` with the profile and image names. It previously returned
+  a generic error. A hosted create records the refusal and needs a new key once
+  the image is installed.
+- Hosted capacity names the missing `default` profile when several are enrolled.
+
 ## v0.1.0-alpha.25
 
 - A sandbox restored from a backup can keep its ID. The runtime tracks sandbox
