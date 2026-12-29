@@ -326,6 +326,7 @@ impl CheckpointCheck {
             } else {
                 Ok(self.metadata.cpu_model.clone())
             };
+            require_cutover_format(&journal.compatibility, record.config.image.agent_protocol)?;
             let compatibility = cpu_model.and_then(|cpu_model| {
                 Compatibility::current(
                     boot,
@@ -335,7 +336,7 @@ impl CheckpointCheck {
                     },
                     &self.firecracker,
                     &record.root,
-                    false,
+                    journal.compatibility.checkpoint_format,
                     record.config.image.agent_protocol,
                 )
             });
@@ -358,6 +359,7 @@ impl CheckpointCheck {
         }
         let disk = rootfs::verify_writable_disk(&record.root, &record.config, record.uid)
             .map_err(|error| named_checkpoint_error("writable disk", error))?;
+        // Keep the cutover estimate conservative, including for sparse files.
         let mut verify_bytes = journal.memory_bytes.saturating_add(journal.state_bytes);
         let mut directory_paths = vec![
             (path.join(JOURNAL), true),
@@ -444,6 +446,17 @@ fn file_evidence(file: &Path, private: bool) -> io::Result<(FileStamp, Option<(i
         FileStamp::read(file)?,
         private.then_some((meta.ctime(), meta.ctime_nsec())),
     ))
+}
+
+fn require_cutover_format(compatibility: &Compatibility, guest_protocol: u32) -> io::Result<()> {
+    if compatibility.checkpoint_format.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "held cutover requires a versioned sleep checkpoint",
+        ));
+    }
+    require_wake_format(compatibility, guest_protocol)
+        .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))
 }
 
 #[cfg(test)]
@@ -544,7 +557,7 @@ mod tests {
         assert_eq!(journal.compatibility.guest_protocol, Some(4));
         assert!(require_wake_format(&journal.compatibility, 4).is_ok());
         let mut future = journal.compatibility.clone();
-        future.checkpoint_format = Some(2);
+        future.checkpoint_format = Some(super::super::super::SLEEP_CHECKPOINT_FORMAT + 1);
         assert!(matches!(
             require_wake_format(&future, 4),
             Err(VmmError::SleepCheckpointIncompatible)
@@ -553,6 +566,16 @@ mod tests {
             require_wake_format(&journal.compatibility, 5),
             Err(VmmError::SleepCheckpointIncompatible)
         ));
+
+        assert!(require_cutover_format(&journal.compatibility, 4).is_ok());
+        assert!(require_cutover_format(&future, 4).is_err());
+        let mut unversioned = journal.compatibility.clone();
+        unversioned.checkpoint_format = None;
+        assert!(require_wake_format(&unversioned, 4).is_ok());
+        assert_eq!(
+            require_cutover_format(&unversioned, 4).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
 
         let record = fixture_record(Uuid::nil(), journal.id, Path::new("/fixture"));
         let evidence = checkpoint_evidence(&journal, lease.lease, &record, 1088, vec![]);
@@ -648,7 +671,7 @@ mod tests {
             },
             &binary,
             &record.root,
-            false,
+            Some(DENSE_CHECKPOINT_FORMAT),
             record.config.image.agent_protocol,
         )
         .unwrap();
@@ -657,6 +680,7 @@ mod tests {
             phase: Phase::Asleep,
             compatibility,
             memory_bytes: memory.len() as u64,
+            stored_memory_bytes: None,
             pause_ms: 0,
             mapped_mib: 0,
             original_disk_mib: None,
@@ -664,7 +688,7 @@ mod tests {
             boot: 1,
             asleep_until_ms: lease.expires_at_ms,
             parked_at_ms: Some(window.wall_ms),
-            digests: Some(snapshot_digests(&record.root).unwrap()),
+            digests: Some(snapshot_digests(&record.root, false).unwrap()),
             lease: Some(SleepLease {
                 lease,
                 window,

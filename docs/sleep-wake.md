@@ -39,7 +39,10 @@ need to reconnect after wake.
 The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
-it would take more than 20 seconds to abort. The estimate starts at 125 MiB/s.
+it would take more than 20 seconds to abort. The runtime counts the memory this
+save will write, which is the whole guest unless it can skip untouched memory.
+Memory the guest only read, but never wrote, can add a little to that.
+The estimate starts at 125 MiB/s.
 It uses the slowest recent save. A save smaller than 512 MiB can lower
 the estimate, but cannot raise it. A faster rate applies only within 25% of
 the largest measured save. A failed save lowers the rate. A request can
@@ -155,7 +158,50 @@ Memory files contain sandbox secrets. Put the sandbox filesystem on
 encrypted storage when required by your environment. The runtime writes the
 files with mode 0600 and deletes their names before resuming the restored
 VM. Firecracker can still map the unlinked memory file until it exits.
-Sleeping images are local only. Configured backups clone the quiescent
+Sleeping images are local only.
+
+New checkpoints use a sparse memory file. On a cold boot of a guest with up to
+3 GiB of memory, the runtime skips memory the guest never touched. It does so
+only while the Firecracker cgroup allows no swap and uses none, and it checks
+both again after pausing the guest and after the save. These guests use a full capture instead:
+
+- warm-template clones and VMs restored from sleep
+- guests with host swap
+- processes reattached after a runtime restart
+- guests with more than 3 GiB of memory
+
+The last group works around Firecracker 1.14.1. On x86 a larger guest has two
+memory slots. If the first slot ends with untouched pages, a partial save
+writes the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
+([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)).
+
+Both kinds of capture then deallocate blocks after confirming every byte in the
+block is zero. This step only saves space. It stops when the remaining pause
+time is needed for verification, and the image stays valid with the zeroes that
+are still allocated. The file retains its original length, and Firecracker
+reads holes as zeroes when restoring. No guest changes are required.
+
+Before a wake, format 2 checks the memory file length, allocated ranges and
+their bytes, and verifies the complete VM state file. Inserting allocated
+zeroes in a hole also invalidates the checkpoint. The runtime checks the file
+identities again after Firecracker loads the paused guest. Older releases
+refuse format 2. A sandbox without a memory image is recorded as format 1, also
+while its first capture runs, so a rollback can still start it from its disk.
+One case remains: if the host stops just after a wake has used up the image,
+an older release refuses the sandbox until the newer runtime has opened it.
+The new reader still accepts format 1, including checkpoints from alpha.24 and
+alpha.25. Filesystems without extent reporting continue to use format 1 and
+the whole-file verification path.
+
+The full guest memory size and VM state allowance are reserved before each
+capture. Once the checkpoint is durable, the runtime charges the allocated
+memory blocks and VM state. Wake uses a private mapping of the checkpoint,
+so guest writes cannot grow the file. The old allocation remains charged while
+that mapping lives, and the next capture reserves its own full allowance.
+For sparse checkpoints, the reported snapshot size includes allocated memory
+blocks and the VM state length.
+
+Configured backups clone the quiescent
 writable disk and upload it in the background. Sleeping lease expiry
 discards the memory image and retains the disk for final backup and release.
 A hosted upgrade can carry a sleeping checkpoint when both runtimes

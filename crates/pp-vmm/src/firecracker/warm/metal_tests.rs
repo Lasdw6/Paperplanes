@@ -2,7 +2,7 @@ mod placement;
 
 use super::*;
 use crate::firecracker::{
-    DiskBudget, HostLimits,
+    DiskBudget, HostLimits, MIB,
     host::{LaunchCredits, cgroup_root, remove_cgroup_at},
     rootfs,
 };
@@ -10,6 +10,7 @@ use crate::{LeaseStatus, VmLease};
 use std::{
     collections::HashSet,
     env,
+    fs::OpenOptions,
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     process::{Child, Command},
 };
@@ -1323,6 +1324,475 @@ fn sleep_cutover_fixture(test: &str, rollback: bool) {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_image_preserves_memory_patterns_across_three_wakes() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
+    );
+
+    for (memory_mib, warm, patterns) in [
+        (1024, false, false),
+        (2048, false, true),
+        (1024, true, true),
+    ] {
+        let (mut profile, mut config) = profile_and_config(&vmm);
+        profile.resources.memory_mb = NonZeroU32::new(memory_mib).unwrap();
+        config.resources.memory_mb = profile.resources.memory_mb;
+        let id = if warm {
+            let StartMode::Warm { warmup, .. } = &mut profile.start else {
+                unreachable!()
+            };
+            warmup.push(vec![
+                "/bin/sh".into(),
+                "-ec".into(),
+                "dd if=/dev/urandom of=/dev/shm/template-memory bs=1M count=8 status=none; sha256sum /dev/shm/template-memory >/root/template-memory.sha".into(),
+            ]);
+            let pool = PoolProfile {
+                id: profile.id.clone(),
+                slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
+                target: 1,
+            };
+            assert!(matches!(
+                refill_one(&vmm, &pool, false).unwrap(),
+                Refill::Added
+            ));
+            let id = Uuid::new_v4();
+            let StartMode::Warm { warmup, .. } = &profile.start else {
+                unreachable!()
+            };
+            vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+                .unwrap();
+            id
+        } else {
+            let id = Uuid::new_v4();
+            vmm.create(id, &config).unwrap();
+            vmm.start(id).unwrap();
+            id
+        };
+        let vm = vmm.machine(id).unwrap();
+        assert_eq!(vm.anonymous_sleep_memory.load(Ordering::Acquire), !warm);
+        if patterns {
+            exec_with_timeout(
+                &vmm,
+                id,
+                r#"
+cat >/dev/shm/check-memory.py <<'PY'
+import hashlib
+import mmap
+import os
+import signal
+
+mib = 1024 * 1024
+zero = mmap.mmap(-1, 16 * mib, flags=mmap.MAP_PRIVATE)
+zero[:] = bytes(len(zero))
+random = mmap.mmap(-1, 64 * mib, flags=mmap.MAP_PRIVATE)
+random[:] = os.urandom(len(random))
+sparse = mmap.mmap(-1, 128 * mib, flags=mmap.MAP_PRIVATE)
+for pos in range(0, len(sparse), 2 * mib):
+    sparse[pos:pos + 4096] = os.urandom(4096)
+cleared = mmap.mmap(-1, 16 * mib, flags=mmap.MAP_PRIVATE)
+cleared[:] = os.urandom(len(cleared))
+cleared[:] = bytes(len(cleared))
+
+def verify(signal_number, frame):
+    with open('/dev/shm/memory-digest.tmp', 'w') as out:
+        for region in (zero, random, sparse, cleared):
+            print(hashlib.sha256(region).hexdigest(), file=out)
+    os.replace('/dev/shm/memory-digest.tmp', '/dev/shm/memory-digest')
+
+signal.signal(signal.SIGUSR1, verify)
+verify(None, None)
+while True:
+    signal.pause()
+PY
+nohup python3 /dev/shm/check-memory.py >/dev/shm/memory-log 2>&1 </dev/null &
+echo $! >/dev/shm/memory-pid
+while ! test -s /dev/shm/memory-digest; do
+    kill -0 "$(cat /dev/shm/memory-pid)" || { cat /dev/shm/memory-log; exit 1; }
+    sleep 0.1
+done
+mv /dev/shm/memory-digest /dev/shm/memory-expected
+"#,
+                20_000,
+            );
+        }
+        for cycle in 1..=if patterns { 3 } else { 2 } {
+            sleep_when_ready(&vmm, id, sleep_policy());
+            let stat = fs::metadata(vm.root().join("sleep-memory")).unwrap();
+            assert_eq!(stat.len(), u64::from(memory_mib) * MIB);
+            assert!(stat.blocks() * 512 < stat.len());
+            eprintln!(
+                "sleep memory allocation: warm={warm} patterns={patterns} cycle={cycle} logical={} stored={}",
+                stat.len(),
+                stat.blocks() * 512
+            );
+            if !patterns && cycle == 2 {
+                // Both release tags used the same format-1 whole-file digest.
+                crate::firecracker::sleep::write_format_one_for_test(&vm);
+            }
+            assert!(vmm.wake(id, false).unwrap());
+            assert_eq!(vmm.sandbox_power(id).unwrap().boot, 1);
+            assert!(!vm.anonymous_sleep_memory.load(Ordering::Acquire));
+            if warm {
+                exec(&vmm, id, "sha256sum -c /root/template-memory.sha");
+            }
+            if patterns {
+                exec_with_timeout(
+                    &vmm,
+                    id,
+                    r#"
+test ! -e /dev/shm/memory-digest
+kill -USR1 "$(cat /dev/shm/memory-pid)"
+while ! test -s /dev/shm/memory-digest; do sleep 0.1; done
+cmp /dev/shm/memory-digest /dev/shm/memory-expected
+rm /dev/shm/memory-digest
+"#,
+                    20_000,
+                );
+            }
+        }
+        vmm.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_image_matches_source_memory_when_a_slot_ends_untouched() {
+    use crate::firecracker::sleep::{HOLD_SAVED_SOURCE, LAST_CAPTURE_DIFF};
+    use std::os::unix::fs::FileExt;
+
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    // The kernel never touches the reserved 2 MiB. Above 3 GiB it ends the
+    // first of two memory slots, which Firecracker 1.14.1 saves incorrectly.
+    for (memory_mib, reserved, diff) in [
+        (1024, "memmap=2M$1022M", true),
+        (3584, "memmap=2M$3070M", false),
+    ] {
+        let (_, mut config) = profile_and_config(&vmm);
+        config.resources.memory_mb = NonZeroU32::new(memory_mib).unwrap();
+        config.image.kernel_args.push(reserved.into());
+        let id = Uuid::new_v4();
+        vmm.create(id, &config).unwrap();
+        vmm.start(id).unwrap();
+        let vm = vmm.machine(id).unwrap();
+        exec(&vmm, id, "grep -q memmap=2M /proc/cmdline");
+
+        HOLD_SAVED_SOURCE.with(|value| value.set(true));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
+            vmm.sleep(id, sleep_policy())
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(250));
+        }
+        HOLD_SAVED_SOURCE.with(|value| value.set(false));
+        assert_eq!(LAST_CAPTURE_DIFF.with(|value| value.take()), Some(diff));
+
+        let image = fs::File::open(vm.root().join("sleep-memory")).unwrap();
+        let processes = cgroup_root()
+            .join(vm.record.id.to_string())
+            .join("cgroup.procs");
+        let processes = fs::read_to_string(processes).unwrap();
+        let pid = processes.lines().next().unwrap();
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        let memory = fs::File::open(format!("/proc/{pid}/mem")).unwrap();
+        let total = u64::from(memory_mib) * MIB;
+        let low = total.min(3072 * MIB);
+        let (mut offset, mut data_pages) = (0, 0);
+        for len in [low, total - low].into_iter().filter(|len| *len > 0) {
+            // Linux may merge the two slots into one mapping. The first slot is
+            // mapped first, so it then has the higher host address.
+            let start = maps
+                .lines()
+                .find_map(|line| {
+                    let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+                    let start = u64::from_str_radix(start, 16).ok()?;
+                    let end = u64::from_str_radix(end, 16).ok()?;
+                    match end - start {
+                        size if size == len => Some(start),
+                        size if size == total && offset == 0 => Some(end - low),
+                        size if size == total => Some(start),
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("no {len} byte mapping\n{maps}"));
+            let (mut source, mut saved) = (vec![0; MIB as usize], vec![0; MIB as usize]);
+            for at in (0..len).step_by(MIB as usize) {
+                memory.read_exact_at(&mut source, start + at).unwrap();
+                image.read_exact_at(&mut saved, offset + at).unwrap();
+                for (page, (source, saved)) in
+                    source.chunks(4096).zip(saved.chunks(4096)).enumerate()
+                {
+                    assert!(
+                        source == saved,
+                        "{memory_mib} MiB guest differs at {}",
+                        offset + at + page as u64 * 4096
+                    );
+                    data_pages += u64::from(source.iter().any(|byte| *byte != 0));
+                }
+            }
+            offset += len;
+        }
+        assert!(data_pages > 1000);
+        drop(vm);
+        let _ = vmm.delete(id);
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_image_capture_guards_hold_across_restart_and_swap() {
+    use crate::firecracker::sleep::{
+        CAPTURE_TIME_USED, CHANGE_LOADED_IMAGE, HOLD_SAVED_SOURCE, LAST_CAPTURE_DIFF,
+        PAUSE_SAVE_TEST, SaveTestGate,
+    };
+    use pp_api::power::SleepState;
+
+    let captured = || LAST_CAPTURE_DIFF.with(|value| value.take());
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let warm = Uuid::new_v4();
+    setup_sleep_guest(&node, warm);
+    let cold = Uuid::new_v4();
+    let (_, config) = profile_and_config(&node);
+    node.create(cold, &config).unwrap();
+    node.start(cold).unwrap();
+    exec(&node, cold, "echo present >/dev/shm/sleep-marker");
+    let marker = "grep -qx present /dev/shm/sleep-marker";
+
+    // A capture that runs out of time leaves the guest running.
+    CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(600)));
+    let slow = node.sleep(cold, sleep_policy());
+    CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
+    assert!(matches!(slow, Err(VmmError::SleepStorageBusy)), "{slow:?}");
+    assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
+    exec(&node, cold, marker);
+
+    // A disk slower than the pause budget may use the time its lease leaves.
+    node.install_hosted_lease(cold, 600, 660).unwrap();
+    CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(60)));
+    sleep_when_ready(&node, cold, sleep_policy());
+    CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
+    assert!(node.wake(cold, false).unwrap());
+    exec(&node, cold, marker);
+    node.delete(cold).unwrap();
+    let cold = Uuid::new_v4();
+    node.create(cold, &config).unwrap();
+    node.start(cold).unwrap();
+    exec(&node, cold, "echo present >/dev/shm/sleep-marker");
+
+    // An automatic sleep also stops at its cutoff, long before the lease ends.
+    node.install_hosted_lease(cold, 600, 660).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let refused = loop {
+        let attempt = crate::IdleSleepAttempt {
+            number: crate::create_clock_us(),
+            lease_cutoff_ms: Some(crate::unix_millis().unwrap() + 80_000),
+        };
+        captured();
+        CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(70)));
+        let result = node.idle_sleep(cold, sleep_policy(), attempt);
+        CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
+        // Only an attempt that reached the capture tests the cutoff.
+        if captured().is_some() || Instant::now() > deadline {
+            break result;
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    assert!(
+        matches!(
+            refused,
+            Err(VmmError::IdleSleepRefused(
+                pp_api::power::IdleSleepRefusal::CaptureFailed
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
+    exec(&node, cold, marker);
+    node.delete(cold).unwrap();
+    let cold = Uuid::new_v4();
+    node.create(cold, &config).unwrap();
+    node.start(cold).unwrap();
+    exec(&node, cold, "echo present >/dev/shm/sleep-marker");
+
+    // Swap allowed after launch means a missing page may hold data.
+    let vm = node.machine(cold).unwrap();
+    let limit = cgroup_root()
+        .join(vm.record.id.to_string())
+        .join("memory.swap.max");
+    fs::write(&limit, "max").unwrap();
+    captured();
+    sleep_when_ready(&node, cold, sleep_policy());
+    assert_eq!(captured(), Some(false));
+    assert!(node.wake(cold, true).unwrap());
+    exec(&node, cold, marker);
+    node.delete(cold).unwrap();
+
+    // A save interrupted by a request still lowers the speed estimate, and
+    // swap allowed during a save makes its image unusable.
+    let cold = Uuid::new_v4();
+    node.create(cold, &config).unwrap();
+    node.start(cold).unwrap();
+    exec(&node, cold, "echo present >/dev/shm/sleep-marker");
+    let vm = node.machine(cold).unwrap();
+    let rate = || node.sleep_writer.lock().unwrap().rate(1040, Instant::now());
+    let limit = cgroup_root()
+        .join(vm.record.id.to_string())
+        .join("memory.swap.max");
+    for swap in [true, false] {
+        assert_eq!(rate(), 125);
+        let (entered, saving) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let attempt = crate::IdleSleepAttempt {
+            number: crate::create_clock_us(),
+            lease_cutoff_ms: None,
+        };
+        thread::scope(|scope| {
+            let capture = scope.spawn(|| {
+                PAUSE_SAVE_TEST.with(|slot| {
+                    *slot.borrow_mut() = Some(SaveTestGate {
+                        entered,
+                        release: proceed,
+                    })
+                });
+                node.idle_sleep(cold, sleep_policy(), attempt)
+            });
+            saving.recv_timeout(Duration::from_secs(40)).unwrap();
+            if swap {
+                fs::write(&limit, "max").unwrap();
+            } else {
+                thread::sleep(Duration::from_secs(5));
+                node.cancel_idle_sleep(cold, attempt.number).unwrap();
+            }
+            release.send(()).unwrap();
+            assert!(capture.join().unwrap().is_err());
+        });
+        fs::write(&limit, "0").unwrap();
+        assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
+        exec(&node, cold, marker);
+    }
+    assert!(rate() < 125, "the slow save was not measured");
+
+    // The whole guest size is reserved while its memory is being saved.
+    let before = node.snapshot_disk_mib.load(Ordering::Acquire);
+    let (entered, saving) = std::sync::mpsc::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            PAUSE_SAVE_TEST.with(|slot| {
+                *slot.borrow_mut() = Some(SaveTestGate {
+                    entered,
+                    release: proceed,
+                })
+            });
+            sleep_when_ready(&node, cold, sleep_policy());
+            captured()
+        });
+        saving.recv_timeout(Duration::from_secs(40)).unwrap();
+        let reserved = node.snapshot_disk_mib.load(Ordering::Acquire) - before;
+        // The previous release can start this sandbox if the host stops now.
+        let journal = fs::read(vm.directory.join("sleep.json")).unwrap();
+        let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+        assert_eq!(journal["phase"], "capturing");
+        assert_eq!(journal["compatibility"]["checkpoint_format"], 1);
+        release.send(()).unwrap();
+        assert_eq!(
+            reserved,
+            u64::from(config.resources.memory_mb.get()) + 16,
+            "sleep must reserve the full guest size"
+        );
+        assert_eq!(capture.join().unwrap(), Some(true));
+    });
+    let first_image = vm.sleep_image_mib.load(Ordering::Acquire);
+    assert!(first_image < u64::from(config.resources.memory_mb.get()));
+
+    // An image changed while it loads is refused and never resumed.
+    CHANGE_LOADED_IMAGE.with(|value| value.set(true));
+    let changed = node.wake(cold, false);
+    CHANGE_LOADED_IMAGE.with(|value| value.set(false));
+    assert!(changed.is_err(), "{changed:?}");
+    assert!(!vm.alive().unwrap());
+    assert_eq!(node.power(cold).unwrap().power, SleepState::Asleep);
+    // Only its timestamp changed, so the next full check accepts it.
+    assert!(node.wake(cold, false).unwrap());
+    exec(&node, cold, marker);
+
+    // The live VM still maps the first image while the second one exists.
+    HOLD_SAVED_SOURCE.with(|value| value.set(true));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
+        node.sleep(cold, sleep_policy())
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(250));
+    }
+    HOLD_SAVED_SOURCE.with(|value| value.set(false));
+    let second_image = fs::metadata(vm.root().join("sleep-memory"))
+        .unwrap()
+        .blocks()
+        * 512
+        / MIB;
+    assert!(
+        vm.sleep_image_mib.load(Ordering::Acquire) >= first_image + second_image,
+        "the mapped image must stay charged until its VM exits"
+    );
+    drop(vm);
+    let _ = node.delete(cold);
+
+    // A clone found again after a restart has memory only in its template.
+    drop(node);
+    let node = sleep_enabled_fixture(&fixture);
+    let vm = node.machine(warm).unwrap();
+    assert!(vm.alive().unwrap());
+    captured();
+    sleep_when_ready(&node, warm, sleep_policy());
+    assert_eq!(captured(), Some(false));
+    assert!(node.wake(warm, false).unwrap());
+    exec(&node, warm, marker);
+    exec(&node, warm, "cmp /etc/machine-id /root/before-sleep");
+    node.delete(warm).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn sleep_image_refuses_zero_data_written_into_a_hole() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let (_, config) = profile_and_config(&vmm);
+    let id = Uuid::new_v4();
+    vmm.create(id, &config).unwrap();
+    vmm.start(id).unwrap();
+    let vm = vmm.machine(id).unwrap();
+    sleep_when_ready(&vmm, id, sleep_policy());
+    let file = OpenOptions::new()
+        .write(true)
+        .open(vm.root().join("sleep-memory"))
+        .unwrap();
+    // SAFETY: the open descriptor refers to the regular memory image.
+    let hole = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+    assert!(hole >= 0 && (hole as u64) + 4096 <= file.metadata().unwrap().len());
+    file.write_all_at(&[0; 4096], hole as u64).unwrap();
+    file.sync_all().unwrap();
+    assert!(matches!(
+        vmm.wake(id, false),
+        Err(VmmError::WakeMemoryLossRequired)
+    ));
+    assert!(!vm.alive().unwrap());
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_preserves_memory_identity_and_disk() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
@@ -1622,7 +2092,10 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         let vmm = sleep_enabled_fixture(&fixture);
         let _reaper = vmm.start_exit_reaper().unwrap();
         setup_sleep_guest(&vmm, id);
-        if env::var("PP_SLEEP_TEST_FAULT").as_deref() != Ok("paused") {
+        if !matches!(
+            env::var("PP_SLEEP_TEST_FAULT").as_deref(),
+            Ok("paused" | "sparsified" | "commit_abort")
+        ) {
             vmm.install_hosted_lease(id, 180, 240).unwrap();
         }
         sleep_when_ready(&vmm, id, sleep_policy());
@@ -1631,6 +2104,8 @@ fn sleep_wake_recovers_at_durable_boundaries() {
     }
     for (point, power) in [
         ("paused", pp_api::power::SleepState::Awake),
+        ("sparsified", pp_api::power::SleepState::Awake),
+        ("commit_abort", pp_api::power::SleepState::Awake),
         ("saved", pp_api::power::SleepState::Asleep),
         ("loaded", pp_api::power::SleepState::Asleep),
         ("consumed_names_present", pp_api::power::SleepState::Asleep),
@@ -1645,6 +2120,16 @@ fn sleep_wake_recovers_at_durable_boundaries() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(72), "{point}");
+        if power == pp_api::power::SleepState::Awake {
+            // The previous release can start this sandbox from its disk.
+            let journal = fs::read_dir(fixture.jails())
+                .unwrap()
+                .find_map(|entry| fs::read(entry.unwrap().path().join("sleep.json")).ok())
+                .expect("sleep journal");
+            let journal: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+            assert_eq!(journal["phase"], "capturing", "{point}");
+            assert_eq!(journal["compatibility"]["checkpoint_format"], 1, "{point}");
+        }
         let vmm = sleep_enabled_fixture(&fixture);
         let _reaper = vmm.start_exit_reaper().unwrap();
         assert_eq!(vmm.sandbox_power(id).unwrap().power, power, "{point}");

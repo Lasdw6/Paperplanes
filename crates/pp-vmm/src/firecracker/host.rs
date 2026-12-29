@@ -452,7 +452,7 @@ fn vcpu_usage_us(group: &Path) -> Option<u64> {
     Some(runtime_ns? / 1_000)
 }
 
-fn cgroup_counter(contents: &str, key: &str) -> Option<u64> {
+pub(super) fn cgroup_counter(contents: &str, key: &str) -> Option<u64> {
     contents.lines().find_map(|line| {
         let (name, value) = line.split_once(' ')?;
         if key == name {
