@@ -1738,6 +1738,7 @@ mod tests {
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),
             sleep_saves_all_memory: AtomicBool::new(false),
+            slow_repeat_sleep: Mutex::new(None),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

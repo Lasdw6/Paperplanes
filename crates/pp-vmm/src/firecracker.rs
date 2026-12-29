@@ -238,6 +238,8 @@ struct Machine {
     sleep_base: Mutex<Option<Arc<File>>>,
     // Set for good once an image failed its check against guest memory.
     sleep_saves_all_memory: AtomicBool,
+    // When a repeat sleep last ran out of time. No other has succeeded since.
+    slow_repeat_sleep: Mutex<Option<Instant>>,
     // Boot-clock times of the current outage while reading the saved memory.
     sleep_unreadable: Mutex<Option<sleep::Unreadable>>,
     retain_disk: AtomicBool,
@@ -722,6 +724,7 @@ impl Firecracker {
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),
                 sleep_saves_all_memory: AtomicBool::new(false),
+                slow_repeat_sleep: Mutex::new(None),
                 sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(false),
                 hosted: AtomicBool::new(false),
@@ -984,6 +987,7 @@ impl Firecracker {
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),
             sleep_saves_all_memory: AtomicBool::new(false),
+            slow_repeat_sleep: Mutex::new(None),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
@@ -4738,6 +4742,7 @@ mod tests {
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),
             sleep_saves_all_memory: AtomicBool::new(false),
+            slow_repeat_sleep: Mutex::new(None),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

@@ -10,7 +10,8 @@ pub(super) const BUFFER: usize = 256 * 1024;
 const EXTENTS: usize = 64;
 /// The smallest average piece in which a repeat sleep may store its image.
 pub(super) const PIECE: u64 = 64 * 1024;
-const SYNC_EVERY: u64 = 32 * 1024 * 1024;
+const FIRST_SYNC: u64 = 4 * 1024 * 1024;
+const SYNC_EVERY: u64 = 8 * 1024 * 1024;
 
 // Linux's FIEMAP ABI. Unlike SEEK_DATA, this reports allocated but unwritten
 // blocks and does not depend on whether the page cache holds those blocks.
@@ -116,6 +117,7 @@ impl Fiemap {
                 written.bytes += range.end - range.start;
                 if flags & SHARED == 0 {
                     written.unshared += range.end - range.start;
+                    written.unshared_pieces += 1;
                 }
             }
             if let Some(previous) = &mut merged
@@ -140,6 +142,7 @@ const SHARED: u32 = 0x2000;
 struct Written {
     bytes: u64,
     unshared: u64,
+    unshared_pieces: u64,
 }
 
 #[repr(C)]
@@ -173,16 +176,17 @@ pub(super) fn copy_single_blocks(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Bytes stored in blocks that belong to this file alone. For a new reflink
-/// copy, that is what was written into it. None means the filesystem cannot tell.
-pub(super) fn unshared_bytes(file: &File) -> io::Result<Option<u64>> {
+/// Bytes stored in blocks that belong to this file alone, and in how many
+/// pieces. For a new reflink copy, that is what was written into it. None means
+/// the filesystem cannot tell.
+pub(super) fn unshared_bytes(file: &File) -> io::Result<Option<(u64, u64)>> {
     let first = match Fiemap::at(file, 0) {
         Ok(first) => first,
         Err(error) if unsupported(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     let written = Fiemap::walk(file, u64::MAX, first, &std::convert::identity, |_| Ok(()))?;
-    Ok(Some(written.unshared))
+    Ok(Some((written.unshared, written.unshared_pieces)))
 }
 
 /// How many pieces the filesystem stores this file in.
@@ -222,12 +226,14 @@ pub(super) fn unshared_ranges(file: &File, len: u64) -> io::Result<Vec<Range<u64
 }
 
 /// Rewrites each `PIECE` of the file that is stored in several pieces, unless the
-/// pieces are large enough on average. No `PIECE` of a file that needed this
-/// holds more than one afterwards, however often it is copied and changed.
-/// Returns the bytes written.
+/// pieces are large enough on average. It stops early, with the same contents,
+/// when `out_of_time` says so for the bytes written so far, or when free space is
+/// so broken up that rewriting does not lower the number of pieces. Returns the
+/// bytes written.
 pub(super) fn join_pieces<E>(
     file: &File,
     len: u64,
+    out_of_time: &impl Fn(u64) -> bool,
     check: &impl Fn() -> Result<(), E>,
     map_error: &impl Fn(io::Error) -> E,
 ) -> Result<u64, E> {
@@ -252,10 +258,13 @@ pub(super) fn join_pieces<E>(
         return Ok(0);
     }
     let mut buffer = vec![0; BUFFER];
-    let (mut written, mut synced) = (0, 0);
-    for run in split.chunk_by(|a, b| a + 1 == *b) {
+    let (mut written, mut next_sync) = (0, FIRST_SYNC);
+    'rewrite: for run in split.chunk_by(|a, b| a + 1 == *b) {
         for run in run.chunks(BUFFER / PIECE as usize) {
             check()?;
+            if out_of_time(written) {
+                break 'rewrite;
+            }
             let start = run[0] * PIECE;
             let end = ((run[run.len() - 1] + 1) * PIECE).min(len);
             let data = &mut buffer[..(end - start) as usize];
@@ -272,9 +281,14 @@ pub(super) fn join_pieces<E>(
                 }
             }
             // A request that cancels the sleep waits for one sync at most.
-            if written - synced >= SYNC_EVERY {
+            if written >= next_sync {
                 file.sync_data().map_err(map_error)?;
-                synced = written;
+                next_sync = written + SYNC_EVERY;
+                let now = self::pieces(file).map_err(map_error)?;
+                if now >= pieces {
+                    break 'rewrite;
+                }
+                pieces = now;
             }
         }
     }
@@ -435,9 +449,15 @@ mod tests {
         }
         file.sync_all().unwrap();
         assert_eq!(pieces(&file).unwrap(), 63 * 8);
-        let stopped = join_pieces(&file, len, &|| Err(42), &|error| panic!("{error}"));
+        let stopped = join_pieces(&file, len, &|_| false, &|| Err(42), &|error| {
+            panic!("{error}")
+        });
         assert_eq!(stopped, Err(42));
-        let join = || join_pieces(&file, len, &|| Ok(()), &std::convert::identity).unwrap();
+        let join =
+            || join_pieces(&file, len, &|_| false, &|| Ok(()), &std::convert::identity).unwrap();
+        let split = pieces(&file).unwrap();
+        let none = join_pieces(&file, len, &|_| true, &|| Ok(()), &std::convert::identity);
+        assert_eq!((none.unwrap(), pieces(&file).unwrap()), (0, split));
         assert_eq!(join(), 63 * PIECE);
         assert!(pieces(&file).unwrap() <= 63);
         assert_eq!(join(), 0);
@@ -608,5 +628,73 @@ mod tests {
         let (first, bytes_read) = digest_file(&file);
         assert!(bytes_read > 3 * BUFFER as u64 && bytes_read < len as u64);
         assert_eq!(digest_file(&file).0, first);
+    }
+
+    #[test]
+    #[ignore = "requires an empty XFS volume of its own"]
+    fn a_rewrite_stops_when_free_space_is_in_small_pieces() {
+        let dir = std::path::PathBuf::from(std::env::var("PP_WARM_POOL_TEST_DIR").unwrap());
+        let new = || tempfile::tempfile_in(dir.join("s")).unwrap();
+        let len = 64_u64 << 20;
+        let base = new();
+        base.write_all_at(&vec![1; len as usize], 0).unwrap();
+        base.sync_all().unwrap();
+        let mut files: Vec<File> = (0..20).map(|_| new()).collect();
+        // Take all free space, then give back every other block of a large part.
+        let allocate = |file: &File, mode, at: u64, len: u64| {
+            // SAFETY: the descriptor is open for writing.
+            unsafe { libc::fallocate(file.as_raw_fd(), mode, at as i64, len as i64) == 0 }
+        };
+        let (mut full, mut step) = (Vec::new(), 1_u64 << 30);
+        while step >= BLOCK as u64 {
+            let file = files.pop().unwrap();
+            let mut at = 0;
+            while allocate(&file, 0, at, step) {
+                at += step;
+            }
+            full.push(file);
+            step /= 4;
+        }
+        for hole in 0..60_000 {
+            let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            assert!(allocate(&full[0], mode, hole * 8192, 4096));
+        }
+        full[0].sync_all().unwrap();
+        // The first copies use up what larger areas are left. Old copies stay.
+        let mut copies = vec![base];
+        let mut stopped = 0;
+        for value in 2..8 {
+            let image = files.pop().unwrap();
+            copy_single_blocks(&image).unwrap();
+            assert!(crate::firecracker::host::reflink(copies.last().unwrap(), &image).unwrap());
+            let blocks = (u64::from(value)..len / BLOCK as u64).step_by(11);
+            for block in blocks.clone() {
+                image
+                    .write_all_at(&[value; BLOCK], block * BLOCK as u64)
+                    .unwrap();
+            }
+            image.sync_all().unwrap();
+            let before = pieces(&image).unwrap();
+            let ok = || Ok(());
+            let written =
+                join_pieces(&image, len, &|_| false, &ok, &std::convert::identity).unwrap();
+            let after = pieces(&image).unwrap();
+            eprintln!("copy={value} before={before} after={after} written={written}");
+            // The last blocks before it stops can still add some pieces.
+            assert!(
+                after < before + SYNC_EVERY / BLOCK as u64,
+                "{before} {after}"
+            );
+            stopped += u32::from(written < len);
+            for block in blocks {
+                let mut data = [0; BLOCK];
+                image
+                    .read_exact_at(&mut data, block * BLOCK as u64)
+                    .unwrap();
+                assert_eq!(data, [value; BLOCK]);
+            }
+            copies.push(image);
+        }
+        assert!(stopped > 2, "{stopped}");
     }
 }

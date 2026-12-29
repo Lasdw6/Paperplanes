@@ -164,6 +164,33 @@ impl GuestMemory {
         })
     }
 
+    /// How many separate runs of pages the guest changed, and how many image
+    /// blocks of `extents::PIECE` they touch. The guest may be running.
+    pub(super) fn changed_runs(&self) -> io::Result<(u64, u64)> {
+        let (mut runs, mut blocks, mut last_page, mut last_block) = (0, 0, None, None);
+        let mut entries = vec![0; ENTRIES * 8];
+        for mapping in &self.mappings {
+            let pages = mapping.len / PAGE;
+            for first in (0..pages).step_by(ENTRIES) {
+                let count = (pages - first).min(ENTRIES as u64) as usize;
+                let entries = &mut entries[..count * 8];
+                self.pagemap
+                    .read_exact_at(entries, (mapping.address / PAGE + first) * 8)?;
+                for (index, entry) in entries.as_chunks::<8>().0.iter().enumerate() {
+                    if !changed(u64::from_ne_bytes(*entry))? {
+                        continue;
+                    }
+                    let page = mapping.offset / PAGE + first + index as u64;
+                    let block = page * PAGE / extents::PIECE;
+                    runs += u64::from(last_page.is_none_or(|last| last + 1 != page));
+                    blocks += u64::from(last_block != Some(block));
+                    (last_page, last_block) = (Some(page), Some(block));
+                }
+            }
+        }
+        Ok((runs, blocks))
+    }
+
     /// Compares every page the guest changed with `image`, and every other page
     /// that `image` no longer shares with its `base` with that base. The outer
     /// error comes from `check`. The inner one means that some page could not
@@ -363,6 +390,8 @@ mod tests {
             mismatch: None,
         };
         assert_eq!(result, expected);
+        let shape = mapped.memory().unwrap().changed_runs().unwrap();
+        assert_eq!(shape, (3, 3));
         // Page 100 was never changed, and must still equal the base.
         for page in [3, 5, 70, 100, 199] {
             image.write_all_at(&[9], page * PAGE + 77).unwrap();

@@ -43,7 +43,9 @@ it would take more than 20 seconds to abort. The runtime counts the memory this
 save will write, which is the whole guest unless it can skip some of it.
 For a repeat sleep it counts memory the guest changed or read since the wake,
 plus everything the last image stored, because pages still in the page cache
-are written again. Time to copy the block list is added to the estimate.
+are written again. It also counts scattered writes against the disk's operations
+per second, and adds time to copy the block list. If that takes too long but a
+full capture does not, it uses a full capture.
 The estimate starts at 125 MiB/s.
 It uses the slowest recent save. A save smaller than 512 MiB can lower
 the estimate, but cannot raise it. A faster rate applies only within 25% of
@@ -176,9 +178,16 @@ no wake can start from it. It is closed when the VM process stops or restarts.
 Copies of copies would break the image into ever more pieces, which are slow to
 read and to copy. When the pieces of a new image average less than 64 KiB, the
 runtime rewrites each 64 KiB block that is split, before it saves the image. The
-guest is paused during this, but a request can still cancel it. An image then
-has at most one piece for each 64 KiB of guest memory, however often the guest
-sleeps. It can keep short runs of zeroes that a first capture would leave out.
+guest is paused during this, but a request can still cancel it. Such an image can
+keep short runs of zeroes that a first capture would leave out.
+
+The rewrite stops early when the remaining pause time is needed to check the
+image, or when free disk space is too broken up for it to help. The image is
+still correct, but keeps more pieces. Once an image has more than one piece for
+each 64 KiB of guest memory, the next sleep uses a full capture, which writes the
+image anew. An automatic sleep that has no time for a full capture repeats the
+rewrite instead, and is refused when copying the pieces would take too long. On a
+disk without larger free areas, a full capture can also have many pieces.
 
 Before such an image is saved, and while the guest is still paused, the runtime
 asks the kernel which pages the guest changed and compares each one with the
@@ -188,8 +197,11 @@ the guest stays awake with its memory, the sleep returns a retryable `SleepBusy`
 error, and the node logs an error. That VM then uses full captures until the runtime
 restarts. A Firecracker process that exits during the check does not count.
 
-A repeat sleep can pause longer than a full capture, to copy the block list and
-run this check. If the lease only leaves time for a full capture, it uses that.
+Before pausing, the runtime estimates both captures from the disk's bandwidth and
+operations per second. It uses the shorter one that fits the lease and the pause
+limit. Without a configured limit on operations, it assumes 24 per second for
+each MiB/s of bandwidth, as on a default gp3 volume. After a repeat sleep runs
+out of time, that VM uses full captures until a sleep succeeds or 15 minutes pass.
 
 These guests use a full capture:
 
@@ -200,6 +212,7 @@ These guests use a full capture:
 - guests with more than 3 GiB of memory
 - woken guests with a memory balloon or hot-plugged memory
 - woken guests on a filesystem without reflinks
+- woken guests for which a full capture is estimated to be faster
 
 The 3 GiB limit works around Firecracker 1.14.1. On x86 a larger guest has two
 memory slots. If the first slot ends with untouched pages, a partial save

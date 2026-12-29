@@ -269,16 +269,101 @@ fn has_memory_device(config: &serde_json::Value) -> bool {
         || !config["memory-hotplug"].is_null()
 }
 
-// A capture on a base also copies its block list and reads what it wrote back
-// to compare it. None means that no longer fits, and only a full capture can.
-fn compared_pause_budget(
-    pause: Duration,
-    reflink: Duration,
+// What a disk allows. Bytes and operations are limited at the same time.
+#[derive(Clone, Copy)]
+struct DiskLimit {
+    mib_per_sec: u32,
+    iops: u32,
+}
+
+impl DiskLimit {
+    // Without a configured limit, assume as many operations for the bandwidth
+    // as a default AWS gp3 volume has: 3,000 for 125 MiB/s.
+    fn new(mib_per_sec: u32, iops: Option<u32>) -> Self {
+        Self {
+            mib_per_sec,
+            iops: iops.unwrap_or(mib_per_sec.saturating_mul(24)),
+        }
+    }
+
+    // Large transfers take four operations for each MiB.
+    fn time(self, mib: u64, small: u64) -> Duration {
+        let bytes = mib * 1000 / u64::from(self.mib_per_sec);
+        Duration::from_millis(bytes).max(self.operations(mib, small))
+    }
+
+    fn operations(self, mib: u64, small: u64) -> Duration {
+        Duration::from_millis((small + 4 * mib) * 1000 / u64::from(self.iops))
+    }
+
+    // The time this save would have taken as one sequential write, so that
+    // scattered writes do not make the disk look slow. A disk that is slower
+    // than its limits still does.
+    fn sequential(self, elapsed: Duration, mib: u64, pieces: u64) -> Duration {
+        let expected = self.time(mib, pieces).as_secs_f64();
+        if expected == 0.0 {
+            return elapsed;
+        }
+        elapsed.mul_f64(self.time(mib, 0).as_secs_f64() / expected)
+    }
+}
+
+// What a repeat sleep has to do, counted while the guest still runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct RepeatWork {
     save_mib: u64,
-    read_limit: u32,
-) -> Option<Duration> {
-    let longer = pause + reflink + verify_time(save_mib, read_limit);
-    (longer <= MAX_CAPTURE_PAUSE).then_some(longer)
+    changed_runs: u64,
+    changed_blocks: u64,
+    stored_mib: u64,
+    pieces: u64,
+    reflink: Duration,
+}
+
+impl RepeatWork {
+    // The whole pause, if the page cache holds nothing of the old image.
+    fn pause(self, write: DiskLimit, read: DiskLimit) -> Duration {
+        let rewritten_mib = (self.changed_blocks * extents::PIECE).div_ceil(MIB);
+        self.reflink
+            + write.time(self.save_mib, self.changed_runs)
+            // Look for zeroes in the whole image. Each change splits a piece.
+            + read.time(self.stored_mib, self.pieces + 2 * self.changed_runs)
+            // Join the pieces, then compare them with the old image.
+            + write.time(rewritten_mib, self.changed_blocks)
+            + read.time(rewritten_mib, self.changed_blocks)
+            + CAPTURE_HEADROOM
+    }
+
+    // How long a request may wait, if writing the bytes takes `save`.
+    fn abort(self, save: Duration, write: DiskLimit) -> Duration {
+        let operations = write.operations(self.save_mib, self.changed_runs);
+        self.reflink + save.max(operations + IDLE_RESUME_ALLOWANCE)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CapturePlan {
+    capture: Capture,
+    save_mib: u64,
+    // How long a request may wait for a capture that cannot be interrupted.
+    abort: Duration,
+    pause: Duration,
+}
+
+// The captures to consider, best first. A full capture also puts an image back
+// together, so it goes first when the old one has too many pieces.
+fn order_plans(
+    repeat: CapturePlan,
+    full: CapturePlan,
+    too_many_pieces: bool,
+    recently_too_slow: bool,
+) -> Vec<CapturePlan> {
+    if recently_too_slow {
+        vec![full]
+    } else if too_many_pieces || repeat.pause > full.pause {
+        vec![full, repeat]
+    } else {
+        vec![repeat, full]
+    }
 }
 
 // Removing zero blocks only saves space, so it may use at most the time left
@@ -1391,20 +1476,48 @@ impl Machine {
         })
     }
 
-    // The time to copy the base, if the next capture starts from one.
-    fn reflink_budget(&self, capture: Capture) -> Duration {
+    fn repeat_work(&self, save_mib: u64) -> RepeatWork {
+        let Some(base) = self.sleep_base() else {
+            return RepeatWork::default();
+        };
+        // The later comparison refuses a capture whose memory cannot be read.
+        let (changed_runs, changed_blocks) = self
+            .guest_memory(&base)
+            .and_then(|memory| memory.changed_runs())
+            .unwrap_or_default();
+        // An unknown count is taken as the most pieces a base should have.
+        let pieces = extents::pieces(&base).unwrap_or(self.max_sleep_pieces());
+        let reflink = reflink_time(pieces);
         #[cfg(test)]
-        if let Some(slow) = SLOW_REFLINK.with(std::cell::Cell::get) {
-            return slow;
+        let reflink = SLOW_REFLINK.with(std::cell::Cell::get).unwrap_or(reflink);
+        RepeatWork {
+            save_mib,
+            changed_runs,
+            changed_blocks,
+            stored_mib: base
+                .metadata()
+                .map_or(save_mib, |stat| (stat.blocks() * 512).div_ceil(MIB)),
+            pieces,
+            reflink,
         }
-        match (capture, self.sleep_base()) {
-            // An unknown count is taken as the most pieces a base should have.
-            (Capture::OnBase, Some(base)) => reflink_time(
-                extents::pieces(&base)
-                    .unwrap_or(u64::from(MAX_DIFF_MEMORY_MIB) * MIB / extents::PIECE),
-            ),
-            _ => Duration::ZERO,
-        }
+    }
+
+    fn max_sleep_pieces(&self) -> u64 {
+        u64::from(self.record.config.resources.memory_mb.get()) * MIB / extents::PIECE
+    }
+
+    fn repeat_was_too_slow(&self) -> bool {
+        self.slow_repeat_sleep
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|at| at.elapsed() < SAVE_RATE_MAX_AGE)
+    }
+
+    fn set_repeat_too_slow(&self, at: Option<Instant>) {
+        *self
+            .slow_repeat_sleep
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = at;
     }
 
     // How this capture saves memory, and how much it writes.
@@ -1589,7 +1702,7 @@ pub(super) fn keep_sleep_base_for_test(vm: &Machine) {
 /// Bytes this image shares with no other file, and all bytes of its data.
 #[cfg(test)]
 pub(super) fn image_bytes_for_test(image: &File) -> (u64, u64) {
-    let unshared = extents::unshared_bytes(image).unwrap().unwrap();
+    let (unshared, _) = extents::unshared_bytes(image).unwrap().unwrap();
     let digest = extents::digest(image, &|| Ok(()), &std::convert::identity);
     (unshared, digest.unwrap().1)
 }
@@ -2101,8 +2214,8 @@ impl Firecracker {
         let read_limit = budget
             .read_mib_per_sec
             .map_or(bandwidth, |limit| limit.get());
-        let pause_budget = capture_pause_budget(image_mib, write_limit, read_limit);
-        if pause_budget > MAX_CAPTURE_PAUSE {
+        let full_budget = capture_pause_budget(image_mib, write_limit, read_limit);
+        if full_budget > MAX_CAPTURE_PAUSE {
             return Err(VmmError::SleepUnavailable);
         }
         let check_lease = |lease: Option<SleepLease>, pause_budget: Duration| {
@@ -2161,26 +2274,63 @@ impl Firecracker {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => VmmError::SleepStorageBusy,
             _ => capture_error(error),
         };
-        let check_abort_budget = |rates: &SaveRates, save_mib, reflink: Duration| {
-            if automatic.is_some()
-                && idle_abort_budget(save_mib, write_limit, rates, Instant::now()) + reflink
-                    > IDLE_ABORT_LIMIT
-            {
-                return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow));
+        let write = DiskLimit::new(write_limit, budget.write_iops);
+        let read = DiskLimit::new(read_limit, budget.read_iops);
+        // The abort, lease and pause checks all use the numbers of this plan.
+        let plan_capture = |rates: &SaveRates| {
+            let lease = current_lease()?;
+            let plan = |capture, save_mib| CapturePlan {
+                capture,
+                save_mib,
+                abort: idle_abort_budget(save_mib, write_limit, rates, Instant::now()),
+                pause: full_budget,
+            };
+            let (capture, save_mib) = vm.capture_plan();
+            let mut plans = vec![plan(capture, save_mib)];
+            if capture == Capture::OnBase {
+                let work = vm.repeat_work(save_mib);
+                let bytes = plan(capture, save_mib);
+                let repeat = CapturePlan {
+                    abort: work.abort(bytes.abort, write),
+                    pause: work.pause(write, read),
+                    ..bytes
+                };
+                let full = plan(Capture::Full, image_mib);
+                tracing::debug!(instance = %vm.record.id, ?work, ?repeat, ?full, "compared captures");
+                plans = order_plans(
+                    repeat,
+                    full,
+                    work.pieces > vm.max_sleep_pieces(),
+                    vm.repeat_was_too_slow(),
+                );
             }
-            Ok(())
+            let mut refusal = VmmError::SleepUnavailable;
+            for plan in plans {
+                let fits = check_lease(lease, plan.pause).and_then(|()| {
+                    if plan.pause > MAX_CAPTURE_PAUSE {
+                        Err(VmmError::SleepUnavailable)
+                    } else if automatic.is_some() && plan.abort > IDLE_ABORT_LIMIT {
+                        Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+                    } else {
+                        Ok(())
+                    }
+                });
+                match fits {
+                    Ok(()) => return Ok(plan),
+                    Err(error) => refusal = error,
+                }
+            }
+            Err(refusal)
         };
         if automatic.is_some() {
             self.check_idle_capture(vm, automatic, true)?;
-            check_lease(current_lease()?, pause_budget)?;
-            self.check_disk(&*self.machines()?, image_mib)
-                .map_err(space_error)?;
             let writer = self
                 .sleep_writer
                 .try_lock()
                 .map_err(|_| VmmError::SleepBusy)?;
-            let (planned, save_mib) = vm.capture_plan();
-            check_abort_budget(&writer, save_mib, vm.reflink_budget(planned))?;
+            plan_capture(&writer)?;
+            self.check_disk(&*self.machines()?, image_mib)
+                .map_err(space_error)?;
         }
         if retry_sleep_check(Duration::from_secs(3), |remaining| {
             vm.state(CreateCheck::default(), remaining)
@@ -2250,21 +2400,12 @@ impl Firecracker {
                 || self.check_idle_capture(vm, automatic, true),
             )?
         };
-        let (mut planned, mut save_mib) = vm.capture_plan();
-        let mut reflink = vm.reflink_budget(planned);
-        let full_budget = pause_budget;
-        let pause_budget = if planned == Capture::OnBase {
-            let lease = current_lease()?;
-            let longer = compared_pause_budget(full_budget, reflink, save_mib, read_limit)
-                .filter(|longer| check_lease(lease, *longer).is_ok());
-            longer.unwrap_or_else(|| {
-                (planned, save_mib, reflink) = (Capture::Full, image_mib, Duration::ZERO);
-                full_budget
-            })
-        } else {
-            full_budget
-        };
-        check_abort_budget(&writer, save_mib, reflink)?;
+        let CapturePlan {
+            capture: planned,
+            save_mib,
+            pause: pause_budget,
+            ..
+        } = plan_capture(&writer)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self
             .sleep_compatibility(vm, Some(DENSE_CHECKPOINT_FORMAT))
@@ -2343,7 +2484,9 @@ impl Firecracker {
             #[cfg(test)]
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
-            let mut capture = if vm.capture_plan().0 == planned {
+            // The plan can also be a full capture where a smaller one is possible.
+            let possible = vm.capture_plan().0;
+            let mut capture = if possible == planned {
                 planned
             } else {
                 Capture::Full
@@ -2370,7 +2513,7 @@ impl Firecracker {
             // Copying the base says nothing about the speed of the disk.
             let saving = Instant::now();
             (journal.memory_bytes, journal.state_bytes) = vm
-                .save_sleep_files(files, pause_budget, capture)
+                .save_sleep_files(files, pause_budget.max(full_budget), capture)
                 .inspect_err(|error| {
                     if !matches!(
                         error.kind(),
@@ -2396,17 +2539,17 @@ impl Firecracker {
                 .map_err(storage_error)?;
             // Blocks shared with the base were not written by this save.
             let written = match capture {
-                Capture::Full => Some(journal.memory_bytes),
-                Capture::Fresh => Some(memory.metadata().map_err(storage_error)?.blocks() * 512),
+                Capture::Full => Some((journal.memory_bytes, 0)),
+                Capture::Fresh => {
+                    Some((memory.metadata().map_err(storage_error)?.blocks() * 512, 0))
+                }
                 Capture::OnBase => extents::unshared_bytes(&memory).map_err(storage_error)?,
             };
             // A save that a request interrupts still measured the disk.
-            if let Some(written) = written {
-                writer.record(
-                    (written + journal.state_bytes).div_ceil(MIB),
-                    saved.duration_since(saving),
-                    saved,
-                );
+            if let Some((written, pieces)) = written {
+                let mib = (written + journal.state_bytes).div_ceil(MIB);
+                let elapsed = write.sequential(saved.duration_since(saving), mib, pieces);
+                writer.record(mib, elapsed, saved);
             }
             // Pages moved to swap during the save would be missing from it.
             if capture != Capture::Full && vm.capture_plan().0 != capture {
@@ -2440,7 +2583,7 @@ impl Firecracker {
             };
             let scan_deadline = zero_scan_deadline(
                 pause_limit,
-                verify_time(image_mib, read_limit) + (pause_budget - full_budget),
+                verify_time(image_mib, read_limit),
                 saved.duration_since(saving),
             );
             let out_of_time = || paused_for() >= scan_deadline;
@@ -2451,6 +2594,7 @@ impl Firecracker {
             } else {
                 1
             };
+            let scanning = Instant::now();
             let capture_bytes = extents::remove_zero_blocks(
                 &memory,
                 journal.memory_bytes,
@@ -2461,8 +2605,23 @@ impl Firecracker {
             )?;
             let mut joined_bytes = 0;
             if capture == Capture::OnBase {
-                joined_bytes =
-                    extents::join_pieces(&memory, journal.memory_bytes, &check, &storage_error)?;
+                // Leave time to compare what is rewritten, and for the digest. It
+                // reads the image again, which can take as long as the scan did.
+                let deadline = zero_scan_deadline(
+                    pause_limit,
+                    verify_time(image_mib, read_limit),
+                    scanning.elapsed(),
+                );
+                let out_of_time = |written: u64| {
+                    paused_for() + verify_time(written.div_ceil(MIB), read_limit) >= deadline
+                };
+                joined_bytes = extents::join_pieces(
+                    &memory,
+                    journal.memory_bytes,
+                    &out_of_time,
+                    &check,
+                    &storage_error,
+                )?;
                 #[cfg(test)]
                 on_base_test_fault("joined");
                 vm.check_changed_pages(&check)?;
@@ -2478,7 +2637,7 @@ impl Firecracker {
             let capture_bytes = match capture {
                 Capture::Full => journal.memory_bytes,
                 Capture::Fresh => capture_bytes.unwrap_or(allocated_bytes),
-                Capture::OnBase => written.unwrap_or(allocated_bytes),
+                Capture::OnBase => written.map_or(allocated_bytes, |(bytes, _)| bytes),
             };
             let (digests, bytes_read) =
                 snapshot_digests_checked(vm.root(), sparse, check, storage_error)?;
@@ -2548,6 +2707,10 @@ impl Firecracker {
             }
         };
         if let Err(error) = capture {
+            // Repeating the same capture would only pause the guest again.
+            if planned == Capture::OnBase && matches!(error, VmmError::SleepStorageBusy) {
+                vm.set_repeat_too_slow(Some(Instant::now()));
+            }
             self.abort_sleep_capture(vm, &mut journal, paused_since.is_some(), rollback)
                 .map_err(|error| capture_failed(driver_error(error)))?;
             return Err(
@@ -2600,6 +2763,7 @@ impl Firecracker {
         #[cfg(test)]
         on_base_test_fault("base_committed");
         vm.sleep_image_readable();
+        vm.set_repeat_too_slow(None);
         // Until the source exits, it can still pin the previous unlinked
         // image in addition to the newly committed one.
         vm.sleep_image_mib.store(
@@ -3364,6 +3528,7 @@ impl Firecracker {
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),
                 sleep_saves_all_memory: AtomicBool::new(false),
+                slow_repeat_sleep: Mutex::new(None),
                 sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(journal.lease.is_some()),
                 hosted: AtomicBool::new(journal.lease.is_some()),
@@ -3888,15 +4053,105 @@ mod tests {
         assert!(!written_memory_is_resident(1024, cgroup.path()));
     }
 
+    const GP3: DiskLimit = DiskLimit {
+        mib_per_sec: 125,
+        iops: 3000,
+    };
+
+    fn plan(capture: Capture, pause: u64) -> CapturePlan {
+        CapturePlan {
+            capture,
+            save_mib: 0,
+            abort: Duration::ZERO,
+            pause: Duration::from_secs(pause),
+        }
+    }
+
     #[test]
-    fn a_repeat_save_reserves_time_to_compare_its_pages() {
-        let pause = Duration::from_secs(60);
-        let reflink = reflink_time(10_000);
-        assert_eq!(reflink, Duration::from_secs(1));
-        let budget = |save_mib| compared_pause_budget(pause, reflink, save_mib, 10);
-        assert_eq!(budget(100), Some(Duration::from_secs(71)));
-        assert_eq!(budget(590), Some(MAX_CAPTURE_PAUSE));
-        assert_eq!(budget(591), None);
+    fn the_cheaper_capture_that_can_finish_goes_first() {
+        // Measured on AWS with a default gp3 volume. In the first two, a repeat
+        // sleep paused the guest for less time than a full one: 4 instead of 28
+        // seconds, and 0.4 instead of 8.5. In the others it took longer: 17
+        // instead of 13, and 67 instead of 34.
+        for (guest_mib, save_mib, stored_mib, pieces, changed_runs, changed_blocks, capture) in [
+            // An idle browser with the most writes and pieces of 20 sleeps.
+            (2048, 333, 539, 8_232, 4_000, 3_700, Capture::OnBase),
+            // The same with the old image still in the page cache.
+            (2048, 900, 539, 12_000, 4_000, 3_700, Capture::OnBase),
+            // An idle agent.
+            (1024, 30, 81, 1_159, 600, 450, Capture::OnBase),
+            // An agent that changed 5% of its memory in single pages.
+            (1024, 85, 725, 4_484, 13_100, 7_900, Capture::Full),
+            // A guest that changed 20% of 1.8 GiB in single pages.
+            (3072, 434, 1_994, 500, 75_000, 29_300, Capture::Full),
+        ] {
+            let work = RepeatWork {
+                save_mib,
+                changed_runs,
+                changed_blocks,
+                stored_mib,
+                pieces,
+                reflink: reflink_time(pieces),
+            };
+            let repeat = CapturePlan {
+                pause: work.pause(GP3, GP3),
+                ..plan(Capture::OnBase, 0)
+            };
+            let full = CapturePlan {
+                pause: capture_pause_budget(guest_mib + STATE_BUDGET_MIB, 125, 125),
+                ..plan(Capture::Full, 0)
+            };
+            let too_many = pieces > guest_mib * MIB / extents::PIECE;
+            let first = order_plans(repeat, full, too_many, false)[0];
+            assert_eq!(first.capture, capture, "{work:?} {repeat:?} {full:?}");
+        }
+
+        let first = |repeat, pieces, slow| {
+            let plans = order_plans(
+                plan(Capture::OnBase, repeat),
+                plan(Capture::Full, 44),
+                pieces,
+                slow,
+            );
+            (plans[0].capture, plans.len())
+        };
+        assert_eq!(first(20, false, false), (Capture::OnBase, 2));
+        assert_eq!(first(45, false, false), (Capture::Full, 2));
+        assert_eq!(first(20, true, false), (Capture::Full, 2));
+        assert_eq!(first(20, false, true), (Capture::Full, 1));
+    }
+
+    #[test]
+    fn a_request_may_wait_for_the_reflink_and_every_scattered_write() {
+        let work = RepeatWork {
+            save_mib: 300,
+            changed_runs: 45_000,
+            reflink: Duration::from_secs(2),
+            ..RepeatWork::default()
+        };
+        let abort = |work: RepeatWork| work.abort(Duration::from_secs(7), GP3).as_millis();
+        assert_eq!(abort(work), 21_400);
+        let few = RepeatWork {
+            changed_runs: 100,
+            ..work
+        };
+        assert_eq!(abort(few), 9_000);
+    }
+
+    #[test]
+    fn scattered_writes_do_not_look_like_a_slow_disk() {
+        let now = Instant::now();
+        let rate = |seconds, mib, pieces| {
+            let mut rates = SaveRates::default();
+            let elapsed = GP3.sequential(Duration::from_secs(seconds), mib, pieces);
+            rates.record(mib, elapsed, now);
+            rates.rate(mib, now)
+        };
+        // 15,000 single pages take five seconds at 3,000 a second.
+        assert_eq!(rate(5, 60, 15_000), 125);
+        // The same save on a disk that is six times slower shows.
+        assert!(rate(30, 60, 15_000) < 40);
+        assert!(rate(20, 600, 0) <= 30);
     }
 
     #[test]
