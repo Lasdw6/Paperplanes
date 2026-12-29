@@ -255,10 +255,29 @@ fn verify_time(image_mib: u64, read_mib_per_sec: u32) -> Duration {
     Duration::from_secs(image_mib.div_ceil(u64::from(read_mib_per_sec)))
 }
 
-// A capture on a base also reads the changed pages back to compare them. None
-// means that no longer fits, and only a full capture can.
-fn compared_pause_budget(pause: Duration, save_mib: u64, read_limit: u32) -> Option<Duration> {
-    let longer = pause + verify_time(save_mib, read_limit);
+// A reflink copies one record per piece and cannot be interrupted. Test systems
+// needed up to 25 us for each, so this leaves room for a slower disk.
+fn reflink_time(pieces: u64) -> Duration {
+    Duration::from_micros(100).saturating_mul(pieces.try_into().unwrap_or(u32::MAX))
+}
+
+// Devices that take guest memory away or add it. Pages without a device read
+// as zero, not as the image.
+fn has_memory_device(config: &serde_json::Value) -> bool {
+    !config["machine-config"].is_object()
+        || !config["balloon"].is_null()
+        || !config["memory-hotplug"].is_null()
+}
+
+// A capture on a base also copies its block list and reads what it wrote back
+// to compare it. None means that no longer fits, and only a full capture can.
+fn compared_pause_budget(
+    pause: Duration,
+    reflink: Duration,
+    save_mib: u64,
+    read_limit: u32,
+) -> Option<Duration> {
+    let longer = pause + reflink + verify_time(save_mib, read_limit);
     (longer <= MAX_CAPTURE_PAUSE).then_some(longer)
 }
 
@@ -543,6 +562,8 @@ thread_local! {
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LOSE_SLEEP_SAVE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LAST_CAPTURE: std::cell::Cell<Option<Capture>> = const { std::cell::Cell::new(None) };
+    pub(super) static SLOW_REFLINK: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    pub(super) static FILL_REFLINK_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static ADD_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static PAUSE_REFLINK_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static CAPTURE_TIME_USED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
@@ -1257,19 +1278,13 @@ impl Machine {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(self.root().join(SLEEP_MEMORY))?;
             let metadata = base.metadata()?;
-            if ImageStamp::of(&metadata) != *verified
-                || metadata.len() != u64::from(memory_mib) * MIB
-            {
+            if ImageStamp::of(&metadata) != *verified {
                 return Err(io::Error::other("the sleep image was replaced"));
             }
             self.guest_memory(&base)?;
-            // Pages these devices take away read as zero, not as the image.
             // Neither device can be added to a running VM.
-            let devices = self.raw_api("GET", "/vm/config", serde_json::Value::Null, check)?;
-            if !devices["machine-config"].is_object()
-                || !devices["balloon"].is_null()
-                || !devices["memory-hotplug"].is_null()
-            {
+            let config = self.raw_api("GET", "/vm/config", serde_json::Value::Null, check)?;
+            if has_memory_device(&config) {
                 return Err(io::Error::other("the guest has a memory device"));
             }
             Ok(base)
@@ -1302,6 +1317,12 @@ impl Machine {
         let result = self
             .sleep_base()
             .map_or(Ok(false), |base| host::reflink(&base, image));
+        #[cfg(test)]
+        let result = if FILL_REFLINK_DISK.with(std::cell::Cell::take) {
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        } else {
+            result
+        };
         let full = result.as_ref().is_err_and(|error| {
             matches!(
                 error.kind(),
@@ -1314,9 +1335,10 @@ impl Machine {
         result
     }
 
-    // Every page the guest changed must be in the new image. Firecracker chose
-    // what to save, so this check uses the kernel's page flags instead. It
-    // handles no device events while paused, so guest memory stays still.
+    // Every page the guest changed must be in the new image, and nothing else in
+    // it may differ from the base. Firecracker chose what to save, so this check
+    // uses the kernel's page flags instead. Firecracker handles no device events
+    // while paused, so guest memory stays still.
     fn check_changed_pages(
         &self,
         check: &impl Fn() -> Result<(), VmmError>,
@@ -1327,11 +1349,11 @@ impl Machine {
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(self.root().join(SLEEP_MEMORY))?;
-            Ok((self.guest_memory(&base)?, image))
+            Ok((self.guest_memory(&base)?, base, image))
         };
         let started = Instant::now();
         let compared = match open() {
-            Ok((memory, image)) => memory.compare(&image, check)?,
+            Ok((memory, base, image)) => memory.compare(&base, &image, check)?,
             Err(error) => Err(error),
         };
         match compared {
@@ -1347,12 +1369,42 @@ impl Machine {
                 mismatch: Some(offset),
                 ..
             }) => tracing::error!(instance = %self.record.id, offset,
-                "sleep image misses a changed page; keeping the guest awake and saving all memory from now on"),
+                "sleep image has a wrong page; keeping the guest awake and saving all memory from now on"),
+            Err(error) if self.exits_soon() => {
+                tracing::warn!(instance = %self.record.id, %error,
+                    "Firecracker exited before its sleep image was checked; discarding the image");
+                return Err(VmmError::SleepBusy);
+            }
             Err(error) => tracing::error!(instance = %self.record.id, %error,
                 "could not check the sleep image; keeping the guest awake and saving all memory from now on"),
         }
         self.sleep_saves_all_memory.store(true, Ordering::Release);
         Err(VmmError::SleepBusy)
+    }
+
+    // A dying process loses its memory shortly before its exit can be seen.
+    fn exits_soon(&self) -> bool {
+        self.process.lock().is_ok_and(|process| {
+            process
+                .as_ref()
+                .is_none_or(|process| process.wait_exit(1000).unwrap_or(false))
+        })
+    }
+
+    // The time to copy the base, if the next capture starts from one.
+    fn reflink_budget(&self, capture: Capture) -> Duration {
+        #[cfg(test)]
+        if let Some(slow) = SLOW_REFLINK.with(std::cell::Cell::get) {
+            return slow;
+        }
+        match (capture, self.sleep_base()) {
+            // An unknown count is taken as the most pieces a base should have.
+            (Capture::OnBase, Some(base)) => reflink_time(
+                extents::pieces(&base)
+                    .unwrap_or(u64::from(MAX_DIFF_MEMORY_MIB) * MIB / extents::PIECE),
+            ),
+            _ => Duration::ZERO,
+        }
     }
 
     // How this capture saves memory, and how much it writes.
@@ -1520,6 +1572,18 @@ fn activity_refusal(
         (_, _, Some(true)) if !policy.allow_connections => Some(Connections),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn image_pieces_for_test(image: &File) -> u64 {
+    extents::pieces(image).unwrap()
+}
+
+/// Offers the file at the sleep image's path to an awake VM as its base.
+#[cfg(test)]
+pub(super) fn keep_sleep_base_for_test(vm: &Machine) {
+    let stamp = ImageStamp::read(&vm.root().join(SLEEP_MEMORY)).unwrap();
+    vm.keep_sleep_base(&stamp, CreateCheck::default());
 }
 
 /// Bytes this image shares with no other file, and all bytes of its data.
@@ -2097,9 +2161,9 @@ impl Firecracker {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => VmmError::SleepStorageBusy,
             _ => capture_error(error),
         };
-        let check_abort_budget = |rates: &SaveRates, save_mib| {
+        let check_abort_budget = |rates: &SaveRates, save_mib, reflink: Duration| {
             if automatic.is_some()
-                && idle_abort_budget(save_mib, write_limit, rates, Instant::now())
+                && idle_abort_budget(save_mib, write_limit, rates, Instant::now()) + reflink
                     > IDLE_ABORT_LIMIT
             {
                 return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow));
@@ -2115,7 +2179,8 @@ impl Firecracker {
                 .sleep_writer
                 .try_lock()
                 .map_err(|_| VmmError::SleepBusy)?;
-            check_abort_budget(&writer, vm.capture_plan().1)?;
+            let (planned, save_mib) = vm.capture_plan();
+            check_abort_budget(&writer, save_mib, vm.reflink_budget(planned))?;
         }
         if retry_sleep_check(Duration::from_secs(3), |remaining| {
             vm.state(CreateCheck::default(), remaining)
@@ -2186,16 +2251,20 @@ impl Firecracker {
             )?
         };
         let (mut planned, mut save_mib) = vm.capture_plan();
-        let compared = compared_pause_budget(pause_budget, save_mib, read_limit);
-        let pause_budget = match (planned, compared) {
-            (Capture::OnBase, Some(longer)) => longer,
-            (Capture::OnBase, None) => {
-                (planned, save_mib) = (Capture::Full, image_mib);
-                pause_budget
-            }
-            _ => pause_budget,
+        let mut reflink = vm.reflink_budget(planned);
+        let full_budget = pause_budget;
+        let pause_budget = if planned == Capture::OnBase {
+            let lease = current_lease()?;
+            let longer = compared_pause_budget(full_budget, reflink, save_mib, read_limit)
+                .filter(|longer| check_lease(lease, *longer).is_ok());
+            longer.unwrap_or_else(|| {
+                (planned, save_mib, reflink) = (Capture::Full, image_mib, Duration::ZERO);
+                full_budget
+            })
+        } else {
+            full_budget
         };
-        check_abort_budget(&writer, save_mib)?;
+        check_abort_budget(&writer, save_mib, reflink)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self
             .sleep_compatibility(vm, Some(DENSE_CHECKPOINT_FORMAT))
@@ -2274,7 +2343,6 @@ impl Firecracker {
             #[cfg(test)]
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
-            let saving = Instant::now();
             let mut capture = if vm.capture_plan().0 == planned {
                 planned
             } else {
@@ -2299,6 +2367,8 @@ impl Firecracker {
                 gate.entered.send(()).unwrap();
                 gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
             }
+            // Copying the base says nothing about the speed of the disk.
+            let saving = Instant::now();
             (journal.memory_bytes, journal.state_bytes) = vm
                 .save_sleep_files(files, pause_budget, capture)
                 .inspect_err(|error| {
@@ -2370,22 +2440,35 @@ impl Firecracker {
             };
             let scan_deadline = zero_scan_deadline(
                 pause_limit,
-                verify_time(image_mib, read_limit),
+                verify_time(image_mib, read_limit) + (pause_budget - full_budget),
                 saved.duration_since(saving),
             );
             let out_of_time = || paused_for() >= scan_deadline;
-            if capture == Capture::OnBase {
-                vm.check_changed_pages(&check)?;
-                #[cfg(test)]
-                on_base_test_fault("compared");
-            }
+            // The next sleep can copy this image, and would add to its pieces.
+            // Short holes in a copy would do the same.
+            let shortest_hole = if capture == Capture::OnBase {
+                extents::PIECE
+            } else {
+                1
+            };
             let capture_bytes = extents::remove_zero_blocks(
                 &memory,
                 journal.memory_bytes,
+                shortest_hole,
                 &out_of_time,
                 &check,
                 &storage_error,
             )?;
+            let mut joined_bytes = 0;
+            if capture == Capture::OnBase {
+                joined_bytes =
+                    extents::join_pieces(&memory, journal.memory_bytes, &check, &storage_error)?;
+                #[cfg(test)]
+                on_base_test_fault("joined");
+                vm.check_changed_pages(&check)?;
+                #[cfg(test)]
+                on_base_test_fault("compared");
+            }
             let sparse = capture_bytes.is_some();
             let allocated_bytes = memory.metadata().map_err(storage_error)?.blocks() * 512;
             if sparse {
@@ -2403,6 +2486,7 @@ impl Firecracker {
             tracing::debug!(
                 ?capture,
                 memory_capture_bytes = capture_bytes,
+                memory_joined_bytes = joined_bytes,
                 memory_storage_bytes = journal.memory_storage_bytes(),
                 memory_verify_bytes = bytes_read,
                 "captured sleep image"
@@ -3807,10 +3891,25 @@ mod tests {
     #[test]
     fn a_repeat_save_reserves_time_to_compare_its_pages() {
         let pause = Duration::from_secs(60);
-        let budget = |save_mib| compared_pause_budget(pause, save_mib, 10);
-        assert_eq!(budget(100), Some(Duration::from_secs(70)));
-        assert_eq!(budget(600), Some(MAX_CAPTURE_PAUSE));
-        assert_eq!(budget(601), None);
+        let reflink = reflink_time(10_000);
+        assert_eq!(reflink, Duration::from_secs(1));
+        let budget = |save_mib| compared_pause_budget(pause, reflink, save_mib, 10);
+        assert_eq!(budget(100), Some(Duration::from_secs(71)));
+        assert_eq!(budget(590), Some(MAX_CAPTURE_PAUSE));
+        assert_eq!(budget(591), None);
+    }
+
+    #[test]
+    fn devices_that_change_guest_memory_are_found() {
+        let config = |name: &str| {
+            let mut config = json!({"machine-config": {}, "balloon": null});
+            config[name] = json!({"any": 1});
+            has_memory_device(&config)
+        };
+        assert!(!config("drives"));
+        assert!(config("balloon"));
+        assert!(config("memory-hotplug"));
+        assert!(has_memory_device(&json!({})));
     }
 
     #[test]

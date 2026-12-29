@@ -3,8 +3,10 @@
 //! Firecracker maps the image a guest woke from as private memory. A write
 //! gives the guest its own anonymous copy of the page, so a page that is neither
 //! anonymous nor swapped still equals the file.
+use super::extents;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
 const PAGE: u64 = 4096;
@@ -33,7 +35,7 @@ pub(super) struct GuestMemory {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct Comparison {
     pub(super) changed_pages: u64,
-    /// Offset of the first changed page that the image does not hold.
+    /// Offset of the first page that the image does not hold.
     pub(super) mismatch: Option<u64>,
 }
 
@@ -112,6 +114,45 @@ fn changed(entry: u64) -> io::Result<bool> {
     Ok(entry & FILE_BACKED == 0)
 }
 
+// The next byte at or after `offset` that is not in a hole.
+fn next_data(file: &File, offset: u64) -> io::Result<u64> {
+    // SAFETY: the descriptor stays open for this call. All other access to
+    // these files names its offset.
+    let result = unsafe { libc::lseek(file.as_raw_fd(), offset as libc::off_t, libc::SEEK_DATA) };
+    if result >= 0 {
+        return Ok(result as u64);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENXIO) {
+        Ok(u64::MAX)
+    } else {
+        Err(error)
+    }
+}
+
+// Pages the guest changed, by their place in the image.
+struct Pages(Vec<u64>);
+
+impl Pages {
+    fn insert(&mut self, page: u64) {
+        self.0[page as usize / 64] |= 1 << (page % 64);
+    }
+
+    fn contains(&self, page: u64) -> bool {
+        self.0[page as usize / 64] & (1 << (page % 64)) != 0
+    }
+}
+
+fn first_difference(a: &[u8], b: &[u8]) -> Option<u64> {
+    if a == b {
+        return None;
+    }
+    let mut pages = a.chunks(PAGE as usize).zip(b.chunks(PAGE as usize));
+    pages
+        .position(|(a, b)| a != b)
+        .map(|page| page as u64 * PAGE)
+}
+
 impl GuestMemory {
     /// The caller keeps the process from being reaped until this returns.
     pub(super) fn open(pid: u32, image: &File) -> io::Result<Self> {
@@ -123,14 +164,17 @@ impl GuestMemory {
         })
     }
 
-    /// Compares every page the guest changed with `image`. The outer error comes
-    /// from `check`. The inner one means that some page could not be compared.
+    /// Compares every page the guest changed with `image`, and every other page
+    /// that `image` no longer shares with its `base` with that base. The outer
+    /// error comes from `check`. The inner one means that some page could not
+    /// be compared.
     pub(super) fn compare<E>(
         &self,
+        base: &File,
         image: &File,
         check: &impl Fn() -> Result<(), E>,
     ) -> Result<io::Result<Comparison>, E> {
-        match self.compare_pages(image, check) {
+        match self.compare_pages(base, image, check) {
             Ok(comparison) => Ok(Ok(comparison)),
             Err(Stop::Read(error)) => Ok(Err(error)),
             Err(Stop::Check(error)) => Err(error),
@@ -139,10 +183,13 @@ impl GuestMemory {
 
     fn compare_pages<E>(
         &self,
+        base: &File,
         image: &File,
         check: &impl Fn() -> Result<(), E>,
     ) -> Result<Comparison, Stop<E>> {
         let mut result = Comparison::default();
+        let len: u64 = self.mappings.iter().map(|mapping| mapping.len).sum();
+        let mut owned = Pages(vec![0; (len / PAGE).div_ceil(64) as usize]);
         let mut entries = vec![0; ENTRIES * 8];
         let (mut source, mut saved) = (vec![0; BUFFER], vec![0; BUFFER]);
         for mapping in &self.mappings {
@@ -156,6 +203,7 @@ impl GuestMemory {
                 let mut run = 0..0;
                 for (index, entry) in entries.as_chunks::<8>().0.iter().enumerate() {
                     if changed(u64::from_ne_bytes(*entry))? {
+                        owned.insert(mapping.offset / PAGE + first + index as u64);
                         if run.is_empty() {
                             run = index..index;
                         }
@@ -174,16 +222,39 @@ impl GuestMemory {
                         .read_exact_at(&mut source[..size], mapping.address + start)?;
                     let offset = mapping.offset + start;
                     image.read_exact_at(&mut saved[..size], offset)?;
-                    if source[..size] != saved[..size] {
-                        let page = source[..size]
-                            .chunks(PAGE as usize)
-                            .zip(saved[..size].chunks(PAGE as usize))
-                            .position(|(source, saved)| source != saved)
-                            .unwrap_or(0);
-                        result.mismatch = Some(offset + page as u64 * PAGE);
+                    if let Some(at) = first_difference(&source[..size], &saved[..size]) {
+                        result.mismatch = Some(offset + at);
                         return Ok(result);
                     }
                 }
+            }
+        }
+        // Blocks still shared with the base cannot differ from it.
+        for range in extents::unshared_ranges(image, len)? {
+            let mut at = range.start;
+            while at < range.end {
+                if owned.contains(at / PAGE) {
+                    at += PAGE;
+                    continue;
+                }
+                check().map_err(Stop::Check)?;
+                let data = next_data(base, at)?.min(next_data(image, at)?);
+                at = (data / PAGE * PAGE).clamp(at, range.end);
+                let mut end = at;
+                while end < range.end.min(at + BUFFER as u64) && !owned.contains(end / PAGE) {
+                    end += PAGE;
+                }
+                if end == at {
+                    continue;
+                }
+                let size = (end - at) as usize;
+                base.read_exact_at(&mut source[..size], at)?;
+                image.read_exact_at(&mut saved[..size], at)?;
+                if let Some(difference) = first_difference(&source[..size], &saved[..size]) {
+                    result.mismatch = Some(at + difference);
+                    return Ok(result);
+                }
+                at = end;
             }
         }
         Ok(result)
@@ -254,7 +325,11 @@ mod tests {
 
     // Reading frames needs CAP_SYS_ADMIN, so other users only see the refusal.
     fn compare(mapped: &Mapped, image: &File) -> Option<Comparison> {
-        match mapped.memory().unwrap().compare(image, &|| Ok::<_, ()>(())) {
+        match mapped
+            .memory()
+            .unwrap()
+            .compare(&mapped.file, image, &|| Ok::<_, ()>(()))
+        {
             Ok(Ok(comparison)) => Some(comparison),
             Ok(Err(error)) => {
                 assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -266,10 +341,14 @@ mod tests {
     }
 
     #[test]
-    fn only_changed_pages_are_compared_and_any_stale_one_is_found() {
+    fn any_wrong_page_is_found() {
         let mapped = Mapped::new(200);
         let image = tempfile::tempfile().unwrap();
-        image.set_len(mapped.len as u64).unwrap();
+        for page in 0..200 {
+            image
+                .write_all_at(&[page as u8 + 1; PAGE as usize], page * PAGE)
+                .unwrap();
+        }
         for page in [3, 4, 5, 70, 199] {
             mapped.write(page, 250);
             let mut bytes = vec![page as u8 + 1; PAGE as usize];
@@ -279,13 +358,13 @@ mod tests {
         let Some(result) = compare(&mapped, &image) else {
             return;
         };
-        // The other 195 pages of this image are wrong, but were never changed.
         let expected = Comparison {
             changed_pages: 5,
             mismatch: None,
         };
         assert_eq!(result, expected);
-        for page in [3, 5, 70, 199] {
+        // Page 100 was never changed, and must still equal the base.
+        for page in [3, 5, 70, 100, 199] {
             image.write_all_at(&[9], page * PAGE + 77).unwrap();
             assert_eq!(
                 compare(&mapped, &image).unwrap().mismatch,
@@ -298,8 +377,28 @@ mod tests {
         // An image that ends early cannot be compared in full.
         image.set_len(199 * PAGE).unwrap();
         let short = mapped.memory().unwrap();
-        let short = short.compare(&image, &|| Ok::<_, ()>(())).unwrap();
+        let short = short
+            .compare(&mapped.file, &image, &|| Ok::<_, ()>(()))
+            .unwrap();
         assert_eq!(short.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_wrong_page_in_a_hole_is_found() {
+        let mapped = Mapped::new(100);
+        let image = tempfile::tempfile().unwrap();
+        image.write_all_at(&[1; PAGE as usize], 0).unwrap();
+        // Both files end in a hole.
+        for file in [&mapped.file, &image] {
+            file.set_len(PAGE).unwrap();
+            file.set_len(100 * PAGE).unwrap();
+        }
+        let Some(result) = compare(&mapped, &image) else {
+            return;
+        };
+        assert_eq!(result, Comparison::default());
+        image.write_all_at(&[1], 80 * PAGE).unwrap();
+        assert_eq!(compare(&mapped, &image).unwrap().mismatch, Some(80 * PAGE));
     }
 
     #[test]
@@ -318,7 +417,10 @@ mod tests {
     #[test]
     fn a_comparison_stops_when_its_check_fails() {
         let mapped = Mapped::new(1);
-        let stopped = mapped.memory().unwrap().compare(&mapped.file, &|| Err(42));
+        let stopped = mapped
+            .memory()
+            .unwrap()
+            .compare(&mapped.file, &mapped.file, &|| Err(42));
         assert_eq!(stopped.unwrap_err(), 42);
     }
 

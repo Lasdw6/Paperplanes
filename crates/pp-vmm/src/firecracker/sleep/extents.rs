@@ -8,6 +8,9 @@ use std::os::unix::fs::FileExt;
 const BLOCK: usize = 4096;
 pub(super) const BUFFER: usize = 256 * 1024;
 const EXTENTS: usize = 64;
+/// The smallest average piece in which a repeat sleep may store its image.
+pub(super) const PIECE: u64 = 64 * 1024;
+const SYNC_EVERY: u64 = 32 * 1024 * 1024;
 
 // Linux's FIEMAP ABI. Unlike SEEK_DATA, this reports allocated but unwritten
 // blocks and does not depend on whether the page cache holds those blocks.
@@ -58,20 +61,17 @@ impl Fiemap {
         Ok(map)
     }
 
-    fn walk<E>(
+    // Visits each extent as the filesystem stores it, with its flags.
+    fn each<E>(
         file: &File,
         len: u64,
         first: Self,
         map_error: &impl Fn(io::Error) -> E,
-        mut visit: impl FnMut(Range<u64>) -> Result<(), E>,
-    ) -> Result<Written, E> {
+        mut visit: impl FnMut(Range<u64>, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
         const LAST: u32 = 1;
-        const UNWRITTEN: u32 = 0x800;
-        const SHARED: u32 = 0x2000;
         let mut batch = first;
         let mut offset = 0;
-        let mut written = Written::default();
-        let mut merged: Option<Range<u64>> = None;
         loop {
             for extent in &batch.extents[..batch.mapped as usize] {
                 if extent.logical >= len {
@@ -84,38 +84,57 @@ impl Fiemap {
                     .ok_or_else(|| map_error(io::ErrorKind::InvalidData.into()))?
                     .min(len);
                 offset = end;
-                if extent.flags & UNWRITTEN == 0 {
-                    written.bytes += end - extent.logical;
-                    if extent.flags & SHARED == 0 {
-                        written.unshared += end - extent.logical;
-                    }
-                }
-                if let Some(previous) = &mut merged
-                    && previous.end == extent.logical
-                {
-                    previous.end = end;
-                } else if let Some(previous) = merged.replace(extent.logical..end) {
-                    visit(previous)?;
-                }
+                visit(extent.logical..end, extent.flags)?;
             }
             if offset >= len
                 || batch.mapped == 0
                 || batch.extents[batch.mapped as usize - 1].flags & LAST != 0
             {
-                break;
+                return Ok(());
             }
             // A batch can include speculative allocation past EOF.
             if batch.extents[batch.mapped as usize - 1].logical >= len {
-                break;
+                return Ok(());
             }
             batch = Self::at(file, offset).map_err(map_error)?;
         }
+    }
+
+    // Visits data ranges, joining those that follow each other in the file.
+    fn walk<E>(
+        file: &File,
+        len: u64,
+        first: Self,
+        map_error: &impl Fn(io::Error) -> E,
+        mut visit: impl FnMut(Range<u64>) -> Result<(), E>,
+    ) -> Result<Written, E> {
+        const UNWRITTEN: u32 = 0x800;
+        let mut written = Written::default();
+        let mut merged: Option<Range<u64>> = None;
+        Self::each(file, len, first, map_error, |range, flags| {
+            if flags & UNWRITTEN == 0 {
+                written.bytes += range.end - range.start;
+                if flags & SHARED == 0 {
+                    written.unshared += range.end - range.start;
+                }
+            }
+            if let Some(previous) = &mut merged
+                && previous.end == range.start
+            {
+                previous.end = range.end;
+            } else if let Some(previous) = merged.replace(range) {
+                visit(previous)?;
+            }
+            Ok(())
+        })?;
         if let Some(last) = merged {
             visit(last)?;
         }
         Ok(written)
     }
 }
+
+const SHARED: u32 = 0x2000;
 
 #[derive(Default)]
 struct Written {
@@ -166,6 +185,126 @@ pub(super) fn unshared_bytes(file: &File) -> io::Result<Option<u64>> {
     Ok(Some(written.unshared))
 }
 
+/// How many pieces the filesystem stores this file in.
+pub(super) fn pieces(file: &File) -> io::Result<u64> {
+    let mut pieces = 0;
+    let first = Fiemap::at(file, 0)?;
+    Fiemap::each(file, u64::MAX, first, &std::convert::identity, |_, _| {
+        pieces += 1;
+        Ok(())
+    })?;
+    Ok(pieces)
+}
+
+/// Every range of a reflink copy, holes included, that no longer shares its
+/// blocks with another file. A filesystem that cannot tell reports all of it.
+pub(super) fn unshared_ranges(file: &File, len: u64) -> io::Result<Vec<Range<u64>>> {
+    let first = match Fiemap::at(file, 0) {
+        Ok(first) => first,
+        Err(error) if unsupported(&error) => return Ok(vec![Range { start: 0, end: len }]),
+        Err(error) => return Err(error),
+    };
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    Fiemap::each(file, len, first, &std::convert::identity, |range, flags| {
+        if flags & SHARED != 0 {
+            if range.start > offset {
+                ranges.push(offset..range.start);
+            }
+            offset = range.end;
+        }
+        Ok(())
+    })?;
+    if offset < len {
+        ranges.push(offset..len);
+    }
+    Ok(ranges)
+}
+
+/// Rewrites each `PIECE` of the file that is stored in several pieces, unless the
+/// pieces are large enough on average. No `PIECE` of a file that needed this
+/// holds more than one afterwards, however often it is copied and changed.
+/// Returns the bytes written.
+pub(super) fn join_pieces<E>(
+    file: &File,
+    len: u64,
+    check: &impl Fn() -> Result<(), E>,
+    map_error: &impl Fn(io::Error) -> E,
+) -> Result<u64, E> {
+    let first = match Fiemap::at(file, 0) {
+        Ok(first) => first,
+        Err(error) if unsupported(&error) => return Ok(0),
+        Err(error) => return Err(map_error(error)),
+    };
+    let (mut pieces, mut bytes, mut last) = (0, 0, None);
+    let mut split: Vec<u64> = Vec::new();
+    Fiemap::each(file, len, first, map_error, |range, _| {
+        pieces += 1;
+        bytes += range.end - range.start;
+        let start = range.start / PIECE;
+        if last == Some(start) && split.last() != Some(&start) {
+            split.push(start);
+        }
+        last = Some((range.end - 1) / PIECE);
+        Ok(())
+    })?;
+    if pieces * PIECE <= bytes {
+        return Ok(0);
+    }
+    let mut buffer = vec![0; BUFFER];
+    let (mut written, mut synced) = (0, 0);
+    for run in split.chunk_by(|a, b| a + 1 == *b) {
+        for run in run.chunks(BUFFER / PIECE as usize) {
+            check()?;
+            let start = run[0] * PIECE;
+            let end = ((run[run.len() - 1] + 1) * PIECE).min(len);
+            let data = &mut buffer[..(end - start) as usize];
+            file.read_exact_at(data, start).map_err(map_error)?;
+            // Overwriting blocks in place would keep the pieces apart.
+            if !punch(file, start, end).map_err(map_error)? {
+                return Ok(written);
+            }
+            for (index, piece) in data.chunks(PIECE as usize).enumerate() {
+                if piece.iter().any(|byte| *byte != 0) {
+                    file.write_all_at(piece, start + index as u64 * PIECE)
+                        .map_err(map_error)?;
+                    written += piece.len() as u64;
+                }
+            }
+            // A request that cancels the sleep waits for one sync at most.
+            if written - synced >= SYNC_EVERY {
+                file.sync_data().map_err(map_error)?;
+                synced = written;
+            }
+        }
+    }
+    file.sync_all().map_err(map_error)?;
+    Ok(written)
+}
+
+// Deallocates a block-aligned range. False means the filesystem cannot.
+fn punch(file: &File, start: u64, end: u64) -> io::Result<bool> {
+    // SAFETY: the descriptor stays open for this call. KEEP_SIZE preserves the
+    // mmap layout.
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            start as libc::off_t,
+            (end - start) as libc::off_t,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if unsupported(&error) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
 fn unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -173,9 +312,11 @@ fn unsupported(error: &io::Error) -> bool {
     )
 }
 
+/// Deallocates runs of zero blocks that are at least `shortest` bytes long.
 pub(super) fn remove_zero_blocks<E>(
     file: &File,
     len: u64,
+    shortest: u64,
     out_of_time: &impl Fn() -> bool,
     check: &impl Fn() -> Result<(), E>,
     map_error: &impl Fn(io::Error) -> E,
@@ -197,25 +338,11 @@ pub(super) fn remove_zero_blocks<E>(
         let end = range.end / BLOCK as u64 * BLOCK as u64;
         let mut zero_start = None;
         let punch = |start, end| -> Result<bool, E> {
-            check()?;
-            // SAFETY: the file is open for writing and the aligned range was
-            // read from this file. KEEP_SIZE preserves the mmap layout.
-            let result = unsafe {
-                libc::fallocate(
-                    file.as_raw_fd(),
-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    start as libc::off_t,
-                    (end - start) as libc::off_t,
-                )
-            };
-            if result == -1 {
-                let error = io::Error::last_os_error();
-                if unsupported(&error) {
-                    return Ok(false);
-                }
-                return Err(map_error(error));
+            if end - start < shortest {
+                return Ok(true);
             }
-            Ok(true)
+            check()?;
+            punch(file, start, end).map_err(map_error)
         };
         while offset < end {
             check()?;
@@ -294,6 +421,48 @@ mod tests {
     }
 
     #[test]
+    fn joined_pieces_keep_their_bytes_and_stay_few() {
+        let file = disk_file();
+        let len = 64 * PIECE;
+        file.set_len(len).unwrap();
+        let mut expected = vec![0; len as usize];
+        // Every other block, except in one empty piece.
+        for (i, block) in expected.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+            if i % 2 == 1 && i / 16 != 5 {
+                block.fill(i as u8 | 1);
+                file.write_all_at(block, (i * BLOCK) as u64).unwrap();
+            }
+        }
+        file.sync_all().unwrap();
+        assert_eq!(pieces(&file).unwrap(), 63 * 8);
+        let stopped = join_pieces(&file, len, &|| Err(42), &|error| panic!("{error}"));
+        assert_eq!(stopped, Err(42));
+        let join = || join_pieces(&file, len, &|| Ok(()), &std::convert::identity).unwrap();
+        assert_eq!(join(), 63 * PIECE);
+        assert!(pieces(&file).unwrap() <= 63);
+        assert_eq!(join(), 0);
+        let mut actual = vec![1; len as usize];
+        file.read_exact_at(&mut actual, 0).unwrap();
+        assert!(actual == expected);
+        // Short zero runs would split it again, so a repeat sleep keeps them.
+        let remove = |shortest| {
+            let ok = || Ok(());
+            remove_zero_blocks(
+                &file,
+                len,
+                shortest,
+                &|| false,
+                &ok,
+                &std::convert::identity,
+            )
+            .unwrap();
+            pieces(&file).unwrap()
+        };
+        assert!(remove(PIECE) <= 63);
+        assert!(remove(BLOCK as u64) > 63);
+    }
+
+    #[test]
     fn holes_preserve_bytes_and_the_digest_reads_only_data() {
         let file = disk_file();
         let len = 4 * BUFFER;
@@ -313,6 +482,7 @@ mod tests {
             remove_zero_blocks(
                 &file,
                 len as u64,
+                BLOCK as u64,
                 &|| false,
                 &|| Ok(()),
                 &std::convert::identity
@@ -343,6 +513,7 @@ mod tests {
         remove_zero_blocks(
             &file,
             3 * BLOCK as u64,
+            BLOCK as u64,
             &|| false,
             &|| Ok(()),
             &std::convert::identity,
@@ -368,6 +539,7 @@ mod tests {
         remove_zero_blocks(
             &file,
             len as u64,
+            BLOCK as u64,
             &|| false,
             &|| Ok(()),
             &std::convert::identity,
@@ -424,6 +596,7 @@ mod tests {
         remove_zero_blocks(
             &file,
             len as u64,
+            BLOCK as u64,
             &out_of_time,
             &|| Ok(()),
             &std::convert::identity,

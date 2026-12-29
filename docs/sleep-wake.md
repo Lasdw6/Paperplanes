@@ -43,7 +43,7 @@ it would take more than 20 seconds to abort. The runtime counts the memory this
 save will write, which is the whole guest unless it can skip some of it.
 For a repeat sleep it counts memory the guest changed or read since the wake,
 plus everything the last image stored, because pages still in the page cache
-are written again.
+are written again. Time to copy the block list is added to the estimate.
 The estimate starts at 125 MiB/s.
 It uses the slowest recent save. A save smaller than 512 MiB can lower
 the estimate, but cannot raise it. A faster rate applies only within 25% of
@@ -173,12 +173,23 @@ that shares its disk blocks (a reflink), and Firecracker writes only memory that
 changed or is still cached into the copy. The held image is never written, and
 no wake can start from it. It is closed when the VM process stops or restarts.
 
+Copies of copies would break the image into ever more pieces, which are slow to
+read and to copy. When the pieces of a new image average less than 64 KiB, the
+runtime rewrites each 64 KiB block that is split, before it saves the image. The
+guest is paused during this, but a request can still cancel it. An image then
+has at most one piece for each 64 KiB of guest memory, however often the guest
+sleeps. It can keep short runs of zeroes that a first capture would leave out.
+
 Before such an image is saved, and while the guest is still paused, the runtime
 asks the kernel which pages the guest changed and compares each one with the
-new image. If a page differs, or the check cannot read everything, the guest
-stays awake with its memory, the sleep returns a retryable `SleepBusy` error,
-and the node logs an error. That VM then uses full captures until the runtime
-restarts.
+new image. All other parts that the new image does not share with the held one
+must equal the held one. If a page differs, or the check cannot read everything,
+the guest stays awake with its memory, the sleep returns a retryable `SleepBusy`
+error, and the node logs an error. That VM then uses full captures until the runtime
+restarts. A Firecracker process that exits during the check does not count.
+
+A repeat sleep can pause longer than a full capture, to copy the block list and
+run this check. If the lease only leaves time for a full capture, it uses that.
 
 These guests use a full capture:
 

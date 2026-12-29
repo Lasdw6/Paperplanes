@@ -1,9 +1,10 @@
 //! Repeat sleeps that start from a copy of the image the guest woke from.
 use super::*;
 use crate::firecracker::sleep::{
-    ADD_BALLOON, CHANGE_LOADED_IMAGE, Capture, FAIL_WAKE_COMMIT, FAIL_WAKE_RESUME, LAST_CAPTURE,
-    PAUSE_COMMIT_TEST, PAUSE_REFLINK_TEST, PAUSE_SAVE_TEST, SaveRates, SaveTestGate,
-    image_bytes_for_test, write_format_one_for_test,
+    ADD_BALLOON, CHANGE_LOADED_IMAGE, Capture, FAIL_WAKE_COMMIT, FAIL_WAKE_RESUME,
+    FILL_REFLINK_DISK, LAST_CAPTURE, PAUSE_COMMIT_TEST, PAUSE_REFLINK_TEST, PAUSE_SAVE_TEST,
+    SLOW_REFLINK, SaveRates, SaveTestGate, image_bytes_for_test, image_pieces_for_test,
+    keep_sleep_base_for_test, write_format_one_for_test,
 };
 use pp_api::power::{IdleSleepRefusal, SleepState};
 use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKey};
@@ -35,11 +36,17 @@ fn sleep_and_wake(node: &Firecracker, id: Uuid) -> Option<Capture> {
 }
 
 fn automatic(node: &Firecracker, id: Uuid) -> Result<(), VmmError> {
+    automatic_within(node, id, None)
+}
+
+// `left` is the time until the lease ends, counted again for each attempt.
+fn automatic_within(node: &Firecracker, id: Uuid, left: Option<Duration>) -> Result<(), VmmError> {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let attempt = crate::IdleSleepAttempt {
             number: crate::create_clock_us(),
-            lease_cutoff_ms: None,
+            lease_cutoff_ms: left
+                .map(|left| crate::unix_millis().unwrap() + left.as_millis() as u64),
         };
         match node.idle_sleep(id, sleep_policy(), attempt) {
             Err(
@@ -358,6 +365,27 @@ fn resleep_after_a_cancelled_or_full_disk_capture_loses_nothing() {
     assert_clean_after_refusal(&node, id, &vm);
     assert_eq!(held_images(), 1);
 
+    // The volume is already full when the copy itself is made.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    FILL_REFLINK_DISK.with(|value| value.set(true));
+    while FILL_REFLINK_DISK.with(std::cell::Cell::get) {
+        assert!(Instant::now() < deadline);
+        let result = node.sleep(id, sleep_policy());
+        assert!(
+            matches!(
+                result,
+                Err(VmmError::SleepBusy
+                    | VmmError::HostCapacity {
+                        resource: "disk",
+                        ..
+                    })
+            ),
+            "{result:?}"
+        );
+    }
+    assert_clean_after_refusal(&node, id, &vm);
+    assert_eq!(held_images(), 1);
+
     // Everything the failed captures saw is still in the next image.
     work();
     let (result, capture) = sleep_with(&node, id, &PAUSE_COMMIT_TEST, || {
@@ -569,6 +597,7 @@ fn resleep_recovers_when_the_node_stops_at_each_step() {
         ("awake", SleepState::Awake),
         ("reflinked", SleepState::Awake),
         ("diffed", SleepState::Awake),
+        ("joined", SleepState::Awake),
         ("compared", SleepState::Awake),
         ("base_sparsified", SleepState::Awake),
         ("base_committed", SleepState::Asleep),
@@ -749,4 +778,166 @@ fn capture_without_reflink_saves_all_memory() {
         exec(&node, id, MARKER);
         node.delete(id).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn repeat_sleeps_keep_the_image_in_large_pieces() {
+    const PIECE: u64 = 64 * 1024;
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let (id, vm) = boot(&node, 512);
+    start_work(&node, id, 128);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    for cycle in 1..=10 {
+        step(&node, id, cycle);
+        evict_base(&vm);
+        let slow = cycle == 1;
+        if slow {
+            *node.sleep_writer.lock().unwrap() = SaveRates::default();
+            let (result, _) = sleep_with(&node, id, &PAUSE_REFLINK_TEST, || {
+                thread::sleep(Duration::from_secs(8));
+            });
+            result.unwrap();
+            // A slow copy says nothing about how fast the disk writes.
+            let rate = node.sleep_writer.lock().unwrap().rate(1, Instant::now());
+            assert!(rate > 40, "{rate}");
+        } else {
+            let (result, capture) = sleep_with(&node, id, &PAUSE_COMMIT_TEST, || {
+                assert_image_matches_guest(&vm);
+            });
+            result.unwrap();
+            assert_eq!(capture, Some(Capture::OnBase));
+        }
+        let image = fs::File::open(vm.root().join("sleep-memory")).unwrap();
+        let stored = image.metadata().unwrap().blocks() * 512;
+        let pieces = image_pieces_for_test(&image);
+        eprintln!("cycle={cycle} pieces={pieces} stored={stored}");
+        // Data next to a hole can be a little shorter than a whole piece.
+        assert!(pieces * PIECE <= stored + stored / 8, "{pieces} {stored}");
+        assert!(node.wake(id, false).unwrap());
+    }
+    step(&node, id, 11);
+
+    // An automatic sleep allows for the copy, which a request cannot stop.
+    SLOW_REFLINK.with(|value| value.set(Some(Duration::from_secs(20))));
+    let refused = automatic(&node, id);
+    SLOW_REFLINK.with(|value| value.set(None));
+    assert!(
+        matches!(
+            refused,
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+        ),
+        "{refused:?}"
+    );
+    automatic(&node, id).unwrap();
+    drop(vm);
+    node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_firecracker_exit_during_the_check_does_not_disable_small_saves() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let (id, vm) = boot(&node, 512);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    let (result, capture) = sleep_with(&node, id, &PAUSE_SAVE_TEST, || {
+        let mut process = vm.process.lock().unwrap();
+        let firecracker = process.as_mut().unwrap().child.as_mut().unwrap();
+        firecracker.kill().unwrap();
+    });
+    assert!(result.is_err());
+    assert_eq!(capture, Some(Capture::OnBase));
+    assert!(!vm.sleep_saves_all_memory.load(Ordering::Acquire));
+    assert!(!node.wake(id, true).unwrap());
+    exec(&node, id, "echo present >/dev/shm/marker");
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::OnBase));
+    exec(&node, id, MARKER);
+    node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn resleep_refuses_an_image_that_changes_another_page() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    // One wrong page that held data, and one in a part that is all zero.
+    for in_hole in [false, true] {
+        let (id, vm) = boot(&node, 512);
+        assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+        let (result, capture) = sleep_with(&node, id, &PAUSE_SAVE_TEST, || {
+            let base = base(&vm).unwrap();
+            let image = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(vm.root().join("sleep-memory"))
+                .unwrap();
+            let (mut old, mut new) = (vec![0; 4096], vec![0; 4096]);
+            // Equal pages of base and image were not changed by the guest, or
+            // hold what they did before, so either check must find this.
+            let at = (0..512 * MIB / 4096)
+                .map(|page| (512 * MIB / 4096 - 1 - page) * 4096)
+                .find(|at| {
+                    base.read_exact_at(&mut old, *at).unwrap();
+                    image.read_exact_at(&mut new, *at).unwrap();
+                    old == new && old.iter().all(|byte| *byte == 0) == in_hole
+                })
+                .unwrap();
+            image.write_all_at(&[0xAB; 4096], at).unwrap();
+        });
+        assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+        assert_eq!(capture, Some(Capture::OnBase));
+        assert_clean_after_refusal(&node, id, &vm);
+        assert_eq!(sleep_and_wake(&node, id), Some(Capture::Full));
+        exec(&node, id, MARKER);
+        node.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_short_lease_uses_the_capture_that_still_fits() {
+    let fixture = Fixture::from_env();
+    let mut node = sleep_enabled_fixture(&fixture);
+    // At 10 MiB/s the check of a small save takes many seconds.
+    let limits = &mut Arc::get_mut(&mut node).unwrap().limits;
+    limits.disk_budget.read_mib_per_sec = NonZeroU32::new(10);
+    limits.disk_budget.write_mib_per_sec = NonZeroU32::new(125);
+    let (id, _) = boot(&node, 512);
+    start_work(&node, id, 192);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    // A full capture may take 5 + 53 + 10 seconds, and the lease margin is 15.
+    for (left, expected) in [(98, Capture::Full), (300, Capture::OnBase)] {
+        LAST_CAPTURE.with(|value| value.set(None));
+        automatic_within(&node, id, Some(Duration::from_secs(left))).unwrap();
+        assert_eq!(LAST_CAPTURE.with(|value| value.take()), Some(expected));
+        assert!(node.wake(id, false).unwrap());
+    }
+    step(&node, id, 1);
+    node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn only_the_image_that_firecracker_maps_is_kept() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let (id, vm) = boot(&node, 512);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    let base = base(&vm).unwrap();
+    vm.forget_sleep_base();
+    // The same bytes in another file, then a file of another length.
+    let path = vm.root().join("sleep-memory");
+    let other = fs::File::create(&path).unwrap();
+    assert!(crate::firecracker::host::reflink(&base, &other).unwrap());
+    keep_sleep_base_for_test(&vm);
+    assert!(vm.sleep_base.lock().unwrap().is_none());
+    other.set_len(513 * MIB).unwrap();
+    keep_sleep_base_for_test(&vm);
+    assert!(vm.sleep_base.lock().unwrap().is_none());
+    fs::remove_file(path).unwrap();
+    exec(&node, id, MARKER);
+    node.delete(id).unwrap();
 }
