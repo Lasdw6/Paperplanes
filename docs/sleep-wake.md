@@ -40,8 +40,13 @@ The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
 it would take more than 20 seconds to abort. The runtime counts the memory this
-save will write, which is the whole guest unless it can skip untouched memory.
-Memory the guest only read, but never wrote, can add a little to that.
+save will write, which is the whole guest unless it can skip some of it.
+For a repeat sleep it counts memory the guest changed or read since the wake,
+plus everything the last image stored, because pages still in the page cache
+are written again. It also counts scattered writes against the disk's operations
+per second, and adds time to copy the block list. If recent saves were slower
+than the disk's limits, it expects as much less from its operations. If that
+takes too long but a full capture does not, it uses a full capture.
 The estimate starts at 125 MiB/s.
 It uses the slowest recent save. A save smaller than 512 MiB can lower
 the estimate, but cannot raise it. A faster rate applies only within 25% of
@@ -163,14 +168,61 @@ Sleeping images are local only.
 New checkpoints use a sparse memory file. On a cold boot of a guest with up to
 3 GiB of memory, the runtime skips memory the guest never touched. It does so
 only while the Firecracker cgroup allows no swap and uses none, and it checks
-both again after pausing the guest and after the save. These guests use a full capture instead:
+both again after pausing the guest and after the save.
 
-- warm-template clones and VMs restored from sleep
+A guest that woke from sleep can sleep again without a full capture. The runtime
+holds the deleted image open while the guest runs. The next sleep makes a copy
+that shares its disk blocks (a reflink), and Firecracker writes only memory that
+changed or is still cached into the copy. The held image is never written, and
+no wake can start from it. It is closed when the VM process stops or restarts.
+
+Copies of copies would break the image into ever more pieces, which are slow to
+read and to copy. When the pieces of a new image average less than 64 KiB, the
+runtime rewrites each 64 KiB block that is split, before it saves the image. The
+guest is paused during this, but a request can still cancel it. Such an image can
+keep short runs of zeroes that a first capture would leave out.
+
+The rewrite stops when the remaining pause time is needed to check the image. It
+also measures, every 8 MiB, in how many pieces the rewritten blocks ended up. If
+free disk space is broken up, that can be more than one, and it then leaves out
+blocks that already have as few. In both cases the image is still correct, but
+keeps more pieces. Once an image has more than one piece for each 64 KiB of guest
+memory, the next sleep uses a full capture, which writes the image anew.
+
+An automatic sleep that has no time for a full capture uses a repeat capture
+instead. If its image has so many pieces that copying them takes too long as
+well, automatic sleep of that VM is refused with `abort_too_slow` until it sleeps
+by request, or its VM process restarts. This needs a disk without larger free areas, or
+one too slow to finish the rewrite in time, again and again.
+
+Before such an image is saved, and while the guest is still paused, the runtime
+asks the kernel which pages the guest changed and compares each one with the
+new image. All other parts that the new image does not share with the held one
+must equal the held one. If a page differs, or the check cannot read everything,
+the guest stays awake with its memory, the sleep returns a retryable `SleepBusy`
+error, and the node logs an error. That VM then uses full captures until the runtime
+restarts. A Firecracker process that exits during the check does not count.
+
+Before pausing, the runtime estimates both captures from the disk's bandwidth and
+operations per second. It uses the shorter one that fits the lease and the pause
+limit. Without a configured limit on operations, it assumes 24 per second for
+each MiB/s of bandwidth, as on a default gp3 volume. The estimate only decides
+which capture starts. A save on a slower disk can use all the time that the lease
+and the 120 second pause limit leave. After a repeat sleep runs out of time, that
+VM uses full captures until a sleep succeeds or 15 minutes pass.
+
+These guests use a full capture:
+
+- warm-template clones, until they have slept and woken once
 - guests with host swap
-- processes reattached after a runtime restart
+- the first sleep of each VM after a runtime restart, unless the VM starts
+  after the restart
 - guests with more than 3 GiB of memory
+- woken guests with a memory balloon or hot-plugged memory
+- woken guests on a filesystem without reflinks
+- woken guests for which a full capture is estimated to be faster
 
-The last group works around Firecracker 1.14.1. On x86 a larger guest has two
+The 3 GiB limit works around Firecracker 1.14.1. On x86 a larger guest has two
 memory slots. If the first slot ends with untouched pages, a partial save
 writes the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
 ([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)).
@@ -197,7 +249,8 @@ The full guest memory size and VM state allowance are reserved before each
 capture. Once the checkpoint is durable, the runtime charges the allocated
 memory blocks and VM state. Wake uses a private mapping of the checkpoint,
 so guest writes cannot grow the file. The old allocation remains charged while
-that mapping lives, and the next capture reserves its own full allowance.
+that mapping lives, and the next capture reserves its own full allowance. This
+also holds for a repeat sleep, although its image shares blocks with the old one.
 For sparse checkpoints, the reported snapshot size includes allocated memory
 blocks and the VM state length.
 

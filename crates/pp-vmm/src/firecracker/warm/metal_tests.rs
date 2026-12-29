@@ -1,4 +1,5 @@
 mod placement;
+mod resleep;
 
 use super::*;
 use crate::firecracker::{
@@ -1180,6 +1181,21 @@ fn sleep_cutover_fixture(test: &str, rollback: bool) {
                 policy.max_sleep_seconds = NonZeroU32::new(3600).unwrap();
                 sleep_when_ready(&vmm, id, policy);
             }
+            // Leaves an image that started as a copy, for an older reader.
+            "park-resleep" => {
+                setup_sleep_guest(&vmm, id);
+                vmm.install_hosted_lease(id, 3600, 3600).unwrap();
+                let mut policy = sleep_policy();
+                policy.max_sleep_seconds = NonZeroU32::new(3600).unwrap();
+                sleep_when_ready(&vmm, id, policy);
+                assert!(vmm.wake(id, false).unwrap());
+                exec(&vmm, id, "echo again >/dev/shm/second-sleep");
+                sleep_when_ready(&vmm, id, policy);
+                assert_eq!(
+                    crate::firecracker::sleep::LAST_CAPTURE.with(|value| value.take()),
+                    Some(crate::firecracker::sleep::Capture::OnBase)
+                );
+            }
             "confirm-executor" => {
                 assert!(!crate::retained_cutover_held());
                 assert!(vmm.sandbox_power(id).unwrap().waiting_for_boot_confirmation);
@@ -1460,19 +1476,70 @@ rm /dev/shm/memory-digest
     }
 }
 
+// Compares every page of a paused guest with its new sleep image. Returns how
+// many of the pages hold data. Reading guest memory caches the holes of a base.
+fn assert_image_matches_guest(vm: &Machine) -> u64 {
+    use std::os::unix::fs::FileExt;
+
+    let memory_mib = vm.record.config.resources.memory_mb.get();
+    let image = fs::File::open(vm.root().join("sleep-memory")).unwrap();
+    let processes = cgroup_root()
+        .join(vm.record.id.to_string())
+        .join("cgroup.procs");
+    let processes = fs::read_to_string(processes).unwrap();
+    let pid = processes.lines().next().unwrap();
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let memory = fs::File::open(format!("/proc/{pid}/mem")).unwrap();
+    let total = u64::from(memory_mib) * MIB;
+    let low = total.min(3072 * MIB);
+    let (mut offset, mut data_pages) = (0, 0);
+    for len in [low, total - low].into_iter().filter(|len| *len > 0) {
+        // Linux may merge the two slots into one mapping. The first slot is
+        // mapped first, so it then has the higher host address.
+        let start = maps
+            .lines()
+            .find_map(|line| {
+                let (start, end) = line.split_whitespace().next()?.split_once('-')?;
+                let start = u64::from_str_radix(start, 16).ok()?;
+                let end = u64::from_str_radix(end, 16).ok()?;
+                match end - start {
+                    size if size == len => Some(start),
+                    size if size == total && offset == 0 => Some(end - low),
+                    size if size == total => Some(start),
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| panic!("no {len} byte mapping\n{maps}"));
+        let (mut source, mut saved) = (vec![0; MIB as usize], vec![0; MIB as usize]);
+        for at in (0..len).step_by(MIB as usize) {
+            memory.read_exact_at(&mut source, start + at).unwrap();
+            image.read_exact_at(&mut saved, offset + at).unwrap();
+            for (page, (source, saved)) in source.chunks(4096).zip(saved.chunks(4096)).enumerate() {
+                assert!(
+                    source == saved,
+                    "{memory_mib} MiB guest differs at {}",
+                    offset + at + page as u64 * 4096
+                );
+                data_pages += u64::from(source.iter().any(|byte| *byte != 0));
+            }
+        }
+        offset += len;
+    }
+    data_pages
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_image_matches_source_memory_when_a_slot_ends_untouched() {
-    use crate::firecracker::sleep::{HOLD_SAVED_SOURCE, LAST_CAPTURE_DIFF};
-    use std::os::unix::fs::FileExt;
+    use crate::firecracker::sleep::{Capture, HOLD_SAVED_SOURCE, LAST_CAPTURE};
 
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
     // The kernel never touches the reserved 2 MiB. Above 3 GiB it ends the
     // first of two memory slots, which Firecracker 1.14.1 saves incorrectly.
-    for (memory_mib, reserved, diff) in [
-        (1024, "memmap=2M$1022M", true),
-        (3584, "memmap=2M$3070M", false),
+    for (memory_mib, reserved, capture) in [
+        (1024, "memmap=2M$1022M", Capture::Fresh),
+        (3584, "memmap=2M$3070M", Capture::Full),
     ] {
         let (_, mut config) = profile_and_config(&vmm);
         config.resources.memory_mb = NonZeroU32::new(memory_mib).unwrap();
@@ -1492,54 +1559,9 @@ fn sleep_image_matches_source_memory_when_a_slot_ends_untouched() {
             thread::sleep(Duration::from_millis(250));
         }
         HOLD_SAVED_SOURCE.with(|value| value.set(false));
-        assert_eq!(LAST_CAPTURE_DIFF.with(|value| value.take()), Some(diff));
+        assert_eq!(LAST_CAPTURE.with(|value| value.take()), Some(capture));
 
-        let image = fs::File::open(vm.root().join("sleep-memory")).unwrap();
-        let processes = cgroup_root()
-            .join(vm.record.id.to_string())
-            .join("cgroup.procs");
-        let processes = fs::read_to_string(processes).unwrap();
-        let pid = processes.lines().next().unwrap();
-        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
-        let memory = fs::File::open(format!("/proc/{pid}/mem")).unwrap();
-        let total = u64::from(memory_mib) * MIB;
-        let low = total.min(3072 * MIB);
-        let (mut offset, mut data_pages) = (0, 0);
-        for len in [low, total - low].into_iter().filter(|len| *len > 0) {
-            // Linux may merge the two slots into one mapping. The first slot is
-            // mapped first, so it then has the higher host address.
-            let start = maps
-                .lines()
-                .find_map(|line| {
-                    let (start, end) = line.split_whitespace().next()?.split_once('-')?;
-                    let start = u64::from_str_radix(start, 16).ok()?;
-                    let end = u64::from_str_radix(end, 16).ok()?;
-                    match end - start {
-                        size if size == len => Some(start),
-                        size if size == total && offset == 0 => Some(end - low),
-                        size if size == total => Some(start),
-                        _ => None,
-                    }
-                })
-                .unwrap_or_else(|| panic!("no {len} byte mapping\n{maps}"));
-            let (mut source, mut saved) = (vec![0; MIB as usize], vec![0; MIB as usize]);
-            for at in (0..len).step_by(MIB as usize) {
-                memory.read_exact_at(&mut source, start + at).unwrap();
-                image.read_exact_at(&mut saved, offset + at).unwrap();
-                for (page, (source, saved)) in
-                    source.chunks(4096).zip(saved.chunks(4096)).enumerate()
-                {
-                    assert!(
-                        source == saved,
-                        "{memory_mib} MiB guest differs at {}",
-                        offset + at + page as u64 * 4096
-                    );
-                    data_pages += u64::from(source.iter().any(|byte| *byte != 0));
-                }
-            }
-            offset += len;
-        }
-        assert!(data_pages > 1000);
+        assert!(assert_image_matches_guest(&vm) > 1000);
         drop(vm);
         let _ = vmm.delete(id);
     }
@@ -1549,12 +1571,12 @@ fn sleep_image_matches_source_memory_when_a_slot_ends_untouched() {
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     use crate::firecracker::sleep::{
-        CAPTURE_TIME_USED, CHANGE_LOADED_IMAGE, HOLD_SAVED_SOURCE, LAST_CAPTURE_DIFF,
+        CAPTURE_TIME_USED, CHANGE_LOADED_IMAGE, Capture, HOLD_SAVED_SOURCE, LAST_CAPTURE,
         PAUSE_SAVE_TEST, SaveTestGate,
     };
     use pp_api::power::SleepState;
 
-    let captured = || LAST_CAPTURE_DIFF.with(|value| value.take());
+    let captured = || LAST_CAPTURE.with(|value| value.take());
     let fixture = Fixture::from_env();
     let node = sleep_enabled_fixture(&fixture);
     let warm = Uuid::new_v4();
@@ -1630,7 +1652,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     fs::write(&limit, "max").unwrap();
     captured();
     sleep_when_ready(&node, cold, sleep_policy());
-    assert_eq!(captured(), Some(false));
+    assert_eq!(captured(), Some(Capture::Full));
     assert!(node.wake(cold, true).unwrap());
     exec(&node, cold, marker);
     node.delete(cold).unwrap();
@@ -1708,7 +1730,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
             u64::from(config.resources.memory_mb.get()) + 16,
             "sleep must reserve the full guest size"
         );
-        assert_eq!(capture.join().unwrap(), Some(true));
+        assert_eq!(capture.join().unwrap(), Some(Capture::Fresh));
     });
     let first_image = vm.sleep_image_mib.load(Ordering::Acquire);
     assert!(first_image < u64::from(config.resources.memory_mb.get()));
@@ -1753,7 +1775,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     assert!(vm.alive().unwrap());
     captured();
     sleep_when_ready(&node, warm, sleep_policy());
-    assert_eq!(captured(), Some(false));
+    assert_eq!(captured(), Some(Capture::Full));
     assert!(node.wake(warm, false).unwrap());
     exec(&node, warm, marker);
     exec(&node, warm, "cmp /etc/machine-id /root/before-sleep");

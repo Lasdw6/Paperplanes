@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A sandbox with up to 3 GiB of memory that woke from sleep can sleep again
+  without saving all its memory. This lets idle 2 GiB sandboxes sleep
+  automatically after a wake on storage where a full save took too long. The
+  runtime checks everything it wrote to the new image before it stops the
+  guest, and keeps the guest awake if a page is wrong. It rewrites an image that
+  has broken into small pieces, and saves all memory when it expects that to be
+  faster. Alpha.26 can wake these images. Sandboxes with host swap, or with more
+  than 3 GiB, still save all memory, as does the first sleep after a runtime
+  restart.
+
 ## v0.1.0-alpha.26
 
 - A sleeping sandbox stores only the memory it uses, so sleep and wake write and
