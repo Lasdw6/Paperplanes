@@ -130,6 +130,9 @@ const DEFAULT_MAX_NETWORK_POOL_SIZE: u16 = 256;
 pub const MAX_NETWORK_POOL_SIZE: u16 = 1024;
 const UID_BASE: u32 = 200_000;
 const WARM_PROFILE_SLOTS: &str = "warm profile slots";
+const WAKE_RESERVED_SLOTS: &str = "sandbox slots with wake reserve";
+const SANDBOX_SLOTS: &str = "sandbox slots";
+const SPOT_INTERRUPTION: &str = "spot interruption";
 static CLOSED_WARM_EGRESS: pp_profile::Egress = pp_profile::Egress {
     mode: pp_profile::EgressMode::DenyByDefault,
     allowlist: Vec::new(),
@@ -165,6 +168,8 @@ pub struct Firecracker {
     host_network: Arc<HostNetwork>,
     limits: HostLimits,
     logical_cpus: u64,
+    #[cfg(test)]
+    memory_ceiling_mib: Option<u64>,
     numa: numa::Topology,
     volume_io: VolumeIo,
     launch_credits: Mutex<LaunchCredits>,
@@ -255,6 +260,7 @@ struct Machine {
     clone_pending: AtomicBool,
     spawned: AtomicBool,
     warm_profile: Option<String>,
+    idle_warm: AtomicBool,
     recovered_internal: bool,
     recovered_internal_paused: bool,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
@@ -284,14 +290,14 @@ struct SnapshotRecord {
 #[derive(Clone, Copy)]
 enum SnapshotFiles<'a> {
     Manual(&'a Path, Option<DiskRateLimit>),
-    Template(&'a Path, &'a str),
+    Template(&'a Path, &'a str, Option<&'a warm::Admission<'a>>),
     PortableDisk(&'a Path, u64),
 }
 
 impl<'a> SnapshotFiles<'a> {
     fn directory(self) -> &'a Path {
         match self {
-            Self::Manual(path, _) | Self::Template(path, _) | Self::PortableDisk(path, _) => path,
+            Self::Manual(path, _) | Self::Template(path, ..) | Self::PortableDisk(path, _) => path,
         }
     }
 }
@@ -623,6 +629,8 @@ impl Firecracker {
             upgrade_state: state.clone(),
             upgrade_fence,
             logical_cpus,
+            #[cfg(test)]
+            memory_ceiling_mib: None,
             numa,
             assets,
             jailer,
@@ -737,6 +745,7 @@ impl Firecracker {
                 clone_pending: AtomicBool::new(clone_pending),
                 spawned: AtomicBool::new(true),
                 warm_profile,
+                idle_warm: AtomicBool::new(false),
                 recovered_internal: internal,
                 recovered_internal_paused: internal && paused,
                 backup_resume_failed,
@@ -852,7 +861,7 @@ impl Firecracker {
         config: &MachineConfig,
         snapshot: Option<SnapshotFiles<'_>>,
         internal: bool,
-        cold_warm_profile: Option<&str>,
+        cold_warm_profile: Option<(&str, &warm::Admission<'_>)>,
         check: CreateCheck<'_>,
     ) -> Result<Arc<Machine>, VmmError> {
         let check = check.for_sandbox(id);
@@ -891,66 +900,64 @@ impl Firecracker {
             _ => Some(self.disk_rate_limit(config, u32::MAX)),
         };
         let directory = self.instances().join(id.to_string());
-        let warm_profile = match snapshot {
-            Some(SnapshotFiles::Template(_, profile)) => Some(profile.to_owned()),
-            _ => cold_warm_profile.map(str::to_owned),
+        let warm = match snapshot {
+            Some(SnapshotFiles::Template(_, profile, admission)) => Some((profile, admission)),
+            _ => cold_warm_profile.map(|(profile, admission)| (profile, Some(admission))),
+        };
+        let warm_profile = warm.map(|(profile, _)| profile.to_owned());
+        let disk_to_reserve = match snapshot {
+            Some(SnapshotFiles::PortableDisk(_, credit)) => requested_disk.saturating_sub(credit),
+            _ => requested_disk,
         };
 
         let policy = self.limits.oversubscription;
-        let (mut machines, (slot, network, prepared, numa_node), swap_mib, waited) = loop {
+        let claim = |check: CreateCheck<'_>| {
             // Sample the kernel outside the shared lock. Take all outstanding
             // commitments into account again under the lock before claiming.
-            let mut memory = Memory::read(policy).map_err(driver_error)?;
+            let mut memory = self.host_memory().map_err(driver_error)?;
             let admission_wait = Instant::now();
             let machines = self.machines()?;
             let waited = admission_wait.elapsed();
+            check.check()?;
             if !internal {
                 check_spot_drain()?;
+            } else if warm_profile.is_some() {
+                // A refill may have started before a claimant began reclaiming
+                // capacity. Check again while holding the reservation lock.
+                self.warm.check_refill_admission()?;
             }
             if machines.contains_key(&id) || machines.values().any(|vm| vm.record.id == id) {
                 return Err(VmmError::AlreadyExists(id));
             }
-            if let Some(profile) = warm_profile.as_deref()
-                && let Some(limit) = config.max_per_node
-            {
-                let current = machines
-                    .values()
-                    .filter(|vm| {
-                        !vm.releases_compute() && vm.warm_profile.as_deref() == Some(profile)
-                    })
-                    .count() as u32;
-                if current >= limit.get() {
-                    return Err(VmmError::HostCapacity {
-                        resource: WARM_PROFILE_SLOTS,
-                        limit: limit.get(),
-                        current,
-                    });
-                }
-            }
+            check_warm_slots(
+                machines.values().map(Arc::as_ref),
+                config,
+                warm_profile.as_deref(),
+            )?;
             if policy.memory > 1 {
                 memory.refresh_swap().map_err(driver_error)?;
             }
-            let disk_to_reserve = match snapshot {
-                Some(SnapshotFiles::PortableDisk(_, credit)) => {
-                    requested_disk.saturating_sub(credit)
-                }
-                _ => requested_disk,
-            };
-            let claimed = self.claim_slot(&machines, id, config, &memory, disk_to_reserve);
-            match claimed {
-                Ok(slot) => break (machines, slot, memory.swap_mib(policy, config), waited),
-                Err(error) => {
-                    drop(machines);
-                    CreatePhase::record(id, "host_admit_wait", waited);
-                    if (internal && warm_profile.is_some())
-                        || !matches!(error, VmmError::HostCapacity { .. })
-                        || !self.warm.evict_idle(self)?
-                    {
-                        return Err(error);
-                    }
-                }
-            }
+            let slot = self
+                .claim_slot(&machines, id, config, &memory, disk_to_reserve)
+                .inspect_err(|_| CreatePhase::record(id, "host_admit_wait", waited))?;
+            Ok((machines, slot, memory.swap_mib(policy, config), waited))
         };
+        let (mut machines, (slot, network, prepared, numa_node), swap_mib, waited) =
+            if warm_profile.is_none() {
+                self.warm.prioritize(
+                    self,
+                    check,
+                    warm::CapacityRequest::Create {
+                        config,
+                        profile: None,
+                        disk: disk_to_reserve,
+                        template: internal,
+                    },
+                    |check, _| claim(check),
+                )?
+            } else {
+                claim(check)?
+            };
         let record = MachineRecord {
             id,
             slot,
@@ -1002,6 +1009,7 @@ impl Firecracker {
             spawned: AtomicBool::new(false),
             clone_pending: AtomicBool::new(warm_profile.is_some()),
             warm_profile,
+            idle_warm: AtomicBool::new(false),
             recovered_internal: false,
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
@@ -1009,6 +1017,9 @@ impl Firecracker {
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
         drop(machines);
+        if let Some((_, Some(admission))) = warm {
+            admission.admitted();
+        }
         CreatePhase::record(id, "host_admit_wait", waited);
         drop(admission);
 
@@ -1019,6 +1030,7 @@ impl Firecracker {
                 self.network_pool
                     .abandon(slot, machine.record.network.clone(), prepared);
                 machines.remove(&id);
+                self.warm.capacity_released();
                 return Err(driver_error(error));
             }
             if let Err(error) = machine.save() {
@@ -1030,6 +1042,7 @@ impl Firecracker {
                         self.network_pool
                             .abandon(slot, machine.record.network.clone(), prepared);
                         machines.remove(&id);
+                        self.warm.capacity_released();
                         Err(driver_error(error))
                     }
                     Err(cleanup) => {
@@ -1109,7 +1122,7 @@ impl Firecracker {
         let active = active_sandboxes(machines);
         let limit = u64::from(self.limits.max_sandboxes.get());
         check_capacity(
-            "sandbox slots with wake reserve",
+            WAKE_RESERVED_SLOTS,
             limit.saturating_sub(active),
             active,
             reserve + 1,
@@ -1127,6 +1140,18 @@ impl Firecracker {
             active as u64,
             1,
         )
+    }
+
+    fn host_memory(&self) -> io::Result<Memory> {
+        let memory = Memory::read(self.limits.oversubscription)?;
+        #[cfg(test)]
+        let memory = Memory {
+            total: memory
+                .total
+                .min(self.memory_ceiling_mib.unwrap_or(u64::MAX)),
+            ..memory
+        };
+        Ok(memory)
     }
 
     fn placement(&self) -> Placement<'_> {
@@ -1163,7 +1188,7 @@ impl Firecracker {
         if policy.memory == 1 {
             return Ok(());
         }
-        let memory = Memory::read(policy).map_err(driver_error)?;
+        let memory = self.host_memory().map_err(driver_error)?;
         memory.check_pressure(
             self.limits.memory_reserve_mib,
             memory_mib(&config.resources),
@@ -1171,28 +1196,31 @@ impl Firecracker {
         )
     }
 
-    fn reserve_snapshot(&self, config: &MachineConfig) -> Result<SnapshotSpace, VmmError> {
-        let mib = disk_mib(&config.resources) + u64::from(config.resources.memory_mb.get());
-        loop {
-            let machines = self.machines()?;
-            match self.check_disk(&machines, mib) {
-                Ok(()) => {
-                    self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
-                    return Ok(SnapshotSpace {
-                        reserved: Arc::clone(&self.snapshot_disk_mib),
-                        mib,
-                    });
-                }
-                Err(error) => {
-                    drop(machines);
-                    if !matches!(error, VmmError::HostCapacity { .. })
-                        || !self.warm.evict_idle(self)?
-                    {
-                        return Err(error);
-                    }
-                }
-            }
-        }
+    fn reserve_snapshot(
+        &self,
+        machine: &Machine,
+        check: CreateCheck<'_>,
+    ) -> Result<SnapshotSpace, VmmError> {
+        let config = &machine.record.config;
+        let mib = snapshot_disk_mib(config);
+        self.warm.prioritize(
+            self,
+            check,
+            warm::CapacityRequest::Snapshot {
+                disk: mib,
+                internal: machine.internal.load(Ordering::Acquire),
+            },
+            |check, _| {
+                let machines = self.machines()?;
+                check.check()?;
+                self.check_disk(&machines, mib)?;
+                self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
+                Ok(SnapshotSpace {
+                    reserved: Arc::clone(&self.snapshot_disk_mib),
+                    mib,
+                })
+            },
+        )
     }
 
     fn failed_create_locked(&self, id: Uuid, machine: &Arc<Machine>, error: io::Error) -> VmmError {
@@ -1273,6 +1301,7 @@ impl Firecracker {
         let mut machines = self.machines()?;
         machines.remove(&id);
         self.network_pool.release(machine.record.slot);
+        self.warm.capacity_released();
         drop(machines);
         if machine.hosted.load(Ordering::Acquire) {
             self.leases.remove(id);
@@ -1676,7 +1705,22 @@ impl Vmm for Firecracker {
         self.require_resource_admission(id)?;
         config.resources.validate_vcpu()?;
         check_spot_drain()?;
-        self.warm.launch(self, id, profile, warmup, config, check)
+        warm::require_clone_support(config)?;
+        let config = self.configure_warm_root(config.clone())?;
+        self.warm.prioritize(
+            self,
+            check,
+            warm::CapacityRequest::Create {
+                config: &config,
+                profile: Some(profile),
+                disk: disk_mib(&config.resources),
+                template: false,
+            },
+            |check, admission| {
+                self.warm
+                    .launch(self, id, profile, warmup, &config, (check, admission))
+            },
+        )
     }
 
     fn pause(&self, id: Uuid) -> Result<(), VmmError> {
@@ -2091,7 +2135,7 @@ impl Vmm for Firecracker {
                 reclaimable,
                 reserved_disk,
                 active,
-            } = warm_capacity(&machines, retained, warm_profile, can_adopt, &idle)?;
+            } = warm_capacity(&machines, retained, can_adopt, &idle)?;
             let mut launch_ceiling = (free_disk.saturating_sub(reserved_disk) / disk_per_vm)
                 .min(self.fd_capacity.saturating_sub(active.len()) as u64)
                 .min(
@@ -2582,7 +2626,7 @@ impl Firecracker {
                 operation: "snapshot",
             });
         }
-        let _space = self.reserve_snapshot(&machine.record.config)?;
+        let _space = self.reserve_snapshot(&machine, check)?;
         let snapshot = Snapshot {
             id: Uuid::new_v4(),
             metadata: self.metadata.clone(),
@@ -3346,7 +3390,7 @@ fn check_spot_drain() -> Result<(), VmmError> {
         .map_err(driver_error)?
     {
         return Err(VmmError::HostCapacity {
-            resource: "spot interruption",
+            resource: SPOT_INTERRUPTION,
             limit: 0,
             current: 0,
         });
@@ -3551,7 +3595,6 @@ struct WarmCapacity<'a> {
 fn warm_capacity<'a>(
     machines: &'a [(Uuid, Arc<Machine>, u64)],
     retained: u64,
-    warm_profile: Option<&str>,
     can_adopt: bool,
     idle: &HashMap<Uuid, warm::IdleCloneDisposition>,
 ) -> Result<WarmCapacity<'a>, VmmError> {
@@ -3568,15 +3611,7 @@ fn warm_capacity<'a>(
         if adopt {
             reusable += 1;
         }
-        // Warm profile admission checks its own ceiling before the
-        // host-pressure eviction path. Keep those commitments here.
-        let same_warm_pool =
-            warm_profile.is_some() && machine.warm_profile.as_deref() == warm_profile;
-        let stale_template = disposition == Some(&warm::IdleCloneDisposition::StaleTemplate);
-        if !adopt
-            && (!same_warm_pool || stale_template)
-            && machine.evictable(*id, disposition.is_some())
-        {
+        if !adopt && machine.evictable(*id) {
             reclaimable.push(machine.as_ref());
         } else {
             active.push(machine.as_ref());
@@ -3718,6 +3753,28 @@ fn wake_reservations<'a>(
     sleepers
 }
 
+fn check_warm_slots<'a>(
+    machines: impl Iterator<Item = &'a Machine>,
+    config: &MachineConfig,
+    profile: Option<&str>,
+) -> Result<(), VmmError> {
+    if let Some(profile) = profile
+        && let Some(limit) = config.max_per_node
+    {
+        let current = machines
+            .filter(|vm| !vm.releases_compute() && vm.warm_profile.as_deref() == Some(profile))
+            .count() as u32;
+        if current >= limit.get() {
+            return Err(VmmError::HostCapacity {
+                resource: WARM_PROFILE_SLOTS,
+                limit: limit.get(),
+                current,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn create_commitments<'a>(
     topology: &numa::Topology,
     machines: impl IntoIterator<Item = &'a Machine>,
@@ -3793,6 +3850,10 @@ fn matches_profile(requested: &MachineConfig, existing: &MachineConfig) -> bool 
             .as_ref()
             .is_none_or(|current| current.profile_id == requested.profile_id)
     })
+}
+
+fn snapshot_disk_mib(config: &MachineConfig) -> u64 {
+    disk_mib(&config.resources) + u64::from(config.resources.memory_mb.get())
 }
 
 fn disk_mib(resources: &Resources) -> u64 {
@@ -4757,6 +4818,7 @@ mod tests {
             clone_pending: AtomicBool::new(false),
             spawned: AtomicBool::new(true),
             warm_profile: None,
+            idle_warm: AtomicBool::new(false),
             recovered_internal: false,
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
