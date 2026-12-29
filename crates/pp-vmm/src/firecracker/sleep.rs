@@ -64,7 +64,10 @@ impl SaveRates {
         if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= u128::from(known)) {
             return;
         }
-        self.correct_measured(rate as u64);
+        // The time of a small save is mostly fixed cost.
+        if mib >= MIN_SAVE_SAMPLE_MIB {
+            self.correct_measured(rate as u64);
+        }
         if self.recent.len() == SAVE_RATE_SAMPLES {
             self.recent.pop_front();
         }
@@ -351,6 +354,11 @@ fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec
 const ABORT_TIMEOUT: Duration = Duration::from_secs(60);
 // Firecracker answers nothing while it saves.
 pub(super) const SAVING_PROBE: Duration = Duration::from_millis(250);
+
+// The disk space that a save of all guest memory can use.
+pub(super) fn full_image_mib(resources: &pp_profile::Resources) -> u64 {
+    u64::from(resources.memory_mb.get()) + STATE_BUDGET_MIB
+}
 
 fn still_saving(error: &io::Error) -> bool {
     matches!(
@@ -761,6 +769,9 @@ pub(super) struct SaveTestGate {
 }
 
 #[cfg(test)]
+type StartupHook = Box<dyn FnOnce(&Firecracker)>;
+
+#[cfg(test)]
 thread_local! {
     pub(super) static PAUSE_SAVE_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static PAUSE_COMMIT_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
@@ -791,6 +802,7 @@ thread_local! {
     pub(super) static EXIT_DURING_WAKE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_WAKE_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_WAKE_UPLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BEFORE_ENDING_SAVES: std::cell::RefCell<Option<StartupHook>> = const { std::cell::RefCell::new(None) };
     pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1158,8 +1170,9 @@ fn recover_one(
         && probe_saving_survivor(&record, cgroups)
             .is_ok_and(|peer| matches!(peer.state.as_str(), "Running" | "Paused" | socket::BUSY))
     {
-        // Let startup prove the recovered network before admitting or resuming the peer.
-        discard_files(&record.root, RemoveCheckpoint::Incomplete)?;
+        // Let startup prove the recovered network before admitting or resuming
+        // the peer. Its files stay until then: removing one waits for the write
+        // of a save that is still going on.
         journal.phase = Phase::AbortingCapture;
         journal.forget_memory();
         journal.save(directory)?;
@@ -2042,6 +2055,10 @@ fn check_snapshot_files(
 
 impl Firecracker {
     pub(super) fn resume_interrupted_sleeps(&self) -> Result<(), VmmError> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_ENDING_SAVES.with(std::cell::RefCell::take) {
+            hook(self);
+        }
         if crate::retained_cutover_held() {
             return Ok(());
         }
@@ -2051,7 +2068,7 @@ impl Firecracker {
             .map(|(id, vm)| (*id, Arc::clone(vm)))
             .collect::<Vec<_>>();
         for (id, vm) in machines {
-            let mut journal = match read_journal(&vm.directory) {
+            let journal = match read_journal(&vm.directory) {
                 Ok(Some(journal)) => journal,
                 Ok(None) => continue,
                 Err(error) => {
@@ -2067,52 +2084,20 @@ impl Firecracker {
             if journal.phase != Phase::AbortingCapture {
                 continue;
             }
-            let paused = vm.reattached_paused.load(Ordering::Acquire);
-            if !paused
-                && vm
-                    .state(CreateCheck::default(), SAVING_PROBE)
-                    .is_err_and(|error| still_saving(&error))
-            {
-                // Firecracker cannot stop the save the last node process began.
-                // The guest comes back when it ends, without holding up startup.
-                vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
-                vm.set_sleep_state(Some(SleepState::Sleeping));
-                vm.finishing_save.store(true, Ordering::Release);
-                let image = u64::from(vm.record.config.resources.memory_mb.get());
-                vm.sleep_image_mib
-                    .fetch_max(image + STATE_BUDGET_MIB, Ordering::AcqRel);
-                continue;
-            }
-            self.finish_interrupted_sleep(id, &vm, &mut journal, paused);
-        }
-        Ok(())
-    }
-
-    fn finish_interrupted_sleep(
-        &self,
-        id: Uuid,
-        vm: &Machine,
-        journal: &mut Journal,
-        paused: bool,
-    ) {
-        let result = (|| {
-            if paused {
-                vm.resume_locked()?;
-                vm.settle_guest_connections();
-            }
-            // A save that went on after the restart may have made new files.
-            discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(driver_error)?;
-            journal.phase = Phase::Awake;
-            journal.save(&vm.directory).map_err(driver_error)
-        })();
-        if let Err(error) = result {
             vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
             vm.set_sleep_state(Some(SleepState::Sleeping));
-            tracing::error!(sandbox = %id, %error, "could not resume interrupted sleep");
-            if let Err(error) = self.fail_sleep(vm, journal, RemoveCheckpoint::Incomplete) {
-                tracing::error!(sandbox = %id, %error, "could not reclaim interrupted sleep");
+            vm.finishing_save.store(true, Ordering::Release);
+            let state = vm.state(CreateCheck::default(), SAVING_PROBE);
+            // Firecracker cannot stop the save the last node process began. The
+            // guest comes back when it ends, without holding up startup.
+            if state.as_ref().is_err_and(still_saving) {
+                continue;
+            }
+            if let Err(error) = self.end_interrupted_save(id, &vm, state) {
+                tracing::error!(sandbox = %id, %error, "could not finish interrupted sleep");
             }
         }
+        Ok(())
     }
 
     // Waits for each save that outlived the last node process on its own thread.
@@ -2134,13 +2119,14 @@ impl Firecracker {
                     loop {
                         let state = vm.state(CreateCheck::default(), Duration::from_secs(1));
                         let Some(node) = node.upgrade() else { return };
-                        if vm.removing.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if state.as_ref().is_err_and(still_saving) && Instant::now() < deadline {
+                        // A delete that failed leaves the rest to the reaper.
+                        if state.as_ref().is_err_and(still_saving)
+                            && Instant::now() < deadline
+                            && !vm.removing.load(Ordering::Acquire)
+                        {
                             continue;
                         }
-                        if let Err(error) = node.end_interrupted_save(id, &vm, &state) {
+                        if let Err(error) = node.end_interrupted_save(id, &vm, state) {
                             tracing::error!(sandbox = %id, %error, "could not finish interrupted sleep");
                         }
                         return;
@@ -2150,32 +2136,49 @@ impl Firecracker {
         Ok(())
     }
 
+    // `state` is what Firecracker answered once it no longer saved.
     fn end_interrupted_save(
         &self,
         id: Uuid,
         vm: &Machine,
-        state: &io::Result<String>,
+        state: io::Result<String>,
     ) -> Result<(), VmmError> {
         let _lifecycle = vm.lifecycle.lock().map_err(lock_error)?;
+        // From here on the reaper may reclaim a VM that could not resume.
+        vm.finishing_save.store(false, Ordering::Release);
         if vm.removing.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut journal = read_journal(&vm.directory)
             .map_err(driver_error)?
             .ok_or_else(|| VmmError::Driver("missing sleep journal".into()))?;
-        let paused = !state.as_ref().is_ok_and(|state| state == "Running");
-        self.finish_interrupted_sleep(id, vm, &mut journal, paused);
-        // From here on the reaper may reclaim a VM that could not resume.
-        vm.finishing_save.store(false, Ordering::Release);
-        if journal.phase == Phase::Awake {
-            vm.sleep_image_mib.store(
-                journal.mapped_mib.max(journal.storage_mib()),
-                Ordering::Release,
-            );
-            vm.set_sleep_state(None);
-            vm.admit_guests();
-            tracing::info!(sandbox = %id, "resumed after its interrupted sleep");
+        let result = (|| {
+            let running = state.map_err(driver_error)? == "Running";
+            // Startup could not set this limit while Firecracker was saving.
+            vm.update_internet_rate_limit(self.logical_cpus, CreateCheck::default())
+                .map_err(driver_error)?;
+            if !running {
+                vm.resume_locked()?;
+                vm.settle_guest_connections();
+            }
+            discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(driver_error)?;
+            journal.phase = Phase::Awake;
+            journal.save(&vm.directory).map_err(driver_error)
+        })();
+        if let Err(error) = result {
+            tracing::error!(sandbox = %id, %error, "could not resume interrupted sleep");
+            if let Err(error) = self.fail_sleep(vm, &mut journal, RemoveCheckpoint::Incomplete) {
+                tracing::error!(sandbox = %id, %error, "could not reclaim interrupted sleep");
+            }
+            return Ok(());
         }
+        vm.sleep_image_mib.store(
+            journal.mapped_mib.max(journal.storage_mib()),
+            Ordering::Release,
+        );
+        vm.set_sleep_state(None);
+        vm.admit_guests();
+        tracing::info!(sandbox = %id, "resumed after its interrupted sleep");
         Ok(())
     }
 
@@ -4496,9 +4499,17 @@ mod tests {
         rates.measured = measured(900, 90_000);
         rates.record(300, Duration::from_millis(2_500), 1.0, now);
         assert_eq!(rates.rate(1_650, now), 900);
+        // Even a slow one counts only while it is recent.
+        let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
+        let mut small = SaveRates {
+            measured: rates.measured,
+            ..SaveRates::default()
+        };
+        small.record(300, Duration::from_secs(6), 1.0, now);
+        assert!(small.rate(1_650, now) < 125);
+        assert_eq!(small.rate(1_650, later), 900);
         // A large one that was slow does, also once it is forgotten.
         rates.record(1_650, Duration::from_secs(15), 1.0, now);
-        let later = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
         assert_eq!(rates.rate(1_650, later), 125);
         assert!(abort(&rates, later) > IDLE_ABORT_LIMIT);
         let later = now + DISK_SPEED_MAX_AGE + Duration::from_secs(1);

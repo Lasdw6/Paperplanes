@@ -14,7 +14,7 @@ use std::{
 };
 
 pub(super) const FILE_MIB: u64 = 64;
-const STEP_TIME: Duration = Duration::from_millis(500);
+const STEP_TIME: Duration = Duration::from_millis(250);
 const PAGE: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
@@ -24,7 +24,8 @@ pub(super) struct DiskSpeed {
 }
 
 // Writes past the page cache, first in large blocks and then in single pages.
-// Each step starts no write after half a second.
+// Each step starts no write after a quarter of a second. Few writes wait at the
+// same time, so that another guest's write is not stuck behind many of them.
 pub(super) fn measure(directory: &Path) -> io::Result<DiskSpeed> {
     let file = tempfile::tempfile_in(directory)?;
     if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, (FILE_MIB * MIB) as i64) } != 0 {
@@ -35,8 +36,8 @@ pub(super) fn measure(directory: &Path) -> io::Result<DiskSpeed> {
         .custom_flags(libc::O_DIRECT)
         .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     Ok(DiskSpeed {
-        mib_per_sec: writes_per_second(&file, MIB as usize, 4)?,
-        iops: writes_per_second(&file, PAGE, 32)?,
+        mib_per_sec: writes_per_second(&file, 256 * 1024, 2)?,
+        iops: writes_per_second(&file, PAGE, 8)?,
     })
 }
 

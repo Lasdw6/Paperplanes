@@ -705,8 +705,11 @@ impl Firecracker {
             let clone_pending = internal || record.clone_initialized == Some(false);
             let warm_profile = record.warm_profile.clone();
             let recovering_wake = sleep::reattaches_wake(&directory).map_err(driver_error)?;
+            let saving = sleep::save_interrupted(&directory).map_err(driver_error)?;
             let backup_resume_failed = AtomicBool::new(false);
+            // Firecracker may still be saving, so its state says nothing yet.
             let paused = !recovering_wake
+                && !saving
                 && backup::recover_capture_pause(
                     id,
                     &directory,
@@ -780,7 +783,14 @@ impl Firecracker {
             )
             .map_err(driver_error)?;
             arc.reserved_disk_mib.store(disk_mib, Ordering::Release);
-            arc.sleep_image_mib.store(image_mib, Ordering::Release);
+            arc.sleep_image_mib.store(
+                if saving {
+                    image_mib.max(sleep::full_image_mib(&arc.record.config.resources))
+                } else {
+                    image_mib
+                },
+                Ordering::Release,
+            );
             self.grant_disk_credits(requested, true)
                 .map_err(driver_error)?;
             self.volume_io
@@ -4218,6 +4228,11 @@ fn recover_networks(
                 repair,
                 !waking.contains(&record.id),
                 || {
+                    // A Firecracker that saves cannot answer. This limit is
+                    // set when the save has ended, before the guest runs.
+                    if sleep::save_interrupted(&instances.join(record.id.to_string()))? {
+                        return Ok(());
+                    }
                     api(
                         &record.root.join("api.sock"),
                         record.uid,

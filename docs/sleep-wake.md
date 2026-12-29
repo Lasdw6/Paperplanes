@@ -214,15 +214,17 @@ out of time also lowers the expected speed, to what it wrote in that time or les
 
 Until a save has been measured, the runtime assumes 125 MiB/s. When that makes it
 refuse an automatic sleep, and the configured bandwidth is higher, it measures the
-disk for about a second: it writes to a temporary 64 MiB file, at most once an
-hour. No guest is paused for this, but other disk use can be slower meanwhile. The
-next attempt uses the result. A real save that turns out slower counts for more.
+disk for about half a second: it writes to a temporary 64 MiB file, at most once an
+hour. No guest is paused for this, but other disk use can be a little slower
+meanwhile. The next attempt uses the result. A large save that turns out slower
+counts for more.
 
 Firecracker cannot stop a save, so it finishes one even if the node process is
 killed meanwhile. After a restart, a standalone sandbox shows as `sleeping` until
-then, for up to three minutes, and goes on running with its memory. Requests to it
-get the retryable `SleepBusy` error, and other sandboxes do not wait. A hosted
-sandbox stops at a node restart, as before.
+then, for up to three minutes. Its current internet limits are set before it goes on
+running with its memory. Requests to it get the retryable `SleepBusy` error, and
+neither the restart nor other sandboxes wait. A hosted sandbox stops at a node
+restart, as before.
 
 These guests use a full capture:
 
