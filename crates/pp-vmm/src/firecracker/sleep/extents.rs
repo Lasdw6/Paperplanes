@@ -64,12 +64,13 @@ impl Fiemap {
         first: Self,
         map_error: &impl Fn(io::Error) -> E,
         mut visit: impl FnMut(Range<u64>) -> Result<(), E>,
-    ) -> Result<u64, E> {
+    ) -> Result<Written, E> {
         const LAST: u32 = 1;
         const UNWRITTEN: u32 = 0x800;
+        const SHARED: u32 = 0x2000;
         let mut batch = first;
         let mut offset = 0;
-        let mut written_bytes = 0;
+        let mut written = Written::default();
         let mut merged: Option<Range<u64>> = None;
         loop {
             for extent in &batch.extents[..batch.mapped as usize] {
@@ -84,7 +85,10 @@ impl Fiemap {
                     .min(len);
                 offset = end;
                 if extent.flags & UNWRITTEN == 0 {
-                    written_bytes += end - extent.logical;
+                    written.bytes += end - extent.logical;
+                    if extent.flags & SHARED == 0 {
+                        written.unshared += end - extent.logical;
+                    }
                 }
                 if let Some(previous) = &mut merged
                     && previous.end == extent.logical
@@ -109,8 +113,57 @@ impl Fiemap {
         if let Some(last) = merged {
             visit(last)?;
         }
-        Ok(written_bytes)
+        Ok(written)
     }
+}
+
+#[derive(Default)]
+struct Written {
+    bytes: u64,
+    unshared: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Attributes {
+    flags: u32,
+    extent_size: u32,
+    extents: u32,
+    project: u32,
+    cow_extent_size: u32,
+    padding: [u8; 8],
+}
+
+/// Copy only the blocks that a write into a reflink copy changes. XFS otherwise
+/// sets aside 128 KiB for each one and counts it as stored for up to 30 minutes.
+/// Other filesystems have no such setting.
+pub(super) fn copy_single_blocks(file: &File) -> io::Result<()> {
+    const GET: libc::Ioctl = libc::_IOR::<Attributes>(b'X' as u32, 31);
+    const SET: libc::Ioctl = libc::_IOW::<Attributes>(b'X' as u32, 32);
+    const COW_EXTENT_SIZE: u32 = 0x10000;
+    let mut attributes = Attributes::default();
+    // SAFETY: both requests use this structure, which matches struct fsxattr.
+    if unsafe { libc::ioctl(file.as_raw_fd(), GET, &mut attributes) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    attributes.flags |= COW_EXTENT_SIZE;
+    attributes.cow_extent_size = BLOCK as u32;
+    if unsafe { libc::ioctl(file.as_raw_fd(), SET, &attributes) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Bytes stored in blocks that belong to this file alone. For a new reflink
+/// copy, that is what was written into it. None means the filesystem cannot tell.
+pub(super) fn unshared_bytes(file: &File) -> io::Result<Option<u64>> {
+    let first = match Fiemap::at(file, 0) {
+        Ok(first) => first,
+        Err(error) if unsupported(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let written = Fiemap::walk(file, u64::MAX, first, &std::convert::identity, |_| Ok(()))?;
+    Ok(Some(written.unshared))
 }
 
 fn unsupported(error: &io::Error) -> bool {
@@ -136,7 +189,7 @@ pub(super) fn remove_zero_blocks<E>(
     };
     let mut buffer = vec![0; BUFFER];
     let mut can_punch = true;
-    let capture_bytes = Fiemap::walk(file, len, first, map_error, |range| {
+    let written = Fiemap::walk(file, len, first, map_error, |range| {
         if !can_punch {
             return Ok(());
         }
@@ -192,7 +245,7 @@ pub(super) fn remove_zero_blocks<E>(
         Ok(())
     })?;
     file.sync_all().map_err(map_error)?;
-    Ok(Some(capture_bytes))
+    Ok(Some(written.bytes))
 }
 
 pub(super) fn digest<E>(

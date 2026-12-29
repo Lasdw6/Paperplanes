@@ -3,6 +3,7 @@ use super::*;
 use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState};
 use std::io::Read;
 
+mod changed;
 pub(super) mod cutover;
 mod extents;
 
@@ -89,6 +90,15 @@ impl SaveRates {
         rate
     }
 
+    #[cfg(test)]
+    pub(super) fn largest_save_mib(&self) -> u64 {
+        self.recent
+            .iter()
+            .map(|sample| sample.image_mib)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn failed(&mut self, image_mib: u64, now: Instant) {
         let rate = self.rate(image_mib, now).min(INITIAL_SAVE_MIB_PER_SEC);
         self.failure = Some(SaveRate {
@@ -104,10 +114,27 @@ impl SaveRates {
 // get a second slot above 3 GiB. Fixed upstream in 1.14.2 (#5705).
 const MAX_DIFF_MEMORY_MIB: u32 = 3072;
 
-// Whether every guest page without host memory must read as zero. The caller
-// has established that guest RAM started as anonymous memory in this process.
-// With no swap in use and none allowed, a page that was written is resident.
-fn untouched_memory_is_zero(memory_mib: u32, cgroup: &Path) -> bool {
+// How a capture saves guest memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Capture {
+    Full,
+    // Guest RAM started as anonymous memory in this process. Skipped pages
+    // were never touched and read as zero.
+    Fresh,
+    // Guest RAM is a private mapping of the image this process woke from.
+    // Skipped pages are unchanged and already in a copy of that image.
+    OnBase,
+}
+
+// What a capture on a base writes: pages the guest changed, pages it only read,
+// and at most every stored block of the base that is still in the page cache.
+fn on_base_write(anon: u64, file: u64, base_stored: u64) -> u64 {
+    anon.saturating_add(file).saturating_add(base_stored)
+}
+
+// Whether a partial save can account for every guest page it skips. With no
+// swap in use and none allowed, a page that was written is resident.
+fn written_memory_is_resident(memory_mib: u32, cgroup: &Path) -> bool {
     let is_zero =
         |name| fs::read_to_string(cgroup.join(name)).is_ok_and(|value| value.trim() == "0");
     memory_mib <= MAX_DIFF_MEMORY_MIB
@@ -228,6 +255,13 @@ fn verify_time(image_mib: u64, read_mib_per_sec: u32) -> Duration {
     Duration::from_secs(image_mib.div_ceil(u64::from(read_mib_per_sec)))
 }
 
+// A capture on a base also reads the changed pages back to compare them. None
+// means that no longer fits, and only a full capture can.
+fn compared_pause_budget(pause: Duration, save_mib: u64, read_limit: u32) -> Option<Duration> {
+    let longer = pause + verify_time(save_mib, read_limit);
+    (longer <= MAX_CAPTURE_PAUSE).then_some(longer)
+}
+
 // Removing zero blocks only saves space, so it may use at most the time left
 // after setting aside a full verification read and half of the headroom. A disk
 // that saved slower than its configured limit is expected to read as slowly.
@@ -239,6 +273,14 @@ fn zero_scan_deadline(pause_limit: Duration, verify: Duration, save: Duration) -
 fn checkpoint_test_fault(point: &str) {
     if std::env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok(point) {
         std::process::exit(72);
+    }
+}
+
+// Points that only a repeat sleep reaches, after the test's first sleep and wake.
+#[cfg(test)]
+fn on_base_test_fault(point: &str) {
+    if LAST_CAPTURE.with(std::cell::Cell::get) == Some(Capture::OnBase) {
+        checkpoint_test_fault(point);
     }
 }
 
@@ -475,7 +517,7 @@ pub(super) fn require_awake_jail(directory: &Path) -> io::Result<()> {
 
 enum CheckpointCall {
     Pause,
-    Save { timeout: Duration, diff: bool },
+    Save { timeout: Duration, partial: bool },
     AbortCapture(Duration),
     LoadPaused,
     ResumeConsumed,
@@ -500,7 +542,9 @@ thread_local! {
     pub(super) static SLOW_SLEEP_VERIFY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LOSE_SLEEP_SAVE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static LAST_CAPTURE_DIFF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static LAST_CAPTURE: std::cell::Cell<Option<Capture>> = const { std::cell::Cell::new(None) };
+    pub(super) static ADD_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PAUSE_REFLINK_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static CAPTURE_TIME_USED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static CHANGE_LOADED_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FILL_SLEEP_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -957,11 +1001,11 @@ impl Machine {
             (CheckpointCall::Pause, Phase::Capturing) => {
                 ("PATCH", "/vm", json!({"state":"Paused"}))
             }
-            (CheckpointCall::Save { diff, .. }, Phase::Capturing) => (
+            (CheckpointCall::Save { partial, .. }, Phase::Capturing) => (
                 "PUT",
                 "/snapshot/create",
                 json!({
-                    "snapshot_type":if diff { "Diff" } else { "Full" },
+                    "snapshot_type":if partial { "Diff" } else { "Full" },
                     "snapshot_path":format!("/{SLEEP_VMSTATE}"),
                     "mem_file_path":format!("/{SLEEP_MEMORY}"),
                 }),
@@ -1179,32 +1223,188 @@ impl Machine {
     pub(super) fn mark_anonymous_sleep_memory(&self) {
         // This process started with anonymous RAM and the jailer set
         // memory.swap.max before exec. Every nonresident page must read as
-        // zero, and each capture checks the swap limit and use again. File-backed clones, restored VMs and reattached processes
-        // use Full, because their nonresident pages can contain data.
+        // zero, and each capture checks the swap limit and use again. Warm
+        // clones and reattached processes use Full, because their nonresident
+        // pages can contain data. A VM restored from sleep has its base.
         self.anonymous_sleep_memory
             .store(self.record.swap_mib == 0, Ordering::Release);
     }
 
-    // Whether this capture may skip untouched memory, and how much it writes.
-    fn capture_plan(&self) -> (bool, u64) {
-        let memory_mib = self.record.config.resources.memory_mb.get();
-        let cgroup = host::cgroup_root().join(self.record.id.to_string());
-        let diff = self.anonymous_sleep_memory.load(Ordering::Acquire)
-            && untouched_memory_is_zero(memory_mib, &cgroup);
-        let resident_mib = fs::read_to_string(cgroup.join("memory.stat"))
-            .ok()
-            .filter(|_| diff)
-            .and_then(|stat| host::cgroup_counter(&stat, "anon"))
-            .map_or(u64::from(memory_mib), |bytes| {
-                bytes.div_ceil(MIB).min(memory_mib.into())
-            });
-        (diff, resident_mib + STATE_BUDGET_MIB)
+    pub(super) fn forget_sleep_base(&self) {
+        *self
+            .sleep_base
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
-    fn save_sleep_files(&self, timeout: Duration, diff: bool) -> io::Result<(u64, u64)> {
+    fn sleep_base(&self) -> Option<Arc<File>> {
+        self.sleep_base
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    // Keep the verified image that the paused loader maps, so the next sleep
+    // can start from a copy. Without it the next sleep saves all memory.
+    fn keep_sleep_base(&self, verified: &ImageStamp, check: CreateCheck<'_>) {
+        let memory_mib = self.record.config.resources.memory_mb.get();
+        if memory_mib > MAX_DIFF_MEMORY_MIB || self.record.swap_mib != 0 {
+            return;
+        }
+        let open = || -> io::Result<File> {
+            let base = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.root().join(SLEEP_MEMORY))?;
+            let metadata = base.metadata()?;
+            if ImageStamp::of(&metadata) != *verified
+                || metadata.len() != u64::from(memory_mib) * MIB
+            {
+                return Err(io::Error::other("the sleep image was replaced"));
+            }
+            self.guest_memory(&base)?;
+            // Pages these devices take away read as zero, not as the image.
+            // Neither device can be added to a running VM.
+            let devices = self.raw_api("GET", "/vm/config", serde_json::Value::Null, check)?;
+            if !devices["machine-config"].is_object()
+                || !devices["balloon"].is_null()
+                || !devices["memory-hotplug"].is_null()
+            {
+                return Err(io::Error::other("the guest has a memory device"));
+            }
+            Ok(base)
+        };
+        match open() {
+            Ok(base) => {
+                *self
+                    .sleep_base
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(base));
+            }
+            Err(error) => {
+                tracing::warn!(instance = %self.record.id, %error, "the next sleep will save all memory");
+            }
+        }
+    }
+
+    // The process cannot be reaped, or its ID reused, while its lock is held.
+    fn guest_memory(&self, base: &File) -> io::Result<changed::GuestMemory> {
+        let process = self.process.lock().map_err(lock_io_error)?;
+        let child = process.as_ref().and_then(|process| process.child.as_ref());
+        changed::GuestMemory::open(child.ok_or(io::ErrorKind::NotFound)?.id(), base)
+    }
+
+    // Start the new image as a copy of the base. The base itself never changes.
+    fn reflink_sleep_base(&self, image: &File) -> io::Result<bool> {
+        if let Err(error) = extents::copy_single_blocks(image) {
+            tracing::debug!(instance = %self.record.id, %error, "the sleep image can use extra disk space");
+        }
+        let result = self
+            .sleep_base()
+            .map_or(Ok(false), |base| host::reflink(&base, image));
+        let full = result.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        });
+        if !matches!(result, Ok(true)) && !full {
+            self.forget_sleep_base();
+        }
+        result
+    }
+
+    // Every page the guest changed must be in the new image. Firecracker chose
+    // what to save, so this check uses the kernel's page flags instead. It
+    // handles no device events while paused, so guest memory stays still.
+    fn check_changed_pages(
+        &self,
+        check: &impl Fn() -> Result<(), VmmError>,
+    ) -> Result<(), VmmError> {
+        let open = || -> io::Result<_> {
+            let base = self.sleep_base().ok_or(io::ErrorKind::NotFound)?;
+            let image = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.root().join(SLEEP_MEMORY))?;
+            Ok((self.guest_memory(&base)?, image))
+        };
+        let started = Instant::now();
+        let compared = match open() {
+            Ok((memory, image)) => memory.compare(&image, check)?,
+            Err(error) => Err(error),
+        };
+        match compared {
+            Ok(changed::Comparison {
+                changed_pages,
+                mismatch: None,
+            }) => {
+                tracing::debug!(instance = %self.record.id, changed_pages,
+                    elapsed_ms = started.elapsed().as_millis() as u64, "sleep image holds every changed page");
+                return Ok(());
+            }
+            Ok(changed::Comparison {
+                mismatch: Some(offset),
+                ..
+            }) => tracing::error!(instance = %self.record.id, offset,
+                "sleep image misses a changed page; keeping the guest awake and saving all memory from now on"),
+            Err(error) => tracing::error!(instance = %self.record.id, %error,
+                "could not check the sleep image; keeping the guest awake and saving all memory from now on"),
+        }
+        self.sleep_saves_all_memory.store(true, Ordering::Release);
+        Err(VmmError::SleepBusy)
+    }
+
+    // How this capture saves memory, and how much it writes.
+    fn capture_plan(&self) -> (Capture, u64) {
+        let memory_mib = self.record.config.resources.memory_mb.get();
+        let cgroup = host::cgroup_root().join(self.record.id.to_string());
+        let base = self.sleep_base();
+        let capture = if self.sleep_saves_all_memory.load(Ordering::Acquire)
+            || !written_memory_is_resident(memory_mib, &cgroup)
+        {
+            Capture::Full
+        } else if self.anonymous_sleep_memory.load(Ordering::Acquire) {
+            Capture::Fresh
+        } else if base.is_some() {
+            Capture::OnBase
+        } else {
+            Capture::Full
+        };
+        let write_bytes = || {
+            let stat = fs::read_to_string(cgroup.join("memory.stat")).ok()?;
+            let anon = host::cgroup_counter(&stat, "anon")?;
+            match capture {
+                Capture::Full => None,
+                Capture::Fresh => Some(anon),
+                Capture::OnBase => Some(on_base_write(
+                    anon,
+                    host::cgroup_counter(&stat, "file")?,
+                    base.as_ref()?.metadata().ok()?.blocks() * 512,
+                )),
+            }
+        };
+        let write_mib = write_bytes().map_or(u64::from(memory_mib), |bytes| {
+            bytes.div_ceil(MIB).min(memory_mib.into())
+        });
+        (capture, write_mib + STATE_BUDGET_MIB)
+    }
+
+    fn create_sleep_files(&self) -> io::Result<[File; 2]> {
         let root = self.root();
-        let memory = snapshot_file(&root.join(SLEEP_MEMORY), self.uid())?;
-        let state = snapshot_file(&root.join(SLEEP_VMSTATE), self.uid())?;
+        Ok([
+            snapshot_file(&root.join(SLEEP_MEMORY), self.uid())?,
+            snapshot_file(&root.join(SLEEP_VMSTATE), self.uid())?,
+        ])
+    }
+
+    fn save_sleep_files(
+        &self,
+        [memory, state]: [File; 2],
+        timeout: Duration,
+        capture: Capture,
+    ) -> io::Result<(u64, u64)> {
+        let root = self.root();
         #[cfg(test)]
         if FILL_SLEEP_DISK.with(std::cell::Cell::get) {
             use std::io::Write;
@@ -1218,7 +1418,10 @@ impl Machine {
             timeout
         };
         self.checkpoint_api(
-            CheckpointCall::Save { timeout, diff },
+            CheckpointCall::Save {
+                timeout,
+                partial: capture != Capture::Full,
+            },
             CreateCheck::default(),
         )?;
         #[cfg(test)]
@@ -1319,6 +1522,14 @@ fn activity_refusal(
     }
 }
 
+/// Bytes this image shares with no other file, and all bytes of its data.
+#[cfg(test)]
+pub(super) fn image_bytes_for_test(image: &File) -> (u64, u64) {
+    let unshared = extents::unshared_bytes(image).unwrap().unwrap();
+    let digest = extents::digest(image, &|| Ok(()), &std::convert::identity);
+    (unshared, digest.unwrap().1)
+}
+
 #[cfg(test)]
 pub(super) fn write_format_one_for_test(vm: &Machine) {
     let mut journal = read_journal(&vm.directory).unwrap().unwrap();
@@ -1387,8 +1598,11 @@ impl ImageStamp {
     }
 
     fn read(path: &Path) -> io::Result<Self> {
-        let stat = fs::symlink_metadata(path)?;
-        Ok(Self {
+        Ok(Self::of(&fs::symlink_metadata(path)?))
+    }
+
+    fn of(stat: &fs::Metadata) -> Self {
+        Self {
             metadata: FileStamp {
                 dev: stat.dev(),
                 inode: stat.ino(),
@@ -1396,7 +1610,7 @@ impl ImageStamp {
                 changed: (stat.mtime(), stat.mtime_nsec()),
             },
             ctime: (stat.ctime(), stat.ctime_nsec()),
-        })
+        }
     }
 }
 
@@ -1827,7 +2041,7 @@ impl Firecracker {
         if pause_budget > MAX_CAPTURE_PAUSE {
             return Err(VmmError::SleepUnavailable);
         }
-        let check_lease = |lease: Option<SleepLease>| {
+        let check_lease = |lease: Option<SleepLease>, pause_budget: Duration| {
             if vm.hosted.load(Ordering::Acquire) != lease.is_some()
                 || lease.is_some_and(|lease| !lease.can_pause(pause_budget))
                 || automatic
@@ -1894,7 +2108,7 @@ impl Firecracker {
         };
         if automatic.is_some() {
             self.check_idle_capture(vm, automatic, true)?;
-            check_lease(current_lease()?)?;
+            check_lease(current_lease()?, pause_budget)?;
             self.check_disk(&*self.machines()?, image_mib)
                 .map_err(space_error)?;
             let writer = self
@@ -1971,14 +2185,23 @@ impl Firecracker {
                 || self.check_idle_capture(vm, automatic, true),
             )?
         };
-        let (diff, save_mib) = vm.capture_plan();
+        let (mut planned, mut save_mib) = vm.capture_plan();
+        let compared = compared_pause_budget(pause_budget, save_mib, read_limit);
+        let pause_budget = match (planned, compared) {
+            (Capture::OnBase, Some(longer)) => longer,
+            (Capture::OnBase, None) => {
+                (planned, save_mib) = (Capture::Full, image_mib);
+                pause_budget
+            }
+            _ => pause_budget,
+        };
         check_abort_budget(&writer, save_mib)?;
         let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
         let compatibility = self
             .sleep_compatibility(vm, Some(DENSE_CHECKPOINT_FORMAT))
             .map_err(driver_error)?;
         let lease = current_lease()?;
-        check_lease(lease)?;
+        check_lease(lease, pause_budget)?;
         let previous = read_journal(&vm.directory).map_err(driver_error)?;
         let boot = previous.as_ref().map_or(1, |journal| journal.boot);
         let mapped_mib = previous
@@ -2035,7 +2258,7 @@ impl Firecracker {
             }
             self.check_idle_capture(vm, automatic, true)?;
             self.check_sleep_upgrade(id)?;
-            check_lease(lease)?;
+            check_lease(lease, pause_budget)?;
             let lease_left = lease.map(|lease| {
                 let cutoff = automatic
                     .and_then(|attempt| attempt.lease_cutoff_ms)
@@ -2052,42 +2275,71 @@ impl Firecracker {
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
             let saving = Instant::now();
-            let still_diff = vm.capture_plan().0;
-            if automatic.is_some() && diff && !still_diff {
+            let mut capture = if vm.capture_plan().0 == planned {
+                planned
+            } else {
+                Capture::Full
+            };
+            let files = vm.create_sleep_files().map_err(storage_error)?;
+            if capture == Capture::OnBase
+                && !vm.reflink_sleep_base(&files[0]).map_err(storage_error)?
+            {
+                capture = Capture::Full;
+            }
+            if automatic.is_some() && capture != planned {
                 // The abort budget did not allow for a full save.
                 return Err(VmmError::SleepBusy);
             }
-            let diff = still_diff;
             #[cfg(test)]
-            LAST_CAPTURE_DIFF.with(|value| value.set(Some(diff)));
+            LAST_CAPTURE.with(|value| value.set(Some(capture)));
+            #[cfg(test)]
+            on_base_test_fault("reflinked");
+            #[cfg(test)]
+            if let Some(gate) = PAUSE_REFLINK_TEST.with(|slot| slot.borrow_mut().take()) {
+                gate.entered.send(()).unwrap();
+                gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
             (journal.memory_bytes, journal.state_bytes) = vm
-                .save_sleep_files(pause_budget, diff)
+                .save_sleep_files(files, pause_budget, capture)
                 .inspect_err(|error| {
                     if !matches!(
                         error.kind(),
                         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
                     ) {
-                        writer.failed(if diff { save_mib } else { image_mib }, Instant::now());
+                        let mib = if capture == Capture::Full {
+                            image_mib
+                        } else {
+                            save_mib
+                        };
+                        writer.failed(mib, Instant::now());
                     }
                 })
                 .map_err(storage_error)?;
             let saved = Instant::now();
-            // A save that a request interrupts still measured the disk.
-            let written = if diff {
-                fs::metadata(vm.root().join(SLEEP_MEMORY))
-                    .map_err(storage_error)?
-                    .blocks()
-                    * 512
-            } else {
-                journal.memory_bytes
+            #[cfg(test)]
+            on_base_test_fault("diffed");
+            let memory = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(vm.root().join(SLEEP_MEMORY))
+                .map_err(storage_error)?;
+            // Blocks shared with the base were not written by this save.
+            let written = match capture {
+                Capture::Full => Some(journal.memory_bytes),
+                Capture::Fresh => Some(memory.metadata().map_err(storage_error)?.blocks() * 512),
+                Capture::OnBase => extents::unshared_bytes(&memory).map_err(storage_error)?,
             };
-            writer.record(
-                (written + journal.state_bytes).div_ceil(MIB),
-                saved.duration_since(saving),
-                saved,
-            );
+            // A save that a request interrupts still measured the disk.
+            if let Some(written) = written {
+                writer.record(
+                    (written + journal.state_bytes).div_ceil(MIB),
+                    saved.duration_since(saving),
+                    saved,
+                );
+            }
             // Pages moved to swap during the save would be missing from it.
-            if diff && !vm.capture_plan().0 {
+            if capture != Capture::Full && vm.capture_plan().0 != capture {
                 return Err(VmmError::SleepBusy);
             }
             self.check_idle_capture(vm, automatic, false)?;
@@ -2122,12 +2374,11 @@ impl Firecracker {
                 saved.duration_since(saving),
             );
             let out_of_time = || paused_for() >= scan_deadline;
-            let memory = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(vm.root().join(SLEEP_MEMORY))
-                .map_err(storage_error)?;
+            if capture == Capture::OnBase {
+                vm.check_changed_pages(&check)?;
+                #[cfg(test)]
+                on_base_test_fault("compared");
+            }
             let capture_bytes = extents::remove_zero_blocks(
                 &memory,
                 journal.memory_bytes,
@@ -2141,16 +2392,16 @@ impl Firecracker {
                 journal.stored_memory_bytes = Some(allocated_bytes);
                 journal.compatibility.checkpoint_format = Some(super::SLEEP_CHECKPOINT_FORMAT);
             }
-            let capture_bytes = if diff {
-                capture_bytes.unwrap_or(allocated_bytes)
-            } else {
-                journal.memory_bytes
+            let capture_bytes = match capture {
+                Capture::Full => journal.memory_bytes,
+                Capture::Fresh => capture_bytes.unwrap_or(allocated_bytes),
+                Capture::OnBase => written.unwrap_or(allocated_bytes),
             };
             let (digests, bytes_read) =
                 snapshot_digests_checked(vm.root(), sparse, check, storage_error)?;
             journal.digests = Some(digests);
             tracing::debug!(
-                diff,
+                ?capture,
                 memory_capture_bytes = capture_bytes,
                 memory_storage_bytes = journal.memory_storage_bytes(),
                 memory_verify_bytes = bytes_read,
@@ -2158,6 +2409,8 @@ impl Firecracker {
             );
             #[cfg(test)]
             checkpoint_test_fault("sparsified");
+            #[cfg(test)]
+            on_base_test_fault("base_sparsified");
             check_pause()?;
             self.check_idle_capture(vm, automatic, false)?;
             self.check_sleep_upgrade(id)?;
@@ -2260,6 +2513,8 @@ impl Firecracker {
         }
         #[cfg(test)]
         checkpoint_test_fault("saved");
+        #[cfg(test)]
+        on_base_test_fault("base_committed");
         vm.sleep_image_readable();
         // Until the source exits, it can still pin the previous unlinked
         // image in addition to the newly committed one.
@@ -2607,6 +2862,7 @@ impl Firecracker {
                         "sleep snapshot changed while loading",
                     ));
                 }
+                vm.keep_sleep_base(&stamps[0], check);
                 #[cfg(test)]
                 checkpoint_test_fault("loaded");
                 vm.update_disk_rate_limit(vm.disk_rate_limit()?, true, check)?;
@@ -3022,6 +3278,8 @@ impl Firecracker {
                 sleep_image_mib: AtomicU64::new(journal.storage_mib()),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
+                sleep_base: Mutex::new(None),
+                sleep_saves_all_memory: AtomicBool::new(false),
                 sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(journal.lease.is_some()),
                 hosted: AtomicBool::new(journal.lease.is_some()),
@@ -3532,18 +3790,39 @@ mod tests {
     fn untouched_memory_is_skipped_only_without_swap_or_a_second_slot() {
         let cgroup = tempfile::tempdir().unwrap();
         let set = |name: &str, value: &str| fs::write(cgroup.path().join(name), value).unwrap();
-        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        assert!(!written_memory_is_resident(1024, cgroup.path()));
         set("memory.swap.max", "0\n");
-        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        assert!(!written_memory_is_resident(1024, cgroup.path()));
         set("memory.swap.current", "0\n");
-        assert!(untouched_memory_is_zero(1024, cgroup.path()));
-        assert!(untouched_memory_is_zero(3072, cgroup.path()));
-        assert!(!untouched_memory_is_zero(3073, cgroup.path()));
+        assert!(written_memory_is_resident(1024, cgroup.path()));
+        assert!(written_memory_is_resident(3072, cgroup.path()));
+        assert!(!written_memory_is_resident(3073, cgroup.path()));
         set("memory.swap.current", "4096\n");
-        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        assert!(!written_memory_is_resident(1024, cgroup.path()));
         set("memory.swap.current", "0\n");
         set("memory.swap.max", "max\n");
-        assert!(!untouched_memory_is_zero(1024, cgroup.path()));
+        assert!(!written_memory_is_resident(1024, cgroup.path()));
+    }
+
+    #[test]
+    fn a_repeat_save_reserves_time_to_compare_its_pages() {
+        let pause = Duration::from_secs(60);
+        let budget = |save_mib| compared_pause_budget(pause, save_mib, 10);
+        assert_eq!(budget(100), Some(Duration::from_secs(70)));
+        assert_eq!(budget(600), Some(MAX_CAPTURE_PAUSE));
+        assert_eq!(budget(601), None);
+    }
+
+    #[test]
+    fn a_repeat_save_is_estimated_from_what_it_can_write() {
+        // An idle 2 GiB guest: 90 MiB changed, 40 MiB read, 150 MiB stored.
+        let write = on_base_write(90 * MIB, 40 * MIB, 150 * MIB);
+        assert_eq!(write, 280 * MIB);
+        assert_eq!(on_base_write(u64::MAX, 1, 1), u64::MAX);
+        let rates = SaveRates::default();
+        let budget = |mib| idle_abort_budget(mib, 125, &rates, Instant::now());
+        assert!(budget(write / MIB + STATE_BUDGET_MIB) <= IDLE_ABORT_LIMIT);
+        assert!(budget(2048 + STATE_BUDGET_MIB) > IDLE_ABORT_LIMIT);
     }
 
     #[test]

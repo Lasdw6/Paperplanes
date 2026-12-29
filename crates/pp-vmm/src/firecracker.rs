@@ -233,6 +233,11 @@ struct Machine {
     sleep_image_mib: AtomicU64,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
     anonymous_sleep_memory: AtomicBool,
+    // The unlinked image this process woke from. Only a copy of it is ever
+    // written, and no wake can start from it.
+    sleep_base: Mutex<Option<Arc<File>>>,
+    // Set for good once an image failed its check against guest memory.
+    sleep_saves_all_memory: AtomicBool,
     // Boot-clock times of the current outage while reading the saved memory.
     sleep_unreadable: Mutex<Option<sleep::Unreadable>>,
     retain_disk: AtomicBool,
@@ -715,6 +720,8 @@ impl Firecracker {
                 sleep_image_mib: AtomicU64::new(0),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
+                sleep_base: Mutex::new(None),
+                sleep_saves_all_memory: AtomicBool::new(false),
                 sleep_unreadable: Mutex::new(None),
                 retain_disk: AtomicBool::new(false),
                 hosted: AtomicBool::new(false),
@@ -975,6 +982,8 @@ impl Firecracker {
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
+            sleep_base: Mutex::new(None),
+            sleep_saves_all_memory: AtomicBool::new(false),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),
@@ -1244,6 +1253,7 @@ impl Firecracker {
             if stop {
                 machine.terminate()?;
             } else {
+                machine.forget_sleep_base();
                 host::remove_cgroup(machine.record.id)?;
             }
             if machine.network_started.load(Ordering::Relaxed) {
@@ -1287,6 +1297,7 @@ impl Firecracker {
             }
             machine.terminate()?;
         }
+        machine.forget_sleep_base();
         machine
             .anonymous_sleep_memory
             .store(false, Ordering::Release);
@@ -2803,6 +2814,7 @@ impl Machine {
     }
 
     fn terminate_process(&self) -> io::Result<()> {
+        self.forget_sleep_base();
         let mut process = self.process.lock().map_err(lock_io_error)?;
         if let Some(child) = process.as_mut() {
             child.terminate()?;
@@ -3005,6 +3017,11 @@ impl Machine {
             }),
             check,
         )?;
+        #[cfg(test)]
+        if sleep::ADD_BALLOON.with(std::cell::Cell::get) {
+            let balloon = json!({"amount_mib": 0, "deflate_on_oom": true});
+            self.api_checked("PUT", "/balloon", balloon, check)?;
+        }
         if let Some(digest) = digest {
             self.attach_drive("rootfs", &rootfs::base_name(digest)?, true, true, check)?;
             self.attach_drive("upper", rootfs::UPPER, false, false, check)?;
@@ -4719,6 +4736,8 @@ mod tests {
             sleep_image_mib: AtomicU64::new(0),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
+            sleep_base: Mutex::new(None),
+            sleep_saves_all_memory: AtomicBool::new(false),
             sleep_unreadable: Mutex::new(None),
             retain_disk: AtomicBool::new(false),
             hosted: AtomicBool::new(false),

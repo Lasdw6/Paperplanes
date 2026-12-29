@@ -708,7 +708,8 @@ pub(super) fn host_fd_headroom(vcpus: u16) -> io::Result<bool> {
     Ok(available >= 1_024 + 64 + 8 * u64::from(vcpus))
 }
 
-// Each VM keeps a pidfd for exit monitoring. Concurrent boots also hold staging
+// Each VM keeps a pidfd for exit monitoring, and the image it woke from after a
+// sleep. Concurrent boots also hold staging
 // file descriptors, child-process descriptors and Firecracker API and vsock sockets.
 const FD_PER_VM: u64 = 8;
 // Keep cleanup headroom outside the per-VM budget.
