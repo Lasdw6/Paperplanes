@@ -477,6 +477,9 @@ struct DeadlineStream {
     deadline: Instant,
 }
 
+// A Firecracker that saves a snapshot accepts connections but answers later.
+pub(super) const BUSY: &str = "Busy";
+
 pub(super) struct FirecrackerPeer {
     pub pid: u32,
     pub pidfd: OwnedFd,
@@ -519,6 +522,7 @@ pub(super) fn probe_firecracker_peer(
     path: &Path,
     uid: u32,
     timeout: Duration,
+    may_be_busy: bool,
 ) -> io::Result<FirecrackerPeer> {
     let mut stream = connect(path, uid, timeout)?;
     let credentials = peer_credentials(&stream.stream)?;
@@ -542,8 +546,21 @@ pub(super) fn probe_firecracker_peer(
     }
     // Firecracker reports InstanceInfo.state at GET /. /vm is PATCH-only.
     let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    write_api_request(&mut stream, request, CreateCheck::default())?;
-    let state = vm_state(read_api_response(&mut stream, "GET", "/")?)?;
+    let state = write_api_request(&mut stream, request, CreateCheck::default())
+        .and_then(|()| read_api_response(&mut stream, "GET", "/"))
+        .and_then(vm_state);
+    let state = match state {
+        Err(error)
+            if may_be_busy
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+        {
+            BUSY.into()
+        }
+        state => state?,
+    };
     if !pidfd_alive(&pidfd) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -607,7 +624,7 @@ fn pidfd_alive(pidfd: &OwnedFd) -> bool {
 
 #[allow(dead_code)]
 pub(super) fn firecracker_peer_pid(path: &Path, uid: u32, timeout: Duration) -> io::Result<u32> {
-    Ok(probe_firecracker_peer(path, uid, timeout)?.pid)
+    Ok(probe_firecracker_peer(path, uid, timeout, false)?.pid)
 }
 
 impl DeadlineStream {

@@ -209,7 +209,20 @@ limit. Without a configured limit on operations, it assumes 24 per second for
 each MiB/s of bandwidth, as on a default gp3 volume. The estimate only decides
 which capture starts. A save on a slower disk can use all the time that the lease
 and the 120 second pause limit leave. After a repeat sleep runs out of time, that
-VM uses full captures until a sleep succeeds or 15 minutes pass.
+VM uses full captures until a sleep succeeds or 15 minutes pass. A save that ran
+out of time also lowers the expected speed, to what it wrote in that time or less.
+
+Until a save has been measured, the runtime assumes 125 MiB/s. When that makes it
+refuse an automatic sleep, and the configured bandwidth is higher, it measures the
+disk for about a second: it writes to a temporary 64 MiB file, at most once an
+hour. No guest is paused for this, but other disk use can be slower meanwhile. The
+next attempt uses the result. A real save that turns out slower counts for more.
+
+Firecracker cannot stop a save, so it finishes one even if the node process is
+killed meanwhile. After a restart, a standalone sandbox shows as `sleeping` until
+then, for up to three minutes, and goes on running with its memory. Requests to it
+get the retryable `SleepBusy` error, and other sandboxes do not wait. A hosted
+sandbox stops at a node restart, as before.
 
 These guests use a full capture:
 

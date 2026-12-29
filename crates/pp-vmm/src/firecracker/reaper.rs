@@ -95,6 +95,7 @@ impl Firecracker {
     pub fn start_exit_reaper(self: &Arc<Self>) -> io::Result<ExitReaper> {
         let (shutdown, wake) = UnixStream::pair()?;
         self.exit_events.register(&wake, 0)?;
+        self.finish_saves()?;
         let vmm = Arc::clone(self);
         let worker = thread::Builder::new()
             .name("pp-vmm-reaper".into())

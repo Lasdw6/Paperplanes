@@ -176,7 +176,7 @@ pub struct Firecracker {
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     sleep_enabled: bool,
-    sleep_writer: Mutex<sleep::SaveRates>,
+    sleep_writer: Arc<Mutex<sleep::SaveRates>>,
     idle_sleep_epoch: Mutex<u64>,
     wake_slots: AtomicUsize,
     wake_reserve_slots: u32,
@@ -233,6 +233,8 @@ struct Machine {
     sleep_phase: std::sync::atomic::AtomicU8,
     sleep_demand: std::sync::atomic::AtomicU8,
     wake_ready: AtomicBool,
+    // A save from before the node restarted still keeps the guest paused.
+    finishing_save: AtomicBool,
     idle_sleep_cancelled: Mutex<u64>,
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
@@ -662,7 +664,7 @@ impl Firecracker {
                 cpu_model,
             },
             sleep_enabled: false,
-            sleep_writer: Mutex::new(sleep::SaveRates::default()),
+            sleep_writer: Arc::default(),
             idle_sleep_epoch: Mutex::new(0),
             wake_slots: AtomicUsize::new(0),
             wake_reserve_slots: 1,
@@ -725,6 +727,7 @@ impl Firecracker {
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
                 wake_ready: AtomicBool::new(false),
+                finishing_save: AtomicBool::new(false),
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
@@ -987,6 +990,7 @@ impl Firecracker {
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
             wake_ready: AtomicBool::new(false),
+            finishing_save: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
@@ -1730,25 +1734,8 @@ impl Vmm for Firecracker {
     fn resume(&self, id: Uuid) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        machine
-            .api("PATCH", "/vm", json!({"state":"Resumed"}))
-            .map_err(driver_error)?;
-        let check = CreateCheck::default();
-        if let Err(error) = machine
-            .wait_guest(None, check)
-            .and_then(|()| machine.sync_clock(check))
-        {
-            if let Err(rollback) = machine.api("PATCH", "/vm", json!({"state":"Paused"})) {
-                return Err(VmmError::Driver(format!(
-                    "{error}; pause rollback failed: {rollback}"
-                )));
-            }
-            return Err(driver_error(error));
-        }
-        machine.reattached_paused.store(false, Ordering::Release);
-        backup::clear_capture_pause(&machine.directory).map_err(driver_error)?;
-        machine.backup_resume_failed.store(false, Ordering::Release);
-        Ok(())
+        machine.require_unparked().map_err(driver_error)?;
+        machine.resume_locked()
     }
 
     fn sleep(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
@@ -2924,6 +2911,7 @@ impl Machine {
         Ok(cloned)
     }
 
+    #[cfg(test)]
     fn api(
         &self,
         method: &str,
@@ -2973,6 +2961,30 @@ impl Machine {
             check,
             timeout,
         )
+    }
+
+    // The caller holds the lifecycle lock. A VM whose interrupted save is being
+    // finished still counts as sleeping here, but its journal must allow this.
+    fn resume_locked(&self) -> Result<(), VmmError> {
+        let check = CreateCheck::default();
+        sleep::require_awake_jail(&self.directory).map_err(driver_error)?;
+        self.raw_api("PATCH", "/vm", json!({"state":"Resumed"}), check)
+            .map_err(driver_error)?;
+        if let Err(error) = self
+            .wait_guest(None, check)
+            .and_then(|()| self.sync_clock(check))
+        {
+            if let Err(rollback) = self.raw_api("PATCH", "/vm", json!({"state":"Paused"}), check) {
+                return Err(VmmError::Driver(format!(
+                    "{error}; pause rollback failed: {rollback}"
+                )));
+            }
+            return Err(driver_error(error));
+        }
+        self.reattached_paused.store(false, Ordering::Release);
+        backup::clear_capture_pause(&self.directory).map_err(driver_error)?;
+        self.backup_resume_failed.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn state(&self, check: CreateCheck<'_>, timeout: Duration) -> io::Result<String> {
@@ -3937,8 +3949,22 @@ fn validate_machine_record(dir: &Path, id: Uuid, record: &MachineRecord) -> io::
 }
 
 fn probe_survivor(record: &MachineRecord, cgroups: &Path) -> io::Result<FirecrackerPeer> {
+    probe_peer(record, cgroups, Duration::from_secs(2), false)
+}
+
+// The process proves its identity even while a save keeps it from answering.
+fn probe_saving_survivor(record: &MachineRecord, cgroups: &Path) -> io::Result<FirecrackerPeer> {
+    probe_peer(record, cgroups, sleep::SAVING_PROBE, true)
+}
+
+fn probe_peer(
+    record: &MachineRecord,
+    cgroups: &Path,
+    timeout: Duration,
+    may_be_busy: bool,
+) -> io::Result<FirecrackerPeer> {
     let socket = record.root.join("api.sock");
-    let peer = probe_firecracker_peer(&socket, record.uid, Duration::from_secs(2))?;
+    let peer = probe_firecracker_peer(&socket, record.uid, timeout, may_be_busy)?;
     let procs = fs::read_to_string(cgroups.join(record.id.to_string()).join("cgroup.procs"))?;
     let pids = procs
         .lines()
@@ -4343,7 +4369,12 @@ fn startup_inventory(
             departed.push(physical);
             continue;
         }
-        let peer = match probe_survivor(&record, cgroups) {
+        let probed = if sleep::save_interrupted(&jail)? {
+            probe_saving_survivor(&record, cgroups)
+        } else {
+            probe_survivor(&record, cgroups)
+        };
+        let peer = match probed {
             Ok(peer) => peer,
             Err(_) if !survivor_populated(cgroups, physical)? => {
                 departed.push(physical);
@@ -4796,6 +4827,7 @@ mod tests {
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
             wake_ready: AtomicBool::new(false),
+            finishing_save: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),

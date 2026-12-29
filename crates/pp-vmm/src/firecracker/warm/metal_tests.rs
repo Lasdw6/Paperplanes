@@ -3618,3 +3618,59 @@ fn sleep_wake_unconfirmed_guest_has_a_bounded_retry() {
         node.delete(id).unwrap();
     }
 }
+
+// The build holds the only free room and would outlast the wake.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(8);
+    let host = Arc::get_mut(&mut vmm).unwrap();
+    host.set_sleep_options(true, 0);
+    host.logical_cpus = 2;
+    let (mut profile, initial) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 8.try_into().unwrap();
+    let StartMode::Warm { warmup, pool_size } = &mut profile.start else {
+        unreachable!()
+    };
+    *warmup = vec![vec!["/bin/true".into()]];
+    *pool_size = serde_json::from_value(json!(1)).unwrap();
+    let mut plain = profile_machine_config(&profile, initial.image);
+    plain.placement = None;
+    let sleeper = Uuid::new_v4();
+    setup_sleep_guest(&vmm, sleeper);
+    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    let live = Uuid::new_v4();
+    vmm.create(live, &plain).unwrap();
+
+    let (building, ready) = std::sync::mpsc::channel();
+    let node = Arc::downgrade(&vmm);
+    *vmm.warm.before_template_capture.lock().unwrap() = Some(Box::new(move || {
+        building.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && node
+                .upgrade()
+                .is_some_and(|node| !node.warm.template_cancelled.load(Ordering::Acquire))
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(vmm.wake(sleeper, false).unwrap());
+    let health = vmm.warm_pool_health()[&profile.id].clone();
+    assert_eq!(health.consecutive_failures, 0, "{health:?}");
+
+    // The template is built once there is room again.
+    vmm.delete(live).unwrap();
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while slot.preparing.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    vmm.shutdown_warm_pool().unwrap();
+    vmm.delete(sleeper).unwrap();
+}
