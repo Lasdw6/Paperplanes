@@ -392,6 +392,28 @@ async fn capacity_requires_lifecycle_credentials_and_measurement_support() {
     }
 }
 
+#[tokio::test]
+async fn capacity_identifies_missing_default_for_multi_profile_enrollment() {
+    let routers = hosted_router(Store::in_memory("local").unwrap(), 2, hosted_disk_mib());
+    let response = request(
+        &routers.management,
+        "GET",
+        "/hosted/v1/capacity",
+        MANAGEMENT,
+        (),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({
+            "code": "service_unavailable",
+            "message": "host capacity requires an enrolled profile named 'default' when multiple profiles are enrolled"
+        }),
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {

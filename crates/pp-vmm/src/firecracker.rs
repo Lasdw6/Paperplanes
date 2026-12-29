@@ -1619,7 +1619,13 @@ impl Vmm for Firecracker {
     }
 
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError> {
-        let image = resolve_asset(&self.assets, &guest.image_ref, "ext4").map_err(driver_error)?;
+        let image = resolve_asset(&self.assets, &guest.image_ref, "ext4").map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                VmmError::ImageNotInstalled
+            } else {
+                driver_error(error)
+            }
+        })?;
         let kernel =
             resolve_asset(&self.assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
         let agent_protocol = match fs::read_to_string(image.with_extension("pp-guest")) {
@@ -3394,13 +3400,14 @@ fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<Pa
         ));
     }
     let path = directory.join(format!("{name}.{extension}"));
-    if !path.is_file() {
-        return Err(io::Error::other(format!(
-            "missing Firecracker asset {}",
-            path.display()
-        )));
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => Ok(path),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("missing Firecracker asset {}", path.display()),
+        )),
     }
-    Ok(path)
 }
 
 fn stage_kernel(

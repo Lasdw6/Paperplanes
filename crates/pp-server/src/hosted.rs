@@ -6,6 +6,7 @@ use super::*;
 use axum::routing::put;
 use pp_api::hosted as wire;
 use runtime::{hosted::identifier, now_ms};
+use std::borrow::Cow;
 
 pub struct HostedManagementCredentials {
     pub lifecycle: RuntimeToken,
@@ -116,6 +117,7 @@ enum HostedFailureCode {
     PolicyDenied,
     NotFound,
     Capacity,
+    ImageNotInstalled,
     Conflict,
     LifecycleBusy,
     CreateQueueFull,
@@ -130,6 +132,7 @@ impl HostedFailureCode {
             Self::PolicyDenied => "policy_denied",
             Self::NotFound => "not_found",
             Self::Capacity => "capacity",
+            Self::ImageNotInstalled => "image_not_installed",
             Self::Conflict => "conflict",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::CreateQueueFull => "create_queue_full",
@@ -139,11 +142,19 @@ impl HostedFailureCode {
     }
 }
 
-struct HostedFailure(StatusCode, HostedFailureCode, &'static str);
+struct HostedFailure(StatusCode, HostedFailureCode, Cow<'static, str>);
 
 impl HostedFailure {
+    fn new(
+        status: StatusCode,
+        code: HostedFailureCode,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self(status, code, message.into())
+    }
+
     fn invalid() -> Self {
-        Self(
+        Self::new(
             StatusCode::BAD_REQUEST,
             HostedFailureCode::InvalidRequest,
             "invalid hosted request",
@@ -151,7 +162,7 @@ impl HostedFailure {
     }
 
     fn denied() -> Self {
-        Self(
+        Self::new(
             StatusCode::FORBIDDEN,
             HostedFailureCode::PolicyDenied,
             "hosted credential denied",
@@ -159,7 +170,7 @@ impl HostedFailure {
     }
 
     fn hidden() -> Self {
-        Self(
+        Self::new(
             StatusCode::NOT_FOUND,
             HostedFailureCode::NotFound,
             "sandbox not found",
@@ -191,48 +202,52 @@ impl IntoResponse for HostedFailure {
 
 impl From<HttpError> for HostedFailure {
     fn from(error: HttpError) -> Self {
-        let message = error.message();
         let error = error.api_error();
         match error.code {
-            ErrorCode::BadRequest => Self(
+            ErrorCode::BadRequest => Self::new(
                 StatusCode::BAD_REQUEST,
                 HostedFailureCode::InvalidRequest,
-                message,
+                error.message,
             ),
             ErrorCode::NotFound => Self::hidden(),
-            ErrorCode::CapacityExceeded => Self(
+            ErrorCode::CapacityExceeded => Self::new(
                 StatusCode::CONFLICT,
                 HostedFailureCode::Capacity,
                 if error
                     .details
                     .is_some_and(|details| details.resource.as_deref() == Some("disk"))
                 {
-                    "sandbox disk capacity reached"
+                    "sandbox disk capacity reached".into()
                 } else {
-                    message
+                    error.message
                 },
             ),
-            ErrorCode::Conflict => Self(
+            ErrorCode::ImageNotInstalled => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                HostedFailureCode::ImageNotInstalled,
+                error.message,
+            ),
+            ErrorCode::Conflict => Self::new(
                 StatusCode::CONFLICT,
                 HostedFailureCode::Conflict,
                 "hosted operation conflicts with local state",
             ),
-            ErrorCode::LifecycleBusy => Self(
+            ErrorCode::LifecycleBusy => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 HostedFailureCode::LifecycleBusy,
-                message,
+                error.message,
             ),
-            ErrorCode::CreateQueueFull => Self(
+            ErrorCode::CreateQueueFull => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 HostedFailureCode::CreateQueueFull,
                 "sandbox create queue is full",
             ),
-            ErrorCode::CreateQueueTimeout => Self(
+            ErrorCode::CreateQueueTimeout => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 HostedFailureCode::CreateQueueTimeout,
                 "sandbox create worker wait expired",
             ),
-            _ => Self(
+            _ => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 HostedFailureCode::ServiceUnavailable,
                 "hosted result unavailable",
@@ -255,6 +270,7 @@ fn hosted_error_codes_are_listed_in_the_schema() {
         HostedFailureCode::PolicyDenied,
         HostedFailureCode::NotFound,
         HostedFailureCode::Capacity,
+        HostedFailureCode::ImageNotInstalled,
         HostedFailureCode::Conflict,
         HostedFailureCode::LifecycleBusy,
         HostedFailureCode::CreateQueueFull,
@@ -648,7 +664,7 @@ async fn wake(
     let request = payload(&state.lifecycle, &headers, input)?;
     check_power_target(&state, &request.target)?;
     if pp_vmm::retained_cutover_held() {
-        return Err(HostedFailure(
+        return Err(HostedFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,
             HostedFailureCode::LifecycleBusy,
             "runtime upgrade in progress",
@@ -722,11 +738,22 @@ async fn capacity(
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
+    let profiles = &state.enrollment.profiles;
+    let profile_id = if profiles.len() == 1 {
+        profiles.keys().next().cloned()
+    } else {
+        profiles.contains_key("default").then(|| "default".into())
+    }
+    .ok_or_else(|| HostedFailure::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        HostedFailureCode::ServiceUnavailable,
+        "host capacity requires an enrolled profile named 'default' when multiple profiles are enrolled",
+    ))?;
     let include_power = query_flag(query.as_deref(), "power=1");
     let (capacity, power) = state
         .app
         .run(move |runtime| {
-            let capacity = runtime.hosted_capacity(&state.enrollment)?;
+            let capacity = runtime.hosted_capacity(&state.enrollment, &profile_id)?;
             let power = load_opt_in_power(
                 include_power,
                 || runtime.sleep_enabled(),
@@ -735,7 +762,7 @@ async fn capacity(
             Ok((capacity, power))
         })
         .await?;
-    let capacity = capacity.ok_or(HostedFailure(
+    let capacity = capacity.ok_or(HostedFailure::new(
         StatusCode::SERVICE_UNAVAILABLE,
         HostedFailureCode::ServiceUnavailable,
         "host capacity unavailable",
