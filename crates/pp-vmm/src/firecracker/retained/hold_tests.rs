@@ -107,6 +107,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
             network_setup_concurrency: NonZeroUsize::MIN,
         },
         logical_cpus: 1,
+        memory_ceiling_mib: None,
         numa: numa::Topology::default(),
         volume_io: VolumeIo::for_test(),
         launch_credits,

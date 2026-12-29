@@ -1,3 +1,4 @@
+mod admission;
 mod placement;
 mod resleep;
 
@@ -263,15 +264,16 @@ fn concurrent_warm_creates_keep_all_cpu_slots_during_refill() {
 }
 
 fn full_capacity_during_refill(width: u32, guest_mib: u32, memory_limit: Option<u64>, burst: bool) {
-    use crate::firecracker::{Memory, memory_mib};
+    use crate::firecracker::memory_mib;
     use std::sync::{Barrier, mpsc};
 
     let fixture = Fixture::from_env();
     let mut vmm = fixture.open_with_density(width + 1);
     let host = Arc::get_mut(&mut vmm).unwrap();
     if let Some(limit) = memory_limit {
-        let memory = Memory::read(host.limits.oversubscription).unwrap();
-        host.limits.memory_reserve_mib = memory.total.checked_sub(limit).unwrap();
+        // Exercise the commitment ceiling with real guests and live headroom.
+        assert!(host.host_memory().unwrap().total >= limit);
+        host.memory_ceiling_mib = Some(limit);
     } else {
         host.logical_cpus = u64::from(width);
     }
@@ -404,7 +406,7 @@ fn full_capacity_during_refill(width: u32, guest_mib: u32, memory_limit: Option<
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn a_charged_template_yields_the_last_memory_slot() {
-    use crate::firecracker::{Memory, memory_mib};
+    use crate::firecracker::memory_mib;
     use std::sync::mpsc;
 
     let fixture = Fixture::from_env();
@@ -413,9 +415,9 @@ fn a_charged_template_yields_the_last_memory_slot() {
     profile.resources.memory_mb = 1024_u32.try_into().unwrap();
     let config = profile_machine_config(&profile, initial.image);
     let host = Arc::get_mut(&mut vmm).unwrap();
-    let memory = Memory::read(host.limits.oversubscription).unwrap();
     let charge = memory_mib(&config.resources);
-    host.limits.memory_reserve_mib = memory.total - (charge * 3 - 1);
+    assert!(host.host_memory().unwrap().total >= charge * 3 - 1);
+    host.memory_ceiling_mib = Some(charge * 3 - 1);
     let existing = Uuid::new_v4();
     vmm.create(existing, &config).unwrap();
     vmm.start(existing).unwrap();
@@ -434,13 +436,15 @@ fn a_charged_template_yields_the_last_memory_slot() {
     let cancelled = AtomicBool::new(false);
     let early = Uuid::new_v4();
     let check = CreateCheck::new(&cancelled, crate::create_clock_us() + 250_000);
-    match vmm.start_warm(early, &profile.id, warmup, &config, check) {
-        Err(VmmError::Driver(message)) => assert!(message.contains("deadline expired")),
-        other => panic!("expected the pressure wait to expire, got {other:?}"),
-    }
+    assert!(matches!(
+        vmm.start_warm(early, &profile.id, warmup, &config, check),
+        Err(VmmError::HostCapacity { resource: "memory", limit, current })
+            if u64::from(limit) == charge * 3 - 1 && u64::from(current) == charge * 2
+    ));
     assert!(matches!(vmm.machine(early), Err(VmmError::NotFound(_))));
     let id = thread::scope(|scope| {
         let launch = scope.spawn(|| start(&vmm, &profile, &config));
+        wait_for(|| vmm.warm.demand.load(Ordering::Acquire) != 0);
         capture.send(()).unwrap();
         launch.join().unwrap()
     });
@@ -480,16 +484,7 @@ fn concurrent_warm_launches_can_persist_ownership_independently() {
     let lifecycle = first_machine.lifecycle.lock().unwrap();
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
-    let launch = |id| {
-        vmm.warm.launch(
-            &vmm,
-            id,
-            &profile.id,
-            warmup,
-            &config,
-            CreateCheck::default(),
-        )
-    };
+    let launch = |id| vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default());
     let (completed, done) = mpsc::channel();
 
     let (claimed, first_result, overlap) = thread::scope(|scope| {

@@ -3027,8 +3027,12 @@ impl Firecracker {
         }
         let _wake_slot = self.claim_wake_slot()?;
         let prior = vm.sleep_state_before_wake(&journal);
-        self.warm
-            .prioritize(self, CreateCheck::default(), |_| self.reserve_wake(&vm))?;
+        self.warm.prioritize(
+            self,
+            CreateCheck::default(),
+            super::warm::CapacityRequest::Wake(&vm),
+            |_, _| self.reserve_wake(&vm),
+        )?;
         #[cfg(test)]
         checkpoint_test_fault("wake_requested");
         let memory_restored = if now >= journal.asleep_until_ms {
@@ -3486,11 +3490,11 @@ impl Firecracker {
         self.host_network
             .check_egress_capacity(&vm.record.config.egress)
             .map_err(driver_error)?;
-        let mut memory = Memory::read(self.limits.oversubscription).map_err(driver_error)?;
+        let mut memory = self.host_memory().map_err(driver_error)?;
         let machines = self.machines()?;
         let active = active_sandboxes(&machines);
         check_capacity(
-            "sandbox slots",
+            super::SANDBOX_SLOTS,
             u64::from(self.limits.max_sandboxes.get()).saturating_sub(active),
             active,
             1,
