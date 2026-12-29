@@ -161,20 +161,8 @@ impl Runtime {
     pub(crate) fn hosted_capacity(
         &self,
         enrollment: &HostedEnrollment,
+        profile_id: &str,
     ) -> Result<Option<pp_api::hosted::AdmissionCapacity>, RuntimeError> {
-        // Guided installations enroll one profile. A multi-profile enrollment
-        // has no default unless it explicitly enrolls a profile named default.
-        let profile_id = if enrollment.profiles.len() == 1 {
-            enrollment.profiles.keys().next().map(String::as_str)
-        } else {
-            enrollment
-                .profiles
-                .get_key_value("default")
-                .map(|(id, _)| id.as_str())
-        };
-        let Some(profile_id) = profile_id else {
-            return Ok(None);
-        };
         let Some(profile) = self.profile(profile_id)? else {
             return Ok(None);
         };
@@ -548,15 +536,29 @@ impl Runtime {
                 .map_err(RuntimeError::from)
                 .and_then(Self::check_host_capacity),
             (Some(_), Backend::Fake(_)) => Err(RuntimeError::Backup(pp_api::BackupError::Disabled)),
-            (None, _) => self.start_vm_with_deadline(
-                id,
-                (*profile).clone(),
-                expires_at_us,
-                Some((lease_seconds, max)),
-            ),
+            (None, _) => {
+                self.start_vm_with_deadline(id, &profile, expires_at_us, Some((lease_seconds, max)))
+            }
         };
         let ready_ms = match started {
             Ok(NodeReply::HostedReady { ready_at_ms }) if Instant::now() < deadline => ready_at_ms,
+            Ok(NodeReply::ImageNotInstalled) => {
+                self.store()?
+                    .reject_pending_hosted(id, wire::RejectionReason::ProfileUnavailable)?
+                    .ok_or(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ))?;
+                tracing::warn!(
+                    sandbox = %id,
+                    profile = %request.profile_id,
+                    image = %profile.guest.image_ref,
+                    "hosted sandbox image is not installed",
+                );
+                return Err(RuntimeError::ImageNotInstalled {
+                    profile: request.profile_id,
+                    image: profile.guest.image_ref.clone(),
+                });
+            }
             Err(RuntimeError::Capacity(_)) => {
                 self.backend.delete(id)?;
                 return self

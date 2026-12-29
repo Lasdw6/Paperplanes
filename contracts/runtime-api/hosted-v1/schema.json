@@ -1798,6 +1798,7 @@
           "enum": [
             "not_found",
             "invalid_request",
+            "image_not_installed",
             "policy_denied",
             "conflict",
             "unavailable",

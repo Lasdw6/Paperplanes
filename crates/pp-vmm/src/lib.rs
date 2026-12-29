@@ -314,6 +314,8 @@ pub enum VmmError {
 
     #[error(transparent)]
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),
+    #[error("guest image '{0}' is not installed")]
+    ImageNotInstalled(String),
     #[error("VM {0} not found")]
     NotFound(Uuid),
     #[error("VM {0} already exists")]

@@ -170,6 +170,7 @@ struct TestVmm {
     guest_entered: Option<Arc<tokio::sync::Notify>>,
     guest_finished: Option<Arc<tokio::sync::Notify>>,
     guest_disconnect: Option<Arc<GuestDisconnect>>,
+    missing_browser_image: Option<Arc<AtomicBool>>,
     capacity_resource: Option<&'static str>,
     type_capacity: Option<hosted::Resources>,
     fail_delete: Option<Uuid>,
@@ -198,6 +199,7 @@ impl TestVmm {
             guest_entered: None,
             guest_finished: None,
             guest_disconnect: None,
+            missing_browser_image: None,
             capacity_resource: None,
             type_capacity: None,
             fail_delete: None,
@@ -216,6 +218,14 @@ impl Vmm for TestVmm {
     }
 
     fn prepare_image(&self, guest: &pp_profile::Guest) -> Result<PreparedImage, VmmError> {
+        if guest.image_ref == "browser-rootfs"
+            && self
+                .missing_browser_image
+                .as_ref()
+                .is_some_and(|missing| missing.load(Ordering::Acquire))
+        {
+            return Err(VmmError::ImageNotInstalled(guest.image_ref.clone()));
+        }
         self.driver.prepare_image(guest)
     }
 
@@ -1313,6 +1323,203 @@ async fn disconnected_guest_operations_return_gone_only_after_vm_exit() {
     assert!(
         matches!(result.exec, InitialExec::Failed { error } if error.code == ErrorCode::SandboxDead)
     );
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_profile_image_standalone_leaves_no_reservation() {
+    check_missing_profile_image(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_profile_image_hosted_keeps_refusal_without_reservation() {
+    check_missing_profile_image(true).await;
+}
+
+async fn check_missing_profile_image(hosted: bool) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    const MANAGEMENT: &str = "hosted-management-fixture-token";
+    let artifacts = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let db = state.path().join("runtime.sqlite");
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    let missing_image = Arc::new(AtomicBool::new(true));
+    fixture.missing_browser_image = Some(missing_image.clone());
+    let starts = fixture.starts.clone();
+    fixture.allow_hosted_leases = true;
+    let (address, node) = serve_fixture(fixture).await;
+    let (routers, store) = spawn_blocking(move || {
+        let mut profiles = pp_profile::built_in_profiles().unwrap();
+        profiles
+            .iter_mut()
+            .find(|profile| profile.id == "browser")
+            .unwrap()
+            .start = StartMode::Cold;
+        let enrollment = serde_json::from_value(json!({
+            "account_id": "acct", "host_id": "host", "data_origin": "https://host.example",
+            "trust_root_id": "root",
+            "profiles": {
+                "browser": {"revision":"1","lease":{"default_seconds":60,"maximum_seconds":60}}
+            }
+        }))
+        .unwrap();
+        let store = Store::open(&db, "local").unwrap();
+        let reader = store.open_reader().unwrap().unwrap();
+        let routers = crate::hosted_lifecycle(
+            store,
+            RuntimeToken::new(TOKEN).unwrap(),
+            &profiles,
+            Some(client(address)),
+            NonZeroU32::MIN,
+            enrollment,
+            crate::HostedManagementCredentials {
+                lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
+                customer_delete: RuntimeToken::new("customer-delete-fixture-token").unwrap(),
+            },
+        )
+        .unwrap();
+        (routers, reader)
+    })
+    .await
+    .unwrap();
+    let attempt = hosted::Attempt {
+        account_id: "acct".into(),
+        host_id: "host".into(),
+        operation_id: "image-create".into(),
+        attempt_key: "image-key".into(),
+    };
+    let send_hosted = |uri: &str, body: Value| {
+        routers.management.clone().oneshot(
+            Request::post(uri)
+                .header("authorization", format!("Bearer {MANAGEMENT}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let send_create = |attempt: &hosted::Attempt| {
+        if hosted {
+            send_hosted(
+                "/hosted/v1/sandboxes",
+                json!(hosted::Create {
+                    attempt: attempt.clone(),
+                    budget: idle_request_budget(),
+                    profile_id: "browser".into(),
+                    profile_revision: "1".into(),
+                    metadata: BTreeMap::new(),
+                    timeout_seconds: None,
+                    binding: None,
+                }),
+            )
+        } else {
+            routers.standalone.clone().oneshot(
+                Request::post("/v0/sandboxes")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header("content-type", "application/json")
+                    .header("idempotency-key", attempt.attempt_key.as_str())
+                    .body(Body::from(r#"{"profile_id":"browser"}"#))
+                    .unwrap(),
+            )
+        }
+    };
+    let assert_unallocated = || {
+        assert!(store.sandboxes().unwrap().is_empty());
+        assert!(store.pending_sandboxes().unwrap().is_empty());
+        let usage = store
+            .hosted_capacity_usage("acct", "host", REMOTE_NODE, "browser")
+            .unwrap();
+        assert_eq!(
+            (usage.active, usage.profile_active, usage.disk_mib),
+            (0, 0, 0)
+        );
+        assert_eq!(fs::read_dir(artifacts.path()).unwrap().count(), 0);
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+    };
+    let reject = json!({
+        "code": "image_not_installed",
+        "message": "profile 'browser' requires image 'browser-rootfs', which is not installed on this server"
+    });
+    let expected_error = if hosted {
+        reject
+    } else {
+        json!({"error":reject})
+    };
+    async fn response_body(response: axum::response::Response, status: StatusCode) -> Value {
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+    }
+
+    assert_eq!(
+        response_body(
+            send_create(&attempt).await.unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        )
+        .await,
+        expected_error,
+    );
+    assert_unallocated();
+
+    if hosted {
+        let refusal =
+            json!({"state": "rejected", "attempt": attempt, "reason": "profile_unavailable"});
+        let status_request = json!(hosted::CreateStatus {
+            attempt: attempt.clone(),
+            fence_if_missing: false,
+        });
+        assert_eq!(
+            response_body(
+                send_hosted("/hosted/v1/create-status", status_request)
+                    .await
+                    .unwrap(),
+                StatusCode::OK
+            )
+            .await,
+            refusal,
+        );
+        assert_eq!(
+            response_body(send_create(&attempt).await.unwrap(), StatusCode::OK).await,
+            refusal,
+        );
+        assert_unallocated();
+
+        missing_image.store(false, Ordering::Release);
+        assert_eq!(
+            response_body(send_create(&attempt).await.unwrap(), StatusCode::OK).await,
+            refusal,
+        );
+        assert_unallocated();
+        let next = hosted::Attempt {
+            attempt_key: "installed-image".into(),
+            operation_id: "installed-image".into(),
+            ..attempt
+        };
+        let outcome = response_body(send_create(&next).await.unwrap(), StatusCode::OK).await;
+        assert_eq!(outcome["state"], "ready");
+        assert_eq!(outcome["sandbox"]["profile_id"], "browser");
+    } else {
+        assert_eq!(
+            response_body(
+                send_create(&attempt).await.unwrap(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            )
+            .await,
+            expected_error,
+        );
+        assert_unallocated();
+
+        missing_image.store(false, Ordering::Release);
+        let sandbox =
+            response_body(send_create(&attempt).await.unwrap(), StatusCode::CREATED).await;
+        assert_eq!(sandbox["profile_id"], "browser");
+    }
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
     node.abort();
 }
 

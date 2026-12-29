@@ -334,6 +334,7 @@ pub enum ErrorCode {
     MethodNotAllowed,
     Conflict,
     CapacityExceeded,
+    ImageNotInstalled,
     LifecycleBusy,
     CreateQueueFull,
     CreateQueueTimeout,

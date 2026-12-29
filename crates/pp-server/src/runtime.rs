@@ -56,6 +56,8 @@ pub enum RuntimeError {
     WakeCapacity,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
+    #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]
+    ImageNotInstalled { profile: String, image: String },
     #[error("invalid profile {id}: {source}")]
     InvalidProfile { id: String, source: ValidationError },
     #[error("state refers to a missing profile: {0}")]
@@ -389,7 +391,7 @@ impl Runtime {
             let profile = self
                 .profile(&sandbox.profile_id)?
                 .ok_or_else(|| RuntimeError::MissingProfile(sandbox.profile_id.clone()))?;
-            self.start_vm(sandbox.id, (*profile).clone())?;
+            self.start_vm(sandbox.id, &profile)?;
             if sandbox.state == SandboxState::Paused {
                 self.set_vm_state(sandbox.id, SandboxState::Paused)?;
             }
@@ -932,16 +934,20 @@ impl Runtime {
                 Some(snapshot) => {
                     self.start_restored_disk(sandbox.id, snapshot, (*profile).clone())
                 }
-                None => self.start_vm(sandbox.id, (*profile).clone()),
+                None => self.start_vm(sandbox.id, &profile),
             })
             .and_then(|()| cancellation.complete_staging())
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
             let error = self.observe_store_error(error);
-            let cleanup = self
-                .backend
-                .delete(sandbox.id)
-                .and_then(|()| self.cancel_reservation(sandbox.id));
+            // The node reports a missing image before it allocates any VM resources.
+            let cleanup = if matches!(error, RuntimeError::ImageNotInstalled { .. }) {
+                self.cancel_reservation(sandbox.id)
+            } else {
+                self.backend
+                    .delete(sandbox.id)
+                    .and_then(|()| self.cancel_reservation(sandbox.id))
+            };
             if let Err(cleanup) = cleanup {
                 let cleanup = self.observe_store_error(cleanup);
                 tracing::error!(sandbox = %sandbox.id, %cleanup, "sandbox reservation cleanup failed");
@@ -1583,13 +1589,17 @@ impl Runtime {
         }
     }
 
-    fn start_vm(&self, id: Uuid, profile: Profile) -> Result<(), RuntimeError> {
+    fn start_vm(&self, id: Uuid, profile: &Profile) -> Result<(), RuntimeError> {
         let expires_at_us = match &self.backend {
             Backend::Node(node) => node.create_deadline_us(),
             Backend::Fake(_) => 0,
         };
         match self.start_vm_with_deadline(id, profile, expires_at_us, None)? {
             NodeReply::Ok => Ok(()),
+            NodeReply::ImageNotInstalled => Err(RuntimeError::ImageNotInstalled {
+                profile: profile.id.clone(),
+                image: profile.guest.image_ref.clone(),
+            }),
             _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
         }
     }
@@ -1597,11 +1607,11 @@ impl Runtime {
     fn start_vm_with_deadline(
         &self,
         id: Uuid,
-        profile: Profile,
+        profile: &Profile,
         expires_at_us: u64,
         lease_seconds: Option<(u32, u32)>,
     ) -> Result<NodeReply, RuntimeError> {
-        let profile = Box::new(profile);
+        let profile = Box::new(profile.clone());
         let reply = self.backend.call(match lease_seconds {
             Some((lease_seconds, maximum_lease_seconds)) => NodeRequest::HostedCreate {
                 id,

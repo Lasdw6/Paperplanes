@@ -336,6 +336,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '422':
+          description: The selected profile requires an image that is not installed on this server (image_not_installed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '429':
           description: Sandbox create queue is full
           headers:
@@ -426,6 +432,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
           description: Idempotency conflict or capacity exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '422':
+          description: The selected profile requires an image that is not installed on this server (image_not_installed)
           content:
             application/json:
               schema:
@@ -1524,6 +1536,7 @@ components:
       - method_not_allowed
       - conflict
       - capacity_exceeded
+      - image_not_installed
       - lifecycle_busy
       - create_queue_full
       - create_queue_timeout

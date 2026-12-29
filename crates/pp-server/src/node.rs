@@ -283,6 +283,7 @@ pub(crate) enum NodeReply {
     GuestQueueFull,
     GuestQueueTimeout,
     VmMissing(Uuid),
+    ImageNotInstalled,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -1403,7 +1404,10 @@ pub(crate) fn apply(
                 }
             }
             let image = Instant::now();
-            let config = machine_config(vmm, &profile)?;
+            let config = match machine_config(vmm, &profile) {
+                Err(VmmError::ImageNotInstalled(_)) => return Ok(NodeReply::ImageNotInstalled),
+                result => result?,
+            };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
             let started = match profile.start {
                 StartMode::Cold => {

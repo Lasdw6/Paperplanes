@@ -6,7 +6,7 @@ use axum::{
 };
 use pp_api::{ApiError, BackupError, CapacityDetails, ErrorCode, ErrorEnvelope};
 use pp_vmm::VmmError;
-use std::fmt::Display;
+use std::{borrow::Cow, fmt::Display};
 
 const RETRY_AFTER_SECONDS: &str = "2";
 
@@ -20,16 +20,20 @@ pub(crate) fn set_retry_after(response: &mut Response) {
 pub(crate) struct HttpError {
     status: StatusCode,
     code: ErrorCode,
-    message: &'static str,
+    message: Cow<'static, str>,
     details: Option<CapacityDetails>,
 }
 
 impl HttpError {
-    pub(crate) fn new(status: StatusCode, code: ErrorCode, message: &'static str) -> Self {
+    pub(crate) fn new(
+        status: StatusCode,
+        code: ErrorCode,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Self {
             status,
             code,
-            message,
+            message: message.into(),
             details: None,
         }
     }
@@ -40,10 +44,6 @@ impl HttpError {
 
     pub(crate) fn not_found(message: &'static str) -> Self {
         Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, message)
-    }
-
-    pub(crate) fn message(&self) -> &'static str {
-        self.message
     }
 
     pub(crate) fn code(&self) -> &ErrorCode {
@@ -129,9 +129,14 @@ impl From<RuntimeError> for HttpError {
             RuntimeError::Capacity(details) => Self {
                 status: StatusCode::CONFLICT,
                 code: ErrorCode::CapacityExceeded,
-                message: "sandbox capacity reached",
+                message: "sandbox capacity reached".into(),
                 details: Some(details),
             },
+            error @ RuntimeError::ImageNotInstalled { .. } => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::ImageNotInstalled,
+                error.to_string(),
+            ),
             RuntimeError::WakeCapacity => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,
