@@ -94,6 +94,37 @@ fn missing_and_empty_cgroups_are_departed_but_unreadable_cgroups_fail_closed() {
 }
 
 #[test]
+fn only_a_sandbox_that_was_awake_departs_with_its_process() {
+    let instances = tempfile::tempdir().unwrap();
+    let cgroups = tempfile::tempdir().unwrap();
+    let mut journal: serde_json::Value =
+        serde_json::from_str(include_str!("sleep/format-1.json")).unwrap();
+    // Without a lease, only its process could end an interrupted save.
+    journal["lease"] = serde_json::Value::Null;
+    let mut awake = None;
+    for phase in [
+        "capturing",
+        "aborting_capture",
+        "asleep",
+        "loading",
+        "waking",
+        "failed",
+        "awake",
+    ] {
+        let id = Uuid::new_v4();
+        let jail = instances.path().join(id.to_string());
+        fs::create_dir(&jail).unwrap();
+        journal["phase"] = phase.into();
+        super::write_json(&jail.join("sleep.json"), &journal).unwrap();
+        awake = Some(id);
+    }
+    let (attached, departed) =
+        startup_inventory(instances.path(), cgroups.path(), None, false).unwrap();
+    assert!(attached.is_empty());
+    assert_eq!(departed, [awake.unwrap()]);
+}
+
+#[test]
 fn rejects_wrong_firecracker_peer() {
     let jail = tempfile::tempdir().unwrap();
     let socket = jail.path().join("api.sock");

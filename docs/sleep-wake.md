@@ -203,6 +203,23 @@ the guest stays awake with its memory, the sleep returns a retryable `SleepBusy`
 error, and the node logs an error. That VM then uses full captures until the runtime
 restarts. A Firecracker process that exits during the check does not count.
 
+A sandbox is paused for at most 120 seconds. If nothing that it could save fits in
+that time, a sleep request returns HTTP 501 and names the amount of memory. An
+automatic sleep is counted as `unavailable`. For a guest with up to 3 GiB, only the
+memory it touched counts, or what a repeat sleep has to write. A larger guest always
+writes all its memory first, also what it never used, and the zeroes are removed
+later. So its size and the disk's write limit decide, with the default read limit of
+500 MiB/s:
+
+| Write limit | Largest guest above 3 GiB that can sleep |
+|---|---|
+| 125 MiB/s | about 10.7 GiB |
+| 250 MiB/s | about 17.8 GiB |
+| 500 MiB/s | about 26.8 GiB |
+| 1,000 MiB/s | about 35.6 GiB |
+
+A lower `peak_mib_per_sec` of the sandbox counts instead of the volume's limit.
+
 Before pausing, the runtime estimates both captures from the disk's bandwidth and
 operations per second. It uses the shorter one that fits the lease and the pause
 limit. Without a configured limit on operations, it assumes 24 per second for
@@ -221,7 +238,7 @@ at most once an hour. No guest is paused for this. The next attempt expects the
 measured speed, but never more than the configured limit or than the slowest of the
 last eight large saves. A sandbox with a lower limit of its own, from
 `PP_NODE_DISK_PEAK_MIB_PER_SEC` or its profile's `peak_mib_per_sec`, is expected to
-save no faster than that.
+save no faster than that, and its saves do not count for other sandboxes.
 
 Such a short measurement cannot find the limits of a cloud volume, which allow
 bursts. Without a configured limit the runtime therefore keeps the assumed speed
@@ -238,6 +255,11 @@ Requests to it get the retryable `SleepBusy` error, except that it can be delete
 On a slow disk a delete can return a conflict first, while the stopped sandbox
 finishes its writes; asking again then works. Neither the restart nor other
 sandboxes wait. A hosted sandbox stops at a node restart, as before.
+
+If the node cannot read a sandbox's records at startup because of an I/O error, it
+does not start, and it does not stop the sandbox or remove its disk. The error in
+the log of `paperplanes-node` names the folder. Damaged records do not stop it:
+the folder is set aside with its disk.
 
 These guests use a full capture:
 

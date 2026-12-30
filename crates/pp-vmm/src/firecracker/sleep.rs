@@ -81,6 +81,39 @@ impl SaveRates {
         }
     }
 
+    // A sandbox that may write less than the volume allows shows its own limit,
+    // which says nothing about saves of the others.
+    fn saved(
+        &mut self,
+        own_limit: u32,
+        volume_limit: u32,
+        mib: u64,
+        elapsed: Duration,
+        sequential: f64,
+        at: Instant,
+    ) {
+        if own_limit >= volume_limit {
+            self.record(mib, elapsed, sequential, at);
+        }
+    }
+
+    // A save that ran out of time well below the sandbox's own limit does show a
+    // slow volume.
+    fn ran_out_of_time(
+        &mut self,
+        own_limit: u32,
+        volume_limit: u32,
+        image_mib: u64,
+        reached: Option<u64>,
+        now: Instant,
+    ) {
+        if own_limit >= volume_limit
+            || reached.is_none_or(|reached| reached < u64::from(own_limit) * 3 / 4)
+        {
+            self.failed(image_mib, reached, now);
+        }
+    }
+
     fn measured(&self, now: Instant) -> Option<u64> {
         self.measured
             .filter(|(at, _)| now.saturating_duration_since(*at) <= DISK_SPEED_MAX_AGE)
@@ -362,6 +395,15 @@ fn capture_pause_budget(image_mib: u64, write_mib_per_sec: u32, read_mib_per_sec
         + CAPTURE_HEADROOM
 }
 
+// The longest pause of a capture that leaves out memory the guest never touched.
+// In the worst case each touched page is written and read on its own. When that is
+// longer than a full save, the estimate for a full save counts, as for a guest that
+// touched all its memory.
+fn fresh_pause(full: Duration, save_mib: u64, write: DiskLimit, read: DiskLimit) -> Duration {
+    let pages = save_mib * (MIB / 4096);
+    full.min(write.time(save_mib, pages) + read.time(save_mib, pages) + CAPTURE_HEADROOM)
+}
+
 // How long a rollback waits for a save that cannot be stopped.
 const ABORT_TIMEOUT: Duration = Duration::from_secs(60);
 // Firecracker answers nothing while it saves.
@@ -523,6 +565,38 @@ fn order_plans(
     } else {
         vec![repeat, full]
     }
+}
+
+// The first capture that can finish in time. Otherwise, the reason that can change
+// comes first: a pause that is too long only counts if nothing else is in the way.
+fn choose_plan(
+    plans: Vec<CapturePlan>,
+    automatic: bool,
+    check_lease: impl Fn(Duration) -> Result<(), VmmError>,
+) -> Result<CapturePlan, VmmError> {
+    let mut refusal = VmmError::SleepUnavailable;
+    for plan in plans {
+        let fits = check_lease(plan.pause).and_then(|()| {
+            if plan.pause > MAX_CAPTURE_PAUSE {
+                Err(VmmError::SleepTooSlow { mib: plan.save_mib })
+            } else if automatic && plan.abort > IDLE_ABORT_LIMIT {
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+            } else {
+                Ok(())
+            }
+        });
+        match fits {
+            Ok(()) => return Ok(plan),
+            Err(error) => {
+                if matches!(refusal, VmmError::SleepUnavailable)
+                    || !matches!(error, VmmError::SleepTooSlow { .. })
+                {
+                    refusal = error;
+                }
+            }
+        }
+    }
+    Err(refusal)
 }
 
 // Removing zero blocks only saves space, so it may use at most the time left
@@ -737,10 +811,36 @@ pub(super) fn sleep_journal_readable(directory: &Path) -> bool {
     matches!(read_journal(directory), Ok(Some(_)))
 }
 
+// Tests can run without root.
+fn journal_owner() -> u32 {
+    if cfg!(test) {
+        unsafe { libc::geteuid() }
+    } else {
+        0
+    }
+}
+
+// The node does not start while a sandbox's records cannot be read, because it
+// could otherwise stop a healthy guest or remove its disk. Whoever has to repair
+// that needs to know which folder it is.
+fn unreadable(directory: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "could not recover the sandbox in {}, which keeps its disk: {error}",
+            directory.display()
+        ),
+    )
+}
+
+fn startup_journal(directory: &Path) -> io::Result<Option<Journal>> {
+    read_journal(directory).map_err(|error| unreadable(&directory.join(JOURNAL), error))
+}
+
 fn read_journal(directory: &Path) -> io::Result<Option<Journal>> {
     let path = directory.join(JOURNAL);
     match fs::symlink_metadata(&path) {
-        Ok(stat) if stat.is_file() && stat.uid() == 0 && stat.mode() & 0o077 == 0 => {
+        Ok(stat) if stat.is_file() && stat.uid() == journal_owner() && stat.mode() & 0o077 == 0 => {
             decode_journal(fs::read(path))
         }
         Ok(_) => Err(io::Error::new(
@@ -759,7 +859,7 @@ fn decode_journal(bytes: io::Result<Vec<u8>>) -> io::Result<Option<Journal>> {
 }
 
 pub(super) fn reattaches_wake(directory: &Path) -> io::Result<bool> {
-    Ok(read_journal(directory)?
+    Ok(startup_journal(directory)?
         .is_some_and(|journal| journal.resumes_checkpoint() && journal.lease.is_none()))
 }
 
@@ -769,14 +869,14 @@ pub(super) fn has_marker(directory: &Path) -> io::Result<bool> {
 }
 
 pub(super) fn save_interrupted(directory: &Path) -> io::Result<bool> {
-    Ok(read_journal(directory)?.is_some_and(|journal| journal.save_interrupted()))
+    Ok(startup_journal(directory)?.is_some_and(|journal| journal.save_interrupted()))
 }
 
 // Such a sandbox sleeps, wakes or was being saved. Without a process, startup
 // parks it. Its folder holds the only copy of its disk, so only a delete or an
 // expiry may remove it, whatever could not be read or written.
 pub(super) fn keeps_jail(directory: &Path) -> io::Result<bool> {
-    Ok(read_journal(directory)?.is_some_and(|journal| journal.phase != Phase::Awake))
+    Ok(startup_journal(directory)?.is_some_and(|journal| journal.phase != Phase::Awake))
 }
 
 // Whether the guest comes back at startup, if its process still runs.
@@ -1081,7 +1181,7 @@ pub(super) fn recover(
                 File::open(instances)?.sync_all()?;
                 tracing::error!(%physical, path = %quarantine.display(), %error, "quarantined invalid sleep jail");
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(unreadable(&directory, error)),
         }
     }
     if !cohort.is_empty() {
@@ -2169,18 +2269,10 @@ impl Firecracker {
             .map(|(id, vm)| (*id, Arc::clone(vm)))
             .collect::<Vec<_>>();
         for (id, vm) in machines {
-            let journal = match read_journal(&vm.directory) {
-                Ok(Some(journal)) => journal,
-                Ok(None) => continue,
-                Err(error) => {
-                    vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
-                    vm.set_sleep_state(Some(SleepState::Sleeping));
-                    tracing::error!(sandbox = %id, %error, "could not read recovered sleep journal");
-                    if let Err(error) = self.release_sleep_compute(&vm) {
-                        tracing::error!(sandbox = %id, %error, "could not fence bad sleep jail");
-                    }
-                    continue;
-                }
+            // The guest may be healthy, so an error stops the start, not the guest.
+            // The next start sets a damaged journal aside.
+            let Some(journal) = startup_journal(&vm.directory).map_err(driver_error)? else {
+                continue;
             };
             // A jail without a process was already parked.
             if !journal.save_interrupted() || vm.sleep_state().is_some() {
@@ -2299,10 +2391,20 @@ impl Firecracker {
         vm.finishing_save.store(false, Ordering::Release);
         if let Err(error) = result {
             tracing::error!(sandbox = %id, %error, "could not resume interrupted sleep");
-            if let Err(error) = self.give_up_save(vm, &mut journal) {
+            // The journal is awake only once the guest runs. If just syncing its
+            // folder failed, stopping that guest would lose its memory, and its
+            // disk at the next start.
+            if let Ok(Some(saved)) = read_journal(&vm.directory)
+                && saved.phase == Phase::Awake
+                && vm.alive().unwrap_or(false)
+            {
+                journal = saved;
+            } else if let Err(error) = self.give_up_save(vm, &mut journal) {
                 tracing::error!(sandbox = %id, %error, "could not reclaim interrupted sleep");
+                return Ok(true);
+            } else {
+                return Ok(true);
             }
-            return Ok(true);
         }
         vm.sleep_image_mib.store(
             journal.mapped_mib.max(journal.storage_mib()),
@@ -2613,9 +2715,10 @@ impl Firecracker {
             .map_or(bandwidth, |limit| limit.get());
         let peak = budget.sandbox_peak(&vm.record.config.resources);
         let save_limit = sandbox_write_limit(write_limit, peak);
-        let full_budget = capture_pause_budget(image_mib, write_limit, read_limit);
-        if full_budget > MAX_CAPTURE_PAUSE {
-            return Err(VmmError::SleepUnavailable);
+        let full_pause = capture_pause_budget(image_mib, save_limit, read_limit);
+        if full_pause > MAX_CAPTURE_PAUSE && vm.capture_plan().0 == Capture::Full {
+            tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "save_too_slow", image_mib, save_limit, read_limit, "sleep refused");
+            return Err(VmmError::SleepTooSlow { mib: image_mib });
         }
         let check_lease = |lease: Option<SleepLease>, pause_budget: Duration| {
             if vm.hosted.load(Ordering::Acquire) != lease.is_some()
@@ -2683,7 +2786,10 @@ impl Firecracker {
                 capture,
                 save_mib,
                 abort: idle_abort_budget(save_mib, save_limit, rates, Instant::now()),
-                pause: full_budget,
+                pause: match capture {
+                    Capture::Fresh => fresh_pause(full_pause, save_mib, save, read),
+                    _ => full_pause,
+                },
             };
             let (capture, save_mib) = vm.capture_plan();
             let mut plans = vec![plan(capture, save_mib)];
@@ -2696,7 +2802,7 @@ impl Firecracker {
                         save,
                         rates.slowdown(save, save_mib, Instant::now()),
                     ),
-                    pause: work.pause(write, read),
+                    pause: work.pause(save, read),
                     ..bytes
                 };
                 let full = plan(Capture::Full, image_mib);
@@ -2708,23 +2814,9 @@ impl Firecracker {
                     vm.repeat_was_too_slow(),
                 );
             }
-            let mut refusal = VmmError::SleepUnavailable;
-            for plan in plans {
-                let fits = check_lease(lease, plan.pause).and_then(|()| {
-                    if plan.pause > MAX_CAPTURE_PAUSE {
-                        Err(VmmError::SleepUnavailable)
-                    } else if automatic.is_some() && plan.abort > IDLE_ABORT_LIMIT {
-                        Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
-                    } else {
-                        Ok(())
-                    }
-                });
-                match fits {
-                    Ok(()) => return Ok(plan),
-                    Err(error) => refusal = error,
-                }
-            }
-            Err(refusal)
+            choose_plan(plans, automatic.is_some(), |pause| {
+                check_lease(lease, pause)
+            })
         };
         let plan_capture = |rates: &mut SaveRates| {
             plan_capture(rates).inspect_err(|error| {
@@ -2904,7 +2996,7 @@ impl Firecracker {
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
             // The plan can also be a full capture where a smaller one is possible.
-            let possible = vm.capture_plan().0;
+            let (possible, now_mib) = vm.capture_plan();
             let mut capture = if possible == planned {
                 planned
             } else {
@@ -2918,6 +3010,16 @@ impl Firecracker {
             }
             if automatic.is_some() && capture != planned {
                 // The abort budget did not allow for a full save.
+                return Err(VmmError::SleepBusy);
+            }
+            // The guest ran on after the plan was made. Let it go on if what must
+            // be saved by now can no longer finish in time.
+            let pause = match capture {
+                Capture::Full => full_pause,
+                Capture::Fresh => fresh_pause(full_pause, now_mib, save, read),
+                Capture::OnBase => pause_budget,
+            };
+            if pause > pause_budget.max(pause_limit) {
                 return Err(VmmError::SleepBusy);
             }
             #[cfg(test)]
@@ -2958,7 +3060,13 @@ impl Firecracker {
                             .and_then(|(before, after)| {
                                 reached_rate(write, before, after, saving.elapsed())
                             });
-                        writer.failed(mib, reached, Instant::now());
+                        writer.ran_out_of_time(
+                            save_limit,
+                            write_limit,
+                            mib,
+                            reached,
+                            Instant::now(),
+                        );
                     }
                 })
                 .map_err(storage_error)?;
@@ -2983,7 +3091,14 @@ impl Firecracker {
             if let Some((written, pieces)) = written {
                 let mib = (written + journal.state_bytes).div_ceil(MIB);
                 let elapsed = saved.duration_since(saving);
-                writer.record(mib, elapsed, write.sequential_share(mib, pieces), saved);
+                writer.saved(
+                    save_limit,
+                    write_limit,
+                    mib,
+                    elapsed,
+                    write.sequential_share(mib, pieces),
+                    saved,
+                );
             }
             // Pages moved to swap during the save would be missing from it.
             if capture != Capture::Full && vm.capture_plan().0 != capture {
@@ -4153,7 +4268,12 @@ impl Firecracker {
             // let the independent lease watchdog enforce expiry.
             return Ok(false);
         }
-        if vm.releases_compute() {
+        if vm.sleep_state() == Some(SleepState::Failed) && journal.phase == Phase::Awake {
+            // Its failure could not be recorded. Startup would take this sandbox
+            // for one that ran until its process died, and remove its disk.
+            self.fail_sleep(vm, &mut journal, RemoveCheckpoint::Incomplete)
+                .map_err(driver_error)?;
+        } else if vm.releases_compute() {
             normalize_departed_journal(&vm.directory, vm.root(), &mut journal)
                 .map_err(driver_error)?;
         }
@@ -4161,6 +4281,12 @@ impl Firecracker {
             self.settle_departed_wake(vm, &mut journal)
                 .map_err(driver_error)?;
         } else if !vm.releases_compute() {
+            if journal.phase == Phase::Awake && vm.alive().map_err(driver_error)? {
+                // The guest runs, and only the end of its attempt to sleep failed.
+                vm.set_sleep_state(None);
+                vm.admit_guests();
+                return Ok(false);
+            }
             self.release_sleep_compute(vm).map_err(driver_error)?;
             self.leases.remove(journal.id);
             match journal.phase {
@@ -4724,6 +4850,63 @@ mod tests {
     }
 
     #[test]
+    fn a_sandbox_with_its_own_limit_never_slows_the_others() {
+        let now = Instant::now();
+        let mut rates = SaveRates {
+            measured: Some((now, 500)),
+            ..Default::default()
+        };
+        // 1,040 MiB at 40 MiB/s, on a volume that does 500.
+        rates.saved(40, 500, 1_040, Duration::from_secs(26), 1.0, now);
+        rates.ran_out_of_time(40, 500, 1_040, Some(38), now);
+        assert_eq!(rates.rate(1_040, now), 500);
+        // The volume gave it far less than it may use.
+        rates.ran_out_of_time(40, 500, 1_040, Some(12), now);
+        assert_eq!(rates.rate(1_040, now), 12);
+        let mut rates = SaveRates::default();
+        rates.saved(500, 500, 1_040, Duration::from_secs(26), 1.0, now);
+        assert_eq!(rates.rate(1_040, now), 40);
+    }
+
+    #[test]
+    fn only_memory_that_must_be_saved_counts_for_the_pause() {
+        let seconds = Duration::as_secs;
+        let slow = DiskLimit::new(20, Some(3_000));
+        let read = DiskLimit::new(500, None);
+        // 3 GiB at 20 MiB/s cannot be saved in two minutes.
+        let full = capture_pause_budget(3_088, 20, 500);
+        assert!(full > MAX_CAPTURE_PAUSE);
+        // 512 MiB of it was touched, in single pages at worst.
+        let touched = fresh_pause(full, 528, slow, read);
+        assert_eq!(seconds(&touched), 45 + 11 + 10 + 1);
+        // Too many single pages, and all of it, still count as a full save.
+        assert_eq!(fresh_pause(full, 3_088, slow, read), full);
+        let choose = |plans, automatic| choose_plan(plans, automatic, |_| Ok(()));
+        // A repeat sleep is not refused because a full save would not fit.
+        let plans = || vec![plan(Capture::Full, 151), plan(Capture::OnBase, 40)];
+        assert_eq!(choose(plans(), true).unwrap().capture, Capture::OnBase);
+        let full = CapturePlan {
+            save_mib: 16_400,
+            ..plan(Capture::Full, 174)
+        };
+        assert!(matches!(
+            choose(vec![full], false),
+            Err(VmmError::SleepTooSlow { mib: 16_400 })
+        ));
+        // A faster disk could still allow the repeat sleep, so it is measured.
+        let repeat = CapturePlan {
+            abort: IDLE_ABORT_LIMIT * 2,
+            ..plan(Capture::OnBase, 40)
+        };
+        for plans in [vec![full, repeat], vec![repeat, full]] {
+            assert!(matches!(
+                choose(plans, true),
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+            ));
+        }
+    }
+
+    #[test]
     fn a_save_is_no_faster_than_its_sandbox_may_write() {
         assert_eq!(sandbox_write_limit(500, None), 500);
         assert_eq!(sandbox_write_limit(500, NonZeroU32::new(60)), 60);
@@ -4967,6 +5150,102 @@ mod tests {
             assert!(discard_files(&root, RemoveCheckpoint::Consume).is_err());
             assert!(names.iter().all(|name| name.exists()));
         }
+    }
+
+    // A node with one sandbox whose process is `command`, and whose journal says
+    // that it is awake.
+    fn node_with_awake_journal(
+        root: &Path,
+        command: &mut Command,
+    ) -> (Firecracker, Uuid, Arc<Machine>) {
+        let node = crate::firecracker::retained::hold_tests::fixture_driver(root);
+        let directory = root.join("jail");
+        fs::create_dir_all(directory.join("root")).unwrap();
+        let process = Process::new(command.spawn().unwrap()).unwrap();
+        let vm = Arc::new(crate::firecracker::tests::test_machine_with_process(
+            &directory, process,
+        ));
+        let mut journal: Journal =
+            serde_json::from_str(include_str!("sleep/format-1.json")).unwrap();
+        journal.id = Uuid::new_v4();
+        journal.phase = Phase::Awake;
+        journal.lease = None;
+        journal.save(&directory).unwrap();
+        node.machines().unwrap().insert(journal.id, Arc::clone(&vm));
+        (node, journal.id, vm)
+    }
+
+    #[test]
+    fn a_failed_sandbox_never_stays_awake_in_its_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let (node, _, vm) = node_with_awake_journal(root.path(), &mut Command::new("true"));
+        vm.process
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .terminate()
+            .unwrap();
+        // It was given up when nothing could be written.
+        vm.set_sleep_state(Some(SleepState::Failed));
+        FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
+        let failed = node.expire_sleep(&vm);
+        FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
+        // An error makes the reaper try again.
+        assert!(failed.is_err());
+        assert!(!keeps_jail(&vm.directory).unwrap());
+        node.expire_sleep(&vm).unwrap();
+        assert!(keeps_jail(&vm.directory).unwrap());
+        assert_eq!(vm.sleep_state(), Some(SleepState::Failed));
+    }
+
+    // The journal was written, and then syncing its folder failed.
+    #[test]
+    fn a_guest_that_runs_again_is_not_stopped_for_a_failed_sync() {
+        for restarted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (node, id, vm) =
+                node_with_awake_journal(root.path(), Command::new("sleep").arg("30"));
+            vm.set_sleep_state(Some(SleepState::Sleeping));
+            vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
+            if restarted {
+                vm.finishing_save.store(true, Ordering::Release);
+                let state = Err(io::Error::from_raw_os_error(libc::EIO));
+                assert!(node.end_interrupted_save(id, &vm, state, true).unwrap());
+            } else {
+                node.expire_sleep(&vm).unwrap();
+            }
+            assert!(vm.alive().unwrap(), "{restarted}");
+            assert_eq!(vm.sleep_state(), None);
+            assert_eq!(vm.guest_operations.load(Ordering::Acquire), 0);
+            vm.terminate_process().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_read_stops_the_start_and_not_the_guest() {
+        let root = tempfile::tempdir().unwrap();
+        let (node, id, vm) = node_with_awake_journal(root.path(), Command::new("sleep").arg("30"));
+        node.resume_interrupted_sleeps().unwrap();
+        // Reading anything below a file fails with an I/O error.
+        let file = root.path().join("file");
+        fs::write(&file, []).unwrap();
+        let mut vm = Arc::into_inner({
+            node.machines().unwrap().remove(&id);
+            vm
+        })
+        .unwrap();
+        vm.directory = file.clone();
+        let vm = Arc::new(vm);
+        node.machines().unwrap().insert(id, Arc::clone(&vm));
+        let error = node.resume_interrupted_sleeps().unwrap_err().to_string();
+        let named = file.join(JOURNAL).display().to_string();
+        assert!(error.contains(&named), "{error}");
+        assert!(vm.alive().unwrap());
+        assert_eq!(vm.sleep_state(), None);
+        let error = keeps_jail(&file).unwrap_err().to_string();
+        assert!(error.contains(&named), "{error}");
+        vm.terminate_process().unwrap();
     }
 
     // Run as root, or in a user namespace, to cover trusted jails as well.

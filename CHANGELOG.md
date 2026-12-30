@@ -15,6 +15,14 @@
   the save ends, and can be deleted meanwhile. Neither the restart nor other
   sandboxes wait for it, also when the disk is full. If its VM process died as
   well, it keeps its disk, even if the node cannot record that yet.
+- An I/O error on a sandbox's sleep journal at startup no longer stops a running
+  sandbox. The node does not start until the file can be read, and names it.
+- A sandbox that cannot sleep because saving its memory would pause it for more
+  than 120 seconds says so. A sandbox with up to 3 GiB of memory is no longer
+  refused for memory it never touched, or that a repeat sleep need not save. Above
+  3 GiB, all memory still counts: at 125 MiB/s about 10.7 GiB can sleep.
+- A sandbox with a lower disk limit of its own no longer lowers the save speed that
+  the node expects for the others.
 - A failed file lookup at startup no longer counts as a missing file when the node
   decides whether to archive a hosted disk or remove an unfinished snapshot.
 - A wake that needs room held by a warm template under construction stops that

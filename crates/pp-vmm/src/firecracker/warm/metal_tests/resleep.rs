@@ -1601,8 +1601,9 @@ fn automatic_sleep_counts_with_the_limit_of_the_sandbox() {
         let (id, vm) = boot(&node, 1024);
         start_work(&node, id, 640);
         assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+        // Its own limit says nothing about the volume.
+        assert_eq!(node.sleep_writer.lock().unwrap().largest_save_mib(), 0);
         vm.forget_sleep_base();
-        *node.sleep_writer.lock().unwrap() = SaveRates::default();
         let result = automatic(&node, id);
         if sleeps {
             result.unwrap();
@@ -1619,6 +1620,30 @@ fn automatic_sleep_counts_with_the_limit_of_the_sandbox() {
         drop(vm);
         node.delete(id).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_large_guest_sleeps_if_what_must_be_saved_fits() {
+    let fixture = Fixture::from_env();
+    let mut node = sleep_enabled_fixture(&fixture);
+    let budget = &mut Arc::get_mut(&mut node).unwrap().limits.disk_budget;
+    // All 2 GiB would take 138 seconds.
+    budget.write_mib_per_sec = NonZeroU32::new(15);
+    budget.write_iops = Some(3000);
+    let (id, vm) = boot(&node, 2048);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::OnBase));
+    vm.forget_sleep_base();
+    let refused = node.sleep(id, sleep_policy());
+    assert!(
+        matches!(refused, Err(VmmError::SleepTooSlow { mib: 2064 })),
+        "{refused:?}"
+    );
+    assert_clean_after_refusal(&node, id, &vm);
+    exec(&node, id, MARKER);
+    drop(vm);
+    node.delete(id).unwrap();
 }
 
 // Leaves no room for even one small file.

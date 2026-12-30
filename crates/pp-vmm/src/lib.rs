@@ -295,6 +295,10 @@ impl BackupDisk {
 pub enum VmmError {
     #[error("sleep and wake are disabled on this node or unsupported by this guest")]
     SleepUnavailable,
+    #[error(
+        "saving up to {mib} MiB would pause this sandbox for more than 120 seconds; sleep needs a faster disk or less memory"
+    )]
+    SleepTooSlow { mib: u64 },
     #[error("sandbox has active guest work")]
     SleepBusy,
     #[error("checkpoint storage did not respond in time; retry sleep")]

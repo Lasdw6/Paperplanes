@@ -234,6 +234,9 @@ pub(crate) enum NodeReply {
     Power(pp_api::power::SandboxPower),
     Activity(pp_api::power::SandboxActivity),
     SleepUnavailable,
+    SleepTooSlow {
+        mib: u64,
+    },
     SleepBusy,
     SleepStorageBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
@@ -574,6 +577,7 @@ impl NodeClient {
             NodeReply::GuestUnavailable => Err(VmmError::GuestUnavailable),
             NodeReply::GuestBusy => Err(VmmError::GuestBusy),
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
+            NodeReply::SleepTooSlow { mib } => Err(VmmError::SleepTooSlow { mib }),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
@@ -1189,6 +1193,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::GuestUnavailable) => NodeReply::GuestUnavailable,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
+        Err(VmmError::SleepTooSlow { mib }) => NodeReply::SleepTooSlow { mib },
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
@@ -1661,6 +1666,24 @@ mod tests {
                 resource: None,
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_too_large_to_sleep_tells_the_client_why() {
+        let reply = Envelope::new(reply_for(Err(VmmError::SleepTooSlow { mib: 16_400 })));
+        let wire = serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+        let Err(error) = NodeClient::decode_reply(wire) else {
+            panic!("a refused sleep was accepted");
+        };
+        let response = axum::response::IntoResponse::into_response(
+            crate::http_error::HttpError::from(crate::runtime::RuntimeError::Driver(error)),
+        );
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("up to 16400 MiB"), "{body}");
     }
 
     #[test]
