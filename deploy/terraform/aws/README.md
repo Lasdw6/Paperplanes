@@ -4,7 +4,14 @@ For automated deployments, use the [versioned Terraform contract for Pilot](PILO
 
 ## Release notes
 
-Upgrading an existing standalone deployment to the module with hardware-scaled
+**Disk limits in the node's settings (unreleased).** Moving an existing server to a
+module version with this change replaces it. Cloud-init now writes the sandbox
+volume's throughput and IOPS to the node's settings, which changes the EC2 user
+data. Terraform deletes the instance and its sandbox EBS volume, with every sandbox
+on it, and creates a new server. To keep a server, stay on its pinned module version
+and [add the settings by hand](../../../docs/aws-hosted.md#disk-limits).
+
+**Hardware-scaled capacity.** Upgrading an existing standalone deployment to the module with hardware-scaled
 capacity changes the runtime host's EC2 user data. Terraform replaces the
 instance because `user_data_replace_on_change` is enabled. Its sandbox EBS
 volume is set to delete on termination. Review the replacement in the saved

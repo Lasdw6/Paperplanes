@@ -103,10 +103,8 @@ checks CPU, memory, disk, network slots, and file descriptors before admitting
 each sandbox.
 
 Cloud-init also writes the sandbox volume's throughput and IOPS to the node's
-settings, as `PP_NODE_DISK_WRITE_MIB_PER_SEC` and `PP_NODE_DISK_WRITE_IOPS` in
-`25-disk-limits.conf`. Automatic sleep uses them to decide whether a large sandbox
-can be saved in time. If you change the volume in AWS later, change that file on the
-host too and restart `paperplanes-node`.
+settings. See [Disk limits](#disk-limits), also before you move an existing server to
+a newer module version, which replaces it.
 
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
@@ -413,6 +411,44 @@ prearranged access. The Terraform path has only been planned offline.
 | First sandbox | 1–2 min | First create request to running sandbox |
 
 [prior manual benchmark]: benchmarks/2026-12-02-e2e-r3/self-hosting.md
+
+## Disk limits
+
+Cloud-init writes the sandbox volume's throughput and IOPS to the node's
+settings, as `PP_NODE_DISK_WRITE_MIB_PER_SEC` and `PP_NODE_DISK_WRITE_IOPS` in
+`25-disk-limits.conf`. Automatic sleep uses them to decide whether a large sandbox
+can be saved in time. If you change the volume in AWS later, change that file on the
+host too, with the steps below.
+
+These are limits for all sandboxes on the server together, not for each one. A gp3
+volume shares its throughput and IOPS between reads and writes, so sandboxes that
+read a lot leave less for writes than the file says. An EC2 instance also has a limit
+of its own for all its EBS volumes. On a small custom instance type it can be lower
+than the volume's. Then write the instance's limit to the file.
+
+At 125 MiB/s, the gp3 default, a sandbox with more than about 10.7 GiB of memory
+cannot sleep, because saving it would pause it for more than two minutes.
+
+> **Existing servers:** moving a server to a module version that writes this file
+> replaces it. The file is part of the EC2 user data, and the module sets
+> `user_data_replace_on_change`. Terraform deletes the instance and its sandbox
+> volume, with every sandbox on it, and creates a new server.
+
+To set the limits on an existing server, keep its pinned module version and add the
+file by hand:
+
+1. In AWS, look up the throughput and IOPS of the sandbox volume.
+2. On the host, write them to
+   `/etc/systemd/system/paperplanes-node.service.d/25-disk-limits.conf`:
+
+   ```ini
+   [Service]
+   Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=125
+   Environment=PP_NODE_DISK_WRITE_IOPS=3000
+   ```
+
+3. Run `sudo systemctl daemon-reload` and `sudo systemctl restart paperplanes-node`.
+   Hosted sandboxes stop at that restart, so pick a quiet moment.
 
 ## Tear down and verify
 
