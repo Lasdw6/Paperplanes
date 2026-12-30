@@ -3,7 +3,7 @@
 
 stage_managed_hosted() {
     local trust="$1" trust_sha="$2" origin="$3" probe_token="$4" probe_digest="$5"
-    local host stage purpose bearer digest
+    local host stage purpose bearer digest disk_mib
     [[ "$trust_sha" =~ ^[a-f0-9]{64}$ && "$probe_token" =~ ^[a-f0-9]{64}$ &&
        "$probe_digest" =~ ^[a-f0-9]{64}$ && "$origin" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || return 1
     printf '%s  %s\n' "$trust_sha" "$trust" | sha256sum --check --strict --status || return 1
@@ -42,7 +42,10 @@ stage_managed_hosted() {
     fi
 
     # The runtime management API and data API stay on loopback.
-    paperplanes_render_hosted_config "$trust" 1 |
+    # Customer sandboxes may use the approved disk except the reserve.
+    disk_mib="$(df --block-size=1M --output=size "$sandbox_dir" | tail -n 1 | tr -d ' ')" || return 1
+    (( disk_mib > disk_reserve )) || return 1
+    paperplanes_render_hosted_config "$trust" "$((disk_mib - disk_reserve))" |
         managed_publish "$config/hosted.json" stage_stdin_file 0640 paperplanes || return 1
     durable_write 0644 "$unit_dir/paperplanes-server.service.d/10-hosted.conf" cat <<'EOF' || return 1
 [Service]
