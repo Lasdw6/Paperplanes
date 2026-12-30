@@ -75,6 +75,7 @@ else
 set -e
 grep -qx 'enable --now paperplanes-spot.timer' "$FIXTURE_LOG"
 test -s /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
+test -s /etc/systemd/system/paperplanes-node.service.d/25-disk-limits.conf
 printf 'runtime installer ran\n' >> "$FIXTURE_LOG"
 cat > /fixture/bin/paperplanes <<'BINARY'
 #!/bin/bash
@@ -88,7 +89,7 @@ EOF
 chmod +x /fixture/bin/*
 pilot_digest=$(sha256sum /fixture/pilot.tar.gz | cut -d ' ' -f 1)
 cat > /etc/paperplanes-bootstrap.json <<EOF
-{"spot_log_group":"/paperplanes/bootstrap-fixture/spot","sandbox_gib":128,"max_sandboxes":1,"runtime":{"tag":"v0.0.1","commit":"fixture-commit","checksums_sha256":"fixture"},"pilot":{"tag":"v0.0.1","archive_sha256":"$pilot_digest"}}
+{"spot_log_group":"/paperplanes/bootstrap-fixture/spot","sandbox_gib":128,"sandbox_iops":3200,"sandbox_throughput":267,"max_sandboxes":1,"runtime":{"tag":"v0.0.1","commit":"fixture-commit","checksums_sha256":"fixture"},"pilot":{"tag":"v0.0.1","archive_sha256":"$pilot_digest"}}
 EOF
 bash "$host_dir/bootstrap.sh"
 test -f /fixture/apt-egress-pending
@@ -98,6 +99,11 @@ grep -qx 'runtime installer ran' "$FIXTURE_LOG"
 unit_limit=$(grep '^LimitNOFILE=' "$host_dir/../../../../install/paperplanes-node.service")
 bootstrap_limit=$(grep '^LimitNOFILE=' /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf)
 [[ "$bootstrap_limit" == "$unit_limit" ]]
+diff /etc/systemd/system/paperplanes-node.service.d/25-disk-limits.conf - <<'EOF'
+[Service]
+Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=267
+Environment=PP_NODE_DISK_WRITE_IOPS=3200
+EOF
 # Check that an altered archive is rejected before unzip or installation.
 mkdir -p /fixture/bad-download
 cat > /fixture/bad-download/curl <<'EOF'

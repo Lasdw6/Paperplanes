@@ -102,6 +102,12 @@ same count for the profile and the runtime server. The Firecracker node still
 checks CPU, memory, disk, network slots, and file descriptors before admitting
 each sandbox.
 
+Cloud-init also writes the sandbox volume's throughput and IOPS to the node's
+settings, as `PP_NODE_DISK_WRITE_MIB_PER_SEC` and `PP_NODE_DISK_WRITE_IOPS` in
+`25-disk-limits.conf`. Automatic sleep uses them to decide whether a large sandbox
+can be saved in time. If you change the volume in AWS later, change that file on the
+host too and restart `paperplanes-node`.
+
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
 Set up a versioned, encrypted S3 bucket and DynamoDB lock table once. If you
