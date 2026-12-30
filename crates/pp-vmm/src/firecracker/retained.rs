@@ -771,7 +771,9 @@ fn marker(source: &Path, retained: &Path, id: Uuid) -> io::Result<RetainedDisk> 
 
 fn archive(source: &Path, retained: &Path, record: &RetainedDisk) -> io::Result<()> {
     let destination = retained.join(record.sandbox_id.to_string());
-    if source.exists() {
+    // The caller removes what is left of the source, so an unknown answer must
+    // not count as an archived disk.
+    if source.try_exists()? {
         fs::rename(source, destination)?;
     }
     File::open(retained)?.sync_all()?;
@@ -802,6 +804,24 @@ pub(in crate::firecracker) mod hold_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_that_cannot_be_checked_does_not_count_as_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let retained = dir.path().join("retained");
+        fs::create_dir(&retained).unwrap();
+        let source = dir.path().join("jail");
+        std::os::unix::fs::symlink("jail", &source).unwrap();
+        let record = RetainedDisk {
+            sandbox_id: Uuid::new_v4(),
+            disk_mib: 1,
+            lease: None,
+            expired: false,
+            expiry_observed: false,
+            boot_deadline: None,
+        };
+        assert!(archive(&source, &retained, &record).is_err());
+    }
 
     #[test]
     fn an_unrelated_jail_only_prevents_strict_missing_status() {

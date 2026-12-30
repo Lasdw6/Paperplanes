@@ -572,7 +572,7 @@ impl Firecracker {
         let boot_record = state.join("node-boot.json");
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
-        let sleepers =
+        let mut sleepers =
             fence_inventory_error(sleep::recover(&instances, &cgroups, boot_id), || {
                 host_network.fence_inventory_links()
             })?;
@@ -586,7 +586,19 @@ impl Firecracker {
                 };
                 let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
                 let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
+                #[cfg(test)]
+                if let Some(hook) = sleep::AFTER_RECOVER.with(std::cell::RefCell::take) {
+                    hook();
+                }
                 let inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                let known = sleepers
+                    .iter()
+                    .map(|(record, _)| record.id)
+                    .chain(inventory.0.iter().map(|(_, record, _)| record.id))
+                    .collect();
+                sleepers.extend(sleep::recover_departed(
+                    &instances, &cgroups, boot_id, &known,
+                )?);
                 Ok((handoff, previous_boot, rebooted, inventory))
             })(),
             || host_network.fence_inventory_links(),
@@ -3923,7 +3935,7 @@ fn cleanup_snapshot_staging(snapshots: &Path) -> io::Result<()> {
             tracing::warn!(%error, "could not clean up stale backup staging file");
         }
         if entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
-            && !entry.path().join("snapshot.json").exists()
+            && !entry.path().join("snapshot.json").try_exists()?
         {
             fs::remove_dir_all(entry.path())?;
         }
@@ -4339,7 +4351,7 @@ fn startup_inventory(
     for physical in ids {
         let jail = instances.join(physical.to_string());
         let populated = survivor_populated(cgroups, physical)?;
-        if sleep::parked_at_startup(&jail)? && !(populated && sleep::reattaches_wake(&jail)?) {
+        if sleep::keeps_jail(&jail)? && !(populated && sleep::returns_at_startup(&jail)?) {
             if expected.contains_key(&physical) || populated {
                 return Err(io::Error::other(format!(
                     "parked VM {physical} conflicts with live inventory"
@@ -4396,7 +4408,9 @@ fn startup_inventory(
         let peer = match probed {
             Ok(peer) => peer,
             Err(_) if !survivor_populated(cgroups, physical)? => {
-                departed.push(physical);
+                if !sleep::keeps_jail(&jail)? {
+                    departed.push(physical);
+                }
                 continue;
             }
             Err(error) => {
@@ -4544,6 +4558,22 @@ fn driver_error(error: io::Error) -> VmmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_keeps_a_snapshot_that_it_cannot_check() {
+        let snapshots = tempfile::tempdir().unwrap();
+        let [kept, unfinished] =
+            [(); 2].map(|()| snapshots.path().join(Uuid::new_v4().to_string()));
+        fs::create_dir(&kept).unwrap();
+        // A lookup that fails says nothing about whether the file is there.
+        std::os::unix::fs::symlink("snapshot.json", kept.join("snapshot.json")).unwrap();
+        assert!(cleanup_snapshot_staging(snapshots.path()).is_err());
+        assert!(kept.exists());
+        fs::remove_dir_all(&kept).unwrap();
+        fs::create_dir(&unfinished).unwrap();
+        cleanup_snapshot_staging(snapshots.path()).unwrap();
+        assert!(!unfinished.exists());
+    }
 
     #[test]
     fn missing_profile_image_mapping_distinguishes_other_asset_errors() {

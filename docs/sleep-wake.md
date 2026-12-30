@@ -219,7 +219,9 @@ the volume, with `PP_NODE_DISK_WRITE_MIB_PER_SEC` or
 second: it writes small amounts with pauses between them to a temporary 64 MiB file,
 at most once an hour. No guest is paused for this. The next attempt expects the
 measured speed, but never more than the configured limit or than the slowest of the
-last eight large saves.
+last eight large saves. A sandbox with a lower limit of its own, from
+`PP_NODE_DISK_PEAK_MIB_PER_SEC` or its profile's `peak_mib_per_sec`, is expected to
+save no faster than that.
 
 Such a short measurement cannot find the limits of a cloud volume, which allow
 bursts. Without a configured limit the runtime therefore keeps the assumed speed
@@ -230,6 +232,8 @@ Firecracker cannot stop a save, so it finishes one even if the node process is
 killed meanwhile. After a restart, a standalone sandbox shows as `sleeping` until
 then, for up to three minutes. Its current internet limits are set before it goes on
 running with its memory. If the disk is full, it waits for space during that time.
+If its VM process died too, or the wait runs out, the sandbox shows as `failed`. It
+keeps its disk, and can be started from it or deleted.
 Requests to it get the retryable `SleepBusy` error, except that it can be deleted.
 On a slow disk a delete can return a conflict first, while the stopped sandbox
 finishes its writes; asking again then works. Neither the restart nor other

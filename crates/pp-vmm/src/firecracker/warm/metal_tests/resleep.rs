@@ -1243,7 +1243,11 @@ fn die_in_a_save(fixture: &Fixture, ids: &str) -> ! {
     for id in &ids {
         node.create(*id, &config).unwrap();
         node.start(*id).unwrap();
-        exec(&node, *id, "echo present >/dev/shm/marker");
+        exec(
+            &node,
+            *id,
+            "echo present >/dev/shm/marker; echo kept >/var/tmp/kept; sync",
+        );
         config.resources.memory_mb = NonZeroU32::new(1024).unwrap();
         config.egress.mode = pp_profile::EgressMode::Internet;
         config.egress.allowlist.clear();
@@ -1453,6 +1457,170 @@ fn a_disk_with_an_unknown_limit_never_looks_fast() {
     node.delete(id).unwrap();
 }
 
+fn end_save(fixture: &Fixture, id: Uuid) {
+    limit_vm_disk(fixture, id, 1000);
+    let jail = fixture.jails().join(id.to_string());
+    let record: crate::firecracker::MachineRecord = read_json(&jail.join("vm.json")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !crate::firecracker::probe_survivor(&record, &cgroup_root())
+        .is_ok_and(|peer| peer.state == "Paused")
+    {
+        assert!(Instant::now() < deadline);
+    }
+}
+
+// The next node process dies after it freed the space of the unfinished image,
+// before it wrote anything.
+fn die_after_freeing(case: &str, fixture: &Fixture, id: Uuid) {
+    let status = Command::new(env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            &format!("firecracker::warm::metal_tests::resleep::{case}"),
+            "--nocapture",
+        ])
+        .env("PP_SLEEP_TEST_FAULT", "recovery_freed")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(72));
+    let jail = fixture.jails().join(id.to_string());
+    assert!(!jail.join("root/sleep-memory").exists());
+    let journal: serde_json::Value = read_json(&jail.join("sleep.json")).unwrap();
+    assert_eq!(journal["phase"], "capturing");
+}
+
+fn kill_guest(id: Uuid) {
+    let cgroup = cgroup_root().join(id.to_string());
+    fs::write(cgroup.join("cgroup.kill"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(cgroup.join("cgroup.events"))
+        .unwrap()
+        .contains("populated 1")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Only a delete or an expiry may remove a sandbox's disk.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_that_died_in_a_save_keeps_its_disk_when_nothing_can_be_written() {
+    const CASE: &str = "a_guest_that_died_in_a_save_keeps_its_disk_when_nothing_can_be_written";
+    use crate::firecracker::sleep::{AFTER_RECOVER, FAIL_RECOVERY_WRITE};
+    let fixture = Fixture::from_env();
+    if env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+        sleep_enabled_fixture(&fixture);
+        panic!("the node was not stopped");
+    }
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    for situation in ["write error", "full disk", "dies while the node starts"] {
+        let [other, id] = restart_in_a_save(CASE, &fixture);
+        let jail = fixture.jails().join(id.to_string());
+        end_save(&fixture, id);
+        let mut fillers = Vec::new();
+        match situation {
+            "write error" => {
+                kill_guest(id);
+                FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
+            }
+            "full disk" => {
+                die_after_freeing(CASE, &fixture, id);
+                kill_guest(id);
+                fillers = fill_disk(&fixture.sandbox);
+            }
+            _ => AFTER_RECOVER.set(Some(Box::new(move || kill_guest(id)))),
+        }
+        let node = sleep_enabled_fixture(&fixture);
+        FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
+        assert!(jail.exists(), "{situation}");
+        // The API deletes a sandbox that this list does not have.
+        let listed = node.power_inventory().unwrap();
+        assert_eq!(
+            listed.sleeping.get(&id),
+            Some(&SleepState::Failed),
+            "{situation}"
+        );
+        exec(&node, other, MARKER);
+        for path in fillers {
+            let _ = fs::remove_file(path);
+        }
+        // Its memory is gone, its disk is not.
+        assert!(!node.wake(id, true).unwrap(), "{situation}");
+        exec(
+            &node,
+            id,
+            "grep -qx kept /var/tmp/kept && ! test -e /dev/shm/marker",
+        );
+        node.delete(id).unwrap();
+        node.delete(other).unwrap();
+        assert!(!jail.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_save_given_up_on_a_full_disk_can_be_deleted() {
+    const CASE: &str = "a_save_given_up_on_a_full_disk_can_be_deleted";
+    use crate::firecracker::sleep::FAIL_RECOVERY_WRITE;
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    let [other, id] = restart_in_a_save(CASE, &fixture);
+    let node = sleep_enabled_fixture(&fixture);
+    let vm = node.machine(id).unwrap();
+    limit_vm_disk(&fixture, id, 1000);
+    // The last try, three minutes after the start.
+    let state = Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
+    assert!(node.end_interrupted_save(id, &vm, state, true).unwrap());
+    assert_eq!(node.power(id).unwrap().power, SleepState::Failed);
+    node.wait_idle_sleep(id, crate::create_clock_us(), true)
+        .unwrap();
+    FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
+    drop(vm);
+    node.delete(id).unwrap();
+    assert!(!fixture.jails().join(id.to_string()).exists());
+    exec(&node, other, MARKER);
+    node.delete(other).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn automatic_sleep_counts_with_the_limit_of_the_sandbox() {
+    let fixture = Fixture::from_env();
+    for (peak, sleeps) in [(300, true), (40, false)] {
+        let mut node = sleep_enabled_fixture(&fixture);
+        let budget = &mut Arc::get_mut(&mut node).unwrap().limits.disk_budget;
+        budget.write_mib_per_sec = NonZeroU32::new(500);
+        budget.peak_mib_per_sec = NonZeroU32::new(peak);
+        // Written at 125 MiB/s, all of this guest fits in the time limit.
+        let (id, vm) = boot(&node, 1024);
+        start_work(&node, id, 640);
+        assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+        vm.forget_sleep_base();
+        *node.sleep_writer.lock().unwrap() = SaveRates::default();
+        let result = automatic(&node, id);
+        if sleeps {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+                ),
+                "{result:?}"
+            );
+            assert!(!node.sleep_writer.lock().unwrap().is_measured());
+        }
+        drop(vm);
+        node.delete(id).unwrap();
+    }
+}
+
 // Leaves no room for even one small file.
 fn fill_disk(directory: &Path) -> Vec<PathBuf> {
     let mut files = vec![directory.join(format!("filler-{}", Uuid::new_v4()))];
@@ -1497,32 +1665,10 @@ fn a_full_disk_does_not_stop_the_start_after_an_interrupted_save() {
         if situation == "saving" {
             fs::write(cgroup.join("cgroup.freeze"), "1").unwrap();
         } else {
-            limit_vm_disk(&fixture, id, 1000);
-            let record: crate::firecracker::MachineRecord =
-                read_json(&jail.join("vm.json")).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while !crate::firecracker::probe_survivor(&record, &cgroup_root())
-                .is_ok_and(|peer| peer.state == "Paused")
-            {
-                assert!(Instant::now() < deadline);
-            }
+            end_save(&fixture, id);
         }
         if matches!(situation, "nothing to free" | "deleted") {
-            // The node dies after it freed the space, before it wrote anything.
-            let status = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--ignored",
-                    "--exact",
-                    &format!("firecracker::warm::metal_tests::resleep::{CASE}"),
-                    "--nocapture",
-                ])
-                .env("PP_SLEEP_TEST_FAULT", "recovery_freed")
-                .status()
-                .unwrap();
-            assert_eq!(status.code(), Some(72));
-            assert!(!image.exists());
-            let journal: serde_json::Value = read_json(&jail.join("sleep.json")).unwrap();
-            assert_eq!(journal["phase"], "capturing");
+            die_after_freeing(CASE, &fixture, id);
         }
         let fillers = fill_disk(&fixture.sandbox);
         let node = sleep_enabled_fixture(&fixture);

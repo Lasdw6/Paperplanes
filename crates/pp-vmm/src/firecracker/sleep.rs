@@ -32,6 +32,7 @@ const SAVE_RATE_SAMPLES: usize = 8;
 const DISK_SPEED_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 pub(super) const SLEEP_OPERATION_WAIT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
 struct SaveRate {
     at: Instant,
     mib_per_sec: u64,
@@ -41,6 +42,8 @@ struct SaveRate {
 #[derive(Default)]
 pub(super) struct SaveRates {
     recent: std::collections::VecDeque<SaveRate>,
+    // Kept apart, so that small saves never push out a slow large one.
+    large: std::collections::VecDeque<SaveRate>,
     failure: Option<SaveRate>,
     // Measured in MiB/s without a save, because the assumed speed refused one.
     measured: Option<(Instant, u64)>,
@@ -64,14 +67,18 @@ impl SaveRates {
         if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= u128::from(known)) {
             return;
         }
-        if self.recent.len() == SAVE_RATE_SAMPLES {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(SaveRate {
+        let sample = SaveRate {
             at,
             mib_per_sec: rate as u64,
             image_mib: mib,
-        });
+        };
+        let large = (mib >= MIN_SAVE_SAMPLE_MIB).then_some(&mut self.large);
+        for samples in std::iter::once(&mut self.recent).chain(large) {
+            if samples.len() == SAVE_RATE_SAMPLES {
+                samples.pop_front();
+            }
+            samples.push_back(sample);
+        }
     }
 
     fn measured(&self, now: Instant) -> Option<u64> {
@@ -83,10 +90,9 @@ impl SaveRates {
     // The slowest of the last large saves, however long ago. A save that ran out
     // of time counts until a later large one succeeds.
     fn slowest_large(&self) -> u64 {
-        let large = |sample: &&SaveRate| sample.image_mib >= MIN_SAVE_SAMPLE_MIB;
-        let saves = self.recent.iter().filter(large);
-        let last = saves.clone().map(|sample| sample.at).max();
-        saves
+        let last = self.large.back().map(|sample| sample.at);
+        self.large
+            .iter()
             .chain(self.failure.iter().filter(|sample| last < Some(sample.at)))
             .map(|sample| sample.mib_per_sec)
             .min()
@@ -248,6 +254,12 @@ fn written_memory_is_resident(memory_mib: u32, cgroup: &Path) -> bool {
     memory_mib <= MAX_DIFF_MEMORY_MIB
         && is_zero("memory.swap.max")
         && is_zero("memory.swap.current")
+}
+
+// What a save of this sandbox may write per second: its own limit also holds
+// for the Firecracker process that saves it.
+fn sandbox_write_limit(write_limit: u32, peak: Option<NonZeroU32>) -> u32 {
+    peak.map_or(write_limit, |peak| peak.get().min(write_limit))
 }
 
 // The save time a request must wait for. The resume allowance also covers the
@@ -760,8 +772,20 @@ pub(super) fn save_interrupted(directory: &Path) -> io::Result<bool> {
     Ok(read_journal(directory)?.is_some_and(|journal| journal.save_interrupted()))
 }
 
-// At startup, a capture without a lease whose process still runs is not parked:
-// the guest comes back, even if a full disk kept its journal as it was.
+// Such a sandbox sleeps, wakes or was being saved. Without a process, startup
+// parks it. Its folder holds the only copy of its disk, so only a delete or an
+// expiry may remove it, whatever could not be read or written.
+pub(super) fn keeps_jail(directory: &Path) -> io::Result<bool> {
+    Ok(read_journal(directory)?.is_some_and(|journal| journal.phase != Phase::Awake))
+}
+
+// Whether the guest comes back at startup, if its process still runs.
+pub(super) fn returns_at_startup(directory: &Path) -> io::Result<bool> {
+    Ok(save_interrupted(directory)? || reattaches_wake(directory)?)
+}
+
+// A capture without a lease whose process still runs is not parked: the guest
+// comes back, even if a full disk kept its journal as it was.
 pub(super) fn parked_at_startup(directory: &Path) -> io::Result<bool> {
     Ok(has_marker(directory)? && !save_interrupted(directory)?)
 }
@@ -795,6 +819,9 @@ pub(super) struct SaveTestGate {
 type StartupHook = Box<dyn FnOnce(&Firecracker)>;
 
 #[cfg(test)]
+type RecoveryHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
 thread_local! {
     pub(super) static PAUSE_SAVE_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static PAUSE_COMMIT_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
@@ -826,6 +853,7 @@ thread_local! {
     pub(super) static FAIL_WAKE_FINISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static FAIL_WAKE_UPLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BEFORE_ENDING_SAVES: std::cell::RefCell<Option<StartupHook>> = const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_RECOVER: std::cell::RefCell<Option<RecoveryHook>> = const { std::cell::RefCell::new(None) };
     pub(super) static DROP_WAKE_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -875,8 +903,6 @@ impl Journal {
         self.phase == Phase::Waking && self.resume_checkpoint && self.memory_bytes != 0
     }
 
-    // Without a memory image nothing depends on its format, so an older
-    // runtime can still start this sandbox from its disk after a rollback.
     fn save_interrupted(&self) -> bool {
         match self.phase {
             Phase::AbortingCapture => true,
@@ -885,6 +911,8 @@ impl Journal {
         }
     }
 
+    // Without a memory image nothing depends on its format, so an older
+    // runtime can still start this sandbox from its disk after a rollback.
     fn forget_memory(&mut self) {
         self.memory_bytes = 0;
         self.state_bytes = 0;
@@ -1058,6 +1086,30 @@ pub(super) fn recover(
     }
     if !cohort.is_empty() {
         return Err(io::Error::other("held sleep jail is missing"));
+    }
+    Ok(parked)
+}
+
+// A guest can die after `recover` found it alive. It parks as well: the API takes
+// a sandbox that the node does not list for a deleted one and removes its disk.
+pub(super) fn recover_departed(
+    instances: &Path,
+    cgroups: &Path,
+    boot_id: Uuid,
+    known: &HashSet<Uuid>,
+) -> io::Result<Vec<(MachineRecord, Journal)>> {
+    let mut parked = Vec::new();
+    if crate::retained_cutover_held() {
+        return Ok(parked);
+    }
+    for (physical, directory) in vm_entries(instances)? {
+        if known.contains(&physical) || !keeps_jail(&directory)? {
+            continue;
+        }
+        let sleeper = recover_one(&directory, cgroups, physical, boot_id)?;
+        parked.push(sleeper.ok_or_else(|| {
+            io::Error::other(format!("sleeping VM {physical} changed during startup"))
+        })?);
     }
     Ok(parked)
 }
@@ -2192,7 +2244,7 @@ impl Firecracker {
     // `state` is what Firecracker answered. Returns whether nothing is left to do.
     // Until the `last` try, a guest whose process lives keeps its memory: the save
     // may go on, the disk may be full, or the node may be short of descriptors.
-    fn end_interrupted_save(
+    pub(super) fn end_interrupted_save(
         &self,
         id: Uuid,
         vm: &Machine,
@@ -2247,7 +2299,7 @@ impl Firecracker {
         vm.finishing_save.store(false, Ordering::Release);
         if let Err(error) = result {
             tracing::error!(sandbox = %id, %error, "could not resume interrupted sleep");
-            if let Err(error) = self.fail_sleep(vm, &mut journal, RemoveCheckpoint::Incomplete) {
+            if let Err(error) = self.give_up_save(vm, &mut journal) {
                 tracing::error!(sandbox = %id, %error, "could not reclaim interrupted sleep");
             }
             return Ok(true);
@@ -2385,10 +2437,12 @@ impl Firecracker {
 
     // Learns the speed of a disk that nothing has measured yet, so that the next
     // attempt can use it. No guest is paused, and the refusal does not wait.
-    fn measure_disk(&self, rates: &mut SaveRates, image_mib: u64) {
+    fn measure_disk(&self, rates: &mut SaveRates, image_mib: u64, peak: Option<NonZeroU32>) {
         let now = Instant::now();
         let limit = self.limits.disk_budget.write_mib_per_sec;
-        if !rates.worth_measuring(limit, image_mib, now) {
+        // A faster disk does not help a sandbox with a lower limit of its own.
+        let useful = limit.map(|limit| peak.map_or(limit, |peak| peak.min(limit)));
+        if !rates.worth_measuring(useful, image_mib, now) {
             return;
         }
         let limit = limit.map_or(0, |limit| u64::from(limit.get()));
@@ -2557,6 +2611,8 @@ impl Firecracker {
         let read_limit = budget
             .read_mib_per_sec
             .map_or(bandwidth, |limit| limit.get());
+        let peak = budget.sandbox_peak(&vm.record.config.resources);
+        let save_limit = sandbox_write_limit(write_limit, peak);
         let full_budget = capture_pause_budget(image_mib, write_limit, read_limit);
         if full_budget > MAX_CAPTURE_PAUSE {
             return Err(VmmError::SleepUnavailable);
@@ -2619,13 +2675,14 @@ impl Firecracker {
         };
         let write = DiskLimit::new(write_limit, budget.write_iops);
         let read = DiskLimit::new(read_limit, budget.read_iops);
+        let save = DiskLimit::new(save_limit, budget.write_iops);
         // The abort, lease and pause checks all use the numbers of this plan.
         let plan_capture = |rates: &SaveRates| {
             let lease = current_lease()?;
             let plan = |capture, save_mib| CapturePlan {
                 capture,
                 save_mib,
-                abort: idle_abort_budget(save_mib, write_limit, rates, Instant::now()),
+                abort: idle_abort_budget(save_mib, save_limit, rates, Instant::now()),
                 pause: full_budget,
             };
             let (capture, save_mib) = vm.capture_plan();
@@ -2636,8 +2693,8 @@ impl Firecracker {
                 let repeat = CapturePlan {
                     abort: work.abort(
                         bytes.abort,
-                        write,
-                        rates.slowdown(write, save_mib, Instant::now()),
+                        save,
+                        rates.slowdown(save, save_mib, Instant::now()),
                     ),
                     pause: work.pause(write, read),
                     ..bytes
@@ -2675,7 +2732,7 @@ impl Firecracker {
                     error,
                     VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow)
                 ) {
-                    self.measure_disk(rates, image_mib);
+                    self.measure_disk(rates, image_mib, peak);
                 }
             })
         };
@@ -3271,6 +3328,22 @@ impl Firecracker {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         journal.save(&vm.directory)?;
+        vm.sleep_image_mib.store(0, Ordering::Release);
+        vm.set_sleep_state(Some(SleepState::Failed));
+        Ok(())
+    }
+
+    // Parks a sandbox whose save cannot be finished. Without its process only the
+    // disk is left, so if just the journal cannot be written, the sandbox counts as
+    // failed all the same: its owner can delete it, and the reaper writes it later.
+    fn give_up_save(&self, vm: &Machine, journal: &mut Journal) -> io::Result<()> {
+        let Err(error) = self.fail_sleep(vm, journal, RemoveCheckpoint::Incomplete) else {
+            return Ok(());
+        };
+        if vm.alive().unwrap_or(true) || journal.phase != Phase::Failed {
+            return Err(error);
+        }
+        tracing::warn!(sandbox = %journal.id, %error, "could not record a failed sleep yet");
         vm.sleep_image_mib.store(0, Ordering::Release);
         vm.set_sleep_state(Some(SleepState::Failed));
         Ok(())
@@ -3994,17 +4067,10 @@ impl Firecracker {
             // A killed Firecracker exits once the disk has what it wrote so far.
             // Its guest is gone then, so an owner who has to ask again succeeds.
             let deadline = Instant::now() + SLEEP_OPERATION_WAIT - Duration::from_secs(8);
-            while let Err(error) = self.fail_sleep(vm, &mut journal, RemoveCheckpoint::Incomplete) {
+            while let Err(error) = self.give_up_save(vm, &mut journal) {
                 match error.kind() {
                     io::ErrorKind::TimedOut if Instant::now() < deadline => {}
                     io::ErrorKind::TimedOut => return Err(VmmError::SleepBusy),
-                    // Only the journal is not written. A delete makes room, and
-                    // without one the reaper writes it later.
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-                        vm.sleep_image_mib.store(0, Ordering::Release);
-                        vm.set_sleep_state(Some(SleepState::Failed));
-                        break;
-                    }
                     _ => return Err(driver_error(error)),
                 }
             }
@@ -4108,9 +4174,7 @@ impl Firecracker {
                     journal.save(&vm.directory).map_err(driver_error)?;
                     vm.set_sleep_state(Some(SleepState::Asleep));
                 }
-                _ => self
-                    .fail_sleep(vm, &mut journal, RemoveCheckpoint::Incomplete)
-                    .map_err(driver_error)?,
+                _ => self.give_up_save(vm, &mut journal).map_err(driver_error)?,
             }
         }
         if journal.phase == Phase::Asleep && crate::unix_millis()? >= journal.asleep_until_ms {
@@ -4641,6 +4705,29 @@ mod tests {
             assert!(rates.worth_measuring(known, 1_650, later));
             assert_eq!(rates.rate(4_000, later), 412);
         }
+    }
+
+    #[test]
+    fn small_saves_never_hide_a_slow_large_one() {
+        let now = Instant::now();
+        let mut rates = SaveRates::default();
+        rates.record(1_650, Duration::from_secs(15), 1.0, now);
+        let mut later = now;
+        for _ in 0..2 * SAVE_RATE_SAMPLES {
+            later += 2 * SAVE_RATE_MAX_AGE;
+            rates.record(60, Duration::from_secs(3), 1.0, later);
+        }
+        later += 2 * SAVE_RATE_MAX_AGE;
+        assert!(!rates.worth_measuring(NonZeroU32::new(500), 1_650, later));
+        rates.measured = Some((later, 500));
+        assert_eq!(rates.rate(1_650, later), 125);
+    }
+
+    #[test]
+    fn a_save_is_no_faster_than_its_sandbox_may_write() {
+        assert_eq!(sandbox_write_limit(500, None), 500);
+        assert_eq!(sandbox_write_limit(500, NonZeroU32::new(60)), 60);
+        assert_eq!(sandbox_write_limit(125, NonZeroU32::new(300)), 125);
     }
 
     #[test]

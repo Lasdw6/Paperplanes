@@ -13,7 +13,10 @@
 - A sandbox that was still saving its memory when the node process was killed
   keeps that memory when the node restarts at once. It shows as `sleeping` until
   the save ends, and can be deleted meanwhile. Neither the restart nor other
-  sandboxes wait for it, also when the disk is full.
+  sandboxes wait for it, also when the disk is full. If its VM process died as
+  well, it keeps its disk, even if the node cannot record that yet.
+- A failed file lookup at startup no longer counts as a missing file when the node
+  decides whether to archive a hosted disk or remove an unfinished snapshot.
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
