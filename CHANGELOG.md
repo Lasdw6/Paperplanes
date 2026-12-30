@@ -2,15 +2,18 @@
 
 ## Unreleased
 
-- Automatic sleep of a large, busy sandbox is no longer refused forever with
-  `abort_too_slow` on a fast disk. The runtime measures the disk for about
-  a second after such a refusal, at most once an hour and without pausing a
-  guest.
+- Automatic sleep of a large sandbox is no longer refused forever with
+  `abort_too_slow` on a fast disk whose write limit is configured. The runtime
+  measures the disk for about half a second after such a refusal, at most once an
+  hour and without pausing a guest. Without `PP_NODE_DISK_WRITE_MIB_PER_SEC` or
+  `PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC` it stays with 125 MiB/s until large saves
+  show another speed.
 - A sleep that ran out of time no longer leaves too high a speed estimate for the
   next ones.
 - A sandbox that was still saving its memory when the node process was killed
   keeps that memory when the node restarts at once. It shows as `sleeping` until
-  the save ends. Neither the restart nor other sandboxes wait for it.
+  the save ends, and can be deleted meanwhile. Neither the restart nor other
+  sandboxes wait for it, also when the disk is full.
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.

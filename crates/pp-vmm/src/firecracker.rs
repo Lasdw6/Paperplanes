@@ -389,7 +389,7 @@ fn verify_startup_sandboxes_with_workers(
                     if validate_machine_record(&jail, id, &record).is_err() {
                         continue;
                     }
-                    if sleep::has_marker(&jail).unwrap_or(true) {
+                    if sleep::parked_at_startup(&jail).unwrap_or(true) {
                         continue;
                     }
                     let device = record.network.identity().host_dev;
@@ -1794,7 +1794,7 @@ impl Vmm for Firecracker {
             || Ok(()),
         )?;
         if deleting {
-            self.stop_wake_for_delete(&vm)?;
+            self.stop_transition_for_delete(&vm)?;
         }
         if let Some(state) = vm.sleep_state() {
             let readable = sleep::sleep_journal_readable(&vm.directory);
@@ -3964,7 +3964,11 @@ fn probe_survivor(record: &MachineRecord, cgroups: &Path) -> io::Result<Firecrac
 
 // The process proves its identity even while a save keeps it from answering.
 fn probe_saving_survivor(record: &MachineRecord, cgroups: &Path) -> io::Result<FirecrackerPeer> {
-    probe_peer(record, cgroups, sleep::SAVING_PROBE, true)
+    // A guest loses its memory if this fails, so a passing problem gets time.
+    retry(Duration::from_secs(1), Duration::from_millis(100), |_| {
+        sleep::injected_probe_failure()?;
+        probe_peer(record, cgroups, sleep::SAVING_PROBE, true)
+    })
 }
 
 fn probe_peer(
@@ -4335,7 +4339,7 @@ fn startup_inventory(
     for physical in ids {
         let jail = instances.join(physical.to_string());
         let populated = survivor_populated(cgroups, physical)?;
-        if sleep::has_marker(&jail)? && !(populated && sleep::reattaches_wake(&jail)?) {
+        if sleep::parked_at_startup(&jail)? && !(populated && sleep::reattaches_wake(&jail)?) {
             if expected.contains_key(&physical) || populated {
                 return Err(io::Error::other(format!(
                     "parked VM {physical} conflicts with live inventory"

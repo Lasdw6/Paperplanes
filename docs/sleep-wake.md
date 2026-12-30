@@ -212,20 +212,28 @@ and the 120 second pause limit leave. After a repeat sleep runs out of time, tha
 VM uses full captures until a sleep succeeds or 15 minutes pass. A save that ran
 out of time also lowers the expected speed, to what it wrote in that time or less.
 
-Until a save has been measured, the runtime assumes 125 MiB/s. When that makes it
-refuse an automatic sleep, and the configured bandwidth is higher, it measures the
-disk for about a second: it writes small amounts with pauses between them to a
-temporary 64 MiB file, at most once an hour. No guest is paused for this, but single
-writes of other sandboxes can take some milliseconds longer meanwhile. The next
-attempt uses the result. A disk that allows short bursts can look faster than it
-stays, so a large save that turns out slower counts for more.
+Until a save has been measured, the runtime assumes 125 MiB/s. That can make it
+refuse every automatic sleep of a large guest. If you configured a higher limit for
+the volume, with `PP_NODE_DISK_WRITE_MIB_PER_SEC` or
+`PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC`, it then measures the disk for about half a
+second: it writes small amounts with pauses between them to a temporary 64 MiB file,
+at most once an hour. No guest is paused for this. The next attempt expects the
+measured speed, but never more than the configured limit or than the slowest of the
+last eight large saves.
+
+Such a short measurement cannot find the limits of a cloud volume, which allow
+bursts. Without a configured limit the runtime therefore keeps the assumed speed
+until large saves show another one. Set `PP_NODE_DISK_WRITE_IOPS` too if the volume
+does more than 3,000 operations per second. See [Disk I/O](install.md#disk-io).
 
 Firecracker cannot stop a save, so it finishes one even if the node process is
 killed meanwhile. After a restart, a standalone sandbox shows as `sleeping` until
 then, for up to three minutes. Its current internet limits are set before it goes on
-running with its memory. Requests to it get the retryable `SleepBusy` error, and
-neither the restart nor other sandboxes wait. A hosted sandbox stops at a node
-restart, as before.
+running with its memory. If the disk is full, it waits for space during that time.
+Requests to it get the retryable `SleepBusy` error, except that it can be deleted.
+On a slow disk a delete can return a conflict first, while the stopped sandbox
+finishes its writes; asking again then works. Neither the restart nor other
+sandboxes wait. A hosted sandbox stops at a node restart, as before.
 
 These guests use a full capture:
 

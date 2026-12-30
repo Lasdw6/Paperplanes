@@ -3668,9 +3668,11 @@ fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
     assert_eq!(template(), booting);
     assert!(vmm.wake(sleeper, false).unwrap());
     let failures = || vmm.warm_pool_health()[&profile.id].consecutive_failures;
-    // The next tries find the room still in use, which is no failure either.
+    // The next try finds the room still in use, which is no failure either.
     thread::sleep(Duration::from_secs(7));
     assert_eq!(failures(), 0);
+    // If it stays in use, pool health shows that the template is missing.
+    wait_for(|| failures() > 0);
 
     // Then it finds the build after the boot.
     let (building, ready) = std::sync::mpsc::channel();
@@ -3688,8 +3690,10 @@ fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
     }));
     sleep_when_ready(&vmm, sleeper, sleep_policy());
     ready.recv_timeout(Duration::from_secs(30)).unwrap();
+    let before = failures();
     assert!(vmm.wake(sleeper, false).unwrap());
-    assert_eq!(failures(), 0);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(failures(), before);
 
     // The template is built once there is room again.
     vmm.delete(live).unwrap();

@@ -17,16 +17,10 @@ const STEP_TIME: Duration = Duration::from_millis(500);
 const PAUSE: Duration = Duration::from_millis(40);
 const PAGE: usize = 4096;
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct DiskSpeed {
-    pub(super) mib_per_sec: u64,
-    pub(super) iops: u64,
-}
-
-// Writes past the page cache, first in large blocks and then in single pages. A
-// busy guest may share the disk, so each step writes little at a time and then
-// leaves the disk alone. Only the time spent writing counts.
-pub(super) fn measure(directory: &Path) -> io::Result<DiskSpeed> {
+// Writes past the page cache and returns MiB/s. A busy guest may share the disk,
+// so this writes little at a time and then leaves the disk alone. Only the time
+// spent writing counts, so a limit that allows short bursts does not show.
+pub(super) fn measure(directory: &Path) -> io::Result<u64> {
     let file = tempfile::tempfile_in(directory)?;
     if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, (FILE_MIB * MIB) as i64) } != 0 {
         return Err(io::Error::last_os_error());
@@ -35,10 +29,7 @@ pub(super) fn measure(directory: &Path) -> io::Result<DiskSpeed> {
         .write(true)
         .custom_flags(libc::O_DIRECT)
         .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    Ok(DiskSpeed {
-        mib_per_sec: writes_per_second(&file, 256 * 1024, 2, 4)? / 4,
-        iops: writes_per_second(&file, PAGE, 8, 32)?,
-    })
+    Ok(writes_per_second(&file, 256 * 1024, 2, 4)? / 4)
 }
 
 // Makes `burst` writes at a time, from `writers` threads.

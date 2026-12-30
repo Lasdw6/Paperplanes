@@ -1003,17 +1003,19 @@ impl WarmStarts {
                                     pool.slot.preparing.store(false, Ordering::Release);
                                     tracing::info!(profile = %pool.id, target = pool.target, "warm template prepared");
                                 }
-                                Err(_)
+                                Err(error)
                                     if vmm.warm.template_cancelled.load(Ordering::Acquire)
                                         && !vmm.warm.stopping.load(Ordering::Acquire) =>
                                 {
-                                    tracing::info!(profile = %pool.id, "a wake took the room of a warm template");
+                                    tracing::info!(profile = %pool.id, %error, "a wake took the room of a warm template");
                                     *gave_way = true;
                                     *retry_at = Instant::now() + PREPARE_RETRY;
                                     continue;
                                 }
-                                // The guest that woke still uses that room.
+                                // The guest that woke still uses that room. From the
+                                // next try on, pool health shows that it is missing.
                                 Err(VmmError::HostCapacity { .. }) if *gave_way => {
+                                    *gave_way = false;
                                     *retry_at = Instant::now() + PREPARE_RETRY;
                                     continue;
                                 }
