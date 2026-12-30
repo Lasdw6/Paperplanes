@@ -13,6 +13,8 @@ locals {
           max_sandboxes      = var.deployment.max_sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
           sandbox_gib        = var.deployment.sandbox_volume_gib
+          sandbox_iops       = coalesce(var.deployment.sandbox_volume_iops, 3000)
+          sandbox_throughput = coalesce(var.deployment.sandbox_volume_throughput, 125)
           guest_egress       = local.internet ? "internet" : null
           runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot              = var.deployment.pilot

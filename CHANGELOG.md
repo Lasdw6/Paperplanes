@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- New AWS servers write the sandbox volume's throughput and IOPS to the node's
+  settings, for automatic sleep of large sandboxes. **Moving an existing server to
+  this Terraform module version replaces the server and deletes its sandbox volume,
+  with every sandbox on it.** To keep a server, stay on its pinned module version and
+  add the settings by hand, as described in `docs/aws-hosted.md`.
+
 ## v0.1.0-alpha.27
 
 - Spare sandboxes kept ready for fast starts give way to real creates and wakes.

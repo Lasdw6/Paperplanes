@@ -171,6 +171,10 @@ def check_pilot_plan(root, manifest, case):
     assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
     assert ("30-managed-guest-access.conf" in cloud_config) is managed
     assert ("/etc/systemd/system/paperplanes-spot.timer" in cloud_config) is spot
+    # The volume's own limits, or the gp3 defaults when none are set.
+    quoted = cloud_config.replace(r'\"', '"')
+    assert f'"sandbox_iops":{deployment.get("sandbox_volume_iops") or 3000}' in quoted
+    assert f'"sandbox_throughput":{deployment.get("sandbox_volume_throughput") or 125}' in quoted
     if managed:
         size = len(host["user_data_base64"])
         assert size <= 20800, f"managed {deployment['purchase']} user data has only {21844 - size} characters of headroom"
