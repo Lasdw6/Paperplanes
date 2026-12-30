@@ -17,6 +17,32 @@ enable_guided_disk_release() {
     [[ "$1" == true && "${PP_GUIDED_RELEASE_FINISHED_DISKS:-0}" == 1 ]]
 }
 
+paperplanes_render_hosted_config() {
+    jq --argjson retained "$2" '{
+        management_bind: "127.0.0.1:8081", data_bind: "127.0.0.1:8082",
+        enrollment: {
+            account_id, host_id, data_origin, trust_root_id, retained_disk_limit_mib: $retained,
+            profiles: (.profiles | map({key: .profile_id, value: {revision: .profile_revision, lease: .lease_policy}}) | from_entries)
+        },
+        bootstrap_issuer: "https://paperplanes.sh", root_public_jwk,
+        session_issuer: .data_origin, session_kid: "runtime-session-1", session_key_file: "session.pkcs8",
+        lifecycle_token_file: "lifecycle.tokens.json", customer_delete_token_file: "customer-delete.tokens.json",
+        trust_admin_token_file: "trust-admin.tokens.json", local_operator_token_file: "operator.tokens.json"
+    }' "$1"
+}
+
+paperplanes_data_proxy_location() {
+    cat <<'EOF'
+    location /data/v1/ {
+        proxy_http_version 1.1;
+        proxy_read_timeout 350s;
+        proxy_set_header Host $http_host;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:8082;
+    }
+EOF
+}
+
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 # shellcheck source=deploy/terraform/aws/host/durable_files.sh
@@ -110,17 +136,7 @@ fi
 retained_mib=$(( $(jq -er .sandbox_gib "$config") * 1024 - 8 * 1024 ))
 new_hosted_config=false
 [[ -f "$runtime/hosted.json" ]] || new_hosted_config=true
-jq --argjson retained "$retained_mib" '{
-    management_bind: "127.0.0.1:8081", data_bind: "127.0.0.1:8082",
-    enrollment: {
-        account_id, host_id, data_origin, trust_root_id, retained_disk_limit_mib: $retained,
-        profiles: (.profiles | map({key: .profile_id, value: {revision: .profile_revision, lease: .lease_policy}}) | from_entries)
-    },
-    bootstrap_issuer: "https://paperplanes.sh", root_public_jwk,
-    session_issuer: .data_origin, session_kid: "runtime-session-1", session_key_file: "session.pkcs8",
-    lifecycle_token_file: "lifecycle.tokens.json", customer_delete_token_file: "customer-delete.tokens.json",
-    trust_admin_token_file: "trust-admin.tokens.json", local_operator_token_file: "operator.tokens.json"
-}' "$trust" > "$stage/hosted.json"
+durable_write 0600 "$stage/hosted.json" paperplanes_render_hosted_config "$trust" "$retained_mib"
 
 if [[ "$endpoint" == private ]]; then
     openssl x509 -in "$4" -noout -checkhost "$hostname" | grep -F 'does match certificate' >/dev/null
@@ -148,13 +164,7 @@ server {
     keepalive_time 1h;
     keepalive_timeout 370s;
     client_max_body_size 1m;
-    location /data/v1/ {
-        proxy_http_version 1.1;
-        proxy_read_timeout 350s;
-        proxy_set_header Host \$http_host;
-        proxy_set_header Connection "";
-        proxy_pass http://127.0.0.1:8082;
-    }
+$(paperplanes_data_proxy_location)
     location = /healthz {
         proxy_pass http://127.0.0.1:8080;
     }

@@ -11,10 +11,19 @@ installed_base_matches() {
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 [[ "${1:-}" == --help ]] && {
     echo 'Usage: sudo paperplanes-uninstall --approved --enrollment-revoked'
+    echo '       sudo paperplanes-uninstall --managed-staging --approved FOOTPRINT_SHA256'
     exit
 }
-[[ $EUID == 0 && $# == 2 && $1 == --approved && $2 == --enrollment-revoked ]] ||
-    die 'Obtain human teardown approval and revoke the host enrollment in Settings before uninstalling.'
+managed_footprint=
+if [[ $EUID == 0 && $# == 3 && $1 == --managed-staging && $2 == --approved && "$3" =~ ^[a-f0-9]{64}$ ]]; then
+    managed_footprint="$3"
+else
+    [[ $EUID == 0 && $# == 2 && $1 == --approved && $2 == --enrollment-revoked ]] ||
+        die 'Obtain human teardown approval and revoke the host enrollment in Settings before uninstalling.'
+    if [[ -e /var/lib/pilot-assess-install/runtime-ownership.json || -L /var/lib/pilot-assess-install/runtime-ownership.json ]]; then
+        die 'Use the data center install worker to remove this runtime.'
+    fi
+fi
 
 data=/var/lib/paperplanes
 config=/etc/paperplanes
@@ -66,6 +75,18 @@ PY
 }
 check_sandboxes
 if [[ ! -f "$data/server/runtime.sqlite3" ]]; then check_jails; fi
+
+if [[ -n "$managed_footprint" ]]; then
+    check_jails
+    for unit in paperplanes-server.service paperplanes-node.service paperplanes-node.socket; do
+        state="$(systemctl show --property=ActiveState --value "$unit")" ||
+            die 'Cannot verify the state of the runtime units.'
+        if [[ "$state" != inactive && "$state" != failed ]]; then
+            die 'Stop the owned runtime units through the data center worker before cleanup.'
+        fi
+    done
+    exec python3 /usr/local/sbin/paperplanes-managed-ownership.py remove "$managed_footprint"
+fi
 
 units=(paperplanes-spot.timer paperplanes-spot.service paperplanes-host-ops.timer
     paperplanes-host-ops.service pilot.service paperplanes-server.service

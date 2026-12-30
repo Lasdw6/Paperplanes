@@ -4,7 +4,19 @@ umask 077
 
 usage() {
     echo "Usage: $0 --recover"
+    echo "       $0 --managed-staging XFS_UUID --release vVERSION --release-checksums-sha256 SHA256 --release-artifacts-dir DIRECTORY --token-config HASHES.json --profiles-dir DIRECTORY"
     echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
+}
+
+check_managed_sandbox_mount() {
+    local source type uuid fsroot
+    read -r source type uuid fsroot < <(
+        findmnt --noheadings --raw --mountpoint "$1" --output SOURCE,FSTYPE,UUID,FSROOT
+    ) || return 1
+    [[ "$source" == /dev/* && -b "$source" && "$type" == xfs && "$uuid" == "$2" && "$fsroot" == / ]] ||
+        return 1
+    [[ "$(blkid -p -s UUID -o value -- "$source")" == "$2" ]] || return 1
+    xfs_info "$1" | grep -E '(^|[[:space:]])reflink=1([[:space:],]|$)' >/dev/null
 }
 
 install_storage_dropins() {
@@ -12,6 +24,18 @@ install_storage_dropins() {
     local node_dropin="$unit_dir/paperplanes-node.service.d"
     local server_dropin="$unit_dir/paperplanes-server.service.d"
     install -d -m 0755 "$node_dropin" "$server_dropin"
+    if [[ -n "${managed_staging:-}" ]]; then
+        local sandbox_mount_unit
+        sandbox_mount_unit="$(systemd-escape --path --suffix=mount "$sandbox_dir")"
+        durable_write preserve "$node_dropin/storage.conf" \
+            printf '[Unit]\nBindsTo=%s\nAfter=%s\n\n[Service]\nReadWritePaths=%s\n' \
+            "$sandbox_mount_unit" "$sandbox_mount_unit" "$sandbox_dir" || return 1
+        durable_write preserve "$server_dropin/storage.conf" \
+            printf '[Unit]\nBindsTo=%s\nAfter=%s\nRequiresMountsFor=%s\n' \
+            "$sandbox_mount_unit" "$sandbox_mount_unit" "$state_dir" || return 1
+        sync -- "$unit_dir"
+        return
+    fi
     durable_write preserve "$node_dropin/storage.conf" \
         printf '[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' "$sandbox_dir" "$sandbox_dir" || return 1
     local state_uuid="${4:-}"
@@ -115,8 +139,24 @@ network_setup_concurrency=
 release=
 release_checksums_sha256=
 host_options=0
+managed_staging=
+managed_hosted=
 while (( $# )); do
     case "$1" in
+        --managed-hosted)
+            if (( $# < 2 )) || [[ -n "$managed_hosted" ]]; then usage >&2; exit 2; fi
+            managed_hosted="$2"
+            shift 2
+            ;;
+        --managed-staging)
+            if (( $# < 2 )) || [[ -n "$managed_staging" ||
+                ! "$2" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+                usage >&2
+                exit 2
+            fi
+            managed_staging="$2"
+            shift 2
+            ;;
         --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release|--release-checksums-sha256|--release-artifacts-dir)
             if (( $# < 2 )); then usage >&2; exit 2; fi
             case "$1" in
@@ -152,6 +192,24 @@ if [[ -n "$release_artifacts_dir" ]]; then
         exit 2
     fi
     release_artifacts_dir="$(realpath -- "$release_artifacts_dir")"
+fi
+if [[ -n "$managed_hosted" && ( -z "$managed_staging" || ! -f "$managed_hosted" || -L "$managed_hosted" ) ]]; then
+    echo "The hosted stage requires managed staging and the worker's staged configuration." >&2
+    exit 2
+fi
+if [[ -n "$managed_staging" ]]; then
+    # shellcheck source=install/managed-staging.sh
+    source "$source_dir/install/managed-staging.sh"
+    if [[ ! -d /var/lib/pilot-assess-install || -L /var/lib/pilot-assess-install ||
+          "$(stat -c '%u:%a' /var/lib/pilot-assess-install)" != 0:700 ]]; then
+        echo "Managed staging requires the root worker's protected state directory." >&2
+        exit 2
+    fi
+    if [[ -z "$release_artifacts_dir" || -z "$token_config" || -z "$profiles_dir" ||
+          ( -n "$sandbox_dir" && "$sandbox_dir" != /var/lib/paperplanes-sandboxes ) ]]; then
+        echo "Managed staging requires pinned local artifacts, tokens, profiles and the standard sandbox mount." >&2
+        exit 2
+    fi
 fi
 managed_image=false
 if [[ -z "$rootfs" ]]; then managed_image=true; fi
@@ -207,6 +265,12 @@ if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || ! -d "$sandbox_dir" ||
     exit 2
 fi
 sandbox_dir="$(realpath -- "$sandbox_dir")"
+if [[ -n "$managed_staging" ]] &&
+   { [[ "$sandbox_dir" != /var/lib/paperplanes-sandboxes ]] ||
+     ! check_managed_sandbox_mount "$sandbox_dir" "$managed_staging"; }; then
+    echo "Stage only on the approved, directly mounted XFS filesystem with reflink enabled." >&2
+    exit 2
+fi
 if [[ ! "$sandbox_dir" =~ ^/[a-zA-Z0-9_./-]+$ || "$(stat -c %u "$sandbox_dir")" != 0 ||
       "$(stat -c %d "$sandbox_dir")" == "$(stat -c %d "$state_dir" 2>/dev/null || stat -c %d /var/lib)" ]]; then
     echo "Mount a root-owned sandbox directory on a filesystem separate from SQLite." >&2
@@ -251,6 +315,19 @@ active_jails() {
         return 1
     fi
 }
+if [[ -n "$managed_staging" ]]; then
+    for unit in paperplanes-server.service paperplanes-node.service paperplanes-node.socket; do
+        state="$(systemctl show --property=ActiveState --value "$unit")" || exit 2
+        if [[ "$state" != inactive && "$state" != failed ]]; then
+            echo "Managed staging requires stopped runtime units." >&2
+            exit 2
+        fi
+    done
+    if active_jails; then
+        echo "Managed staging requires an empty runtime." >&2
+        exit 2
+    fi
+fi
 if active_jails; then
     if [[ -z "$release" || -n "$rootfs" || "$host_options" == 1 ||
           ! -f "$data/sandbox-dir" || "$(cat -- "$data/sandbox-dir")" != "$sandbox_dir" ]]; then
@@ -281,7 +358,14 @@ else
     packages+=(build-essential musl-tools)
     if [[ -z "$rootfs" ]]; then packages+=(skopeo umoci xz-utils); fi
 fi
-if (( ! live_upgrade )); then
+if [[ -n "$managed_staging" ]]; then
+    for package in "${packages[@]}" xfsprogs; do
+        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" != installed ]]; then
+            echo "Install the approved package closure before staging the runtime." >&2
+            exit 2
+        fi
+    done
+elif (( ! live_upgrade )); then
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
 fi
@@ -319,7 +403,15 @@ fetch() {
 }
 version="$(jq -er .firecracker.version "$manifest")"
 if (( ! live_upgrade )); then
-    fetch firecracker "$build/firecracker.tgz"
+    if [[ -n "$managed_staging" ]]; then
+        file=firecracker.tgz
+        install -o paperplanes-build -g paperplanes-build -m 0600 -- "$release_artifacts_dir/$file" "$build/$file"
+        sum="$(jq -er '.firecracker.sha256' "$manifest")"
+        printf '%s  %s\n' "$sum" "$build/firecracker.tgz" | sha256sum --check --strict --status ||
+            checksum_failed "Firecracker does not match images/manifest.json"
+    else
+        fetch firecracker "$build/firecracker.tgz"
+    fi
     as_builder tar -xzf "$build/firecracker.tgz" -C "$build"
 fi
 if [[ -n "$release" ]]; then
@@ -421,7 +513,10 @@ else
     install -d -m 0755 "$data" "$data/assets" "$sandbox_dir/base-images"
     install -d -m 0700 "$data/node"
     sync -- "$data" "$sandbox_dir"
-    state_uuid="$(configured_state_uuid "$state_dir")"
+    state_uuid=
+    if [[ -z "$managed_staging" ]]; then
+        state_uuid="$(configured_state_uuid "$state_dir")"
+    fi
     durable_install 0750 "$source_dir/install/state-mount.sh" "$sbin_dir/paperplanes-state-mount"
     install_state_mount_check "$unit_dir" "$state_dir" "$state_uuid"
     if [[ -n "$state_uuid" ]]; then
@@ -430,14 +525,26 @@ else
         systemctl daemon-reload
         bash "$source_dir/install/state-mount.sh" "$state_dir" "$state_uuid"
     fi
-    install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"
-    install -d -m 0750 -g paperplanes "$config" "$config/profiles"
-    sync -- "$state_dir" "$data" "$config" "${config%/*}"
+    if [[ -n "$managed_staging" && -L "$config" ]]; then
+        echo "Managed staging requires a real configuration directory." >&2
+        exit 2
+    fi
+    if [[ -n "$managed_staging" && -d "$config" ]]; then
+        install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"
+        managed_config_profiles "$config"
+        sync -- "$state_dir" "$data" "$config" "${config%/*}"
+    else
+        install -d -m 0750 -o paperplanes -g paperplanes "$state_dir"
+        install -d -m 0750 -g paperplanes "$config" "$config/profiles"
+        sync -- "$state_dir" "$data" "$config" "${config%/*}"
+    fi
     durable_install 0755 "$bin/paperplanes" "$bin_dir/paperplanes"
     durable_install 0755 "$build/release-$version-x86_64/firecracker-$version-x86_64" "$bin_dir/firecracker"
     durable_install 0755 "$build/release-$version-x86_64/jailer-$version-x86_64" "$bin_dir/jailer"
     durable_install 0644 "$build/vmlinux" "$data/assets/linux-x86_64.vmlinux"
-    find "$sandbox_dir/base-images" -maxdepth 1 -type f -uid 0 -name '.rootfs.??????' -delete
+    if [[ -z "$managed_staging" ]]; then
+        find "$sandbox_dir/base-images" -maxdepth 1 -type f -uid 0 -name '.rootfs.??????' -delete
+    fi
 fi
 staged_rootfs="$(mktemp -- "$sandbox_dir/base-images/.rootfs.XXXXXX")"
 cp --reflink=auto --sparse=always -- "$rootfs" "$staged_rootfs"
@@ -468,7 +575,9 @@ if (( live_upgrade )); then
     fi
     prepare_live_upgrade_swap
 fi
-if [[ -e "$base_image" || -L "$base_image" ]]; then
+if [[ -n "$managed_staging" ]]; then
+    managed_ownership publish "$staged_rootfs" "$base_image"
+elif [[ -e "$base_image" || -L "$base_image" ]]; then
     if ! validate_rootfs_base "$base_image" "$base_digest" "$verified_base"; then
         echo "The existing content-addressed base image failed validation." >&2
         exit 1
@@ -485,9 +594,13 @@ fi
 rm -f -- "$staged_rootfs"
 staged_rootfs=
 sync -- "$sandbox_dir/base-images"
-# GNU ln replaces an existing destination with an atomic rename.
-ln -sfnT -- "$base_image" "$data/assets/agent-rootfs.ext4"
-sync -- "$data/assets"
+if [[ -n "$managed_staging" ]]; then
+    managed_publish "$data/assets/agent-rootfs.ext4" stage_managed_symlink "$base_image"
+else
+    # GNU ln replaces an existing destination with an atomic rename.
+    ln -sfnT -- "$base_image" "$data/assets/agent-rootfs.ext4"
+    sync -- "$data/assets"
+fi
 if [[ -f "${candidate:-$build}/upgrade-compat.json" ]]; then
     durable_install 0644 "${candidate:-$build}/upgrade-compat.json" "$data/assets/upgrade-compat.json"
 else
@@ -540,15 +653,21 @@ for profile in "$profiles_dir"/*.json; do
     if [[ ! -e "$target" ]]; then durable_install 0640 "$profile" "$target" -g paperplanes; fi
 done
 
-install -d -m 0755 "$sysctl_dir"
-durable_write preserve "$sysctl_dir/90-paperplanes-forwarding.conf" printf 'net.ipv4.ip_forward = 1\n'
-sync -- "${sysctl_dir%/*}"
-sysctl -q -p "$sysctl_dir/90-paperplanes-forwarding.conf"
-for unit in "$source_dir"/install/*.service "$source_dir/install/paperplanes-node.socket" \
-    "$source_dir/install/paperplanes-host-ops.timer" "$source_dir"/deploy/terraform/aws/host/paperplanes-spot.{service,timer}; do
-    durable_install 0644 "$unit" "$unit_dir/${unit##*/}"
-done
-durable_install 0750 "$source_dir/deploy/terraform/aws/host/spot.sh" "$sbin_dir/paperplanes-spot"
+if [[ -n "$managed_staging" ]]; then
+    for unit in paperplanes-server.service paperplanes-node.service paperplanes-node.socket; do
+        durable_install 0644 "$source_dir/install/$unit" "$unit_dir/$unit"
+    done
+else
+    install -d -m 0755 "$sysctl_dir"
+    durable_write preserve "$sysctl_dir/90-paperplanes-forwarding.conf" printf 'net.ipv4.ip_forward = 1\n'
+    sync -- "${sysctl_dir%/*}"
+    sysctl -q -p "$sysctl_dir/90-paperplanes-forwarding.conf"
+    for unit in "$source_dir"/install/*.service "$source_dir/install/paperplanes-node.socket" \
+        "$source_dir/install/paperplanes-host-ops.timer" "$source_dir"/deploy/terraform/aws/host/paperplanes-spot.{service,timer}; do
+        durable_install 0644 "$unit" "$unit_dir/${unit##*/}"
+    done
+    durable_install 0750 "$source_dir/deploy/terraform/aws/host/spot.sh" "$sbin_dir/paperplanes-spot"
+fi
 durable_install 0644 "$source_dir/install/paperplanes-tmpfiles.conf" "$tmpfiles_dir/paperplanes.conf"
 durable_write 0644 "$data/sandbox-dir" printf '%s\n' "$sandbox_dir"
 if [[ -n "$release" ]]; then
@@ -561,6 +680,23 @@ durable_install 0750 "$source_dir/install/host-ops.py" "$sbin_dir/paperplanes-ho
 for helper in upgrade_compat.py upgrade_node.py release_statement.py; do
     durable_install 0644 "$source_dir/install/$helper" "$sbin_dir/$helper"
 done
+if [[ -n "$managed_staging" ]]; then
+    durable_install 0644 "$source_dir/install/managed-ownership.py" "$sbin_dir/paperplanes-managed-ownership.py"
+    if [[ -n "$managed_hosted" ]]; then
+        # shellcheck source=deploy/terraform/aws/host/enroll.sh
+        source "$source_dir/deploy/terraform/aws/host/enroll.sh"
+        # shellcheck source=install/datacenter-hosted.sh
+        source "$source_dir/install/datacenter-hosted.sh"
+        trust_dir="$(dirname -- "$managed_hosted")"
+        trust_sha="$(jq -er .hosted_trust_sha256 "$managed_hosted")"
+        console_origin="$(jq -er .console_origin "$managed_hosted")"
+        probe_token="$(jq -er .probe_token "$managed_hosted")"
+        probe_digest="$(jq -er .probe_digest "$managed_hosted")"
+        stage_managed_hosted "$trust_dir/hosted-trust.json" "$trust_sha" "$console_origin" "$probe_token" "$probe_digest"
+    fi
+    release_node_lock
+    exit 0
+fi
 systemd-tmpfiles --create "$tmpfiles_dir/paperplanes.conf"
 systemctl daemon-reload
 with_handoff_lock durable_remove "$handoff"
