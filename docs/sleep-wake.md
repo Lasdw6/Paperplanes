@@ -258,8 +258,28 @@ sandboxes wait. A hosted sandbox stops at a node restart, as before.
 
 If the node cannot read a sandbox's records at startup because of an I/O error, it
 does not start, and it does not stop the sandbox or remove its disk. The error in
-the log of `paperplanes-node` names the folder. Damaged records do not stop it:
-the folder is set aside with its disk.
+the log of `paperplanes-node` names the folder. **Until the node starts, all sandboxes
+on the server are without network**, because it takes the network links it manages
+down when it cannot check who owns them. systemd tries again every two seconds, so a
+passing error needs no action. Damaged records do not stop the node: the folder is
+set aside with its disk.
+
+If the error stays, run `journalctl -u paperplanes-node` and `dmesg` to see whether
+the disk is failing. To start the node without that sandbox:
+
+1. Stop the services:
+   `systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node`.
+2. Stop the sandbox's VM, if it still runs. `ID` is the name of the folder:
+   `echo 1 > /sys/fs/cgroup/paperplanes-vms/ID/cgroup.kill`.
+   Its memory is lost, its disk is not.
+3. Move the folder out of `jails/firecracker`, to another place on the same volume. Its
+   disk is `root/rootfs-upper.ext4`. Copy that file if you need the data: once the
+   services run, the API counts the sandbox as gone.
+4. Start the services:
+   `systemctl start paperplanes-node.socket paperplanes-node paperplanes-server`.
+
+If the file system itself is damaged, stop every VM and unmount the volume before
+you repair it.
 
 These guests use a full capture:
 

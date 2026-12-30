@@ -1,6 +1,5 @@
 //! Repeat sleeps that start from a copy of the image the guest woke from.
 use super::*;
-use crate::firecracker::sleep::BEFORE_ENDING_SAVES;
 use crate::firecracker::sleep::{
     ADD_BALLOON, CAPTURE_TIME_USED, CHANGE_LOADED_IMAGE, Capture, FAIL_WAKE_COMMIT,
     FAIL_WAKE_RESUME, FILL_REFLINK_DISK, LAST_CAPTURE, LAST_SAVE_TIMEOUT, PAUSE_COMMIT_TEST,
@@ -8,6 +7,7 @@ use crate::firecracker::sleep::{
     image_bytes_for_test, image_pieces_for_test, keep_sleep_base_for_test,
     write_format_one_for_test,
 };
+use crate::firecracker::sleep::{BEFORE_ENDING_SAVES, BEFORE_PAUSE_TEST};
 use pp_api::power::{IdleSleepRefusal, SleepState};
 use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKey};
 
@@ -1644,6 +1644,48 @@ fn a_large_guest_sleeps_if_what_must_be_saved_fits() {
     exec(&node, id, MARKER);
     drop(vm);
     node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_that_grows_before_its_pause_is_not_saved_too_late() {
+    let fixture = Fixture::from_env();
+    for repeat in [false, true] {
+        let mut node = sleep_enabled_fixture(&fixture);
+        let budget = &mut Arc::get_mut(&mut node).unwrap().limits.disk_budget;
+        // All 2 GiB would take 172 seconds.
+        budget.write_mib_per_sec = NonZeroU32::new(12);
+        budget.write_iops = Some(3000);
+        let (id, vm) = boot(&node, 2048);
+        if repeat {
+            assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+        }
+        let (result, capture) = sleep_with(&node, id, &BEFORE_PAUSE_TEST, || {
+            // The plan is made, so ordinary requests are refused by now.
+            let grow = "mount -o remount,size=90% /dev/shm; head -c 900M /dev/zero >/dev/shm/grown";
+            let request = Request::exec(pp_api::ExecRequest {
+                argv: vec!["/bin/sh".into(), "-ec".into(), grow.into()],
+                timeout_ms: Some(15_000),
+            });
+            let reply = vm.guest(request, Duration::from_secs(18), None).unwrap();
+            assert!(
+                matches!(&reply, Reply::Exec(reply) if reply.result.exit_code == 0),
+                "{reply:?}"
+            );
+        });
+        assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+        // It stopped before the save.
+        assert_eq!(capture, None);
+        assert_clean_after_refusal(&node, id, &vm);
+        assert_eq!(
+            vm.state(CreateCheck::default(), Duration::from_secs(1))
+                .unwrap(),
+            "Running"
+        );
+        exec(&node, id, MARKER);
+        drop(vm);
+        node.delete(id).unwrap();
+    }
 }
 
 // Leaves no room for even one small file.

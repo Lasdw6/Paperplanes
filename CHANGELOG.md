@@ -16,7 +16,11 @@
   sandboxes wait for it, also when the disk is full. If its VM process died as
   well, it keeps its disk, even if the node cannot record that yet.
 - An I/O error on a sandbox's sleep journal at startup no longer stops a running
-  sandbox. The node does not start until the file can be read, and names it.
+  sandbox. The node does not start until the file can be read, and names it. Until
+  then, all sandboxes on the server are without network. systemd now keeps trying
+  without a limit. `docs/sleep-wake.md` explains how to repair the folder.
+- A running sandbox is no longer stopped when only the start or the end of an attempt
+  to sleep could not be recorded.
 - A sandbox that cannot sleep because saving its memory would pause it for more
   than 120 seconds says so. A sandbox with up to 3 GiB of memory is no longer
   refused for memory it never touched, or that a repeat sleep need not save. Above

@@ -53,7 +53,7 @@ pub(super) struct SaveRates {
 impl SaveRates {
     // `sequential` is the part of the time that the same bytes would have taken
     // as one sequential write.
-    fn record(&mut self, mib: u64, elapsed: Duration, sequential: f64, at: Instant) {
+    fn speed(mib: u64, elapsed: Duration, sequential: f64) -> u64 {
         // Fixed sync costs dominate a small save and say little about disk
         // throughput. A slow disk still shows in the remaining time.
         let writing = if mib < MIN_SAVE_SAMPLE_MIB {
@@ -62,14 +62,18 @@ impl SaveRates {
             elapsed
         };
         let millis = writing.mul_f64(sequential).as_millis().max(1);
-        let rate = (u128::from(mib) * 1000 / millis).clamp(1, u128::from(u64::MAX));
+        (u128::from(mib) * 1000 / millis).clamp(1, u128::from(u64::MAX)) as u64
+    }
+
+    fn record(&mut self, mib: u64, elapsed: Duration, sequential: f64, at: Instant) {
+        let rate = Self::speed(mib, elapsed, sequential);
         let known = self.rate(mib, at).min(INITIAL_SAVE_MIB_PER_SEC);
-        if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= u128::from(known)) {
+        if mib == 0 || (mib < MIN_SAVE_SAMPLE_MIB && rate >= known) {
             return;
         }
         let sample = SaveRate {
             at,
-            mib_per_sec: rate as u64,
+            mib_per_sec: rate,
             image_mib: mib,
         };
         let large = (mib >= MIN_SAVE_SAMPLE_MIB).then_some(&mut self.large);
@@ -81,8 +85,13 @@ impl SaveRates {
         }
     }
 
-    // A sandbox that may write less than the volume allows shows its own limit,
-    // which says nothing about saves of the others.
+    // A sandbox that may write less than the volume allows usually shows its own
+    // limit, which says nothing about saves of the others. A speed well below that
+    // limit does show a slow volume.
+    fn shows_volume(own_limit: u32, volume_limit: u32, speed: Option<u64>) -> bool {
+        own_limit >= volume_limit || speed.is_some_and(|speed| speed < u64::from(own_limit) * 3 / 4)
+    }
+
     fn saved(
         &mut self,
         own_limit: u32,
@@ -92,13 +101,12 @@ impl SaveRates {
         sequential: f64,
         at: Instant,
     ) {
-        if own_limit >= volume_limit {
+        let speed = Self::speed(mib, elapsed, sequential);
+        if Self::shows_volume(own_limit, volume_limit, Some(speed)) {
             self.record(mib, elapsed, sequential, at);
         }
     }
 
-    // A save that ran out of time well below the sandbox's own limit does show a
-    // slow volume.
     fn ran_out_of_time(
         &mut self,
         own_limit: u32,
@@ -107,9 +115,7 @@ impl SaveRates {
         reached: Option<u64>,
         now: Instant,
     ) {
-        if own_limit >= volume_limit
-            || reached.is_none_or(|reached| reached < u64::from(own_limit) * 3 / 4)
-        {
+        if Self::shows_volume(own_limit, volume_limit, reached) {
             self.failed(image_mib, reached, now);
         }
     }
@@ -938,6 +944,7 @@ thread_local! {
     pub(super) static SLOW_REFLINK: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     pub(super) static FILL_REFLINK_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static ADD_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BEFORE_PAUSE_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static PAUSE_REFLINK_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static CAPTURE_TIME_USED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static CHANGE_LOADED_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2989,6 +2996,11 @@ impl Firecracker {
             // The budget decides whether to start. A slower disk may then use
             // more time, up to what the lease leaves.
             let pause_limit = pause_limit(lease_left);
+            #[cfg(test)]
+            if let Some(gate) = BEFORE_PAUSE_TEST.with(|slot| slot.borrow_mut().take()) {
+                gate.entered.send(()).unwrap();
+                gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
             paused_since = Some(Instant::now());
             vm.checkpoint_api(CheckpointCall::Pause, CreateCheck::default())
                 .map_err(capture_error)?;
@@ -3017,7 +3029,7 @@ impl Firecracker {
             let pause = match capture {
                 Capture::Full => full_pause,
                 Capture::Fresh => fresh_pause(full_pause, now_mib, save, read),
-                Capture::OnBase => pause_budget,
+                Capture::OnBase => vm.repeat_work(now_mib).pause(save, read),
             };
             if pause > pause_budget.max(pause_limit) {
                 return Err(VmmError::SleepBusy);
@@ -4174,10 +4186,13 @@ impl Firecracker {
 
     // The delete handshake holds the lifecycle lock. Unpublish an unfinished
     // wake before final backup so delete never has to wait for its uplink.
-    // The same goes for a save that the last node process left behind.
+    // The same goes for a save that the last node process left behind, or whose end
+    // could not be recorded.
     pub(super) fn stop_transition_for_delete(&self, vm: &Machine) -> Result<(), VmmError> {
-        if vm.finishing_save.load(Ordering::Acquire)
-            && let Ok(Some(mut journal)) = read_journal(&vm.directory)
+        if let Ok(Some(mut journal)) = read_journal(&vm.directory)
+            && (vm.finishing_save.load(Ordering::Acquire)
+                || vm.sleep_state() == Some(SleepState::Sleeping)
+                    && journal.phase == Phase::Capturing)
         {
             // A killed Firecracker exits once the disk has what it wrote so far.
             // Its guest is gone then, so an owner who has to ask again succeeds.
@@ -4281,8 +4296,22 @@ impl Firecracker {
             self.settle_departed_wake(vm, &mut journal)
                 .map_err(driver_error)?;
         } else if !vm.releases_compute() {
-            if journal.phase == Phase::Awake && vm.alive().map_err(driver_error)? {
-                // The guest runs, and only the end of its attempt to sleep failed.
+            // The guest runs, and only the start or the end of its attempt to sleep
+            // failed. An error here makes the reaper try again.
+            if vm.alive().map_err(driver_error)?
+                && (journal.phase == Phase::Awake
+                    || journal.phase == Phase::Capturing
+                        && retry_sleep_check(Duration::from_secs(3), |remaining| {
+                            vm.saving_state(remaining)
+                        })
+                        .is_ok_and(|state| state == "Running"))
+            {
+                if journal.phase == Phase::Capturing {
+                    discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(driver_error)?;
+                    journal.phase = Phase::Awake;
+                    journal.forget_memory();
+                    journal.save(&vm.directory).map_err(driver_error)?;
+                }
                 vm.set_sleep_state(None);
                 vm.admit_guests();
                 return Ok(false);
@@ -4859,10 +4888,15 @@ mod tests {
         // 1,040 MiB at 40 MiB/s, on a volume that does 500.
         rates.saved(40, 500, 1_040, Duration::from_secs(26), 1.0, now);
         rates.ran_out_of_time(40, 500, 1_040, Some(38), now);
+        // Nobody knows how fast this one was.
+        rates.ran_out_of_time(40, 500, 1_040, None, now);
         assert_eq!(rates.rate(1_040, now), 500);
         // The volume gave it far less than it may use.
         rates.ran_out_of_time(40, 500, 1_040, Some(12), now);
         assert_eq!(rates.rate(1_040, now), 12);
+        let mut rates = SaveRates::default();
+        rates.saved(40, 500, 1_040, Duration::from_secs(52), 1.0, now);
+        assert_eq!(rates.rate(1_040, now), 20);
         let mut rates = SaveRates::default();
         rates.saved(500, 500, 1_040, Duration::from_secs(26), 1.0, now);
         assert_eq!(rates.rate(1_040, now), 40);
@@ -5218,6 +5252,55 @@ mod tests {
             assert!(vm.alive().unwrap(), "{restarted}");
             assert_eq!(vm.sleep_state(), None);
             assert_eq!(vm.guest_operations.load(Ordering::Acquire), 0);
+            vm.terminate_process().unwrap();
+        }
+    }
+
+    // The journal says that a save began. Either the guest was never paused, or it
+    // runs again and the cleanup failed.
+    #[test]
+    fn a_running_guest_is_not_stopped_for_a_leftover_save() {
+        use std::io::Write;
+        for deleted in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (node, _, vm) =
+                node_with_awake_journal(root.path(), Command::new("sleep").arg("30"));
+            let listener =
+                std::os::unix::net::UnixListener::bind(vm.root().join("api.sock")).unwrap();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let _ = stream.read(&mut [0; 1024]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\n{\"state\":\"Running\"}",
+                    );
+                }
+            });
+            let mut journal = read_journal(&vm.directory).unwrap().unwrap();
+            journal.phase = Phase::Capturing;
+            journal.save(&vm.directory).unwrap();
+            let image = vm.root().join(SLEEP_MEMORY);
+            vm.set_sleep_state(Some(SleepState::Sleeping));
+            vm.guest_operations.store(BLOCK_GUESTS, Ordering::Release);
+            // This cannot be cleaned up yet.
+            fs::create_dir(&image).unwrap();
+            assert!(node.expire_sleep(&vm).is_err());
+            assert!(vm.alive().unwrap());
+            assert_eq!(vm.sleep_state(), Some(SleepState::Sleeping));
+            fs::remove_dir(&image).unwrap();
+            if deleted {
+                node.stop_transition_for_delete(&vm).unwrap();
+                assert!(!vm.alive().unwrap());
+                assert_eq!(vm.sleep_state(), Some(SleepState::Failed));
+                continue;
+            }
+            fs::write(&image, b"unfinished").unwrap();
+            node.expire_sleep(&vm).unwrap();
+            assert!(vm.alive().unwrap());
+            assert!(!image.exists());
+            assert_eq!(vm.sleep_state(), None);
+            assert_eq!(vm.guest_operations.load(Ordering::Acquire), 0);
+            assert!(!keeps_jail(&vm.directory).unwrap());
             vm.terminate_process().unwrap();
         }
     }
