@@ -73,6 +73,15 @@ class ManagedOwnershipTest(unittest.TestCase):
         self.assertFalse(self.installed.is_symlink())
         self.assertEqual(self.staged.read_text(), "original")
 
+    def test_removal_can_continue_after_its_folder_is_gone(self):
+        folder = self.directory / "folder"
+        folder.mkdir()
+        self.ledger.publish(self.staged, folder / "installed")
+        footprint = self.ledger.footprint()
+        self.assertEqual(self.ledger.remove(footprint), [])
+        folder.rmdir()
+        self.assertEqual(MANAGED.Ledger(self.ledger_file).remove(footprint), [])
+
     def test_identical_replacement_is_preserved(self):
         self.ledger.publish(self.staged, self.installed)
         footprint = self.ledger.footprint()

@@ -46,7 +46,8 @@ def postimage(path):
     except FileNotFoundError:
         return None
     mode = stat.S_IMODE(info.st_mode)
-    stamp = {"device": info.st_dev, "inode": info.st_ino, "uid": info.st_uid, "gid": info.st_gid, "mode": mode}
+    # Device numbers can change between boots, so they are not part of the record.
+    stamp = {"inode": info.st_ino, "uid": info.st_uid, "gid": info.st_gid, "mode": mode}
     if stat.S_ISLNK(info.st_mode):
         return {**stamp, "kind": "symlink", "target": os.readlink(path)}
     if not stat.S_ISREG(info.st_mode):
@@ -155,6 +156,9 @@ class Ledger:
             try:
                 path = secure_path(key)
                 current = postimage(path)
+            except FileNotFoundError:
+                # An earlier attempt also removed the folder.
+                current = None
             except (OSError, ValueError):
                 preserved.append(key)
                 continue
