@@ -140,16 +140,16 @@ remove_runtime() {
         sysctl -q -w "net.ipv4.ip_forward=$(recorded ip_forward)"
         if recorded directories | grep -Fxq /var/lib/paperplanes; then
             # State the runtime itself creates. Anything else in these folders is kept.
-            rm -f -- /var/lib/paperplanes/server/runtime.sqlite3 /var/lib/paperplanes/server/runtime.sqlite3-wal \
-                /var/lib/paperplanes/server/runtime.sqlite3-shm /var/lib/paperplanes/installer.lock \
-                /var/lib/paperplanes/node/node.lock
+            rm -f -- /var/lib/paperplanes/server/runtime.sqlite3{,-wal,-shm,.lock} \
+                /var/lib/paperplanes/installer.lock \
+                /var/lib/paperplanes/node/{node.lock,node-boot.json,installer.lock,upgrade-handoff.lock}
         fi
     fi
-    if mountpoint -q "$mount_dir"; then
-        for name in base-images jails snapshots; do
-            if [[ -d "${mount_dir:?}/${name:?}" ]]; then
-                rmdir -- "${mount_dir:?}/${name:?}" || preserved=1
-            fi
+    # The uninstaller has proved that no sandbox is left before this point. Setup created
+    # this filesystem, and these are the folders the runtime itself makes on it.
+    if (( preserved == 0 )) && mountpoint -q "$mount_dir"; then
+        for name in base-images jails snapshots warm-snapshots retained launch-assets; do
+            rm -rf --one-file-system -- "${mount_dir:?}/${name:?}"
         done
     fi
     return "$preserved"

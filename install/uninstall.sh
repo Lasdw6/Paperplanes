@@ -85,7 +85,8 @@ if [[ -n "$managed_footprint" ]]; then
             die 'Stop the owned runtime units through the data center worker before cleanup.'
         fi
     done
-    exec python3 /usr/local/sbin/paperplanes-managed-ownership.py remove "$managed_footprint"
+    # The installed copy is one of the files being removed, so a retry needs this one.
+    exec python3 "$(dirname -- "${BASH_SOURCE[0]}")/managed-ownership.py" remove "$managed_footprint"
 fi
 
 units=(paperplanes-spot.timer paperplanes-spot.service paperplanes-host-ops.timer
