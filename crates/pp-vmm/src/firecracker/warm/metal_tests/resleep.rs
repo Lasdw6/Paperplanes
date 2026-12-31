@@ -1662,7 +1662,8 @@ fn a_guest_that_grows_before_its_pause_is_not_saved_too_late() {
         }
         let (result, capture) = sleep_with(&node, id, &BEFORE_PAUSE_TEST, || {
             // The plan is made, so ordinary requests are refused by now.
-            let grow = "mount -o remount,size=90% /dev/shm; head -c 900M /dev/zero >/dev/shm/grown";
+            let grow =
+                "mount -o remount,size=90% /dev/shm; head -c 1100M /dev/zero >/dev/shm/grown";
             let request = Request::exec(pp_api::ExecRequest {
                 argv: vec!["/bin/sh".into(), "-ec".into(), grow.into()],
                 timeout_ms: Some(15_000),
