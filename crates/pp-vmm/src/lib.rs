@@ -309,8 +309,8 @@ pub enum VmmError {
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,
-    #[error("sandbox could not start from disk after three attempts")]
-    ColdWakeExhausted,
+    #[error("sandbox could not start from disk, next try in {} seconds", left.as_secs())]
+    DiskStartResting { left: std::time::Duration },
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
     #[error("sleep checkpoint format or guest protocol is incompatible with this runtime")]
@@ -367,6 +367,18 @@ pub struct PlacementLease {
     pub boot_id: Uuid,
     pub lease: VmLease,
     pub maximum_expires_at_ms: u64,
+}
+
+/// What the owner knows about a sandbox that it keeps on this machine after a reboot.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct KeptPlacement {
+    pub generation: u64,
+    /// The latest end that its lease may ever get.
+    #[serde(default)]
+    pub lease_maximum_ms: Option<u64>,
+    /// Runs after its next start, unless its last sleep saved a command.
+    #[serde(default)]
+    pub on_wake: Option<pp_profile::OnWake>,
 }
 
 pub enum PlacementPreparation {
@@ -447,6 +459,11 @@ pub fn hosted_memory_mib(resources: &pp_profile::Resources) -> u64 {
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
+    /// Whether a create can use its image at once. After its start, a node first has
+    /// to read the whole image.
+    fn image_checked(&self, _config: &MachineConfig) -> bool {
+        true
+    }
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
     fn create_checked(
         &self,
@@ -621,10 +638,10 @@ pub trait Vmm: Send + Sync {
         Ok(true)
     }
 
-    /// Keep a hosted sandbox that slept through a host reboot. Its saved memory
-    /// is dropped and the next wake starts from disk. `false` means nothing
-    /// sleeps here that could be kept.
-    fn keep_sleeping_placement(&self, _id: Uuid, _generation: u64) -> Result<bool, VmmError> {
+    /// Keep a hosted sandbox that slept through a host reboot, or that was awake
+    /// before it. Any saved memory is dropped and the next wake starts from disk.
+    /// `false` means nothing sleeps here that could be kept.
+    fn keep_sleeping_placement(&self, _id: Uuid, _kept: KeptPlacement) -> Result<bool, VmmError> {
         Ok(false)
     }
 

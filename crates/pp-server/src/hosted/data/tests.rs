@@ -557,6 +557,58 @@ fn boot_confirmation_fences_data_until_the_current_boot_is_acknowledged() {
     assert_eq!(failure.3.as_deref(), Some("waiting_for_boot_confirmation"));
     assert!(store.confirm_placement(&grant.target, current).unwrap());
     assert!(live_record(&store, &grant.target, EPOCH * 1000).is_ok());
+
+    // After a reboot, a sandbox that ended gets a final answer, unless the control
+    // plane may still have it elsewhere.
+    let code = |store: &Store, now| live_record(store, &grant.target, now).err().unwrap().1;
+    let ended = u64::MAX / 2;
+    let earlier = Uuid::new_v4();
+    store.confirm_placement(&grant.target, earlier).unwrap();
+    assert_eq!(code(&store, ended), DataFailure::EXPIRED.1);
+    store.mark_sandbox_dead(grant.target.sandbox_id).unwrap();
+    assert_eq!(code(&store, EPOCH * 1000), DataFailure::HIDDEN.1);
+    store
+        .require_boot_confirmation(&grant.target.account_id, &grant.target.host_id)
+        .unwrap();
+    let failure = live_record(&store, &grant.target, EPOCH * 1000)
+        .err()
+        .unwrap();
+    assert_eq!(failure.3.as_deref(), Some("waiting_for_boot_confirmation"));
+}
+
+#[test]
+fn a_protected_sandbox_never_waits_for_a_boot_confirmation() {
+    // No hosted request can set `ppr.ignore`: create, patch and placement refuse it. A
+    // sandbox that has it anyway is hidden from this API, in every boot.
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let mut store = Store::in_memory("local").unwrap();
+    seed(&mut store, &fixtures, &grant.target, None, EPOCH * 1000);
+    let mut record = store.hosted_record(&grant.target).unwrap().unwrap();
+    record
+        .sandbox
+        .metadata
+        .insert("ppr.ignore".into(), "yes".into());
+    let mutation = pp_store::HostedMutation {
+        account_id: &grant.target.account_id,
+        host_id: &grant.target.host_id,
+        purpose: "local-test",
+        resource: "",
+        id: "mark-protected",
+        fingerprint: b"test",
+    };
+    store
+        .save_hosted_patch(mutation, &json!({}), Some(&record))
+        .unwrap();
+    let code = |store: &Store| {
+        let failure = live_record(store, &grant.target, EPOCH * 1000).err();
+        failure.unwrap().1
+    };
+    assert_eq!(code(&store), DataFailure::HIDDEN.1);
+    store
+        .confirm_placement(&grant.target, Uuid::new_v4())
+        .unwrap();
+    assert_eq!(code(&store), DataFailure::HIDDEN.1);
 }
 
 #[test]
@@ -795,6 +847,16 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     }
     let off = sleep_failure(pp_vmm::VmmError::SleepUnavailable.into());
     assert_eq!((off.0, off.1), (StatusCode::CONFLICT, "sleep_unavailable"));
+    let resting = pp_vmm::VmmError::DiskStartResting {
+        left: Duration::from_millis(119_500),
+    };
+    let resting = DataFailure::from(resting).into_response();
+    assert_eq!(resting.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resting.headers()[header::RETRY_AFTER], "120");
+    assert_eq!(
+        resting.headers()["x-paperplanes-queue-reason"],
+        "disk_start_failed"
+    );
     assert!(state.active.lock().unwrap().is_empty());
     let check = |status, code, retry| {
         let app = app.clone();
@@ -1118,7 +1180,7 @@ fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
         .collect::<Vec<_>>();
     assert!(matches!(
         WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT),
-        Err(DataFailure(_, "guest_queue_timeout", _, _))
+        Err(DataFailure(_, "guest_queue_timeout", ..))
     ));
     drop(first.pop());
     first.push(WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT).unwrap());

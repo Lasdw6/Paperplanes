@@ -34,7 +34,7 @@ const DISK_SLEEPERS: &str = "
         FOREIGN KEY (account_id, sandbox_id) REFERENCES sandboxes(account_id, id) ON DELETE CASCADE
     ) STRICT;";
 
-fn exists(db: &Connection, table: &str) -> Result<bool, StoreError> {
+pub(super) fn exists(db: &Connection, table: &str) -> Result<bool, StoreError> {
     Ok(db
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",

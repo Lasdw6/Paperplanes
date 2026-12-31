@@ -60,6 +60,8 @@ EOF
 
     # Pilot refuses customer creates on a host with this file until activation.
     durable_write 0644 "$pilot_dir/datacenter-host" printf 'paperplanes.datacenter-host.v1\n' || return 1
+    # A server with a Paperplanes address already runs its own proxy, which also answers the probe.
+    if jq -e '.managed_address == true' "$settings" >/dev/null; then return 0; fi
     durable_write 0644 "$config/datacenter-probe.conf" cat <<EOF || return 1
 location = /.well-known/paperplanes-install/$probe_token {
     default_type text/plain;

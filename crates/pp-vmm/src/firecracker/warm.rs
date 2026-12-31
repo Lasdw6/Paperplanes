@@ -57,7 +57,8 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
 const WAKE_BACKGROUND_WAIT: Duration = Duration::from_secs(2);
 const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 // Bump when the retained clone, snapshot, or initialization contract changes.
-const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 1;
+// Version 2 hides AMX. Machines prepared before that are replaced, see `amx.rs`.
+const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
 
 impl ProfileSlot {
     fn available_cache(&self) -> Option<std::sync::MutexGuard<'_, ProfileCache>> {

@@ -9,9 +9,45 @@
 - A sandbox can run a command after every wake. Set `on_wake` when you create it or
   in its profile. The command knows whether the sandbox kept its memory or started
   from disk, and its result shows in the sandbox's power status.
-- A hosted sandbox that was asleep during a host reboot stays asleep when its
-  placement is confirmed. Its next request starts it from disk and says so.
-  Before, it was stopped and needed a new placement.
+- Hosted sandboxes work again after a host reboot when the control plane never sends
+  placement orders, as with released Pilots. They keep their IDs and files, and the
+  next request starts them from disk. Since alpha.26 every request got
+  `waiting_for_boot_confirmation` forever. After its first valid signed order, a
+  control plane has to confirm each reboot, as before.
+- A hosted sandbox that was awake during a host reboot is no longer archived. Like one
+  that was asleep, it starts from disk at its next request and says so, also when
+  the placement is confirmed. Sandboxes that were awake when a server rebooted on an
+  earlier release stay stopped: requests get a 404, and their disks stay until
+  they are deleted.
+- `GET /hosted/v1/features?placement=1` tells the control plane whether this server
+  waits for a confirmation after a reboot.
+- A hosted sandbox whose VM ends because the server shuts down is no longer taken for
+  one that exited by itself. Depending on timing, a normal reboot archived it as
+  `stopped`. A VM that really exits is now archived about a second later than before.
+- A hosted create that failed only answers with reasons from the published contract.
+  Since alpha.27 one that ran out of time answered `deadline_exceeded`, which released
+  Pilots refuse, so customers saw `result_unavailable`. It now answers
+  `readiness_failed`, also for creates that alpha.27 saved. The log keeps the exact
+  reason.
+- After a start, a server reads its whole sandbox image before it can start one. Until
+  then it reports no free places, and a hosted create gets a retryable 503 and leaves
+  no failed attempt behind. Before, it was accepted and then ran out of time. If the
+  check takes more than five minutes, the health report says so.
+- The same goes for a hosted restore, and a sandbox that moves to this server keeps
+  its order pending. Before, both could fail for good.
+- A hosted restore that arrives during a backup gets a retryable 503 and leaves no
+  failed attempt behind, and the next scheduled backup lets it go first. Before, it
+  failed for good. After a host reboot this was likely, because the server backs up
+  its sandboxes one after another.
+- On a full server, a request to a sleeping sandbox waits up to 30 seconds for room,
+  as intended, and its 503 then says `no_room`. Since alpha.27 it got
+  `wake_unavailable` at once.
+- A hosted sandbox that failed to start from disk three times is no longer given up
+  until someone wakes it. It rests for 1, 2, 5 and then 15 minutes, and the first
+  request after each rest tries once more. The 503 `disk_start_failed` says in
+  `Retry-After` when that is. An explicit wake still starts at once.
+- An expired hosted sandbox says that it expired after a host reboot. Before, it asked
+  to try again.
 - After a host reboot, waking a standalone sandbox without
   `"allow_memory_loss":true` now asks for that consent. Before, the error spoke of a
   placement confirmation.
@@ -69,6 +105,16 @@
 - A sandbox prepared in advance is no longer thrown away when a busy server stalls
   just before it sends the start request. The request is sent again. Before, the
   create started another sandbox and took longer.
+- New sandboxes no longer see AMX, the matrix instructions of recent Intel
+  processors. With Firecracker 1.14.1, a program that first used AMX in a sandbox
+  that was prepared ahead, woken or restored could silently get wrong results.
+  Programs that ask for AMX now hear that it is not available and use other
+  instructions, so results are correct. AMX stays hidden until Firecracker is
+  upgraded. On virtual servers with AMX, starts and some memory-heavy work are
+  slightly slower. Prepared sandboxes are rebuilt after the update. Sandboxes made
+  before it still see AMX, also after a wake, until they start from disk. Recreate
+  them if they run AI or heavy maths software.
+  Going back to alpha.27 brings the fault back.
 
 ## v0.1.0-alpha.27
 

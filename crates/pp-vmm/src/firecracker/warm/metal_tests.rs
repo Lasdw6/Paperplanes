@@ -1,4 +1,5 @@
 mod admission;
+mod amx;
 mod copy;
 mod crowd;
 mod disk_sleep;
@@ -2776,7 +2777,7 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
                 ));
             }
         } else {
-            assert!(!vmm.keep_sleeping_placement(id, 1).unwrap());
+            assert!(!vmm.keep_sleeping_placement(id, reboot::first()).unwrap());
             assert!(matches!(
                 vmm.wake(id, false),
                 Err(VmmError::WakeMemoryLossRequired)
@@ -2797,7 +2798,8 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
     let _reaper = vmm.start_exit_reaper().unwrap();
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
-    vmm.install_hosted_lease(id, 120, 180).unwrap();
+    vmm.install_hosted_lease(id, 600, 900).unwrap();
+    exec(&vmm, id, "echo kept >/root/on-disk; sync");
     sleep_when_ready(&vmm, id, sleep_policy());
     let vm = vmm.machine(id).unwrap();
     fs::remove_file(vm.root().join("sleep-memory")).unwrap();
@@ -2807,15 +2809,55 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
         assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
         thread::sleep(retry);
     }
-    assert!(matches!(
-        vmm.wake(id, true),
-        Err(VmmError::ColdWakeExhausted)
-    ));
+    let rests = |vmm: &Firecracker, seconds: u64| match vmm.wake(id, true) {
+        Err(VmmError::DiskStartResting { left }) => {
+            assert!(
+                left.as_secs() <= seconds && left.as_secs() + 30 >= seconds,
+                "{left:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    };
+    let journal = vm.directory.join("sleep.json");
+    let change = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        edit(&mut record);
+        fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
+    };
+    // The pause ends here without waiting for it.
+    let end_pause =
+        || change(&|record| record["retry_cold_at_ms"] = crate::unix_millis().unwrap().into());
+    rests(&vmm, 60);
+    end_pause();
+    // One more try, and a longer pause.
+    rests(&vmm, 120);
     crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(false));
-    assert!(matches!(
-        vmm.wake(id, true),
-        Err(VmmError::ColdWakeExhausted)
-    ));
+    // The disk is fine now, but the pause holds, also after the node restarted.
+    rests(&vmm, 120);
+    drop(vm);
+    drop(_reaper);
+    assert!(Arc::into_inner(vmm).is_some());
+    // A node that dies during a start leaves this phase. The try still counts.
+    change(&|record| record["phase"] = "waking".into());
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    rests(&vmm, 120);
+    end_pause();
+    assert!(!vmm.wake(id, true).unwrap());
+    assert_eq!(exec(&vmm, id, "cat /root/on-disk"), "kept\n");
+
+    // An explicit wake does not wait for the pause. The count began again.
+    sleep_when_ready(&vmm, id, sleep_policy());
+    let vm = vmm.machine(id).unwrap();
+    fs::remove_file(vm.root().join("sleep-memory")).unwrap();
+    crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(true));
+    for retry in [Duration::from_secs(1), Duration::from_secs(2)] {
+        assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+        thread::sleep(retry);
+    }
+    rests(&vmm, 60);
+    crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(false));
     assert!(!vm.alive().unwrap());
     assert!(!vmm.wake_managed(id, true).unwrap());
     for _ in 0..2 {

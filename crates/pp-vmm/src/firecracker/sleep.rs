@@ -675,7 +675,7 @@ fn zero_scan_deadline(pause_limit: Duration, verify: Duration, save: Duration) -
 }
 
 #[cfg(test)]
-fn checkpoint_test_fault(point: &str) {
+pub(super) fn checkpoint_test_fault(point: &str) {
     if std::env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok(point) {
         std::process::exit(72);
     }
@@ -778,7 +778,7 @@ impl SleepLease {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Compatibility {
+pub(super) struct Compatibility {
     boot_id: Uuid,
     host_kernel: String,
     vmm: SnapshotMetadata,
@@ -828,6 +828,23 @@ impl Compatibility {
             guest_kernel: FileStamp::read(&root.join(KERNEL))?,
         })
     }
+}
+
+// For a sandbox without saved memory. Nothing of it has to match at the next wake.
+pub(super) fn disk_compatibility(
+    boot_id: Uuid,
+    metadata: &SnapshotMetadata,
+    firecracker: &Path,
+    record: &MachineRecord,
+) -> io::Result<Compatibility> {
+    Compatibility::current(
+        boot_id,
+        metadata,
+        firecracker,
+        &record.root,
+        Some(DENSE_CHECKPOINT_FORMAT),
+        record.config.image.agent_protocol,
+    )
 }
 
 fn require_wake_format(compatibility: &Compatibility, guest_protocol: u32) -> Result<(), VmmError> {
@@ -1079,6 +1096,16 @@ fn guest_wake_attempts_zero(attempts: &u8) -> bool {
 }
 
 impl Journal {
+    fn count_disk_start(&mut self, now: u64) {
+        self.cold_attempts = self.cold_attempts.saturating_add(1);
+        self.rest_after_disk_start(now);
+    }
+
+    fn rest_after_disk_start(&mut self, now: u64) {
+        let pause = pause_after_disk_starts(self.cold_attempts).as_millis() as u64;
+        self.retry_cold_at_ms = now.saturating_add(pause);
+    }
+
     fn resumes_checkpoint(&self) -> bool {
         self.phase == Phase::Waking && self.resume_checkpoint && self.memory_bytes != 0
     }
@@ -1277,6 +1304,89 @@ pub(super) fn recover(
 
 // A guest can die after `recover` found it alive. It parks as well: the API takes
 // a sandbox that the node does not list for a deleted one and removes its disk.
+/// Keeps the hosted sandboxes that were awake when the machine went down. Their
+/// memory is gone and their folders still hold their disks, so each one is
+/// recorded as asleep without memory. It keeps its ID, and once its owner may use
+/// it here its next request starts it from disk. Nothing starts now.
+///
+/// Everything else stays in `departed`, which archives it: a lease that ended, a
+/// launch that did not finish or was fenced, and a record that does not add up.
+pub(super) fn park_after_reboot(
+    instances: &Path,
+    state: &Path,
+    boot_id: Uuid,
+    mut taken: HashSet<u16>,
+    departed: &mut Vec<Uuid>,
+    compatibility: impl Fn(&MachineRecord) -> io::Result<Compatibility>,
+) {
+    if crate::retained_cutover_held() {
+        return;
+    }
+    departed.retain(|&physical| {
+        let directory = instances.join(physical.to_string());
+        let parked = (|| {
+            let Some((id, earlier, lease, started_ms)) =
+                retained::lease_from_earlier_boot(&directory, boot_id)?
+            else {
+                return Ok(false);
+            };
+            let record: MachineRecord = read_json(&directory.join("vm.json"))?;
+            validate_machine_record(&directory, physical, &record)?;
+            if record.owner != Some(MachineOwner::Sandbox(id))
+                || !super::placement::launch_stands(state, id)?
+                || !taken.insert(record.slot)
+            {
+                return Ok(false);
+            }
+            let previous = read_journal(&directory)?.filter(|journal| journal.id == id);
+            let window = leases::LeaseWindow::before_reboot(started_ms, lease)?;
+            let mut journal = Journal {
+                id,
+                phase: Phase::Asleep,
+                compatibility: compatibility(&record)?,
+                memory_bytes: 0,
+                stored_memory_bytes: None,
+                pause_ms: 0,
+                mapped_mib: 0,
+                original_disk_mib: Some(
+                    previous
+                        .as_ref()
+                        .and_then(|journal| journal.original_disk_mib)
+                        .map_or_else(|| super::adopted_disk_mib(&record), Ok)?,
+                ),
+                state_bytes: 0,
+                boot: previous.as_ref().map_or(1, |journal| journal.boot),
+                asleep_until_ms: u64::MAX,
+                digests: None,
+                parked_at_ms: previous.as_ref().and_then(|journal| journal.parked_at_ms),
+                lease: Some(SleepLease {
+                    lease,
+                    window,
+                    boot_ms: 0,
+                }),
+                cold_attempts: 0,
+                retry_cold_at_ms: 0,
+                resume_checkpoint: false,
+                guest_wake_attempts: 0,
+                cold_boot: previous.as_ref().and_then(Journal::cold_boot),
+                // The owner sends the current command when it confirms.
+                on_wake: None,
+                memory_dropped: false,
+            };
+            // Nobody may start it before the owner is known to still want it here.
+            journal.compatibility.boot_id = earlier;
+            journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
+            journal.save(&directory)?;
+            tracing::info!(sandbox = %id, "sandbox was awake before the reboot and can start from disk");
+            Ok::<_, io::Error>(true)
+        })();
+        !parked.unwrap_or_else(|error| {
+            tracing::warn!(instance = %physical, %error, "could not keep a sandbox ready after the reboot; its disk is archived");
+            false
+        })
+    });
+}
+
 pub(super) fn recover_departed(
     instances: &Path,
     cgroups: &Path,
@@ -2419,23 +2529,45 @@ fn verified_snapshot(
     Ok(valid)
 }
 
+/// After this many quick tries the pauses get long.
+const QUICK_DISK_STARTS: u8 = 3;
+
+/// How long a hosted sandbox rests after `attempts` failed starts from disk. It is
+/// never given up: a busy server can be too slow for a while.
+fn pause_after_disk_starts(attempts: u8) -> Duration {
+    Duration::from_secs(match attempts {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 60,
+        4 => 2 * 60,
+        5 => 5 * 60,
+        _ => 15 * 60,
+    })
+}
+
+/// Whether a wake from disk starts the count again, or an error while the sandbox rests.
 fn reset_cold_retry(
     attempts: u8,
     retry_at: u64,
     now: u64,
     management: bool,
 ) -> Result<bool, VmmError> {
-    if attempts >= 3 {
-        return if management {
-            Ok(true)
-        } else {
-            Err(VmmError::ColdWakeExhausted)
-        };
+    let resting = attempts >= QUICK_DISK_STARTS;
+    if resting && management {
+        return Ok(true);
     }
-    if retry_at > now {
-        return Err(VmmError::SleepBusy);
+    // A pause cannot be longer than the last one that was set. If it is, the clock
+    // was set back.
+    let left = Duration::from_millis(retry_at.saturating_sub(now));
+    if left.is_zero() || left > pause_after_disk_starts(attempts) {
+        return Ok(false);
     }
-    Ok(false)
+    Err(if resting {
+        VmmError::DiskStartResting { left }
+    } else {
+        VmmError::SleepBusy
+    })
 }
 
 /// Hands out the wake slots in the order in which sandboxes first asked.
@@ -4170,7 +4302,8 @@ impl Firecracker {
             Phase::Loading
         } else {
             if hosted {
-                journal.cold_attempts += 1;
+                // Saved before the start, so a node that dies here counts it too.
+                journal.count_disk_start(now);
             }
             // A partially started disk boot may change the writable drive.
             journal.invalidate_backup_epoch(now);
@@ -4297,16 +4430,17 @@ impl Firecracker {
                     .map_err(driver_error)?;
             } else {
                 if hosted && !memory_restored {
-                    journal.retry_cold_at_ms = crate::unix_millis()?
-                        .saturating_add(1000 * (1 << journal.cold_attempts.saturating_sub(1)));
+                    journal.rest_after_disk_start(crate::unix_millis()?);
                 }
                 self.fail_sleep(&vm, &mut journal, RemoveCheckpoint::Incomplete)
                     .map_err(driver_error)?;
             }
             if hosted && !memory_restored {
                 tracing::warn!(sandbox = %id, %error, attempts = journal.cold_attempts, "hosted disk start failed");
-                return Err(if journal.cold_attempts >= 3 {
-                    VmmError::ColdWakeExhausted
+                return Err(if journal.cold_attempts >= QUICK_DISK_STARTS {
+                    VmmError::DiskStartResting {
+                        left: pause_after_disk_starts(journal.cold_attempts),
+                    }
                 } else {
                     VmmError::SleepBusy
                 });
@@ -4674,7 +4808,7 @@ impl Firecracker {
     pub(super) fn keep_sleeper_after_reboot(
         &self,
         id: Uuid,
-        generation: u64,
+        kept: crate::KeptPlacement,
     ) -> Result<bool, VmmError> {
         let vm = match self.machine(id) {
             Ok(vm) => vm,
@@ -4704,7 +4838,10 @@ impl Firecracker {
             return Ok(false);
         };
         if captured_boot != self.boot_id {
-            let window = current.window.after_reboot().map_err(driver_error)?;
+            let window = current
+                .window
+                .after_reboot(kept.lease_maximum_ms)
+                .map_err(driver_error)?;
             let Some(boot_ms) = window.deadline(current.lease) else {
                 return Ok(false);
             };
@@ -4720,6 +4857,7 @@ impl Firecracker {
             journal.asleep_until_ms = u64::MAX;
             journal.cold_attempts = 0;
             journal.retry_cold_at_ms = 0;
+            journal.supply_on_wake(kept.on_wake);
             journal.save(&vm.directory).map_err(driver_error)?;
             #[cfg(test)]
             checkpoint_test_fault("reboot_kept");
@@ -4734,7 +4872,7 @@ impl Firecracker {
         }
         #[cfg(test)]
         checkpoint_test_fault("reboot_lease_moved");
-        self.move_placement_to_this_boot(id, generation)?;
+        self.move_placement_to_this_boot(id, kept.generation)?;
         vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
         tracing::info!(sandbox = %id, "sandbox stays asleep after a reboot and will start from disk");
         Ok(true)
@@ -5140,17 +5278,30 @@ mod tests {
     }
 
     #[test]
-    fn only_management_can_restart_an_exhausted_cold_wake() {
-        assert!(matches!(
-            reset_cold_retry(3, 100, 100, false),
-            Err(VmmError::ColdWakeExhausted)
-        ));
-        assert!(reset_cold_retry(3, 100, 100, true).unwrap());
-        assert!(matches!(
-            reset_cold_retry(2, 101, 100, false),
-            Err(VmmError::SleepBusy)
-        ));
-        assert!(!reset_cold_retry(2, 100, 100, false).unwrap());
+    fn failed_disk_starts_rest_longer_each_time_and_never_end() {
+        let rest = |attempts, retry_at, now| reset_cold_retry(attempts, retry_at, now, false);
+        let mut now = 1_000_000;
+        for (attempts, seconds) in [(3, 60), (4, 120), (5, 300), (6, 900), (7, 900), (255, 900)] {
+            let retry_at = now + seconds * 1000;
+            assert!(matches!(
+                rest(attempts, retry_at, now + 1000),
+                Err(VmmError::DiskStartResting { left }) if left.as_secs() == seconds - 1
+            ));
+            assert!(!rest(attempts, retry_at, retry_at).unwrap());
+            // Someone who asks for the wake does not have to wait.
+            assert!(reset_cold_retry(attempts, retry_at, now, true).unwrap());
+            now = retry_at;
+        }
+        // The first tries follow quickly, also for that caller.
+        for management in [false, true] {
+            assert!(matches!(
+                reset_cold_retry(2, 1100, 100, management),
+                Err(VmmError::SleepBusy)
+            ));
+            assert!(!reset_cold_retry(2, 100, 100, management).unwrap());
+        }
+        // A clock that was set back does not hold a sandbox for longer.
+        assert!(!rest(3, now, 0).unwrap());
     }
 
     #[test]

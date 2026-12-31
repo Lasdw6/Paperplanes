@@ -18,25 +18,43 @@ impl LeaseWindow {
         })
     }
 
+    /// The window of a sandbox that was awake when the machine went down. Only
+    /// its lease was on disk, so the window ends with it for now.
+    pub(super) fn before_reboot(started_ms: u64, lease: VmLease) -> io::Result<Self> {
+        Ok(Self {
+            boot_ms: 0,
+            wall_ms: started_ms,
+            maximum_seconds: whole_seconds(lease.expires_at_ms.saturating_sub(started_ms))?,
+        })
+    }
+
     /// The rest of this window after a reboot, which restarted the boot clock.
+    /// `maximum_ms` is the owner's own limit, if it is later. The window starts
+    /// with this boot, so a clock that is corrected right after it ends no lease.
     /// Rounds up to a second so a lease that ends with the window still fits.
-    pub(super) fn after_reboot(self) -> io::Result<Self> {
+    pub(super) fn after_reboot(self, maximum_ms: Option<u64>) -> io::Result<Self> {
         let end = self
             .wall_ms
-            .saturating_add(u64::from(self.maximum_seconds) * 1000);
-        let mut window = Self::new(0)?;
-        window.maximum_seconds = end
-            .saturating_sub(window.wall_ms)
-            .div_ceil(1000)
-            .try_into()
-            .map_err(io::Error::other)?;
-        Ok(window)
+            .saturating_add(u64::from(self.maximum_seconds) * 1000)
+            .max(maximum_ms.unwrap_or_default());
+        let now = Self::new(0)?;
+        let earlier = now.boot_ms.min(now.wall_ms.saturating_sub(self.wall_ms));
+        let wall_ms = now.wall_ms - earlier;
+        Ok(Self {
+            boot_ms: now.boot_ms - earlier,
+            wall_ms,
+            maximum_seconds: whole_seconds(end.saturating_sub(wall_ms))?,
+        })
     }
 
     pub(super) fn deadline(self, lease: VmLease) -> Option<u64> {
         let duration = lease.expires_at_ms.checked_sub(self.wall_ms)?;
         (duration <= u64::from(self.maximum_seconds) * 1000).then_some(self.boot_ms + duration)
     }
+}
+
+fn whole_seconds(ms: u64) -> io::Result<u32> {
+    ms.div_ceil(1000).try_into().map_err(io::Error::other)
 }
 
 #[derive(Clone, Copy)]
@@ -342,12 +360,30 @@ impl Watchdog {
     fn start(owner: &OwnedFd, vm: &OwnedFd) -> io::Result<Self> {
         let owner = owner.as_raw_fd();
         let vm = vm.as_raw_fd();
+        // systemd signals this process together with the node. Only the end of the
+        // node may end the VM: while the node still runs, it would take that for a
+        // VM that exited by itself. The mask is in place before the fork.
+        let mut ignored = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut before = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let set_mask = |set: *const libc::sigset_t, previous: *mut libc::sigset_t| match unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, set, previous)
+        } {
+            0 => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error)),
+        };
+        unsafe { libc::sigfillset(ignored.as_mut_ptr()) };
+        set_mask(ignored.as_ptr(), before.as_mut_ptr())?;
         let child = unsafe { libc::fork() };
-        match child {
-            -1 => Err(io::Error::last_os_error()),
-            0 => watch_owner(owner, vm),
-            _ => Ok(Self(child)),
+        if child == 0 {
+            watch_owner(owner, vm);
         }
+        let forked = if child == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(child))
+        };
+        set_mask(before.as_ptr(), std::ptr::null_mut())?;
+        forked
     }
 }
 
@@ -417,8 +453,9 @@ mod tests {
             boot_ms: 500,
             maximum_seconds: 10,
         };
-        let moved = window.after_reboot().unwrap();
-        assert!((5..=6).contains(&moved.maximum_seconds));
+        let moved = window.after_reboot(None).unwrap();
+        // A clock that is set back after the start of this boot ends nothing.
+        assert!(moved.wall_ms <= now - boot_millis().unwrap().min(4_500) + 100);
         let lease = |expires_at_ms| VmLease {
             revision: 1,
             expires_at_ms,
@@ -426,11 +463,31 @@ mod tests {
         let last = moved.deadline(lease(now + 5_500)).unwrap();
         assert!(last <= boot_millis().unwrap() + 5_500);
         assert_eq!(moved.deadline(lease(now + 9_000)), None);
+        // The owner knows a later limit than the lease on disk.
+        let longer = window.after_reboot(Some(now + 9_000)).unwrap();
+        assert!(longer.deadline(lease(now + 9_000)).is_some());
+        assert_eq!(longer.deadline(lease(now + 12_000)), None);
+        let earlier = window.after_reboot(Some(now)).unwrap();
+        assert!(earlier.deadline(lease(now + 5_500)).is_some());
         let over = LeaseWindow {
             wall_ms: now - 20_000,
             ..window
         };
-        assert_eq!(over.after_reboot().unwrap().maximum_seconds, 0);
+        let over = over.after_reboot(None).unwrap();
+        assert_eq!(over.deadline(lease(now + 2_000)), None);
+    }
+
+    #[test]
+    fn a_sandbox_that_was_awake_keeps_the_rest_of_its_lease() {
+        let now = unix_millis().unwrap();
+        let lease = VmLease {
+            revision: 3,
+            expires_at_ms: now + 60_000,
+        };
+        let window = LeaseWindow::before_reboot(now - 600_000, lease).unwrap();
+        let moved = window.after_reboot(None).unwrap();
+        let left = moved.deadline(lease).unwrap() - boot_millis().unwrap();
+        assert!((59_000..=60_000).contains(&left), "{left}");
     }
 
     #[test]
@@ -472,6 +529,29 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_stop_signal_for_the_whole_service_does_not_end_the_vm_before_the_node() {
+        let mut node = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut vm = Process::new(Command::new("sleep").arg("30").spawn().unwrap()).unwrap();
+        let node_fd = Process::open(node.id()).unwrap();
+        let watchdog = Watchdog::start(&node_fd, &vm.pidfd).unwrap();
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            assert_eq!(unsafe { libc::kill(watchdog.0, signal) }, 0);
+        }
+        let early = vm.wait_exit(300);
+        node.kill().and_then(|()| node.wait()).unwrap();
+        let stopped = vm.wait_exit(5_000);
+        vm.terminate().unwrap();
+        assert!(!early.unwrap());
+        assert!(stopped.unwrap());
+        // This thread takes signals as before.
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), mask.as_mut_ptr());
+            assert_eq!(libc::sigismember(mask.as_ptr(), libc::SIGTERM), 0);
+        }
     }
 
     #[test]

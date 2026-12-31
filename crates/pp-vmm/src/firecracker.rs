@@ -1,5 +1,6 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
+mod amx;
 mod backup;
 mod capacity;
 mod host;
@@ -90,7 +91,7 @@ use crate::{
     InstanceDiagnostics, LeaseStatus, MachineConfig, NodeDiagnostics, PreparedImage,
     SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, VmLease, Vmm, VmmError,
 };
-use pp_api::{RecoveryCheck, WarmPoolStatus};
+use pp_api::{RecoveryCheck, RecoveryErrorClass, WarmPoolStatus};
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
 use serde::{Deserialize, Serialize};
@@ -142,6 +143,8 @@ const FIRECRACKER_VERSION: &str = "v1.14.1";
 const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
 const VM_STATE: &str = "vmstate";
+// Reading the largest image from a slow disk ends well before this.
+const IMAGE_CHECK_IS_SLOW: Duration = Duration::from_secs(300);
 const GUEST_DISCONNECT_EXIT_GRACE: Duration = Duration::from_millis(100);
 const STARTUP_CLEANUP_WORKERS: usize = 8;
 
@@ -158,6 +161,7 @@ pub struct Firecracker {
     launch_assets: launch_assets::LaunchAssets,
     machines: Arc<Mutex<HashMap<Uuid, Arc<Machine>>>>,
     exit_events: Arc<reaper::ExitEvents>,
+    exits: reaper::Exits,
     leases: leases::LeaseMonitor,
     boot_id: Uuid,
     snapshot_disk_mib: Arc<AtomicU64>,
@@ -578,6 +582,12 @@ impl Firecracker {
         let boot_record = state.join("node-boot.json");
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
+        let metadata = SnapshotMetadata {
+            format_version: SNAPSHOT_FORMAT_VERSION.into(),
+            vmm: "firecracker".into(),
+            vmm_version: version,
+            cpu_model,
+        };
         let mut sleepers =
             fence_inventory_error(sleep::recover(&instances, &cgroups, boot_id), || {
                 host_network.fence_inventory_links()
@@ -596,7 +606,18 @@ impl Firecracker {
                 if let Some(hook) = sleep::AFTER_RECOVER.with(std::cell::RefCell::take) {
                     hook();
                 }
-                let inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                let mut inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                if rebooted {
+                    let slots = sleepers.iter().map(|(record, _)| record.slot).collect();
+                    sleep::park_after_reboot(
+                        &instances,
+                        &state,
+                        boot_id,
+                        slots,
+                        &mut inventory.1,
+                        |record| sleep::disk_compatibility(boot_id, &metadata, &binary, record),
+                    );
+                }
                 let known = sleepers
                     .iter()
                     .map(|(record, _)| record.id)
@@ -662,6 +683,7 @@ impl Firecracker {
             launch_assets: launch_assets::LaunchAssets::open(&sandbox_dir)?,
             machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
+            exits: Default::default(),
             leases: leases::LeaseMonitor::start()?,
             boot_id,
             snapshot_disk_mib: Arc::new(AtomicU64::new(0)),
@@ -675,12 +697,7 @@ impl Firecracker {
             limits,
             volume_io,
             fd_capacity: host::vm_fd_capacity()?,
-            metadata: SnapshotMetadata {
-                format_version: SNAPSHOT_FORMAT_VERSION.into(),
-                vmm: "firecracker".into(),
-                vmm_version: version,
-                cpu_model,
-            },
+            metadata,
             sleep_enabled: false,
             sleep_cpu_percent: SLEEP_CPU_PERCENT,
             sleep_copies_memory: false,
@@ -1535,18 +1552,20 @@ impl Firecracker {
             .oversubscription
             .check_cpu(self.logical_cpus, &config, 0, 0)?;
         if config.image.agent_protocol >= 3 {
-            let directory = self
-                .jails
-                .parent()
-                .expect("jails directory has a parent")
-                .join("base-images");
-            let (image, digest) =
-                rootfs::managed_base(Path::new(&config.image.image_ref), &directory)
-                    .map_err(driver_error)?;
+            let (image, digest) = self.managed_base(&config).map_err(driver_error)?;
             config.image.image_ref = image.to_string_lossy().into_owned();
             config.image.rootfs_sha256 = Some(digest);
         }
         Ok(config)
+    }
+
+    fn managed_base(&self, config: &MachineConfig) -> io::Result<(PathBuf, String)> {
+        let directory = self
+            .jails
+            .parent()
+            .expect("jails directory has a parent")
+            .join("base-images");
+        rootfs::managed_base(Path::new(&config.image.image_ref), &directory)
     }
 
     pub fn prepare_warm_profiles(self: &Arc<Self>, profiles: &[Profile]) -> Result<(), VmmError> {
@@ -1710,6 +1729,15 @@ impl Vmm for Firecracker {
 
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError> {
         prepare_guest_image(&self.assets, guest)
+    }
+
+    fn image_checked(&self, config: &MachineConfig) -> bool {
+        // A create reports an error with the image itself.
+        config.image.agent_protocol < 3
+            || self
+                .managed_base(config)
+                .and_then(|(path, digest)| self.verified_bases.checked(&path, &digest))
+                .unwrap_or(true)
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
@@ -1991,8 +2019,12 @@ impl Vmm for Firecracker {
         self.retire_placement_at_or_below(id, generation)
     }
 
-    fn keep_sleeping_placement(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
-        self.keep_sleeper_after_reboot(id, generation)
+    fn keep_sleeping_placement(
+        &self,
+        id: Uuid,
+        kept: crate::KeptPlacement,
+    ) -> Result<bool, VmmError> {
+        self.keep_sleeper_after_reboot(id, kept)
     }
 
     fn supersede_placement(&self, id: Uuid) -> Result<(), VmmError> {
@@ -2100,7 +2132,23 @@ impl Vmm for Firecracker {
     }
 
     fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
-        self.warm.health()
+        let mut health = self.warm.health();
+        if self.verified_bases.check_is_slow(IMAGE_CHECK_IS_SLOW) {
+            if health.is_empty() {
+                health.insert("sandbox-image".into(), RecoveryCheck::default());
+            }
+            for check in health.values_mut() {
+                check.record_failure(
+                    WarmPoolStatus::Failing,
+                    RecoveryErrorClass::Storage,
+                    std::num::NonZeroU32::MIN,
+                );
+                check.last_error = Some(
+                    "the sandbox image is still being checked, so no new sandbox can start; check the server's disk".into(),
+                );
+            }
+        }
+        health
     }
 
     fn admission_capacity(
@@ -3096,6 +3144,7 @@ impl Machine {
         logical_cpus: u64,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
+        self.hide_amx(check)?;
         let config = &self.record.config;
         let digest = config.image.rootfs_sha256.as_deref();
         let access = if digest.is_some() { "ro" } else { "rw" };
@@ -4608,8 +4657,21 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
 fn delete_jail_directory(dir: &Path) -> io::Result<()> {
     let tombstone = dir.with_extension("deleting");
     let parent = File::open(dir.parent().expect("VM directory has a parent"))?;
+    // The jails of template VMs are deleted here too.
+    #[cfg(test)]
+    let hosted = retained::hosted_lease_sandbox(dir).is_ok_and(|id| id.is_some());
+    #[cfg(test)]
+    if hosted {
+        sleep::checkpoint_test_fault("delete_stopped");
+    }
     match fs::rename(dir, &tombstone) {
-        Ok(()) => parent.sync_all()?,
+        Ok(()) => {
+            parent.sync_all()?;
+            #[cfg(test)]
+            if hosted {
+                sleep::checkpoint_test_fault("delete_renamed");
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }

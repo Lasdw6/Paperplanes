@@ -6,15 +6,16 @@ use axum::{
 };
 use pp_api::{ApiError, BackupError, CapacityDetails, ErrorCode, ErrorEnvelope};
 use pp_vmm::VmmError;
-use std::{borrow::Cow, fmt::Display};
+use std::{borrow::Cow, fmt::Display, time::Duration};
 
-const RETRY_AFTER_SECONDS: &str = "2";
+const RETRY_AFTER: Duration = Duration::from_secs(2);
 
-pub(crate) fn set_retry_after(response: &mut Response) {
-    response.headers_mut().insert(
-        header::RETRY_AFTER,
-        header::HeaderValue::from_static(RETRY_AFTER_SECONDS),
-    );
+pub(crate) fn set_retry_after(response: &mut Response, wait: Option<Duration>) {
+    // Rounded up, so that a client never comes back too early.
+    let seconds = wait.unwrap_or(RETRY_AFTER).as_millis().div_ceil(1000);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, (seconds as u64).max(1).into());
 }
 
 pub(crate) struct HttpError {
@@ -22,6 +23,7 @@ pub(crate) struct HttpError {
     code: ErrorCode,
     message: Cow<'static, str>,
     details: Option<CapacityDetails>,
+    retry_after: Option<Duration>,
 }
 
 impl HttpError {
@@ -35,6 +37,7 @@ impl HttpError {
             code,
             message: message.into(),
             details: None,
+            retry_after: None,
         }
     }
 
@@ -130,6 +133,7 @@ impl From<RuntimeError> for HttpError {
                 status: StatusCode::CONFLICT,
                 code: ErrorCode::CapacityExceeded,
                 message: "sandbox capacity reached".into(),
+                retry_after: None,
                 details: Some(details),
             },
             error @ RuntimeError::ImageNotInstalled { .. } => Self::new(
@@ -141,6 +145,16 @@ impl From<RuntimeError> for HttpError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,
                 "not enough room to wake the sandbox",
+            ),
+            RuntimeError::ImageUnchecked => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                "the server is still checking its sandbox image after a start; try again shortly",
+            ),
+            RuntimeError::RestoreNotStarted => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                "the server is busy with a backup; try again shortly",
             ),
             RuntimeError::NodeOutdated => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -177,11 +191,14 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::Conflict,
                 "the saved memory cannot be used; to start from disk, wake with \"allow_memory_loss\": true",
             ),
-            RuntimeError::Driver(VmmError::ColdWakeExhausted) => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::GuestQueueTimeout,
-                "sandbox could not start from disk after three attempts",
-            ),
+            RuntimeError::Driver(error @ VmmError::DiskStartResting { left }) => Self {
+                retry_after: Some(left),
+                ..Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::GuestQueueTimeout,
+                    error.to_string(),
+                )
+            },
             RuntimeError::Driver(VmmError::SleepCheckpointIncompatible) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,
@@ -252,6 +269,7 @@ impl From<RuntimeError> for HttpError {
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let status = self.status;
+        let retry_after = self.retry_after;
         let retry = matches!(
             self.code,
             ErrorCode::LifecycleBusy
@@ -271,7 +289,7 @@ impl IntoResponse for HttpError {
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         }
         if retry {
-            set_retry_after(&mut response);
+            set_retry_after(&mut response, retry_after);
         }
         response
     }
