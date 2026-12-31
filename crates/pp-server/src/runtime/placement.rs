@@ -398,9 +398,14 @@ impl Runtime {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
         if record.boot_id != Some(boot_id) && record.sandbox.state == wire::SandboxState::Running {
-            // A previous boot's memory can never be used. Retire to disk;
-            // starting the sandbox again requires a new placement order.
-            self.stop_placement(target, Instant::now() + Duration::from_secs(15))?;
+            // A previous boot's memory can never be used. A sleeping sandbox only
+            // needs its disk, so it stays asleep and its next request starts it.
+            // One that was awake is retired to disk, and starting it again
+            // requires a new placement order.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            if !self.keep_sleeping_placement(target, deadline)? {
+                self.stop_placement(target, deadline)?;
+            }
         }
         if !self.store()?.confirm_placement(target, boot_id)? {
             return Err(RuntimeError::Conflict("placement is fenced"));
@@ -495,6 +500,34 @@ impl Runtime {
                 tracing::warn!(sandbox=%target.sandbox_id, error=?other.err(), "placement snapshot lookup did not reply");
                 unknown("storage_unavailable")
             }
+        }
+    }
+
+    fn keep_sleeping_placement(
+        &self,
+        target: &wire::Target,
+        deadline: Instant,
+    ) -> Result<bool, RuntimeError> {
+        let Backend::Node(node) = &self.backend else {
+            return Ok(false);
+        };
+        let request = NodeRequest::KeepSleepingPlacement {
+            id: target.sandbox_id,
+            generation: target.generation,
+        };
+        match node.call_with_timeout(
+            request,
+            Some(deadline.saturating_duration_since(Instant::now())),
+        ) {
+            Ok(NodeReply::PlacementKept { asleep }) => Ok(asleep),
+            // An older node does not know this request, so it cannot say whether
+            // the sandbox is asleep. Stopping it could stop a sleeper. The
+            // confirmation succeeds once both services run the same release.
+            Err(VmmError::SleepUnavailable) => Err(RuntimeError::NodeOutdated),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(RuntimeError::Conflict(
+                "node did not confirm the sleeping placement",
+            )),
         }
     }
 

@@ -18,6 +18,21 @@ impl LeaseWindow {
         })
     }
 
+    /// The rest of this window after a reboot, which restarted the boot clock.
+    /// Rounds up to a second so a lease that ends with the window still fits.
+    pub(super) fn after_reboot(self) -> io::Result<Self> {
+        let end = self
+            .wall_ms
+            .saturating_add(u64::from(self.maximum_seconds) * 1000);
+        let mut window = Self::new(0)?;
+        window.maximum_seconds = end
+            .saturating_sub(window.wall_ms)
+            .div_ceil(1000)
+            .try_into()
+            .map_err(io::Error::other)?;
+        Ok(window)
+    }
+
     pub(super) fn deadline(self, lease: VmLease) -> Option<u64> {
         let duration = lease.expires_at_ms.checked_sub(self.wall_ms)?;
         (duration <= u64::from(self.maximum_seconds) * 1000).then_some(self.boot_ms + duration)
@@ -393,6 +408,30 @@ fn watch_owner(owner: libc::c_int, vm: libc::c_int) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reboot_keeps_the_end_of_the_window() {
+        let now = unix_millis().unwrap();
+        let window = LeaseWindow {
+            wall_ms: now - 4_500,
+            boot_ms: 500,
+            maximum_seconds: 10,
+        };
+        let moved = window.after_reboot().unwrap();
+        assert!((5..=6).contains(&moved.maximum_seconds));
+        let lease = |expires_at_ms| VmLease {
+            revision: 1,
+            expires_at_ms,
+        };
+        let last = moved.deadline(lease(now + 5_500)).unwrap();
+        assert!(last <= boot_millis().unwrap() + 5_500);
+        assert_eq!(moved.deadline(lease(now + 9_000)), None);
+        let over = LeaseWindow {
+            wall_ms: now - 20_000,
+            ..window
+        };
+        assert_eq!(over.after_reboot().unwrap().maximum_seconds, 0);
+    }
 
     #[test]
     fn lease_cutoffs_use_the_original_clock_anchor_and_maximum() {

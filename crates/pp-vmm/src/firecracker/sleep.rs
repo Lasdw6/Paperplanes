@@ -1048,6 +1048,11 @@ impl Journal {
         }
     }
 
+    // Asleep with only its disk. The next wake starts from it.
+    fn disk_only(&self) -> bool {
+        self.phase == Phase::Asleep && self.memory_bytes == 0 && self.state_bytes == 0
+    }
+
     fn invalidate_backup_epoch(&mut self, now: u64) {
         self.parked_at_ms = Some(now.max(self.parked_at_ms.unwrap_or_default().saturating_add(1)));
     }
@@ -3681,10 +3686,13 @@ impl Firecracker {
         }
         // Only a hosted sandbox can have moved to another server while this one
         // was down. A standalone owner confirms by accepting the memory loss.
-        if journal.compatibility.boot_id != self.boot_id
-            && (journal.lease.is_some() || !allow_memory_loss)
-        {
-            return Err(VmmError::BootConfirmationRequired);
+        if journal.compatibility.boot_id != self.boot_id {
+            if journal.lease.is_some() {
+                return Err(VmmError::BootConfirmationRequired);
+            }
+            if !allow_memory_loss {
+                return Err(VmmError::WakeMemoryLossRequired);
+            }
         }
         let compatibility = self
             .sleep_compatibility(&vm, journal.compatibility.checkpoint_format)
@@ -4268,6 +4276,78 @@ impl Firecracker {
             self.machines()?.insert(journal.id, vm);
         }
         Ok(())
+    }
+
+    // Memory saved before a reboot is never loaded. Once the owner confirms that
+    // the sandbox still belongs here, only its disk is needed, so it can go on
+    // sleeping. The journal is written first. A repeat finishes the rest.
+    pub(super) fn keep_sleeper_after_reboot(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<bool, VmmError> {
+        let vm = match self.machine(id) {
+            Ok(vm) => vm,
+            Err(VmmError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        self.check_sleep_upgrade(id)?;
+        let _lifecycle = vm.lifecycle.try_lock().map_err(|_| VmmError::SleepBusy)?;
+        let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
+        if !vm.releases_compute()
+            || vm.removing.load(Ordering::Acquire)
+            || vm.lease_expired.load(Ordering::Acquire)
+            || vm.alive().map_err(driver_error)?
+        {
+            return Ok(false);
+        }
+        let Some(mut journal) = read_journal(&vm.directory).map_err(driver_error)? else {
+            return Ok(false);
+        };
+        journal.refresh_lease(&vm.directory).map_err(driver_error)?;
+        normalize_departed_journal(&vm.directory, vm.root(), &mut journal).map_err(driver_error)?;
+        let captured_boot = journal.compatibility.boot_id;
+        let Some(current) = journal
+            .lease
+            .filter(|lease| journal.id == id && !lease.due(self.boot_id, captured_boot))
+        else {
+            return Ok(false);
+        };
+        if captured_boot != self.boot_id {
+            let window = current.window.after_reboot().map_err(driver_error)?;
+            let Some(boot_ms) = window.deadline(current.lease) else {
+                return Ok(false);
+            };
+            journal.lease = Some(SleepLease {
+                lease: current.lease,
+                window,
+                boot_ms,
+            });
+            journal.compatibility.boot_id = self.boot_id;
+            journal.forget_memory();
+            journal.phase = Phase::Asleep;
+            // No image is left to expire. The lease still ends the sleep.
+            journal.asleep_until_ms = u64::MAX;
+            journal.cold_attempts = 0;
+            journal.retry_cold_at_ms = 0;
+            journal.save(&vm.directory).map_err(driver_error)?;
+            #[cfg(test)]
+            checkpoint_test_fault("reboot_kept");
+        }
+        if journal.disk_only() {
+            discard_files(vm.root(), RemoveCheckpoint::Authorized).map_err(driver_error)?;
+            vm.sleep_image_mib.store(0, Ordering::Release);
+        }
+        if let Some(lease) = journal.lease {
+            retained::update_waking_lease(&vm.directory, self.boot_id, lease.lease, lease.boot_ms)
+                .map_err(driver_error)?;
+        }
+        #[cfg(test)]
+        checkpoint_test_fault("reboot_lease_moved");
+        self.move_placement_to_this_boot(id, generation)?;
+        vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
+        tracing::info!(sandbox = %id, "sandbox stays asleep after a reboot and will start from disk");
+        Ok(true)
     }
 
     pub(super) fn renew_sleeping_lease(

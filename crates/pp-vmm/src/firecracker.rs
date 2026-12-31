@@ -1977,6 +1977,10 @@ impl Vmm for Firecracker {
         self.retire_placement_at_or_below(id, generation)
     }
 
+    fn keep_sleeping_placement(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        self.keep_sleeper_after_reboot(id, generation)
+    }
+
     fn supersede_placement(&self, id: Uuid) -> Result<(), VmmError> {
         self.retire_retained(id)?;
         self.verify_no_placement_jail(id)?;

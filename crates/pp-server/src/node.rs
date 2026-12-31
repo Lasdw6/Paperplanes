@@ -103,6 +103,10 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         generation: u64,
     },
+    KeepSleepingPlacement {
+        id: Uuid,
+        generation: u64,
+    },
     PlacementFinalSnapshot {
         id: Uuid,
         generation: u64,
@@ -279,6 +283,9 @@ pub(crate) enum NodeReply {
     PlacementRetired {
         stopped_current: bool,
     },
+    PlacementKept {
+        asleep: bool,
+    },
     PlacementFinalSnapshot(pp_api::placement::FinalSnapshot),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
@@ -416,7 +423,9 @@ impl NodeClient {
         }
         let sleep_probe = matches!(
             request,
-            NodeRequest::SleepSupported | NodeRequest::BeginIdleSleep
+            NodeRequest::SleepSupported
+                | NodeRequest::BeginIdleSleep
+                | NodeRequest::KeepSleepingPlacement { .. }
         );
         let capture = matches!(
             request,
@@ -1003,6 +1012,7 @@ async fn handle_node(
     let (placement, changes) = match &request {
         NodeRequest::StartPlacement { id, .. }
         | NodeRequest::SupersedePlacement { id, .. }
+        | NodeRequest::KeepSleepingPlacement { id, .. }
         | NodeRequest::HostedCreate { id, .. }
         | NodeRequest::RestoreDisk {
             id, lease: Some(_), ..
@@ -1351,6 +1361,11 @@ pub(crate) fn apply(
     check: CreateCheck<'_>,
 ) -> Result<NodeReply, VmmError> {
     match request {
+        NodeRequest::KeepSleepingPlacement { id, generation } => {
+            return Ok(NodeReply::PlacementKept {
+                asleep: vmm.keep_sleeping_placement(id, generation)?,
+            });
+        }
         NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),

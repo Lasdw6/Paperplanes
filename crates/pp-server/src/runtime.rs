@@ -54,6 +54,8 @@ pub enum RuntimeError {
     Conflict(&'static str),
     #[error("sandbox wake capacity exhausted")]
     WakeCapacity,
+    #[error("the sandbox node runs an older release")]
+    NodeOutdated,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]
@@ -1420,9 +1422,11 @@ impl Runtime {
         id: Uuid,
         generation: u64,
     ) -> Result<RequestWoke, RuntimeError> {
+        // Only a hosted sandbox may start from disk without being asked.
+        let allow_memory_loss = self.read_store()?.sandbox_is_hosted(id)?;
         let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
             id,
-            allow_memory_loss: true,
+            allow_memory_loss,
             management: false,
             generation: (generation > 1).then_some(generation),
         })?

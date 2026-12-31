@@ -1,6 +1,7 @@
 mod admission;
 mod on_wake;
 mod placement;
+mod reboot;
 mod resleep;
 
 use super::*;
@@ -2762,21 +2763,20 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
             vmm.install_hosted_lease(id, 120, 180).unwrap();
         }
         sleep_when_ready(&vmm, id, sleep_policy());
-        let path = vmm.machine(id).unwrap().directory.join("sleep.json");
-        let mut journal: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        journal["compatibility"]["boot_id"] = serde_json::json!(Uuid::new_v4());
-        fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
-        assert!(matches!(
-            vmm.wake(id, false),
-            Err(VmmError::BootConfirmationRequired)
-        ));
+        reboot::pretend_reboot(&vmm, id);
         if hosted {
-            assert!(matches!(
-                vmm.wake(id, true),
-                Err(VmmError::BootConfirmationRequired)
-            ));
+            for allow_memory_loss in [false, true] {
+                assert!(matches!(
+                    vmm.wake(id, allow_memory_loss),
+                    Err(VmmError::BootConfirmationRequired)
+                ));
+            }
         } else {
+            assert!(!vmm.keep_sleeping_placement(id, 1).unwrap());
+            assert!(matches!(
+                vmm.wake(id, false),
+                Err(VmmError::WakeMemoryLossRequired)
+            ));
             assert!(!vmm.wake(id, true).unwrap());
             sleep_when_ready(&vmm, id, sleep_policy());
             assert!(vmm.wake(id, false).unwrap());

@@ -367,3 +367,59 @@ async fn only_the_owning_account_sees_power_and_wake_output() {
     assert!(client.fixture.control.parked.lock().unwrap().is_empty());
     assert!(client.fixture.control.events.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_data_api_never_wakes_a_standalone_sandbox() {
+    let mut client = Client::new().await;
+    let id = client.fixture.create().await;
+    let runtime = Arc::clone(&client.fixture.state.runtime);
+    tokio::task::spawn_blocking(move || runtime.sleep(id, false).unwrap())
+        .await
+        .unwrap();
+    client.target.sandbox_id = id;
+    client.lose_memory();
+    let jkt = jws::thumbprint(&client.jwk);
+    client.token = session_token(&client.verifier, &client.target, &jkt);
+    for action in ["wake", "exec", "sleep"] {
+        let refused = client.send(action).await.unwrap();
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{action}");
+    }
+    let control = &client.fixture.control;
+    assert!(control.parked.lock().unwrap().contains_key(&id));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hosted_sandbox_starts_from_disk_after_a_confirmed_reboot() {
+    let client = Client::new().await;
+    client.sleep(1).await;
+    client.lose_memory();
+    let runtime = Arc::clone(&client.fixture.state.runtime);
+    let target = client.target.clone();
+    let rebooted = {
+        let (runtime, target) = (Arc::clone(&runtime), target.clone());
+        move || {
+            let store = runtime.store().unwrap();
+            store.confirm_placement(&target, Uuid::new_v4()).unwrap();
+        }
+    };
+    tokio::task::spawn_blocking(rebooted).await.unwrap();
+    // The request is held back before the node hears about it.
+    let waiting = client.send("wake").await.unwrap();
+    assert_eq!(waiting.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        waiting.headers["x-paperplanes-queue-reason"],
+        "waiting_for_boot_confirmation"
+    );
+    let parked = &client.fixture.control.parked;
+    assert!(parked.lock().unwrap().contains_key(&target.sandbox_id));
+    tokio::task::spawn_blocking(move || {
+        let boot = crate::machine_boot_id().unwrap();
+        runtime.confirm_placement(&target, boot).unwrap();
+    })
+    .await
+    .unwrap();
+    // No consent is needed, and the reply says what happened.
+    check_wake(&client.send("wake").await.unwrap(), 2, true, true);
+    check_wake(&client.send("wake").await.unwrap(), 2, false, true);
+}
