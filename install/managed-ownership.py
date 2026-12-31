@@ -155,6 +155,10 @@ class Ledger:
         """Delete every owned, unchanged file. Returns the ones kept because someone changed them."""
         preserved = []
         for key, entry in sorted(self.files.items()):
+            if key.startswith("/etc/pilot/"):
+                # The hosted Pilot reads these when it starts, and it still has to report the
+                # removal, even after a restart. The install worker deletes them with that Pilot.
+                continue
             try:
                 path = secure_path(key)
                 current = postimage(path)

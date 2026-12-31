@@ -137,20 +137,28 @@ retire_probe() {
     systemctl reload paperplanes-datacenter-proxy.service
 }
 
+# Sandboxes that still have files. A prepared one that nobody was given is marked as internal,
+# and the runtime changes the mark before it answers a create.
+count_jails() {
+    local jail count=0
+    while IFS= read -r -d '' jail; do
+        [[ "$(jq -r .owner "$jail/vm.json" 2>/dev/null)" == internal ]] || count=$((count + 1))
+    done < <(find "$mount_dir/jails" /var/lib/paperplanes/node/jails -mindepth 2 -maxdepth 2 -print0 2>/dev/null)
+    echo "$count"
+}
+
 # Stop the runtime, then look again. A create that was already running can finish after the
 # last count. Exit status 3 means something is left: nothing was deleted, and the runtime
 # runs again so the owner can delete it.
 drain_runtime() {
-    local count path found
+    local count jails
     count="$(count_sandboxes)"
     if (( count == 0 )); then
         stop_runtime
+        # Assigned on their own, so a count that fails ends the step.
         count="$(count_sandboxes)"
-        for path in "$mount_dir/jails" /var/lib/paperplanes/node/jails; do
-            [[ -d "$path" ]] || continue
-            found="$(find "$path" -mindepth 2 -print -quit)"
-            if [[ -n "$found" ]]; then count=$((count + 1)); fi
-        done
+        jails="$(count_jails)"
+        count=$((count + jails))
     fi
     (( count > 0 )) || return 0
     if ! systemctl is-active --quiet paperplanes-server.service; then start_runtime || :; fi

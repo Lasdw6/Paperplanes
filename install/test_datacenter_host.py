@@ -88,11 +88,25 @@ class DatacenterHostTest(unittest.TestCase):
         self.assertTrue(lines[3].startswith("start ") and "paperplanes-server.service" in lines[3], lines)
         self.assertEqual(lines[4:], ["exit 3"])
 
+    def test_a_count_that_fails_after_the_stop_ends_the_drain(self):
+        lines = self.run_case("""
+            echo "echo damaged >$data/server/runtime.sqlite3" >/run/late-create
+            host drain; cat $disk/snapshots/image""")
+        self.assertEqual(lines, ["exit 1", "customer"])
+
     def test_a_leftover_jail_stops_the_drain(self):
         lines = self.run_case("""
             mkdir -p $disk/jails/firecracker/one; host drain; ls $data/server
             rm -r $disk/jails; host drain; echo done""")
         self.assertEqual(lines, ["exit 3", "runtime.sqlite3", "done"])
+
+    def test_prepared_sandboxes_left_by_a_power_cut_do_not_stop_the_drain(self):
+        lines = self.run_case("""
+            mkdir -p $disk/jails/firecracker/{one,two}
+            echo '{"owner":"internal"}' | tee $disk/jails/firecracker/{one,two}/vm.json >/dev/null
+            host drain; echo drained
+            echo '{"owner":{"sandbox":"two"}}' >$disk/jails/firecracker/two/vm.json; host drain""")
+        self.assertEqual(lines, ["drained", "exit 3"])
 
     def test_removal_finishes_and_lists_an_edited_file(self):
         lines = self.run_case("""
@@ -103,6 +117,12 @@ class DatacenterHostTest(unittest.TestCase):
         self.assertEqual(lines[:3], [kept, kept, "MAX_SANDBOXES=2"])
         self.assertNotIn("node.env", lines)
         self.assertNotIn("runtime.sqlite3", lines)
+
+    def test_the_hosted_pilot_can_still_start_after_the_runtime_is_removed(self):
+        lines = self.run_case("""
+            own /etc/pilot/hosted-lifecycle.token secret
+            host remove-runtime; ls /etc/paperplanes; cat /etc/pilot/hosted-lifecycle.token""")
+        self.assertEqual(lines, ["secret"])
 
     def test_only_the_approved_filesystem_is_cleared(self):
         lines = self.run_case(f"""
