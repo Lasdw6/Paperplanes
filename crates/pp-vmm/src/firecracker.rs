@@ -1,5 +1,6 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
+mod amx;
 mod backup;
 mod capacity;
 mod host;
@@ -3096,6 +3097,7 @@ impl Machine {
         logical_cpus: u64,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
+        self.hide_amx(check)?;
         let config = &self.record.config;
         let digest = config.image.rootfs_sha256.as_deref();
         let access = if digest.is_some() { "ro" } else { "rw" };

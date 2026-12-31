@@ -66,6 +66,12 @@
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
+- New sandboxes no longer see AMX, the matrix instructions of recent Intel
+  processors. With Firecracker 1.14.1, a program that first used AMX in a sandbox
+  that was prepared ahead, woken or restored could silently get wrong results.
+  Programs that ask for AMX now hear that it is not available and use other
+  instructions. Prepared sandboxes are rebuilt after the update. Sandboxes that
+  already exist, awake or asleep, still see AMX until they start from disk.
 
 ## v0.1.0-alpha.27
 
