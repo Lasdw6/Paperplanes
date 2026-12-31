@@ -121,6 +121,27 @@ test('waits with the client deadline and keeps the idempotency key through polli
   await client.cancelCapacityWait(pending.id);
 });
 
+test('capacity opt-in preserves a legacy API 503 when the API ignores the wait query', async t => {
+  const requests = [];
+  const control = await listen(t, async (req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    requests.push({ method: req.method, path: url.pathname, optedIn: url.searchParams.has('wait_for_capacity') });
+    assert.deepEqual(await jsonBody(req), { profile_id: 'agent' });
+    return json(res, 503, {
+      error: { code: 'capacity_exhausted', message: 'No capacity', request_id: fixture.revisionMismatch.error.request_id },
+    }, { 'Retry-After': '2' });
+  });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1',
+    apiKey: accountKey('legacy-capacity'), timeoutMs: 3000 });
+  t.after(() => client.close());
+  await assert.rejects(client.createSandbox({ profile_id: 'agent' }), { code: 'capacity_exhausted' });
+  await assert.rejects(client.createSandbox({ profile_id: 'agent' }, { waitForCapacity: true }), { code: 'capacity_exhausted' });
+  assert.deepEqual(requests, [
+    { method: 'POST', path: '/v1/sandboxes', optedIn: false },
+    { method: 'POST', path: '/v1/sandboxes', optedIn: true },
+  ]);
+});
+
 test('create retains its body and key after a lost reply and polls before replaying', async t => {
   const seen = new Set();
   const create = [];
