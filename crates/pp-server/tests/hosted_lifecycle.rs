@@ -2624,7 +2624,10 @@ async fn the_second_type_spec_checks_its_sleep_settings() {
 async fn a_type_decides_how_its_sandboxes_sleep() {
     use axum::{Json, routing::post};
     use std::os::unix::fs::MetadataExt;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
@@ -2632,10 +2635,11 @@ async fn a_type_decides_how_its_sandboxes_sleep() {
     let socket = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
     let sleeps = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let woke = Arc::new(AtomicBool::new(false));
     let node = {
         let sleeps = sleeps.clone();
         Router::new().route("/node", post(move |Json(frame): Json<Value>| {
-            let sleeps = sleeps.clone();
+            let (sleeps, woke) = (sleeps.clone(), woke.clone());
             async move {
                 let input = &frame["message"];
                 let result = match input["operation"].as_str().unwrap() {
@@ -2650,6 +2654,14 @@ async fn a_type_decides_how_its_sandboxes_sleep() {
                         sleeps.lock().unwrap().push(input.clone());
                         json!({"result":"ok"})
                     }
+                    "wake" => {
+                        woke.store(true, Ordering::SeqCst);
+                        json!({"result":"woke","value":false})
+                    }
+                    "power" if woke.load(Ordering::SeqCst) => json!({"result":"power","value":{
+                        "generation":1,"boot":2,"power":"awake","wake_reason":"memory_not_kept",
+                        "snapshot_bytes":0,"pause_ms":0,"parked_at_ms":null,"waiting_for_boot_confirmation":false,
+                    }}),
                     "power" => json!({"result":"power","value":pp_api::power::SandboxPower {
                         cannot_sleep: None, generation: 1, boot: 1, power: pp_api::power::SleepState::Asleep, wake_reason: None,
                         snapshot_bytes: 0, pause_ms: 1, parked_at_ms: Some(2), waiting_for_boot_confirmation: false,
@@ -2721,6 +2733,21 @@ async fn a_type_decides_how_its_sandboxes_sleep() {
         );
         let sent = sleeps.lock().unwrap()[0].clone();
         assert_eq!(sent["keep_memory"], false);
+        // It starts from its disk without asking, because that is what the type says.
+        let wake = json!({"target":ready.target});
+        let reply = request(&app, "POST", "/hosted/v1/sandboxes/wake", MANAGEMENT, wake).await;
+        let status = reply.status();
+        let bytes = to_bytes(reply.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let wake: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wake["memory_restored"], false);
+        assert_eq!(wake["boot"], 2);
+        assert_eq!(wake["reason"], "memory_not_kept");
         assert_eq!(sent["on_wake"], command);
         assert_eq!(
             sent["policy"],

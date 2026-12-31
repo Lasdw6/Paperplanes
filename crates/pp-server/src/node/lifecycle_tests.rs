@@ -73,7 +73,7 @@ pub(crate) struct IdleSleepFixture {
     pub(crate) lost_memory: Mutex<std::collections::HashSet<Uuid>>,
     disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
     waking: Mutex<std::collections::HashSet<Uuid>>,
-    sleep_reply: Mutex<Option<NodeReply>>,
+    pub(crate) sleep_reply: Mutex<Option<NodeReply>>,
     pub(crate) wake_gate: Mutex<Option<IdleSleepGate>>,
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -4563,6 +4563,55 @@ async fn idle_twenty_expired_leases_do_not_wait_for_an_unrelated_upload() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_wakes_at_once_both_succeed_and_a_busy_node_is_asked_again() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    let wake = || {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.wake(id, false, false))
+    };
+    let sleep = || async {
+        assert_eq!(
+            fixture.call("POST", id, "/sleep").await.unwrap(),
+            StatusCode::OK
+        );
+    };
+    sleep().await;
+    let (started, release) = IdleSleepFixture::hold_next(&fixture.control.wake_gate, id);
+    let first = wake();
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = wake();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+    release.send(()).unwrap();
+    for woke in [first.await.unwrap(), second.await.unwrap()] {
+        assert_eq!(woke.unwrap().boot, 1);
+    }
+
+    // Other wakes take the slots of the node for a moment.
+    sleep().await;
+    fixture.control.busy_wakes.store(3, Ordering::Release);
+    assert!(wake().await.unwrap().unwrap().memory_restored);
+    // They keep them, so the caller hears about it.
+    sleep().await;
+    fixture
+        .control
+        .busy_wakes
+        .store(1_000_000, Ordering::Release);
+    let started = Instant::now();
+    assert!(matches!(
+        wake().await.unwrap(),
+        Err(RuntimeError::Driver(VmmError::SleepBusy))
+    ));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    fixture.control.busy_wakes.store(0, Ordering::Release);
+    assert!(wake().await.unwrap().unwrap().memory_restored);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_sleep_requires_an_acknowledgement_and_maps_disk_capacity() {
     use axum::{
@@ -4575,6 +4624,8 @@ async fn explicit_sleep_requires_an_acknowledgement_and_maps_disk_capacity() {
     let id = fixture.create().await;
     let app = crate::v0_router(fixture.state.clone(), RuntimeToken::new(TOKEN).unwrap());
     for (reply, expected) in [
+        // Too many other sandboxes are waiting to be saved.
+        (NodeReply::SleepStorageBusy, StatusCode::SERVICE_UNAVAILABLE),
         (
             NodeReply::HostCapacity {
                 resource: Some("disk".into()),
