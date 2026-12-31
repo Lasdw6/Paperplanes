@@ -59,7 +59,7 @@ runtime host, other sandboxes, IPv6 and port 25 stay blocked.
 - Sign in to your AWS account with an identity that can manage the resources in
   the plan, pass the deployment's runtime role, and open Session Manager
   sessions. Install AWS CLI v2, the [Session Manager plugin], Terraform 1.14.3,
-  Git, GitHub CLI, Python 3, jq, OpenSSL, and OpenSSH. Use Bash for this guide.
+  Git, curl, Python 3, jq, OpenSSL, and OpenSSH. Use Bash for this guide.
 - Check that your selected instance is offered in the desired AZ and that
   your Standard vCPU quota covers it. The default `c5n.metal` uses 72 vCPUs.
   For nested virtualization on a supported C8i, M8i or R8i instance, set
@@ -181,39 +181,48 @@ For an existing VPC, remove `availability_zones` and
 supply `existing_network.vpc_id` and `existing_network.host_subnet_id`.
 Public mode also needs two `existing_network.public_subnet_ids`.
 
-Download the runtime checksum file and the Pilot archive. Verify both GitHub
-attestations against the release workflows and tags. Stop if either check
-fails. The runtime tag includes the installer that accepts the checksum pin,
-so omit `runtime.installer_commit` from the manifest for this pair.
+Download the runtime checksum file and the Pilot archive with its checksum
+file. These releases have published checksums but no GitHub build attestation.
+Run this Bash block to check the files against the pins below. The runtime tag
+includes the installer that accepts the checksum pin, so omit
+`runtime.installer_commit` for this pair.
 
 ~~~bash
-runtime_tag='v0.1.0-alpha.17'
-runtime_checksums_sha256='c043a188c5cdc73682ba50d7cef64fcef693ae0bbf7e18777f03a4a27c4332c7'
-pilot_tag='v0.1.0-alpha.5'
+(
+set -euo pipefail
+umask 077
+runtime_tag='v0.1.0-alpha.27'
+runtime_checksums_sha256='1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee'
+pilot_tag='v0.1.0-alpha.16'
+pilot_archive=pilot-linux-x86_64.tar.gz
+pilot_archive_sha256='533913d965822fef8b7deeb721eb88817610bf8666481cb79b4e3afec3cbce18'
 downloads=$(mktemp -d)
-r=Lasdw6/Paperplanes
-p=Lasdw6/paperplanes-pilot
-gh release download "$runtime_tag" -R "$r" -D "$downloads" -p SHA256SUMS
-printf '%s  %s\n' "$runtime_checksums_sha256" "$downloads/SHA256SUMS" | sha256sum --check
-gh release download "$pilot_tag" -R "$p" -D "$downloads" -p pilot-linux-x86_64.tar.gz
-gh attestation verify "$downloads/SHA256SUMS" -R "$r" \
-  --signer-workflow "$r/.github/workflows/release.yml" --source-ref "refs/tags/$runtime_tag"
-gh attestation verify "$downloads/pilot-linux-x86_64.tar.gz" -R "$p" \
-  --signer-workflow "$p/.github/workflows/release.yml" --source-ref "refs/tags/$pilot_tag"
-sha256sum "$downloads/SHA256SUMS" "$downloads/pilot-linux-x86_64.tar.gz"
-git fetch origin tag "$runtime_tag"
-git rev-parse "$runtime_tag^{commit}"
+runtime_release="https://github.com/Lasdw6/Paperplanes/releases/download/$runtime_tag"
+pilot_release="https://github.com/Lasdw6/paperplanes-pilot/releases/download/$pilot_tag"
+curl --fail --silent --show-error --location --proto '=https' \
+    "$runtime_release/SHA256SUMS" -o "$downloads/runtime-SHA256SUMS"
+printf '%s  %s\n' "$runtime_checksums_sha256" "$downloads/runtime-SHA256SUMS" | sha256sum --check --strict
+curl --fail --silent --show-error --location --proto '=https' \
+    "$pilot_release/$pilot_archive" -o "$downloads/$pilot_archive"
+curl --fail --silent --show-error --location --proto '=https' \
+    "$pilot_release/SHA256SUMS" -o "$downloads/pilot-SHA256SUMS"
+printf '%s  %s\n' "$pilot_archive_sha256" "$pilot_archive" > "$downloads/pilot-expected.sha256"
+cmp "$downloads/pilot-expected.sha256" "$downloads/pilot-SHA256SUMS"
+cd "$downloads"
+sha256sum --check --strict pilot-SHA256SUMS
+)
 ~~~
 
-Update the release fields under `deployment` in `deployment.tfvars.json`.
+After both checks pass, set these fields under `deployment` in
+`deployment.tfvars.json`. [Pilot source commit](https://github.com/Lasdw6/paperplanes-pilot/commit/02bff10f98c5ba17b0c00255b8c69dfa21fb1409)
 
 | Field | Value |
 | --- | --- |
-| `runtime.tag` | `v0.1.0-alpha.17` |
-| `runtime.commit` | Full commit printed by `git rev-parse` |
-| `runtime.checksums_sha256` | SHA-256 of the verified `SHA256SUMS` |
-| `pilot.tag` | `v0.1.0-alpha.5` |
-| `pilot.archive_sha256` | SHA-256 of the verified `pilot-linux-x86_64.tar.gz` |
+| `runtime.tag` | `v0.1.0-alpha.27` |
+| `runtime.commit` | `7eafa71e286301052a61428aa84fc208cb606dfb` |
+| `runtime.checksums_sha256` | `1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee` |
+| `pilot.tag` | `v0.1.0-alpha.16` |
+| `pilot.archive_sha256` | `533913d965822fef8b7deeb721eb88817610bf8666481cb79b4e3afec3cbce18` |
 
 Seed the exact S3 state key with your customer setup identity before you
 switch to scoped Pilot credentials. The conditional write creates a zero-byte
@@ -353,9 +362,9 @@ sudo -u pilot pilot check-config &&
 For delegated deletes, [register an approval passkey][Pilot policy and approval guide].
 Each delegated delete requires fresh approval.
 
-[Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/hosted-enrollment.md
-[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/hosted-enrollment.md#provision-the-host-authority-key
-[Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.5/docs/install.md#3-enroll-a-passkey-while-pilot-runs
+[Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.16/docs/hosted-enrollment.md
+[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.16/docs/hosted-enrollment.md#provision-the-host-authority-key
+[Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.16/docs/install.md#3-enroll-a-passkey-while-pilot-runs
 
 ## 5. Create your first sandbox
 
