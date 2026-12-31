@@ -2816,14 +2816,16 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
         }
         other => panic!("{other:?}"),
     };
-    // The pause ends here without waiting for it.
     let journal = vm.directory.join("sleep.json");
-    let end_pause = || {
+    let change = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut record: serde_json::Value =
             serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
-        record["retry_cold_at_ms"] = crate::unix_millis().unwrap().into();
+        edit(&mut record);
         fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
     };
+    // The pause ends here without waiting for it.
+    let end_pause =
+        || change(&|record| record["retry_cold_at_ms"] = crate::unix_millis().unwrap().into());
     rests(&vmm, 60);
     end_pause();
     // One more try, and a longer pause.
@@ -2834,6 +2836,8 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
     drop(vm);
     drop(_reaper);
     assert!(Arc::into_inner(vmm).is_some());
+    // A node that dies during a start leaves this phase. The try still counts.
+    change(&|record| record["phase"] = "waking".into());
     let vmm = sleep_enabled_fixture(&fixture);
     let _reaper = vmm.start_exit_reaper().unwrap();
     rests(&vmm, 120);
