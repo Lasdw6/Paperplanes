@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const LONGEST_RESTORE_TURN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SnapshotSource {
@@ -47,6 +49,8 @@ pub(super) struct Schedule {
     stop_retries: HashMap<Uuid, StopRetry>,
     /// A refused restore comes again soon. No scheduled backup starts before this.
     restore_first_until: Option<Instant>,
+    /// Since when scheduled backups wait for restores, until one had its turn.
+    restore_first_since: Option<Instant>,
 }
 
 struct StopRetry {
@@ -98,10 +102,12 @@ impl Runtime {
 
     /// Backups that follow each other closely could take the slot every time.
     pub(crate) fn let_restore_go_first(&self, wait: Duration) -> Result<(), RuntimeError> {
-        self.backup
-            .lock()
-            .map_err(|_| RuntimeError::Poisoned)?
-            .restore_first_until = Some(Instant::now() + wait);
+        let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let now = Instant::now();
+        let since = *schedule.restore_first_since.get_or_insert(now);
+        // Many restores must not hold the backups back forever.
+        let latest = since + LONGEST_RESTORE_TURN;
+        schedule.restore_first_until = Some((now + wait).min(latest));
         Ok(())
     }
 
@@ -141,6 +147,7 @@ impl Runtime {
                 .filter(|(id, _)| schedule.next_due.get(id).is_none_or(|due| now >= *due))
                 .min_by_key(|(id, _)| schedule.next_due.get(id).copied())
         };
+        let mut had_its_turn = selected.is_none();
         if let Some((id, candidate)) = selected {
             if let Some(paused_at_ms) = candidate.paused_at_ms
                 && matches!(
@@ -155,21 +162,28 @@ impl Runtime {
                 return Ok(());
             }
             let result = self.capture_with_policy(id, candidate.account, trigger);
+            had_its_turn = !matches!(result, Err(RuntimeError::Backup(BackupError::Busy)));
             if let Err(error) = &result
                 && !matches!(error, RuntimeError::Backup(BackupError::Busy))
             {
                 tracing::warn!(sandbox = %id, %error, "scheduled backup deferred");
             }
-            let delay = if matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
-                Duration::from_millis(300 + u64::from(Uuid::new_v4().as_bytes()[0]) * 6)
-            } else {
+            let delay = if had_its_turn {
                 Duration::from_secs(u64::from(interval))
+            } else {
+                Duration::from_millis(300 + u64::from(Uuid::new_v4().as_bytes()[0]) * 6)
             };
             self.backup
                 .lock()
                 .map_err(|_| RuntimeError::Poisoned)?
                 .next_due
                 .insert(id, now + delay);
+        }
+        if had_its_turn {
+            self.backup
+                .lock()
+                .map_err(|_| RuntimeError::Poisoned)?
+                .restore_first_since = None;
         }
         Ok(())
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restores that are refused because a backup is running hold back scheduled backups
+  for 60 seconds at most. Then the next backup that is due has its turn.
 - A hosted wake order no longer fails with `conflict` when it arrives during the short
   backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
   is still busy, it answers `lifecycle_busy` with `Retry-After`.

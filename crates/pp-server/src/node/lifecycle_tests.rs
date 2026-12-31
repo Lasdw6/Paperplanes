@@ -3382,6 +3382,53 @@ async fn a_refused_restore_goes_before_the_next_scheduled_backup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restores_that_keep_coming_cannot_hold_a_backup_back() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            schedule_seconds: NonZeroU32::new(3600),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let events = || control.events.lock().unwrap().clone();
+        // Every refused restore asks for the next turn.
+        let wait_for = |event| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !events().contains(&(id, event)) {
+                assert!(Instant::now() < deadline, "{:?}", events());
+                runtime
+                    .let_restore_go_first(Duration::from_secs(60))
+                    .unwrap();
+                runtime.tick_backup().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let started = Instant::now();
+        // In tests, the pauses may last one second in total. A backup that finds the
+        // slot taken did not have its turn, so it does not have to wait again.
+        control.upload_busy.store(true, Ordering::Release);
+        wait_for("upload_busy");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        control.upload_busy.store(false, Ordering::Release);
+        wait_for("backup");
+        // Now restores go first again.
+        let before = events();
+        runtime
+            .let_restore_go_first(Duration::from_secs(60))
+            .unwrap();
+        runtime.tick_backup().unwrap();
+        assert_eq!(events(), before);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_guest_wakes_after_a_lost_sleep_response() {
     let fixture = IdleTestRuntime::new(None, false).await;
     let id = fixture.create().await;
