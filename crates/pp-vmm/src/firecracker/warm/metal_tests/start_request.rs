@@ -1,7 +1,7 @@
 use super::*;
 use crate::firecracker::socket::START_REQUEST_STALLS;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
 };
 
@@ -31,6 +31,23 @@ fn prepare_two(vmm: &Firecracker, profile: &Profile) -> (PoolProfile, Arc<Machin
 
 fn identity(vmm: &Firecracker, id: Uuid) -> String {
     exec(vmm, id, "cat /etc/machine-id; cat /root/warmup-id")
+}
+
+/// Opens a connection to the guest's listener without sending a request.
+fn connect(machine: &Machine) -> UnixStream {
+    let mut stream = UnixStream::connect(guest_socket(machine)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    writeln!(stream, "CONNECT {}", pp_guest::PORT).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&stream).read_line(&mut reply).unwrap();
+    assert!(reply.starts_with("OK "), "{reply}");
+    stream
+}
+
+fn confirms(reply: &Reply, id: Uuid) -> bool {
+    matches!(reply, Reply::CloneInitConfirmed { machine_id, .. } if *machine_id == id.simple().to_string())
 }
 
 fn start_request(id: Uuid) -> Request {
@@ -149,14 +166,8 @@ fn a_start_request_that_arrives_late_starts_the_sandbox_once() {
             if matches!(request, Request::InitializeClone { .. }) {
                 starts += 1;
                 // Connect, but hold the request back until the host gave up on it.
-                let mut stream = UnixStream::connect(guest_socket(&machine))?;
-                stream.set_read_timeout(Some(timeout))?;
-                writeln!(stream, "CONNECT {}", pp_guest::PORT)?;
-                let mut reply = String::new();
-                BufReader::new(&stream).read_line(&mut reply)?;
-                assert!(reply.starts_with("OK "), "{reply}");
                 *request_started = true;
-                held = Some((stream, request));
+                held = Some((connect(&machine), request));
                 return Err(io::ErrorKind::TimedOut.into());
             }
             questions += 1;
@@ -183,5 +194,83 @@ fn a_start_request_that_arrives_late_starts_the_sandbox_once() {
         ),
         Ok(Reply::CloneInitConfirmed { machine_id: confirmed, .. }) if confirmed == machine_id
     ));
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+/// The node may send a start request again. That is safe only while the guest
+/// finishes one connection before it takes the next.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn two_start_requests_at_once_start_the_sandbox_once() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let (profile, _) = profile_and_config(&vmm);
+    let (_pool, first, other) = prepare_two(&vmm, &profile);
+    let second = vmm.machine(other).unwrap();
+    for machine in [&first, &second] {
+        machine
+            .api("PATCH", "/vm", json!({"state":"Resumed"}))
+            .unwrap();
+    }
+
+    // The first connection has sent half of its request when a second one asks
+    // for another start. The guest must not even look at the second one.
+    let (winner, loser) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut frame = Vec::new();
+    pp_guest::write_frame(&mut frame, &start_request(winner)).unwrap();
+    let (start, rest) = frame.split_at(frame.len() / 2);
+    let mut early = connect(&first);
+    early.write_all(start).unwrap();
+    let mut late = connect(&first);
+    pp_guest::write_frame(&mut late, &start_request(loser)).unwrap();
+    late.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let error = late
+        .read(&mut [0])
+        .expect_err("the guest answered a second connection before it finished the first");
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    early.write_all(rest).unwrap();
+    let reply: Reply = pp_guest::read_frame(&mut early).unwrap();
+    assert!(confirms(&reply, winner));
+    late.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert!(matches!(
+        pp_guest::read_frame(&mut late).unwrap(),
+        Reply::Invalid
+    ));
+
+    // The same request twice at the same moment, as after a resend.
+    let id = Uuid::new_v4();
+    let request = start_request(id);
+    let barrier = std::sync::Barrier::new(2);
+    let replies = thread::scope(|scope| {
+        [(); 2]
+            .map(|()| {
+                scope.spawn(|| {
+                    let mut stream = connect(&second);
+                    barrier.wait();
+                    pp_guest::write_frame(&mut stream, &request).unwrap();
+                    pp_guest::read_frame::<Reply>(&mut stream).unwrap()
+                })
+            })
+            .map(|request| request.join().unwrap())
+    });
+    assert_eq!(
+        replies.iter().filter(|reply| confirms(reply, id)).count(),
+        1
+    );
+    assert!(replies.iter().any(|reply| matches!(reply, Reply::Invalid)));
+
+    for (machine, owner) in [(&first, winner), (&second, id)] {
+        let reply = machine
+            .guest(
+                Request::ConfirmClone {
+                    machine_id: owner.simple().to_string(),
+                },
+                Duration::from_secs(2),
+                None,
+            )
+            .unwrap();
+        assert!(confirms(&reply, owner));
+    }
     vmm.shutdown_warm_pool().unwrap();
 }
