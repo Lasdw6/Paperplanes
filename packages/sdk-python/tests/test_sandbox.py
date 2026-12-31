@@ -233,6 +233,17 @@ class SandboxTest(unittest.TestCase):
         self.runtime.download_file.assert_called_once_with("/tmp/test")
         self.runtime.upload_file.assert_called_once_with("/tmp/test", b"hello")
 
+    def test_sleep_and_wake_delegate_until_the_handle_closes(self):
+        sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=False)
+        self.runtime.sleep.return_value = {"state": "asleep", "boot": 1}
+        self.runtime.wake.return_value = {"state": "awake", "boot": 1, "started_from_disk": False}
+        self.assertEqual(sandbox.sleep()["state"], "asleep")
+        self.assertEqual(sandbox.wake()["state"], "awake")
+        sandbox.close()
+        for call_power in (sandbox.sleep, sandbox.wake):
+            with self.assertRaises(ValueError):
+                call_power()
+
     def test_extend_uses_latest_etag_and_adds_time(self):
         sandbox = Sandbox(self.client, self.cleanup, self.runtime, owned=False)
         self.client.get_sandbox.return_value = SandboxVersion({"expires_at": "2026-01-01T00:00:00Z"}, '"3"')

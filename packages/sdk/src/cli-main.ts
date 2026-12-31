@@ -32,6 +32,8 @@ const help = `ppr [--json] <command>
   list | ls [--limit N] [--cursor CURSOR]
   get | info <id>
   extend <id> <duration>
+  sleep <id>
+  wake <id>
   rm <id...>
   exec <id> [--cwd DIR] [--env K=V]... [--timeout DURATION] -- <cmd...>
   run --profile ID [--lease DURATION] [--region REGION] [--zone ZONE] [--label KEY=VALUE]...
@@ -596,6 +598,20 @@ async function main(): Promise<number> {
     case 'extend': {
       const { positionals } = parse({}, 2);
       output(await extendLease(client(), id(positionals[0]), duration(positionals[1], 1000), { signal }));
+      break;
+    }
+    case 'sleep': {
+      const { positionals } = parse({}, 1);
+      const result = await (await connected(positionals[0])).sleep({ signal });
+      output({ id: positionals[0], ...result }, result.state === 'asleep' ? 'The sandbox is asleep.'
+        : 'The sandbox slept, and another request woke it again.');
+      break;
+    }
+    case 'wake': {
+      const { positionals } = parse({}, 1);
+      const result = await (await connected(positionals[0])).wake({ signal });
+      output({ id: positionals[0], ...result }, 'The sandbox is awake.' + (result.started_from_disk
+        ? ' It started from disk, so programs that were running before are gone.' : ''));
       break;
     }
     case 'create': {

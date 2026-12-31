@@ -45,7 +45,7 @@ enum FixtureSleepSupport {
 }
 
 #[derive(Default)]
-struct IdleSleepFixture {
+pub(crate) struct IdleSleepFixture {
     sleep_support: FixtureSleepSupport,
     operations: Mutex<Option<Vec<String>>>,
     upload_busy: AtomicBool,
@@ -66,9 +66,13 @@ struct IdleSleepFixture {
     probes: Mutex<Vec<Uuid>>,
     refuse: Mutex<Option<Uuid>>,
     hold: Mutex<Option<IdleSleepGate>>,
-    explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
+    pub(crate) explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
+    in_use: AtomicBool,
+    pub(crate) lost_memory: Mutex<std::collections::HashSet<Uuid>>,
+    disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
+    waking: Mutex<std::collections::HashSet<Uuid>>,
     sleep_reply: Mutex<Option<NodeReply>>,
-    wake_gate: Mutex<Option<IdleSleepGate>>,
+    pub(crate) wake_gate: Mutex<Option<IdleSleepGate>>,
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     busy_wakes: AtomicUsize,
@@ -77,14 +81,20 @@ struct IdleSleepFixture {
     waiter: tokio::sync::Notify,
     cancelled: Mutex<HashMap<Uuid, u64>>,
     cancellation: tokio::sync::Notify,
-    parked: Mutex<HashMap<Uuid, u64>>,
+    pub(crate) parked: Mutex<HashMap<Uuid, u64>>,
     park_epoch: std::sync::atomic::AtomicU64,
     preparing: Mutex<std::collections::HashSet<Uuid>>,
     completed: std::sync::Condvar,
-    events: Mutex<Vec<(Uuid, &'static str)>>,
+    pub(crate) events: Mutex<Vec<(Uuid, &'static str)>>,
     backup_policy: Mutex<Option<backup::Policy>>,
     fail_begin: AtomicBool,
     fail_after_commit: AtomicBool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiskStarts {
+    count: u64,
+    latest_wake: bool,
 }
 
 impl IdleSleepFixture {
@@ -92,7 +102,7 @@ impl IdleSleepFixture {
         Self::hold_next(&self.hold, id)
     }
 
-    fn hold_next(
+    pub(crate) fn hold_next(
         slot: &Mutex<Option<IdleSleepGate>>,
         id: Uuid,
     ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
@@ -137,7 +147,7 @@ impl IdleSleepFixture {
     }
 }
 
-struct IdleSleepGate {
+pub(crate) struct IdleSleepGate {
     id: Uuid,
     entered: oneshot::Sender<()>,
     release: mpsc::Receiver<()>,
@@ -403,6 +413,13 @@ impl Vmm for TestVmm {
     fn sleep(&self, id: Uuid, _: pp_profile::SleepPolicy) -> Result<(), VmmError> {
         let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
         let started = pp_vmm::create_clock_us();
+        if fixture.in_use.load(Ordering::Acquire) || fixture.preparing.lock().unwrap().contains(&id)
+        {
+            return Err(VmmError::SleepBusy);
+        }
+        if fixture.parked.lock().unwrap().contains_key(&id) {
+            return Ok(());
+        }
         let finish = || {
             if fixture.cancelled(id, started) {
                 return Err(VmmError::SleepBusy);
@@ -512,10 +529,24 @@ impl Vmm for TestVmm {
                 .lock()
                 .unwrap()
                 .take_if(|gate| gate.id == id);
+            if fixture.parked.lock().unwrap().contains_key(&id) {
+                let lost = fixture.lost_memory.lock().unwrap().contains(&id);
+                if lost && !allow_memory_loss {
+                    return Err(VmmError::WakeMemoryLossRequired);
+                }
+                // Like the real node, count the disk start before it happens.
+                let mut starts = fixture.disk_starts.lock().unwrap();
+                let starts = starts.entry(id).or_default();
+                starts.latest_wake = lost;
+                starts.count += u64::from(lost);
+                fixture.waking.lock().unwrap().insert(id);
+            }
             let finish = || {
                 if fixture.parked.lock().unwrap().remove(&id).is_some() {
                     self.driver.resume(id)?;
                 }
+                fixture.lost_memory.lock().unwrap().remove(&id);
+                fixture.waking.lock().unwrap().remove(&id);
                 Ok(())
             };
             if let Some(gate) = gate {
@@ -523,7 +554,8 @@ impl Vmm for TestVmm {
             } else {
                 finish()?;
             }
-            return Ok(true);
+            let starts = fixture.disk_starts.lock().unwrap();
+            return Ok(!starts.get(&id).is_some_and(|starts| starts.latest_wake));
         }
         let accepted = self
             .accepted_disk_wake
@@ -540,10 +572,14 @@ impl Vmm for TestVmm {
         use pp_api::power::{SandboxPower, SleepState};
         if let Some(fixture) = self.idle_sleep.as_ref() {
             let parked_at_ms = fixture.parked.lock().unwrap().get(&id).copied();
+            let starts = fixture.disk_starts.lock().unwrap().get(&id).copied();
+            let starts = starts.unwrap_or_default();
             return Ok(SandboxPower {
                 generation: 1,
-                boot: 1,
-                power: if parked_at_ms.is_some() {
+                boot: 1 + starts.count,
+                power: if fixture.waking.lock().unwrap().contains(&id) {
+                    SleepState::Waking
+                } else if parked_at_ms.is_some() {
                     SleepState::Asleep
                 } else if fixture.preparing.lock().unwrap().contains(&id) {
                     SleepState::Sleeping
@@ -551,7 +587,7 @@ impl Vmm for TestVmm {
                     SleepState::Awake
                 },
                 snapshot_bytes: 0,
-                wake_reason: None,
+                wake_reason: (starts.count != 0).then(|| "memory_checkpoint_unavailable".into()),
                 pause_ms: 0,
                 parked_at_ms,
                 waiting_for_boot_confirmation: false,
@@ -765,9 +801,13 @@ impl Vmm for TestVmm {
 const TOKEN: &str = "warm-lifecycle-test-token";
 
 fn client(address: std::net::SocketAddr) -> NodeClient {
+    client_with_timeout(address, Duration::from_millis(600))
+}
+
+fn client_with_timeout(address: std::net::SocketAddr, timeout: Duration) -> NodeClient {
     let agent = ureq::Agent::config_builder()
         .proxy(None)
-        .timeout_global(Some(Duration::from_millis(600)))
+        .timeout_global(Some(timeout))
         .build()
         .new_agent();
     NodeClient::with_agent(format!("http://{address}/node"), TOKEN.into(), agent).unwrap()
@@ -2489,7 +2529,11 @@ async fn hosted_data_wake_allows_disk_fallback_and_reports_boot() {
         .unwrap();
         assert_eq!(
             runtime.wake_for_request(Uuid::new_v4(), 1).unwrap(),
-            (2, true)
+            crate::runtime::RequestWoke {
+                boot: 2,
+                cold_boot: true,
+                memory_restored: false,
+            }
         );
         assert!(accepted.load(Ordering::Acquire));
     })
@@ -2922,10 +2966,10 @@ async fn idle_sleep_runtime_restarts_tracks_requests_and_bypasses_a_slow_probe()
     server.abort();
 }
 
-struct IdleTestRuntime {
-    state: crate::AppState,
-    control: Arc<IdleSleepFixture>,
-    profile_id: String,
+pub(crate) struct IdleTestRuntime {
+    pub(crate) state: crate::AppState,
+    pub(crate) control: Arc<IdleSleepFixture>,
+    pub(crate) profile_id: String,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
@@ -2937,7 +2981,7 @@ impl Drop for IdleTestRuntime {
 }
 
 impl IdleTestRuntime {
-    async fn new(policy: Option<backup::Policy>, retry_support: bool) -> Self {
+    pub(crate) async fn new(policy: Option<backup::Policy>, retry_support: bool) -> Self {
         Self::with_support(policy, retry_support, FixtureSleepSupport::Enabled).await
     }
 
@@ -2983,7 +3027,8 @@ impl IdleTestRuntime {
             let state = crate::runtime_state(
                 Store::in_memory("idle-review").unwrap(),
                 &[profile],
-                Some(client(address)),
+                // Tests hold a save or a wake open, also on a busy machine.
+                Some(client_with_timeout(address, Duration::from_secs(20))),
                 NonZeroU32::new(32).unwrap(),
             )
             .unwrap();
@@ -3403,25 +3448,39 @@ async fn try_create_idle_hosted_with_timeout(
     operation: String,
     timeout_seconds: Option<u32>,
 ) -> hosted::CreateOutcome {
-    spawn_blocking(move || {
-        let enrollment = HostedEnrollment {
-            account_id: "acct".into(),
-            host_id: "host".into(),
-            data_origin: "https://host.example".into(),
-            trust_root_id: "root".into(),
-            profiles: BTreeMap::from([(
-                profile_id.clone(),
-                HostedProfile {
-                    revision: "1".into(),
-                    lease: hosted::LeasePolicy {
-                        default_seconds: 120,
-                        maximum_seconds: 120,
-                    },
+    try_create_idle_hosted_bound(runtime, profile_id, operation, timeout_seconds, None).await
+}
+
+pub(crate) fn idle_enrollment(profile_id: &str) -> HostedEnrollment {
+    HostedEnrollment {
+        account_id: "acct".into(),
+        host_id: "host".into(),
+        data_origin: "https://host.example".into(),
+        trust_root_id: "root".into(),
+        profiles: BTreeMap::from([(
+            profile_id.to_owned(),
+            HostedProfile {
+                revision: "1".into(),
+                lease: hosted::LeasePolicy {
+                    default_seconds: 120,
+                    maximum_seconds: 120,
                 },
-            )]),
-            retained_disk_limit_mib: NonZeroU32::MAX,
-            release_finished_disks: false,
-        };
+            },
+        )]),
+        retained_disk_limit_mib: NonZeroU32::MAX,
+        release_finished_disks: false,
+    }
+}
+
+pub(crate) async fn try_create_idle_hosted_bound(
+    runtime: Arc<Runtime>,
+    profile_id: String,
+    operation: String,
+    timeout_seconds: Option<u32>,
+    binding: Option<hosted::BindingRequest>,
+) -> hosted::CreateOutcome {
+    spawn_blocking(move || {
+        let enrollment = idle_enrollment(&profile_id);
         runtime.pin_hosted(&enrollment).unwrap();
         runtime
             .hosted_create(
@@ -3438,7 +3497,7 @@ async fn try_create_idle_hosted_with_timeout(
                     profile_revision: "1".into(),
                     metadata: BTreeMap::new(),
                     timeout_seconds,
-                    binding: None,
+                    binding,
                 },
                 None,
                 Instant::now() + Duration::from_secs(10),
@@ -3713,6 +3772,56 @@ async fn idle_hosted_delete_waits_for_the_request_wake_before_backup() {
         *fixture.control.events.lock().unwrap(),
         [(id, "wake_finished"), (id, "backup"), (id, "delete")]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_sleep_requests_join_and_a_sandbox_in_use_stays_awake() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = create_idle_hosted(&fixture).await.sandbox_id;
+    let sleep = |wait| {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.sleep_when_settled(id, true, wait))
+    };
+    let long = Duration::from_secs(10);
+
+    fixture.control.in_use.store(true, Ordering::Release);
+    assert!(sleep(long).await.unwrap().unwrap().is_none());
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+    fixture.control.in_use.store(false, Ordering::Release);
+
+    let (started, release) = IdleSleepFixture::hold_next(&fixture.control.explicit_sleep_gate, id);
+    let first = sleep(long);
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    // One caller gives up while the save runs. Another waits for it.
+    assert!(matches!(
+        sleep(Duration::from_millis(300)).await.unwrap(),
+        Err(RuntimeError::Driver(VmmError::SleepBusy))
+    ));
+    let second = sleep(long);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    release.send(()).unwrap();
+    let asleep = |power: Option<pp_api::power::SandboxPower>| {
+        let power = power.unwrap();
+        assert_eq!(power.power, pp_api::power::SleepState::Asleep);
+        power.parked_at_ms
+    };
+    let parked = asleep(first.await.unwrap().unwrap());
+    assert_eq!(asleep(second.await.unwrap().unwrap()), parked);
+    assert_eq!(asleep(sleep(long).await.unwrap().unwrap()), parked);
+
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || {
+        let woke = runtime.wake_for_request(id, 1).unwrap();
+        assert!(woke.memory_restored && !woke.cold_boot);
+        assert_eq!(runtime.wake_for_request(id, 1).unwrap(), woke);
+    })
+    .await
+    .unwrap();
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

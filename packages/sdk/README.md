@@ -36,12 +36,25 @@ try {
 ```
 
 The convenience layer provides `run`, `readFile`, `writeFile`, `extend` (seconds),
-`kill`, and `close`. A non-zero guest exit is part of the exec result.
+`sleep`, `wake`, `kill`, and `close`. A non-zero guest exit is part of the exec result.
 Use `Sandbox.connect(id, { binding })` with the original runtime binding, or
 `Sandbox.connect(id, { key })` with the original DPoP key and a control key
 with connect and the requested data scopes. Use `getBinding()` to obtain
 the binding. Keep the original private key in protected storage when reconnecting
 from a different process.
+
+### Sleep and wake
+
+`sleep()` saves the sandbox's memory to the server's disk and frees its CPU and
+memory. The sandbox keeps its ID, and its lease keeps running. The next command
+or file transfer wakes it. Call `wake()` to do that ahead of time.
+
+Both are safe to repeat. `sleep()` fails with `sandbox_in_use` while a command or
+other work is running, and with `sleep_unavailable` if sleep is off for the
+sandbox. If `wake()` returns `started_from_disk: true`, this call started the
+sandbox from disk: the files are there but the programs that were running before
+are gone. It is false if the sandbox was already awake. Both need `exec` access and a
+server on 0.1.0-alpha.28 or later.
 
 ## Command line
 
@@ -58,6 +71,8 @@ ppr exec SANDBOX_ID -- printf 'hello\n'
 ppr cp ./example.txt SANDBOX_ID:/tmp/example.txt
 ppr cp SANDBOX_ID:/tmp/example.txt ./copy.txt
 ppr extend SANDBOX_ID 30s
+ppr sleep SANDBOX_ID
+ppr wake SANDBOX_ID
 ppr rm SANDBOX_ID
 ppr run --profile agent --label pool=build -- printf 'hello\n'
 ```

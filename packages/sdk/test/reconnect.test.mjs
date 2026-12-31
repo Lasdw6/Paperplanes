@@ -147,6 +147,37 @@ for (const operation of ['exec', 'uploadFile']) {
   });
 }
 
+test('sleep and wake repeat safely after a dropped reply and a move', async t => {
+  for (const operation of ['sleep', 'wake']) {
+    const reply = { state: operation === 'sleep' ? 'asleep' : 'awake', boot: 1, started_from_disk: false };
+    const { runtime, oldCalls, newCalls } = await setup(t, {
+      initialLifetime: 600,
+      oldReply: req => req.socket.destroy(),
+      newReply: (req, res, _, { issued, nonce, origin }) => {
+        if (req.url.endsWith('/session-challenges')) {
+          return json(res, 200, { nonce, expires_at: new Date(Date.now() + 30_000).toISOString() }, { 'DPoP-Nonce': nonce });
+        }
+        if (req.url.endsWith('/sessions')) return json(res, 200, issued({ origin, generation: 2, grantId: 'new-grant', lifetime: 600 }));
+        return json(res, 200, reply);
+      },
+      refreshReply: (res, { moved }) => json(res, 200, moved({ lifetime: 600 })),
+    });
+    assert.deepEqual(await runtime[operation](), reply);
+    assert.deepEqual(oldCalls.map(call => call.path), [`${prefix}/${operation}`]);
+    assert.deepEqual(newCalls.map(call => [call.path, call.body.length]), [[`${prefix}/${operation}`, 0]]);
+  }
+});
+
+test('sleep on an older server says so', async t => {
+  const { runtime, newCalls } = await setup(t, {
+    initialLifetime: 600,
+    oldReply: (_, res) => json(res, 404, { code: 'not_found' }),
+    refreshReply: (res, { initial }) => json(res, 200, initial()),
+  });
+  await assert.rejects(runtime.sleep(), error => error.code === 'not_found' && /too old for sleep/.test(error.message));
+  assert.equal(newCalls.length, 0);
+});
+
 test('a generic 404 with a newer placement never replays a write', async t => {
   const { runtime, oldCalls, newCalls } = await setup(t, {
     oldReply: (_, res) => json(res, 404, { code: 'not_found' }),

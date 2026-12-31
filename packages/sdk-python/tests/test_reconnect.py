@@ -214,6 +214,16 @@ class ReconnectTest(unittest.TestCase):
                 self.assertEqual(runtime.download_file("/fixture"), b"new host")
                 self.doCleanups()
 
+    def test_sleep_and_wake_never_report_an_unknown_outcome(self):
+        for operation in ["sleep", "wake"]:
+            with self.subTest(operation=operation):
+                runtime = self.setup_reconnect(lambda *_: (404, {"code": "not_found"}),
+                                               refresh_reply=lambda initial, _: (200, initial))
+                with self.assertRaises(PaperplanesError) as raised:
+                    getattr(runtime, operation)()
+                self.assertNotIsInstance(raised.exception, OutcomeUnknownError)
+                self.doCleanups()
+
     def test_generic_404_with_a_newer_placement_does_not_replay_write(self):
         runtime = self.setup_reconnect(lambda *_: (404, {"code": "not_found"}))
         with self.assertRaises(OutcomeUnknownError):

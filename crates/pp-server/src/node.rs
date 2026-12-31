@@ -1645,7 +1645,7 @@ fn driver_error(error: impl std::fmt::Display) -> VmmError {
 }
 
 #[cfg(test)]
-mod lifecycle_tests;
+pub(crate) mod lifecycle_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
