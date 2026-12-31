@@ -54,6 +54,8 @@ pub enum RuntimeError {
     Conflict(&'static str),
     #[error("sandbox wake capacity exhausted")]
     WakeCapacity,
+    #[error("the sandbox is busy with a backup or a sleep")]
+    WakeBusy,
     #[error("the sandbox node runs an older release")]
     NodeOutdated,
     #[error("the server is still checking its sandbox image after a start")]
@@ -1220,17 +1222,24 @@ impl Runtime {
         }
     }
 
-    /// Tries again for a moment, so that two calls at once both succeed.
     pub(crate) fn wake(
         &self,
         id: Uuid,
         hosted: bool,
         allow_memory_loss: bool,
     ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        Self::retry_busy_wake(|| self.wake_once(id, hosted, allow_memory_loss))
+    }
+
+    /// Tries again for a moment, so that two calls at once both succeed. The
+    /// backup after an automatic sleep also holds the sandbox for a moment.
+    fn retry_busy_wake(
+        wake: impl Fn() -> Result<pp_api::power::WakeResult, RuntimeError>,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
         const RETRY_FOR: Duration = Duration::from_secs(2);
         let started = Instant::now();
         loop {
-            match self.wake_once(id, hosted, allow_memory_loss) {
+            match wake() {
                 Err(RuntimeError::Driver(VmmError::SleepBusy)) if started.elapsed() < RETRY_FOR => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1254,6 +1263,24 @@ impl Runtime {
     }
 
     pub(crate) fn wake_hosted(
+        &self,
+        target: &pp_api::hosted::Target,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        match Self::retry_busy_wake(|| self.wake_hosted_once(target, allow_memory_loss)) {
+            Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
+                tracing::info!(
+                    sandbox = %target.sandbox_id,
+                    reason = "sandbox_busy",
+                    "wake order refused; the caller can try again"
+                );
+                Err(RuntimeError::WakeBusy)
+            }
+            result => result,
+        }
+    }
+
+    fn wake_hosted_once(
         &self,
         target: &pp_api::hosted::Target,
         allow_memory_loss: bool,
