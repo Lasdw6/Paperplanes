@@ -56,7 +56,7 @@ class Fake(BaseHTTPRequestHandler):
         self.reply(200, json.dumps({"receipt": f"header.{part}.signature"}).encode())
 
 
-def scenario(tags=None, *, saved=None, joined=True, blockers=(), answer=None, runtime=True, action="finish"):
+def scenario(tags=None, *, saved=None, joined=True, lost=(), blockers=(), answer=None, runtime=True, action="finish"):
     """Returns whether the server powered off, its output, and its files."""
     Fake.tags, Fake.blockers, Fake.answer = tags or {}, list(blockers), answer
     with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), Fake) as server:
@@ -76,6 +76,8 @@ def scenario(tags=None, *, saved=None, joined=True, blockers=(), answer=None, ru
             (root / "etc/paperplanes/hosted.json").write_text(json.dumps({"enrollment": ENROLLMENT}))
             (root / "var/lib/paperplanes-bootstrap").mkdir(parents=True)
             (root / "var/lib/paperplanes-bootstrap/lifecycle").write_text("secret-value\n")
+        for name in lost:
+            (root / name).unlink()
         address = f"http://127.0.0.1:{server.server_port}"
         result = subprocess.run(["bash", str(SCRIPT), action], capture_output=True, text=True, timeout=30, env={
             "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "PP_EXTRA_ROOT": folder, "PP_EXTRA_RETRY": "0",
@@ -84,7 +86,7 @@ def scenario(tags=None, *, saved=None, joined=True, blockers=(), answer=None, ru
         files = {str(path.relative_to(root)): path.read_text() for path in root.rglob("*") if path.is_file()}
     assert result.returncode == 0, result
     assert "secret-value" not in result.stdout + result.stderr
-    return "poweroff" in files["calls"], result.stdout, files
+    return "poweroff" in files["calls"], result.stdout + result.stderr, files
 
 
 def main():
@@ -116,6 +118,10 @@ def main():
         "empty": (dict(saved=past, blockers=["admission_open"]), True),
         "empty and closed": (dict(saved=past), True),
         "never joined": (dict(saved=past, joined=False), True),
+        "settings lost": (dict(saved=past, lost=["etc/paperplanes/hosted.json"]), False),
+        "key lost": (dict(saved=past, lost=["var/lib/paperplanes-bootstrap/lifecycle"]), False),
+        "end lost": (dict(saved=None), False),
+        "end not a time": (dict(saved="x[$(touch wrong)]"), False),
         "protected": (dict(saved=past, blockers=["admission_open", "protected"]), False),
         "backup": (dict(saved=past, blockers=["backup_unfinished"]), False),
         "a new reason": (dict(saved=past, blockers=["added_later"]), False),

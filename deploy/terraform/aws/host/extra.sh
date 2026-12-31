@@ -61,8 +61,10 @@ EOF
 blockers() {
     local hosted=$root/etc/paperplanes/hosted.json bearer=$root/var/lib/paperplanes-bootstrap/lifecycle
     local status body answer
-    # Without this file the server never joined the setup, so it never had a sandbox.
-    [[ -e "$hosted" ]] || return 0
+    # Joining writes both files. Without either, the server never joined, so it never had a sandbox.
+    # One missing file proves nothing.
+    [[ -e "$hosted" || -e "$bearer" ]] || return 0
+    [[ -r "$hosted" && -r "$bearer" ]] || { echo unknown; return 0; }
     ask() {
         printf 'header = "Authorization: Bearer %s"\n' "$(cat "$bearer")" |
             curl --config - -fsS --noproxy '*' --max-time 25 -H 'Content-Type: application/json' "$@"
@@ -82,7 +84,11 @@ blockers() {
 
 finish() {
     local stop_at left
-    stop_at="$(cat "$saved/stop-at")"
+    stop_at="$(cat "$saved/stop-at" 2>/dev/null)" || stop_at=
+    if [[ ! "$stop_at" =~ ^[0-9]+$ ]]; then
+        echo "The saved end of this server is missing, so it cannot end itself. It stays." >&2
+        return 0
+    fi
     (( $(date +%s) >= stop_at )) || return 0
     left="$(blockers)"
     [[ -z "$left" ]] || { echo "The server is past its end and stays. It still has: $left"; return 0; }
