@@ -250,19 +250,27 @@ pub(super) fn live_record(
 }
 
 fn check_record(store: &Store, record: &HostedRecord, now: u64) -> Result<(), DataFailure> {
-    if store.placement_fenced(&record.sandbox.target)? {
+    let target = &record.sandbox.target;
+    if store.placement_fenced(target)? {
         return Err(DataFailure::HIDDEN);
     }
-    if !crate::runtime::placement::placement_boot_current(record) {
-        return Err(DataFailure::wake_queue("waiting_for_boot_confirmation"));
-    }
-    if record.sandbox.state == wire::SandboxState::Expired
-        || (now >= record.expires_at_ms && record.sandbox.state == wire::SandboxState::Running)
-    {
+    if record.sandbox.state == wire::SandboxState::Expired {
         return Err(DataFailure::EXPIRED);
+    }
+    let waiting = || DataFailure::wake_queue("waiting_for_boot_confirmation");
+    let current = crate::runtime::placement::placement_boot_current(record);
+    if !current && store.boot_confirmation_required(&target.account_id, &target.host_id)? {
+        return Err(waiting());
     }
     if record.sandbox.state != wire::SandboxState::Running {
         return Err(DataFailure::HIDDEN);
+    }
+    if now >= record.expires_at_ms {
+        return Err(DataFailure::EXPIRED);
+    }
+    // Without a control plane that confirms, the runtime does it itself in a moment.
+    if !current {
+        return Err(waiting());
     }
     Ok(())
 }

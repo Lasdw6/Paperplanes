@@ -1563,7 +1563,9 @@ impl Runtime {
             && policy.is_some_and(|policy| owed || (policy.hosted && policy.on_stop))
             && !store.hosted_disk_backup_confirmed(&request.target, disk)?;
         let superseded = store.placement_superseded(target)?;
-        if (backup_due || owed) && !superseded && !super::placement::placement_boot_current(&record)
+        if (backup_due || owed)
+            && !superseded
+            && !super::placement::placement_confirmed(&store, &record)?
         {
             return Err(VmmError::BootConfirmationRequired.into());
         }

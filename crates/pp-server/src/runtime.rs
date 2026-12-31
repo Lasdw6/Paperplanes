@@ -500,6 +500,8 @@ impl Runtime {
         if purge_keys {
             self.purge_keys()?;
         }
+        // A pending lease change needs the sandbox in this boot.
+        self.confirm_unordered_placements()?;
         self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
         let failure = self.reconcile_node()?;

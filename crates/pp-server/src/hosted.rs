@@ -556,6 +556,16 @@ struct Features {
     #[serde(skip_serializing_if = "Option::is_none")]
     boot_id: Option<Uuid>,
     sandbox_types: SandboxTypeFeatures,
+    // Released Pilots refuse a reply with a field they do not know, so this is only
+    // for callers that ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<PlacementFeatures>,
+}
+
+#[derive(serde::Serialize)]
+struct PlacementFeatures {
+    boot_id: Uuid,
+    waits_for_confirmation: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -566,18 +576,28 @@ struct SandboxTypeFeatures {
 async fn features(
     State(state): State<HostedState>,
     headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> HostedResponse<Features> {
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
     let placements = state.placements;
-    let (supported, boot_id) = state
+    let include_placement = query_flag(query.as_deref(), "placement=1");
+    let (supported, boot_id, placement) = state
         .app
         .run(move |runtime| {
-            Ok((
-                runtime.sleep_enabled(),
-                placements.then(|| runtime.placement_boot_id()).flatten(),
-            ))
+            let boot_id = placements.then(|| runtime.placement_boot_id()).flatten();
+            let placement = match boot_id.filter(|_| include_placement) {
+                Some(boot_id) => Some(PlacementFeatures {
+                    boot_id,
+                    waits_for_confirmation: runtime.read_store()?.boot_confirmation_required(
+                        &state.enrollment.account_id,
+                        &state.enrollment.host_id,
+                    )?,
+                }),
+                None => None,
+            };
+            Ok((runtime.sleep_enabled(), boot_id, placement))
         })
         .await?;
     let mut capabilities = vec!["backup_self_test", "sandbox_types"];
@@ -596,6 +616,7 @@ async fn features(
         sandbox_types: SandboxTypeFeatures {
             restore_source_revision: true,
         },
+        placement,
     }))
 }
 

@@ -252,6 +252,9 @@ async fn sleep_and_wake_wait_for_the_boot_confirmation() {
         let target = client.target.clone();
         tokio::task::spawn_blocking(move || {
             let store = runtime.store().unwrap();
+            store
+                .require_boot_confirmation(&target.account_id, &target.host_id)
+                .unwrap();
             assert!(store.confirm_placement(&target, boot).unwrap());
         })
     };
@@ -416,6 +419,9 @@ async fn a_hosted_sandbox_starts_from_disk_after_a_confirmed_reboot() {
         let (runtime, target) = (Arc::clone(&runtime), target.clone());
         move || {
             let store = runtime.store().unwrap();
+            store
+                .require_boot_confirmation(&target.account_id, &target.host_id)
+                .unwrap();
             store.confirm_placement(&target, Uuid::new_v4()).unwrap();
         }
     };

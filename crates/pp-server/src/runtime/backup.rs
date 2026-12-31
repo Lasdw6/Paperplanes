@@ -504,7 +504,7 @@ impl Runtime {
             if store.placement_superseded(&target)? {
                 return Err(RuntimeError::Conflict("placement is superseded"));
             }
-            if !super::placement::placement_boot_current(&record) {
+            if !super::placement::placement_confirmed(&store, &record)? {
                 return Err(VmmError::BootConfirmationRequired.into());
             }
             let sandbox_type = store

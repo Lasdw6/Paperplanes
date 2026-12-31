@@ -557,6 +557,23 @@ fn boot_confirmation_fences_data_until_the_current_boot_is_acknowledged() {
     assert_eq!(failure.3.as_deref(), Some("waiting_for_boot_confirmation"));
     assert!(store.confirm_placement(&grant.target, current).unwrap());
     assert!(live_record(&store, &grant.target, EPOCH * 1000).is_ok());
+
+    // After a reboot, a sandbox that ended gets a final answer, unless the control
+    // plane may still have it elsewhere.
+    let code = |store: &Store, now| live_record(store, &grant.target, now).err().unwrap().1;
+    let ended = u64::MAX / 2;
+    let earlier = Uuid::new_v4();
+    store.confirm_placement(&grant.target, earlier).unwrap();
+    assert_eq!(code(&store, ended), DataFailure::EXPIRED.1);
+    store.mark_sandbox_dead(grant.target.sandbox_id).unwrap();
+    assert_eq!(code(&store, EPOCH * 1000), DataFailure::HIDDEN.1);
+    store
+        .require_boot_confirmation(&grant.target.account_id, &grant.target.host_id)
+        .unwrap();
+    let failure = live_record(&store, &grant.target, EPOCH * 1000)
+        .err()
+        .unwrap();
+    assert_eq!(failure.3.as_deref(), Some("waiting_for_boot_confirmation"));
 }
 
 #[test]

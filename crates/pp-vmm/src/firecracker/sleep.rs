@@ -778,7 +778,7 @@ impl SleepLease {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Compatibility {
+pub(super) struct Compatibility {
     boot_id: Uuid,
     host_kernel: String,
     vmm: SnapshotMetadata,
@@ -828,6 +828,23 @@ impl Compatibility {
             guest_kernel: FileStamp::read(&root.join(KERNEL))?,
         })
     }
+}
+
+// For a sandbox without saved memory. Nothing of it has to match at the next wake.
+pub(super) fn disk_compatibility(
+    boot_id: Uuid,
+    metadata: &SnapshotMetadata,
+    firecracker: &Path,
+    record: &MachineRecord,
+) -> io::Result<Compatibility> {
+    Compatibility::current(
+        boot_id,
+        metadata,
+        firecracker,
+        &record.root,
+        Some(DENSE_CHECKPOINT_FORMAT),
+        record.config.image.agent_protocol,
+    )
 }
 
 fn require_wake_format(compatibility: &Compatibility, guest_protocol: u32) -> Result<(), VmmError> {
@@ -1277,6 +1294,89 @@ pub(super) fn recover(
 
 // A guest can die after `recover` found it alive. It parks as well: the API takes
 // a sandbox that the node does not list for a deleted one and removes its disk.
+/// Keeps the hosted sandboxes that were awake when the machine went down. Their
+/// memory is gone and their folders still hold their disks, so each one is
+/// recorded as asleep without memory. It keeps its ID, and once its owner may use
+/// it here its next request starts it from disk. Nothing starts now.
+///
+/// Everything else stays in `departed`, which archives it: a lease that ended, a
+/// launch that did not finish or was fenced, and a record that does not add up.
+pub(super) fn park_after_reboot(
+    instances: &Path,
+    state: &Path,
+    boot_id: Uuid,
+    mut taken: HashSet<u16>,
+    departed: &mut Vec<Uuid>,
+    compatibility: impl Fn(&MachineRecord) -> io::Result<Compatibility>,
+) {
+    if crate::retained_cutover_held() {
+        return;
+    }
+    departed.retain(|&physical| {
+        let directory = instances.join(physical.to_string());
+        let parked = (|| {
+            let Some((id, earlier, lease, started_ms)) =
+                retained::lease_from_earlier_boot(&directory, boot_id)?
+            else {
+                return Ok(false);
+            };
+            let record: MachineRecord = read_json(&directory.join("vm.json"))?;
+            validate_machine_record(&directory, physical, &record)?;
+            if record.owner != Some(MachineOwner::Sandbox(id))
+                || !super::placement::launch_stands(state, id)?
+                || !taken.insert(record.slot)
+            {
+                return Ok(false);
+            }
+            let previous = read_journal(&directory)?.filter(|journal| journal.id == id);
+            let window = leases::LeaseWindow::before_reboot(started_ms, lease)?;
+            let mut journal = Journal {
+                id,
+                phase: Phase::Asleep,
+                compatibility: compatibility(&record)?,
+                memory_bytes: 0,
+                stored_memory_bytes: None,
+                pause_ms: 0,
+                mapped_mib: 0,
+                original_disk_mib: Some(
+                    previous
+                        .as_ref()
+                        .and_then(|journal| journal.original_disk_mib)
+                        .map_or_else(|| super::adopted_disk_mib(&record), Ok)?,
+                ),
+                state_bytes: 0,
+                boot: previous.as_ref().map_or(1, |journal| journal.boot),
+                asleep_until_ms: u64::MAX,
+                digests: None,
+                parked_at_ms: previous.as_ref().and_then(|journal| journal.parked_at_ms),
+                lease: Some(SleepLease {
+                    lease,
+                    window,
+                    boot_ms: 0,
+                }),
+                cold_attempts: 0,
+                retry_cold_at_ms: 0,
+                resume_checkpoint: false,
+                guest_wake_attempts: 0,
+                cold_boot: previous.as_ref().and_then(Journal::cold_boot),
+                // The owner sends the current command when it confirms.
+                on_wake: None,
+                memory_dropped: false,
+            };
+            // Nobody may start it before the owner is known to still want it here.
+            journal.compatibility.boot_id = earlier;
+            journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
+            journal.save(&directory)?;
+            tracing::info!(sandbox = %id, "sandbox was awake before the reboot and can start from disk");
+            Ok::<_, io::Error>(true)
+        })();
+        !parked.unwrap_or_else(|error| {
+            tracing::warn!(instance = %physical, %error, "could not keep a sandbox ready after the reboot; its disk is archived");
+            false
+        })
+    });
+}
+
 pub(super) fn recover_departed(
     instances: &Path,
     cgroups: &Path,
@@ -4674,7 +4774,7 @@ impl Firecracker {
     pub(super) fn keep_sleeper_after_reboot(
         &self,
         id: Uuid,
-        generation: u64,
+        kept: crate::KeptPlacement,
     ) -> Result<bool, VmmError> {
         let vm = match self.machine(id) {
             Ok(vm) => vm,
@@ -4704,7 +4804,10 @@ impl Firecracker {
             return Ok(false);
         };
         if captured_boot != self.boot_id {
-            let window = current.window.after_reboot().map_err(driver_error)?;
+            let window = current
+                .window
+                .after_reboot(kept.lease_maximum_ms)
+                .map_err(driver_error)?;
             let Some(boot_ms) = window.deadline(current.lease) else {
                 return Ok(false);
             };
@@ -4720,6 +4823,7 @@ impl Firecracker {
             journal.asleep_until_ms = u64::MAX;
             journal.cold_attempts = 0;
             journal.retry_cold_at_ms = 0;
+            journal.supply_on_wake(kept.on_wake);
             journal.save(&vm.directory).map_err(driver_error)?;
             #[cfg(test)]
             checkpoint_test_fault("reboot_kept");
@@ -4734,7 +4838,7 @@ impl Firecracker {
         }
         #[cfg(test)]
         checkpoint_test_fault("reboot_lease_moved");
-        self.move_placement_to_this_boot(id, generation)?;
+        self.move_placement_to_this_boot(id, kept.generation)?;
         vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
         tracing::info!(sandbox = %id, "sandbox stays asleep after a reboot and will start from disk");
         Ok(true)

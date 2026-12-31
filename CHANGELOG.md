@@ -9,9 +9,20 @@
 - A sandbox can run a command after every wake. Set `on_wake` when you create it or
   in its profile. The command knows whether the sandbox kept its memory or started
   from disk, and its result shows in the sandbox's power status.
-- A hosted sandbox that was asleep during a host reboot stays asleep when its
-  placement is confirmed. Its next request starts it from disk and says so.
-  Before, it was stopped and needed a new placement.
+- Hosted sandboxes work again after a host reboot when the control plane never sends
+  placement orders, as with released Pilots. They keep their IDs and files, and the
+  next request starts them from disk. Since alpha.26 every request got
+  `waiting_for_boot_confirmation` forever. After its first valid signed order, a
+  control plane has to confirm each reboot, as before.
+- A hosted sandbox that was awake during a host reboot is no longer archived. Like one
+  that was asleep, it starts from disk at its next request and says so, also when
+  the placement is confirmed. Sandboxes that were awake when a server rebooted on an
+  earlier release stay stopped: requests get a 404, and their disks stay until
+  they are deleted.
+- `GET /hosted/v1/features?placement=1` tells the control plane whether this server
+  waits for a confirmation after a reboot.
+- An expired hosted sandbox says that it expired after a host reboot. Before, it asked
+  to try again.
 - After a host reboot, waking a standalone sandbox without
   `"allow_memory_loss":true` now asks for that consent. Before, the error spoke of a
   placement confirmation.

@@ -69,6 +69,13 @@ impl Journal {
         }
     }
 
+    /// A sandbox that was awake when the machine went down saved no command.
+    pub(super) fn supply_on_wake(&mut self, command: Option<OnWake>) {
+        if self.on_wake.is_none() {
+            self.on_wake = command.map(|command| SavedCommand { command, run: None });
+        }
+    }
+
     fn on_wake_with(&mut self, status: OnWakeStatus) -> Option<&mut SavedCommand> {
         if self.phase != Phase::Awake {
             return None;

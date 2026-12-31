@@ -398,12 +398,12 @@ impl Runtime {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
         if record.boot_id != Some(boot_id) && record.sandbox.state == wire::SandboxState::Running {
-            // A previous boot's memory can never be used. A sleeping sandbox only
-            // needs its disk, so it stays asleep and its next request starts it.
-            // One that was awake is retired to disk, and starting it again
-            // requires a new placement order.
+            // A previous boot's memory can never be used, but its disk can. The
+            // sandbox stays asleep, or counts as asleep if it was awake, and its
+            // next request starts it. Without a disk ready here it is retired, and
+            // starting it again requires a new placement order.
             let deadline = Instant::now() + Duration::from_secs(15);
-            if !self.keep_sleeping_placement(target, deadline)? {
+            if !self.keep_sleeping_placement(&record, deadline)? {
                 self.stop_placement(target, deadline)?;
             }
         }
@@ -411,6 +411,55 @@ impl Runtime {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
         Ok(())
+    }
+
+    /// After a reboot, moves the sandboxes of a control plane that never sent an
+    /// order to this boot. It cannot have started them elsewhere, and it would never
+    /// confirm them. They stay asleep until a request comes.
+    pub(crate) fn confirm_unordered_placements(&self) -> Result<(), RuntimeError> {
+        if !self.has_hosted() || pp_vmm::retained_cutover_held() {
+            return Ok(());
+        }
+        let Some(boot_id) = crate::machine_boot_id() else {
+            return Ok(());
+        };
+        // Taken before the loop, which must not hold the store while it works.
+        let waiting = self.read_store()?.unconfirmed_placements(boot_id)?;
+        for target in waiting {
+            let id = target.sandbox_id;
+            let lock = self.sandbox_lock(id, "confirm_unordered")?;
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            if let Err(error) = self.confirm_unordered(&target, boot_id) {
+                self.handle_reconciliation_error(id, error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_unordered(&self, target: &wire::Target, boot_id: Uuid) -> Result<(), RuntimeError> {
+        let record = {
+            let store = self.read_store()?;
+            if store.boot_confirmation_required(&target.account_id, &target.host_id)?
+                || store.placement_fenced(target)?
+            {
+                return Ok(());
+            }
+            store.hosted_record(target)?
+        };
+        let Some(record) = record.filter(|record| {
+            record.sandbox.state == wire::SandboxState::Running && !placement_boot_current(record)
+        }) else {
+            return Ok(());
+        };
+        if self.keep_sleeping_placement(&record, Instant::now() + Duration::from_secs(5))? {
+            // An order that arrived meanwhile decides instead.
+            self.store()?.confirm_unordered_placement(target, boot_id)?;
+            return Ok(());
+        }
+        // Its lease ended, or no disk is ready to start here.
+        self.observe_hosted_stop(target.sandbox_id)
     }
 
     pub(crate) fn supersede_placement(
@@ -505,15 +554,20 @@ impl Runtime {
 
     fn keep_sleeping_placement(
         &self,
-        target: &wire::Target,
+        record: &HostedRecord,
         deadline: Instant,
     ) -> Result<bool, RuntimeError> {
         let Backend::Node(node) = &self.backend else {
             return Ok(false);
         };
+        let id = record.sandbox.target.sandbox_id;
         let request = NodeRequest::KeepSleepingPlacement {
-            id: target.sandbox_id,
-            generation: target.generation,
+            id,
+            kept: pp_vmm::KeptPlacement {
+                generation: record.sandbox.target.generation,
+                lease_maximum_ms: parse_ms(&record.sandbox.lease.maximum_expires_at),
+                on_wake: self.read_store()?.sandbox_on_wake(id)?,
+            },
         };
         match node.call_with_timeout(
             request,
@@ -575,6 +629,17 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+/// Whether this copy is known to be the current one. A control plane that never sent
+/// an order cannot have another.
+pub(crate) fn placement_confirmed(
+    store: &pp_store::Store,
+    record: &HostedRecord,
+) -> Result<bool, RuntimeError> {
+    let target = &record.sandbox.target;
+    Ok(placement_boot_current(record)
+        || !store.boot_confirmation_required(&target.account_id, &target.host_id)?)
 }
 
 pub(crate) fn placement_boot_current(record: &HostedRecord) -> bool {
