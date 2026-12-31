@@ -565,6 +565,8 @@ struct Features {
 #[derive(serde::Serialize)]
 struct PlacementFeatures {
     boot_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database_id: Option<Uuid>,
     waits_for_confirmation: bool,
 }
 
@@ -588,13 +590,17 @@ async fn features(
         .run(move |runtime| {
             let boot_id = placements.then(|| runtime.placement_boot_id()).flatten();
             let placement = match boot_id.filter(|_| include_placement) {
-                Some(boot_id) => Some(PlacementFeatures {
-                    boot_id,
-                    waits_for_confirmation: runtime.read_store()?.boot_confirmation_required(
-                        &state.enrollment.account_id,
-                        &state.enrollment.host_id,
-                    )?,
-                }),
+                Some(boot_id) => {
+                    let store = runtime.read_store()?;
+                    Some(PlacementFeatures {
+                        boot_id,
+                        database_id: store.hosted_database_id()?,
+                        waits_for_confirmation: store.boot_confirmation_required(
+                            &state.enrollment.account_id,
+                            &state.enrollment.host_id,
+                        )?,
+                    })
+                }
                 None => None,
             };
             Ok((runtime.sleep_enabled(), boot_id, placement))

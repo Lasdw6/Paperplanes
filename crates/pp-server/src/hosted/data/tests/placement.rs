@@ -245,6 +245,8 @@ async fn waits_for_confirmation(app: &Router) -> bool {
     assert!(features(app).await.get("placement").is_none());
     let reply = features_at(app, "/hosted/v1/features?placement=1").await;
     assert_eq!(reply["placement"]["boot_id"], reply["boot_id"]);
+    let database = reply["placement"]["database_id"].as_str().unwrap();
+    assert!(Uuid::parse_str(database).is_ok());
     reply["placement"]["waits_for_confirmation"]
         .as_bool()
         .unwrap()

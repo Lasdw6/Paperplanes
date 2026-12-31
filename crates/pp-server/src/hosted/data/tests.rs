@@ -577,6 +577,41 @@ fn boot_confirmation_fences_data_until_the_current_boot_is_acknowledged() {
 }
 
 #[test]
+fn a_protected_sandbox_never_waits_for_a_boot_confirmation() {
+    // No hosted request can set `ppr.ignore`: create, patch and placement refuse it. A
+    // sandbox that has it anyway is hidden from this API, in every boot.
+    let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
+    let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");
+    let mut store = Store::in_memory("local").unwrap();
+    seed(&mut store, &fixtures, &grant.target, None, EPOCH * 1000);
+    let mut record = store.hosted_record(&grant.target).unwrap().unwrap();
+    record
+        .sandbox
+        .metadata
+        .insert("ppr.ignore".into(), "yes".into());
+    let mutation = pp_store::HostedMutation {
+        account_id: &grant.target.account_id,
+        host_id: &grant.target.host_id,
+        purpose: "local-test",
+        resource: "",
+        id: "mark-protected",
+        fingerprint: b"test",
+    };
+    store
+        .save_hosted_patch(mutation, &json!({}), Some(&record))
+        .unwrap();
+    let code = |store: &Store| {
+        let failure = live_record(store, &grant.target, EPOCH * 1000).err();
+        failure.unwrap().1
+    };
+    assert_eq!(code(&store), DataFailure::HIDDEN.1);
+    store
+        .confirm_placement(&grant.target, Uuid::new_v4())
+        .unwrap();
+    assert_eq!(code(&store), DataFailure::HIDDEN.1);
+}
+
+#[test]
 fn superseded_host_reveals_the_move_only_to_a_valid_key() {
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
     let grant: wire::ContinuationGrant = sample(&fixtures, "ContinuationGrant");

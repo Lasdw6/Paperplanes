@@ -21,6 +21,9 @@
   they are deleted.
 - `GET /hosted/v1/features?placement=1` tells the control plane whether this server
   waits for a confirmation after a reboot.
+- Stopping the node, as at every host shutdown, no longer looks to the node as if its
+  hosted VMs had exited by themselves. Depending on timing, a sandbox could be
+  archived as `stopped` just before a reboot.
 - An expired hosted sandbox says that it expired after a host reboot. Before, it asked
   to try again.
 - After a host reboot, waking a standalone sandbox without

@@ -12,7 +12,9 @@ Use the lifecycle bearer on the runtime management listener. Discover support th
 
 `GET /hosted/v1/features?placement=1` adds an object that says whether this server waits for a signed confirmation after each reboot.
 
-`"placement": {"boot_id": "…", "waits_for_confirmation": true}`
+`"placement": {"boot_id": "…", "database_id": "…", "waits_for_confirmation": true}`
+
+`database_id` is a random UUID that the runtime gives its database once. It changes if the server gets a new database. A copy of an old disk brings back the same ID, so it cannot show that case.
 
 The plain request never returns this object, because released Pilots refuse a reply with a field they do not know. If the object is missing from the answer, the runtime is older than 0.1.0-alpha.28. It always waits, but an upgrade can end that, so treat it as `false`.
 
@@ -20,10 +22,10 @@ A server starts with `false`. After a reboot it then keeps its sandboxes without
 
 Console must follow these rules. The runtime cannot check them, because the other server may be off.
 
-- Before moving or restoring a sandbox away from a server, see `true` from that server, for its current `boot_id`. This includes a placement that uses `instance_stopped` as its fence. A stopped server can be started again. If it had reported `false`, it would then start its old copy next to the new one.
+- Before moving or restoring a sandbox away from a server, see `true` from that server, for its current `boot_id` and `database_id`. This includes a placement that uses `instance_stopped` as its fence. A stopped server can be started again. If it had reported `false`, it would then start its old copy next to the new one.
 - To change `false` to `true`, send the server any valid order, such as a `confirm` for one of its sandboxes. Read the answer again before relying on it.
 - Without such an answer, use only a fence after which the old disk cannot start again, such as `instance_terminated`.
-- Read the answer again whenever a server connects with a new `boot_id`. A server restored from an old disk can report `false` even if it reported `true` before. Send it no traffic until its confirmations or supersede orders have been acknowledged.
+- Read the answer again whenever a server connects with a new `boot_id` or `database_id`. A server restored from an old disk can report `false` even if it reported `true` before. Send it no traffic until its confirmations or supersede orders have been acknowledged.
 
 ## Orders
 

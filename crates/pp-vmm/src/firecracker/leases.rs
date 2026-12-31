@@ -360,12 +360,30 @@ impl Watchdog {
     fn start(owner: &OwnedFd, vm: &OwnedFd) -> io::Result<Self> {
         let owner = owner.as_raw_fd();
         let vm = vm.as_raw_fd();
+        // systemd signals this process together with the node. Only the end of the
+        // node may end the VM: while the node still runs, it would take that for a
+        // VM that exited by itself. The mask is in place before the fork.
+        let mut ignored = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut before = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let set_mask = |set: *const libc::sigset_t, previous: *mut libc::sigset_t| match unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, set, previous)
+        } {
+            0 => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error)),
+        };
+        unsafe { libc::sigfillset(ignored.as_mut_ptr()) };
+        set_mask(ignored.as_ptr(), before.as_mut_ptr())?;
         let child = unsafe { libc::fork() };
-        match child {
-            -1 => Err(io::Error::last_os_error()),
-            0 => watch_owner(owner, vm),
-            _ => Ok(Self(child)),
+        if child == 0 {
+            watch_owner(owner, vm);
         }
+        let forked = if child == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(child))
+        };
+        set_mask(before.as_ptr(), std::ptr::null_mut())?;
+        forked
     }
 }
 
@@ -511,6 +529,29 @@ mod tests {
                 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_stop_signal_for_the_whole_service_does_not_end_the_vm_before_the_node() {
+        let mut node = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut vm = Process::new(Command::new("sleep").arg("30").spawn().unwrap()).unwrap();
+        let node_fd = Process::open(node.id()).unwrap();
+        let watchdog = Watchdog::start(&node_fd, &vm.pidfd).unwrap();
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            assert_eq!(unsafe { libc::kill(watchdog.0, signal) }, 0);
+        }
+        let early = vm.wait_exit(300);
+        node.kill().and_then(|()| node.wait()).unwrap();
+        let stopped = vm.wait_exit(5_000);
+        vm.terminate().unwrap();
+        assert!(!early.unwrap());
+        assert!(stopped.unwrap());
+        // This thread takes signals as before.
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), mask.as_mut_ptr());
+            assert_eq!(libc::sigismember(mask.as_ptr(), libc::SIGTERM), 0);
+        }
     }
 
     #[test]

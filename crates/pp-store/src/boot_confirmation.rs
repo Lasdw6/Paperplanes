@@ -10,7 +10,8 @@
 //! always waits for the confirmation.
 
 use super::{Store, StoreError};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
+use uuid::Uuid;
 
 const TABLE: &str = "
     CREATE TABLE IF NOT EXISTS hosted_boot_confirmations (
@@ -20,7 +21,37 @@ const TABLE: &str = "
         FOREIGN KEY (account_id, host_id) REFERENCES hosted_enrollment(account_id, host_id)
     ) STRICT;";
 
+const IDENTITY: &str = "
+    CREATE TABLE IF NOT EXISTS hosted_database (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        id TEXT NOT NULL
+    ) STRICT;";
+
 impl Store {
+    /// Gives this database a random name. A control plane then notices a new one. A
+    /// copy of the disk has the same name.
+    pub(super) fn name_hosted_database(&self) -> Result<(), StoreError> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute_batch(IDENTITY)?;
+        tx.execute(
+            "INSERT INTO hosted_database (one, id) VALUES (1, ?1) ON CONFLICT DO NOTHING",
+            params![Uuid::new_v4().to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn hosted_database_id(&self) -> Result<Option<Uuid>, StoreError> {
+        if !super::wake_commands::exists(&self.db, "hosted_database")? {
+            return Ok(None);
+        }
+        let id: Option<String> = self
+            .db
+            .query_row("SELECT id FROM hosted_database", [], |row| row.get(0))
+            .optional()?;
+        Ok(id.and_then(|id| id.parse().ok()))
+    }
+
     /// Durable when this returns. Nothing takes it back.
     pub fn require_boot_confirmation(&self, account: &str, host: &str) -> Result<(), StoreError> {
         let tx = self.db.unchecked_transaction()?;
@@ -71,7 +102,6 @@ impl Store {
 mod tests {
     use super::*;
     use pp_api::hosted::Target;
-    use uuid::Uuid;
 
     fn enrolled(path: &std::path::Path) -> Store {
         let store = Store::open(path, "local").unwrap();
@@ -108,6 +138,16 @@ mod tests {
                 .boot_confirmation_required("account", "host")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn each_database_has_a_name_of_its_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let name = enrolled(&path).hosted_database_id().unwrap().unwrap();
+        assert_eq!(enrolled(&path).hosted_database_id().unwrap(), Some(name));
+        let other = enrolled(&directory.path().join("other.db"));
+        assert_ne!(other.hosted_database_id().unwrap(), Some(name));
     }
 
     #[test]
