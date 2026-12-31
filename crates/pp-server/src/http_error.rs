@@ -151,6 +151,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::LifecycleBusy,
                 "the server is still checking its sandbox image after a start; try again shortly",
             ),
+            RuntimeError::RestoreNotStarted => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                "the server is busy with a backup; try again shortly",
+            ),
             RuntimeError::NodeOutdated => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,

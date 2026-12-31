@@ -313,6 +313,7 @@ pub(crate) enum NodeReply {
     VmMissing(Uuid),
     ImageNotInstalled,
     ImageUnchecked,
+    RestoreNotStarted,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -1201,6 +1202,12 @@ async fn handle_node(
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
                         }
+                        Err(backup::RestoreError::NotStarted) if lease.is_some() => {
+                            NodeReply::RestoreNotStarted
+                        }
+                        Err(backup::RestoreError::NotStarted) => {
+                            NodeReply::Backup(backup::Reply::Error(BackupError::Busy))
+                        }
                         Err(backup::RestoreError::Backup(error)) => {
                             NodeReply::Backup(backup::Reply::Error(error))
                         }
@@ -1664,9 +1671,11 @@ fn start_placement(
         }
         if matches!(
             launch,
-            Err(backup::RestoreError::Backup(
-                BackupError::Busy | BackupError::Unavailable | BackupError::Capture
-            ) | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
+            Err(backup::RestoreError::NotStarted
+                | backup::RestoreError::Backup(
+                    BackupError::Busy | BackupError::Unavailable | BackupError::Capture
+                )
+                | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
         ) && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;

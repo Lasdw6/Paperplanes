@@ -35,6 +35,10 @@
   check takes more than five minutes, the health report says so.
 - The same goes for a hosted restore, and a sandbox that moves to this server keeps
   its order pending. Before, both could fail for good.
+- A hosted restore that arrives during a backup gets a retryable 503 and leaves no
+  failed attempt behind, and the next scheduled backup lets it go first. Before, it
+  failed for good. After a host reboot this was likely, because the server backs up
+  its sandboxes one after another.
 - On a full server, a request to a sleeping sandbox waits up to 30 seconds for room,
   as intended, and its 503 then says `no_room`. Since alpha.27 it got
   `wake_unavailable` at once.

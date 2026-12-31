@@ -58,6 +58,8 @@ pub enum RuntimeError {
     NodeOutdated,
     #[error("the server is still checking its sandbox image after a start")]
     ImageUnchecked,
+    #[error("the server is busy with a backup")]
+    RestoreNotStarted,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]

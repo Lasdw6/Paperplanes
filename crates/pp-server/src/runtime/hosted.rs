@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) const INITIAL_GENERATION: u64 = 1;
+// Longer than the Retry-After of a refused restore.
+const RESTORE_TURN: Duration = Duration::from_secs(5);
 const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
 const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -562,14 +564,20 @@ impl Runtime {
                     image: profile.guest.image_ref.clone(),
                 });
             }
-            Ok(NodeReply::ImageUnchecked) => {
+            Ok(reply @ (NodeReply::ImageUnchecked | NodeReply::RestoreNotStarted)) => {
                 // The node did nothing yet, so the same attempt may come again.
                 if !self.store()?.withdraw_pending_hosted(id)? {
                     return Err(RuntimeError::Conflict(
                         "hosted attempt is no longer pending",
                     ));
                 }
-                return Err(RuntimeError::ImageUnchecked);
+                return Err(match reply {
+                    NodeReply::ImageUnchecked => RuntimeError::ImageUnchecked,
+                    _ => {
+                        self.let_restore_go_first(RESTORE_TURN)?;
+                        RuntimeError::RestoreNotStarted
+                    }
+                });
             }
             Err(RuntimeError::Capacity(_)) => {
                 self.backend.delete(id)?;

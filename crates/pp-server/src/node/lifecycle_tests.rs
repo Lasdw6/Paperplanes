@@ -3351,6 +3351,35 @@ async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_restore_goes_before_the_next_scheduled_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            schedule_seconds: NonZeroU32::new(3600),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let events = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let events = || events.events.lock().unwrap().clone();
+        runtime
+            .let_restore_go_first(Duration::from_millis(500))
+            .unwrap();
+        runtime.tick_backup().unwrap();
+        assert!(events().is_empty(), "{:?}", events());
+        // The client went away, so the backups go on.
+        std::thread::sleep(Duration::from_millis(600));
+        runtime.tick_backup().unwrap();
+        assert_eq!(events(), [(id, "backup")]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_guest_wakes_after_a_lost_sleep_response() {
     let fixture = IdleTestRuntime::new(None, false).await;
     let id = fixture.create().await;
