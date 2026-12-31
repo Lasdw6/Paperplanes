@@ -102,6 +102,16 @@ same count for the profile and the runtime server. The Firecracker node still
 checks CPU, memory, disk, network slots, and file descriptors before admitting
 each sandbox.
 
+The host tells the runtime what the sandbox volume can do, in
+`paperplanes-node.service.d/30-disk-limits.conf`. Reads may use the full
+throughput. Writes may use four fifths of the throughput and IOPS, so saving the
+memory of one sandbox leaves room for the others. A volume without its own
+values counts as a default gp3 volume: 125 MiB/s and 3,000 IOPS.
+
+`sleep_copy_memory` is off by default. It lets sandboxes sleep automatically
+whose memory takes long to save. It needs a runtime that supports it; older ones
+ignore it.
+
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
 Set up a versioned, encrypted S3 bucket and DynamoDB lock table once. If you

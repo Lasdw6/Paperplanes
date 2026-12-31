@@ -139,6 +139,9 @@ def check_pilot_plan(root, manifest, case):
         cloud_config = cloud_config.replace(r'\"', '"')
         assert f'"max_sandboxes":{deployment["max_sandboxes"]}' in cloud_config
         assert '"pin_agent_capacity":true' in cloud_config
+        limits = {"iops": deployment["sandbox_volume_iops"], "mib_per_sec": deployment["sandbox_volume_throughput"]}
+        assert f'"sandbox_disk":{json.dumps(limits, separators=(",", ":"))}' in cloud_config
+        assert '"sleep_copy_memory":false' in cloud_config
         report = json.loads(run(root, sys.executable, str(CLI), "summary", str(plan_path)))
         sandbox = next(row for row in report["resources"] if row["address"].endswith("ebs_block_device"))
         expected = (.08 * disk["volume_size"] + .005 * (disk["iops"] - 3000) + .04 * (disk["throughput"] - 125))

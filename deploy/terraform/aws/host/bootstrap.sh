@@ -144,6 +144,17 @@ install -d -m 0755 "$node_dropin"
 durable_write preserve "$node_dropin/10-sandbox-mount.conf" printf '[Unit]\nRequiresMountsFor=%s\n' "$mountpoint"
 # Apply the node FD budget even when the runtime release predates the unit setting.
 durable_write preserve "$node_dropin/20-fd-budget.conf" printf '[Service]\nLimitNOFILE=65536\n'
+# Tell the node what the volume can do. Reads and writes share both limits, so
+# writes get four fifths: saving a sandbox's memory then leaves room for the others.
+if jq -e '.sandbox_disk != null' "$config" >/dev/null; then
+    durable_write preserve "$node_dropin/30-disk-limits.conf" jq -er '
+      "[Service]",
+      "Environment=PP_NODE_DISK_READ_MIB_PER_SEC=\(.sandbox_disk.mib_per_sec)",
+      "Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=\(.sandbox_disk.mib_per_sec * 4 / 5 | floor)",
+      "Environment=PP_NODE_DISK_WRITE_IOPS=\(.sandbox_disk.iops * 4 / 5 | floor)",
+      (if .sleep_copy_memory == true then "Environment=PP_NODE_SLEEP_COPY_MEMORY=true" else empty end)
+    ' "$config"
+fi
 sync -- /etc/systemd/system
 slots="$(jq -er .max_sandboxes "$config")"
 profile_args=()

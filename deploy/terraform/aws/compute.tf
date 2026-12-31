@@ -13,10 +13,16 @@ locals {
           max_sandboxes      = var.deployment.max_sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
           sandbox_gib        = var.deployment.sandbox_volume_gib
-          guest_egress       = local.internet ? "internet" : null
-          runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
-          pilot              = var.deployment.pilot
-          spot_log_group     = one(aws_cloudwatch_log_group.spot[*].name)
+          # gp3 volumes have 125 MiB/s and 3,000 IOPS unless more is bought.
+          sandbox_disk = {
+            mib_per_sec = coalesce(var.deployment.sandbox_volume_throughput, 125)
+            iops        = coalesce(var.deployment.sandbox_volume_iops, 3000)
+          }
+          sleep_copy_memory = var.deployment.sleep_copy_memory
+          guest_egress      = local.internet ? "internet" : null
+          runtime           = { for key, value in var.deployment.runtime : key => value if value != null }
+          pilot             = var.deployment.pilot
+          spot_log_group    = one(aws_cloudwatch_log_group.spot[*].name)
         } : key => value if key != "guest_egress" || value != null })
       },
       {
