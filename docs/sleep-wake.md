@@ -137,6 +137,15 @@ The lease keeps running in both cases, and a sandbox is retired when it ends.
 
 `GET /v0/healthz` reports process-local counters under `recovery.idle_sleep`
 for automatic sleeps, wakes observed by the scheduler and refusals by reason.
+
+If the server cannot put an idle sandbox to sleep at all, its power status has
+`cannot_sleep` with a `reason`, a plain `message` and the time since. The reasons are
+`abort_too_slow` (the disk is too slow to save the memory while a request may arrive)
+and `unavailable` (the memory cannot be saved, for example because it takes over two
+minutes). `cannot_sleep` under `recovery.idle_sleep` counts these sandboxes. After three
+tries the server tries again only once an hour, or when the sandbox was used. The field
+goes away once the sandbox gets past that check. Hosted lists include it when asked with
+`power=1&cannot_sleep=1`, on servers that report `sandbox_cannot_sleep`.
 Health also shows whether the support check is starting, ready, or disabled.
 Restart the API if the node gains sleep support after reporting sleep disabled.
 Saved memory is discarded after `max_sleep_seconds`. The sandbox then shows as

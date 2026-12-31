@@ -2684,6 +2684,7 @@ impl Firecracker {
         let vm = self.machine(id)?;
         let journal = read_journal(&vm.directory).map_err(driver_error)?;
         Ok(SandboxPower {
+            cannot_sleep: None,
             generation: 1,
             boot: journal.as_ref().map_or(1, |journal| journal.boot),
             power: vm.sleep_state().unwrap_or(SleepState::Awake),

@@ -43,6 +43,10 @@
         "on_wake": {
           "description": "Only in lists requested with power=1&on_wake=1, from servers that report sandbox_on_wake.",
           "$ref": "#/$defs/OnWakeRun"
+        },
+        "cannot_sleep": {
+          "description": "Why the sandbox cannot sleep automatically on this server. Only in lists requested with power=1&cannot_sleep=1, from servers that report sandbox_cannot_sleep.",
+          "$ref": "#/$defs/CannotSleep"
         }
       },
       "required": [
@@ -53,6 +57,24 @@
         "pause_ms",
         "waiting_for_boot_confirmation"
       ],
+      "additionalProperties": false
+    },
+    "CannotSleep": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "description": "abort_too_slow or unavailable. More can follow, so show the message for any other.",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "since_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["reason", "message", "since_ms"],
       "additionalProperties": false
     },
     "OnWakeRun": {

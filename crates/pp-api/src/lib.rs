@@ -159,6 +159,9 @@ pub struct RecoveryCheck<S> {
     /// Class of the most recent failure in the current streak.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error_class: Option<RecoveryErrorClass>,
+    /// The most recent failure in plain words, if the owner can do something about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     /// Unix time in milliseconds of the most recent successful check.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_success_at_ms: Option<u64>,
@@ -169,6 +172,7 @@ impl<S> RecoveryCheck<S> {
         self.status = status;
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_error_class = Some(error);
+        self.last_error = None;
         self.degraded = self.consecutive_failures >= threshold.get();
     }
 
@@ -176,6 +180,7 @@ impl<S> RecoveryCheck<S> {
         self.status = status;
         self.consecutive_failures = 0;
         self.last_error_class = None;
+        self.last_error = None;
         self.degraded = false;
         if now_ms.is_some() {
             self.last_success_at_ms = now_ms;

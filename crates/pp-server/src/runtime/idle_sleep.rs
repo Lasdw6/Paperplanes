@@ -1,6 +1,6 @@
 use super::{Backend, Runtime, RuntimeError, now_ms};
 use crate::node::{NodeReply, NodeRequest};
-use pp_api::power::{IdleSleepHealth, IdleSleepRefusal, IdleSleepStatus, SleepState};
+use pp_api::power::{CannotSleep, IdleSleepHealth, IdleSleepRefusal, IdleSleepStatus, SleepState};
 use pp_store::IdleSleepCandidate;
 use pp_vmm::{IdleSleepAttempt, VmmError, create_clock_us};
 use std::{
@@ -21,6 +21,10 @@ const CONCURRENT_ATTEMPTS: usize = 4;
 const BUSY_RETRIES: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(3600);
+// A lasting reason is checked a few times, as the first refusal can have the disk
+// measured. After that the server only looks again in case its disk got faster.
+const LASTING_TRIES: u32 = 3;
+const LASTING_RETRY: Duration = Duration::from_secs(3600);
 pub(super) const WAIT_FOR_IDLE_SLEEP: Duration = Duration::from_secs(30);
 const SLEEP_RETRY: Duration = Duration::from_millis(50);
 
@@ -72,6 +76,8 @@ struct Entry {
     parked: bool,
     check_power: bool,
     woke_during_attempt: bool,
+    // Why this server cannot put the sandbox to sleep, and since when.
+    cannot_sleep: Option<(IdleSleepRefusal, u64)>,
 }
 
 impl Entry {
@@ -89,6 +95,26 @@ impl Entry {
             parked: false,
             check_power: true,
             woke_during_attempt: false,
+            cannot_sleep: None,
+        }
+    }
+
+    // Tries that say nothing about the server leave the last answer in place.
+    fn note_reason(&mut self, refusal: Option<IdleSleepRefusal>, now_ms: u64) {
+        match refusal {
+            Some(reason) if reason.lasting_message().is_some() => {
+                if self.cannot_sleep.is_none_or(|(known, _)| known != reason) {
+                    self.cannot_sleep = Some((reason, now_ms));
+                }
+            }
+            Some(
+                IdleSleepRefusal::Busy
+                | IdleSleepRefusal::Lease
+                | IdleSleepRefusal::Request
+                | IdleSleepRefusal::Failed,
+            ) => {}
+            // It slept, or was refused after the check of its size and the disk.
+            _ => self.cannot_sleep = None,
         }
     }
 
@@ -144,6 +170,9 @@ impl Entry {
                 self.capture_failures = self.capture_failures.saturating_add(1);
                 let delay = Duration::from_secs(30 << self.capture_failures.min(7));
                 self.retry_at = now + (delay + jitter).min(MAX_CAPTURE_BACKOFF);
+            }
+            _ if reason.lasting_message().is_some() && self.failures + 1 >= LASTING_TRIES => {
+                self.retry_at = now + LASTING_RETRY + jitter;
             }
             _ => {
                 self.failures = self.failures.saturating_add(1);
@@ -235,9 +264,31 @@ impl IdleSleep {
     }
 
     pub(super) fn health(&self) -> Option<IdleSleepHealth> {
-        let mut health = self.schedule().health.clone();
+        let schedule = self.schedule();
+        let mut health = schedule.health.clone();
+        for (reason, _) in schedule
+            .entries
+            .values()
+            .filter_map(|entry| entry.cannot_sleep)
+        {
+            *health
+                .cannot_sleep
+                .entry(reason.as_str().into())
+                .or_default() += 1;
+        }
+        drop(schedule);
         health.status = self.status();
         Some(health)
+    }
+
+    /// Why this server cannot put the sandbox to sleep, if it knows.
+    pub(super) fn cannot_sleep(&self, id: Uuid) -> Option<CannotSleep> {
+        let (reason, since_ms) = self.schedule().entries.get(&id)?.cannot_sleep?;
+        Some(CannotSleep {
+            reason: reason.as_str().into(),
+            message: reason.lasting_message()?.into(),
+            since_ms,
+        })
     }
 
     pub(super) fn track(&self, store: &pp_store::Store, id: Uuid, hosted: bool) {
@@ -586,6 +637,7 @@ impl Runtime {
             return;
         };
         entry.attempt = None;
+        entry.note_reason(refusal, now_ms().unwrap_or_default());
         match refusal {
             None => {
                 entry.parked = !entry.woke_during_attempt;
@@ -849,6 +901,45 @@ mod tests {
             ));
             assert!(entry.due(sampled + Duration::from_secs(seconds), IDLE, Duration::ZERO));
         }
+    }
+
+    #[test]
+    fn idle_lasting_reason_is_shown_and_no_longer_retried_every_minute() {
+        let start = Instant::now();
+        for reason in [
+            IdleSleepRefusal::AbortTooSlow,
+            IdleSleepRefusal::Unavailable,
+        ] {
+            let mut entry = Entry::new(start, false);
+            let mut now = start + IDLE;
+            for wait in [2, 4, 3600, 3600] {
+                assert!(entry.due(now, IDLE, Duration::ZERO), "{wait}");
+                entry.refused(now, reason, Duration::ZERO);
+                let next = now + Duration::from_secs(wait);
+                assert!(!entry.due(next - Duration::from_millis(1), IDLE, Duration::ZERO));
+                now = next;
+            }
+            // Use of the sandbox starts over, after its idle time.
+            entry.activity(now);
+            assert!(entry.due(now + IDLE, IDLE, Duration::ZERO));
+        }
+        let mut entry = Entry::new(start, false);
+        entry.note_reason(Some(IdleSleepRefusal::CpuBusy), 1);
+        assert_eq!(entry.cannot_sleep, None);
+        entry.note_reason(Some(IdleSleepRefusal::AbortTooSlow), 2);
+        entry.note_reason(Some(IdleSleepRefusal::AbortTooSlow), 3);
+        entry.note_reason(Some(IdleSleepRefusal::Request), 4);
+        let shown = Some((IdleSleepRefusal::AbortTooSlow, 2));
+        assert_eq!(entry.cannot_sleep, shown);
+        entry.note_reason(Some(IdleSleepRefusal::Unavailable), 5);
+        let shown = Some((IdleSleepRefusal::Unavailable, 5));
+        assert_eq!(entry.cannot_sleep, shown);
+        // The size and the disk are checked before the guest's activity.
+        entry.note_reason(Some(IdleSleepRefusal::CpuBusy), 6);
+        assert_eq!(entry.cannot_sleep, None);
+        entry.note_reason(Some(IdleSleepRefusal::AbortTooSlow), 7);
+        entry.note_reason(None, 8);
+        assert_eq!(entry.cannot_sleep, None);
     }
 
     #[test]

@@ -1315,6 +1315,7 @@ impl Runtime {
                 if let Some(target) = self.read_store()?.hosted_target(id)? {
                     power.generation = target.generation;
                 }
+                power.cannot_sleep = self.idle_sleep.cannot_sleep(id);
                 Ok(power)
             }
             _ => Err(VmmError::Driver("unexpected power response".into()).into()),
