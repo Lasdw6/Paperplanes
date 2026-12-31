@@ -10,7 +10,15 @@ variant=$4
 fixture=${BUILDBOX_FIXTURE_DIR:?Run inside the dedicated buildbox KVM wrapper}
 [[ $variant =~ ^(small-(cold|warm)|standard-(cold|warm)|density-sleep-(on|off))$ ]]
 mkdir -p "$fixture/node-profiles" "$fixture/db"
-python3 "$bench/profiles.py" "$agent" "$fixture/profiles" --pool-size 1
+slots=2
+pool_size=1
+if [[ $variant == standard-warm ]]; then pool_size=0; fi
+base=$(realpath "$fixture/assets/agent-rootfs.ext4")
+case "$base" in
+  "$fixture"/s/base-images/*) chown root:root "$base"; chmod 0444 "$base" ;;
+  *) printf '%s\n' 'Expected the fixture-owned reflinked base image' >&2; exit 1 ;;
+esac
+python3 "$bench/profiles.py" "$agent" "$fixture/profiles" --pool-size "$pool_size"
 cp "$fixture/profiles/$variant.json" "$fixture/node-profiles/"
 uuid=$(cat /proc/sys/kernel/random/uuid)
 runtime_token=$(openssl rand -hex 32)
@@ -30,14 +38,18 @@ finish() {
   for pid in "$server_pid" "$node_pid"; do
     if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
   done
+  # Keep logs and raw evidence outside the guest-storage mount.
+  if [[ $fixture =~ ^/srv/buildbox/kvm/[a-z0-9]+/run\.[A-Za-z0-9]+$ ]] && mountpoint -q "$fixture/s"; then
+    find "$fixture/s" -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} +
+  fi
   if ((status != 0)); then grep -m2 -h '^Error:' "$fixture/node.log" "$fixture/server.log" >&2 || true; fi
 }
 trap finish EXIT
-export RUST_LOG=info,pp_create=info
+export RUST_LOG=info,pp_create=info,pp_vmm::firecracker::sleep=debug,pp_server::runtime::idle_sleep=debug
 python3 - "$fixture/node.sock" "$binary" node \
   --token-file "$fixture/node.token" --state "$fixture/node" --sandbox-dir "$fixture/s" \
   --database-dir "$fixture/db" --assets "$fixture/assets" --profiles-dir "$fixture/node-profiles" \
-  --max-sandboxes 2 --memory-reserve-mib 1024 --disk-reserve-mib 1024 --sleep-enabled \
+  --max-sandboxes "$slots" --memory-reserve-mib 1024 --disk-reserve-mib 0 --sleep-enabled \
   > "$fixture/node.log" 2>&1 <<'PY' &
 import os
 import socket
@@ -62,7 +74,7 @@ test -S "$fixture/node.sock"
 
 "$binary" server --database "$fixture/db/server.sqlite3" --token-file "$fixture/runtime.json" \
   --profiles-dir "$fixture/profiles" --node-socket "$fixture/node.sock" --node-token-file "$fixture/node.token" \
-  --max-sandboxes 2 > "$fixture/server.log" 2>&1 &
+  --max-sandboxes "$slots" > "$fixture/server.log" 2>&1 &
 server_pid=$!
 
 export BENCH_PROFILE="ppbench-$variant"
@@ -71,11 +83,11 @@ for ((attempt=0; attempt<90; attempt++)); do
   health=$(curl -fsS http://127.0.0.1:8080/v0/healthz 2>/dev/null || true)
   if jq -e --arg profile "$BENCH_PROFILE" '
     .recovery | .idle_sleep.status == "ready" and
-      (($profile | endswith("-cold")) or .warm_pools[$profile].status == "ready")
+      (($profile | endswith("-cold")) or (.warm_pools[$profile].status | IN("ready", "failing")))
   ' <<<"$health" >/dev/null; then break; fi
   sleep 1
 done
-test "$attempt" -lt 90
+jq -e '.recovery.idle_sleep.status == "ready"' <<<"$health" >/dev/null
 curl -fsS -H "Authorization: Bearer $runtime_token" http://127.0.0.1:8080/v0/profiles |
   jq -e '(.items | map(.id) | sort) == ["ppbench-density-sleep-off","ppbench-density-sleep-on","ppbench-small-cold","ppbench-small-warm","ppbench-standard-cold","ppbench-standard-warm"]' >/dev/null
 export BENCH_REHEARSAL=1 BENCH_REGION=us-east-2 BENCH_ZONE=us-east-2a
@@ -90,16 +102,18 @@ exec cat "$BENCH_KVM_LOG"
 SCRIPT
 chmod 0700 "$BENCH_CREATE_LOG"
 
-# Measure nothing until the verification guest is gone.
-probe=$(curl -fsS -X POST -H "Authorization: Bearer $runtime_token" -H 'Content-Type: application/json' \
-  --data "$(jq -nc --arg id "$BENCH_PROFILE" '{profile_id:$id}')" http://127.0.0.1:8080/v0/sandboxes | jq -er .id)
-fingerprint=$(jq -nc --arg program 'sha256sum "$(command -v node)" /bin/sh /usr/bin/dd /etc/os-release | cut -c1-64 | paste -sd: -' \
-  '{argv:["/bin/sh","-c",$program],timeout_ms:20000}')
+# Reuse a verified digest from this exact release image, or check it in an untimed guest.
 export BENCH_IMAGE_FINGERPRINTS
-BENCH_IMAGE_FINGERPRINTS=$(curl -fsS -X POST -H "Authorization: Bearer $runtime_token" -H 'Content-Type: application/json' \
-  --data "$fingerprint" \
-  "http://127.0.0.1:8080/v0/sandboxes/$probe/exec" | jq -er 'select(.exit_code==0).stdout | rtrimstr("\n")')
-curl -fsS -X DELETE -H "Authorization: Bearer $admin_token" "http://127.0.0.1:8080/v0/sandboxes/$probe" >/dev/null
+if [[ -z ${BENCH_IMAGE_FINGERPRINTS:-} ]]; then
+  probe=$(curl -fsS -X POST -H "Authorization: Bearer $runtime_token" -H 'Content-Type: application/json' \
+    --data "$(jq -nc --arg id "$BENCH_PROFILE" '{profile_id:$id}')" http://127.0.0.1:8080/v0/sandboxes | jq -er .id)
+  fingerprint=$(jq -nc --arg program 'sha256sum "$(command -v node)" /bin/sh /usr/bin/dd /etc/os-release | cut -c1-64 | paste -sd: -' \
+    '{argv:["/bin/sh","-c",$program],timeout_ms:20000}')
+  BENCH_IMAGE_FINGERPRINTS=$(curl -fsS -X POST -H "Authorization: Bearer $runtime_token" -H 'Content-Type: application/json' \
+    --data "$fingerprint" \
+    "http://127.0.0.1:8080/v0/sandboxes/$probe/exec" | jq -er 'select(.exit_code==0).stdout | rtrimstr("\n")')
+  curl -fsS -X DELETE -H "Authorization: Bearer $admin_token" "http://127.0.0.1:8080/v0/sandboxes/$probe" >/dev/null
+fi
 if [[ $variant == density-* ]]; then
   node "$bench/density.mjs" "${variant#density-}" "ppbench-dry-$uuid" "$fixture/output"
   jq -c '{completed, sandboxCleanupVerified}' "$fixture/output/summary.json"

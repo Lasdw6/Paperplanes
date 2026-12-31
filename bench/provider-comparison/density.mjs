@@ -85,13 +85,15 @@ async function cohort(adapter, config, count, sleep, live, ids, write) {
         !/^[a-f0-9]{64}$/.test(result.value.nonce) || result.value.sequence !== 1)) reject('density_memory_setup_failed');
     const baseline = await Promise.all(guests.map(({ box }) => box.power()));
     if (baseline.some(power => power.state !== 'awake')) reject('density_left_awake_state_early');
+    record.schedulerBeforeIdle = (await adapter.health()).idleSleep;
     await wait(quietMs);
     const parked = await Promise.all(guests.map(({ box }) => box.power()));
     record.powerBefore = baseline;
     record.powerAfterIdle = parked;
+    record.schedulerAfterIdle = (await adapter.health()).idleSleep;
     if (parked.some((power, index) => !sameBoot(baseline[index], power) ||
-        (sleep ? power.state !== 'asleep' || power.snapshotBytes === 0 : power.state !== 'awake'))) {
-      reject('density_sleep_state_mismatch');
+        !['awake', 'falling_asleep', 'asleep'].includes(power.state))) {
+      reject('density_sleep_evidence_incomplete');
     }
     record.idle = await Promise.all(guests.map(({ box, main }, index) => timed(async () => {
       const next = JSON.parse(await command(box, ['node', main, 'memory-read', socket], 25_000, AbortSignal.timeout(40_000)));
@@ -104,6 +106,10 @@ async function cohort(adapter, config, count, sleep, live, ids, write) {
     }
     if (record.active.some(result => !result.ok) || record.idle.some(result => !result.ok) ||
         record.load.some(result => !result.overlap || result.fraction > 0.25)) reject('density_load_or_probe_incomplete');
+    if (!sleep && parked.some(power => power.state !== 'awake')) reject('density_wrong_sleep_policy');
+    if (sleep && parked.some(power => power.state !== 'asleep' || power.snapshotBytes <= 0)) {
+      reject('density_sleep_capacity_limit');
+    }
     if (record.load.some(result => result.fraction < 0.15)) reject('density_cpu_delivery_limit');
   } catch (error) {
     record.error = failure(error);
@@ -111,7 +117,7 @@ async function cohort(adapter, config, count, sleep, live, ids, write) {
     for (const id of live.keys()) await destroy(adapter, id, live, write);
   }
   record.measured = !record.error ||
-    ['density_capacity_limit', 'density_cpu_delivery_limit'].includes(record.error.code);
+    ['density_capacity_limit', 'density_cpu_delivery_limit', 'density_sleep_capacity_limit'].includes(record.error.code);
   record.stats = { create: collect(record.created), active: collect(record.active), idle: collect(record.idle) };
   return record;
 }
@@ -145,7 +151,7 @@ async function main() {
       planned: counts[config.host], quietMs, scheduledAt: startedAt, rehearsal: config.rehearsal });
     const health = await adapter.health();
     write({ kind: 'preflight-health', ...health });
-    if (health.sleep !== 'ready' || health.warm !== 'ready') reject('runtime_health_preflight_failed');
+    if (health.sleep !== 'ready') reject('runtime_health_preflight_failed');
     async function check(count) {
       await waitForEmpty(adapter);
       const row = await cohort(adapter, config, count, mode === 'sleep-on', live, ids, write);

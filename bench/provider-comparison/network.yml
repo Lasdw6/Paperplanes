@@ -54,10 +54,11 @@ Resources:
   ClientGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Benchmark client outbound TLS with no inbound access
+      GroupDescription: Benchmark client outbound TLS and private evidence SSH
       VpcId: !Ref Network
       SecurityGroupEgress:
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 10.93.0.0/24}
       Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
   ClientRole:
     Type: AWS::IAM::Role

@@ -11,7 +11,8 @@ const journalPhase = /\bphase=(?:")?([a-z_]+)/;
 
 export function observedStarts(log) {
   const events = new Map();
-  for (const line of log.split('\n')) {
+  const plain = log.replace(/\x1b\[[0-9;]*m/g, '');
+  for (const line of plain.split('\n')) {
     const id = journalSandbox.exec(line)?.[1];
     const phase = journalPhase.exec(line)?.[1];
     if (!id || !phase) continue;

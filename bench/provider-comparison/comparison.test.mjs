@@ -76,7 +76,7 @@ test('classifies runtime phases and prefers proof of a cold fallback', () => {
   const disk = '22222222-2222-2222-2222-222222222222';
   const miss = '33333333-3333-3333-3333-333333333333';
   const lines = [
-    'INFO pp_create: phase="warm_pool_adopt" sandbox=' + pooled,
+    'INFO pp_create: \x1b[3mphase\x1b[0m="warm_pool_adopt" \x1b[3msandbox\x1b[0m=' + pooled,
     'INFO pp_create: sandbox=' + disk + ' phase="warm_pool_adopt"',
     'INFO pp_create: sandbox=' + disk + ' phase="warm_cold_fallback"',
     'INFO pp_create: sandbox=' + miss + ' phase="warm_pool_miss"',

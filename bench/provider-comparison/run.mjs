@@ -18,7 +18,7 @@ const nodeVersion = /^v\d+\.\d+\.\d+$/;
 const cpuDigest = pbkdf2Sync('paperplanes-bench', 'shared-cpu-task', 1_000_000, 32, 'sha256').toString('hex');
 const diskDigest = '3975f20d3bb8b0acac57d3b59b22a0b321551414eaa57765718ace9d2c384aba';
 const createBudgetMs = 120_000;
-const sleepBudgetMs = 90_000;
+const sleepIdleMs = 15_000;
 const firstCommandMs = 15_000;
 
 function env(name, pattern) {
@@ -115,7 +115,7 @@ async function workload(box, record, directory, main) {
     if (sha(await box.read(file)) !== sha(bytes)) reject('file_digest_mismatch');
   });
   await step(record, 'cpu', async () => {
-    const result = JSON.parse(await command(box, ['node', main, 'cpu', '2'], 25_000));
+    const result = JSON.parse(await command(box, ['node', main, 'cpu', directory, '2'], 25_000));
     if (result.length !== 2 || result.some(value => value !== cpuDigest)) reject('cpu_result_mismatch');
   });
   await step(record, 'disk', async () => {
@@ -139,19 +139,16 @@ async function memoryWake(box, record, directory, main) {
   });
   const before = await box.power();
   if (before.state !== 'awake') reject('sandbox_not_awake_before_sleep');
+  await step(record, 'sleepIdle', () => wait(sleepIdleMs));
   const asleep = await step(record, 'sleep', async () => {
-    const start = performance.now();
-    while (performance.now() - start < sleepBudgetMs) {
-      const current = await box.power();
-      if (!sameBoot(before, current)) reject('boot_changed_before_sleep');
-      if (current.state === 'asleep' && current.snapshotBytes > 0) return current;
-      await wait(1000);
+    const current = await box.sleep();
+    if (!sameBoot(before, current) || current.state !== 'asleep' || current.snapshotBytes <= 0) {
+      reject('sleep_not_verified');
     }
-    reject('sleep_not_observed');
+    return current;
   });
   if (!Number.isFinite(asleep.pauseMs) || asleep.pauseMs < 0) reject('sleep_capture_duration_missing');
   record.metrics.sleepCapture = { ok: true, ms: asleep.pauseMs };
-  record.metrics.sleepIdleAndPolling = { ok: true, ms: Math.max(0, record.metrics.sleep.ms - asleep.pauseMs) };
   const nonceHash = await step(record, 'wake', async () => {
     const next = JSON.parse(await command(box, ['node', main, 'memory-read', socket], 25_000, AbortSignal.timeout(40_000)));
     if (next.nonce !== state.nonce || next.sequence !== state.sequence + 1) reject('memory_lost');
@@ -201,7 +198,7 @@ async function sample(adapter, config, group, index, live, ids, write) {
       (sum, name) => sum + (record.metrics[name]?.ms ?? 0), 0,
     );
     record.usableSandboxMs = ready === undefined ? 0 : performance.now() - ready -
-      (record.metrics.sleep?.ms ?? 0) - (record.metrics.wake?.ms ?? 0);
+      (record.metrics.sleepIdle?.ms ?? 0) - (record.metrics.sleep?.ms ?? 0) - (record.metrics.wake?.ms ?? 0);
   } catch (error) {
     record.error = failure(error);
   } finally {
@@ -284,8 +281,9 @@ async function main() {
     if ((await adapter.list()).length) reject('test_account_not_empty');
     const health = await adapter.health();
     write({ kind: 'preflight-health', ...health });
-    if (health.sleep !== 'ready' || (config.startMode === 'warm' && health.warm !== 'ready') ||
-        (config.startMode === 'cold' && health.warm !== null)) reject('runtime_health_preflight_failed');
+    if (health.sleep !== 'ready' || (config.startMode === 'cold' && health.warm !== null)) {
+      reject('runtime_health_preflight_failed');
+    }
     for (let index = 1; index <= schedule.serial && !interrupted; index++) {
       await sample(adapter, config, 'serial', index, live, ids, write);
       // No later serial request can overlap an unresolved live sandbox.

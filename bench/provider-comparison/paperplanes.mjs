@@ -79,6 +79,10 @@ export async function paperplanes(config) {
       if (!sandboxId.test(sandbox.id)) throw new Error('Runtime returned an invalid sandbox ID');
       const path = sandboxes + '/' + sandbox.id;
       const file = guestPath => path + '/files?' + new URLSearchParams({ path: guestPath });
+      const powerState = value => ({
+        state: value.power, boot: value.boot, generation: value.generation,
+        snapshotBytes: value.snapshot_bytes, pauseMs: value.pause_ms,
+      });
       return {
         id: sandbox.id,
         run: (argv, timeoutMs, signal) =>
@@ -90,9 +94,11 @@ export async function paperplanes(config) {
         async read(guestPath) {
           return Buffer.from(await (await request('GET', file(guestPath))).arrayBuffer());
         },
+        async sleep() {
+          return powerState(await json('POST', path + '/sleep', undefined, { signal: AbortSignal.timeout(70_000) }));
+        },
         async power() {
-          const power = await json('GET', path + '/power');
-          return { state: power.power, boot: power.boot, generation: power.generation, snapshotBytes: power.snapshot_bytes, pauseMs: power.pause_ms };
+          return powerState(await json('GET', path + '/power'));
         },
       };
     },
@@ -110,6 +116,7 @@ export async function paperplanes(config) {
       const { recovery } = await json('GET', '/v0/healthz');
       return {
         sleep: recovery.idle_sleep?.status ?? null,
+        idleSleep: recovery.idle_sleep ?? null,
         warm: recovery.warm_pools?.[profile]?.status ?? null,
         reconciliation: recovery.reconciliation?.status ?? null,
       };

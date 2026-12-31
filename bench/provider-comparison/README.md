@@ -55,7 +55,10 @@ Read back the six IDs and keep their original definitions. If inactive
 warm pools compete for a small host's resources, stage only the selected
 definition for that node run, preserving the stored catalog and keeping
 the same exact file when switching back. Wait for reconciliation and,
-for warm runs, the chosen profile's warm template to report `ready`.
+for warm runs use a fixed 90-second preparation window or stop waiting
+when the template reports `ready` or `failing`. Record the resulting
+health. If it never becomes ready, retain the attempted warm
+configuration and report the observed cold fallback as cold.
 Check the stock pool size from the installed Agent profile before choosing
 `--pool-size`.
 ## Runner
@@ -79,13 +82,15 @@ sleep and density guests. Keep the preflight and image verification in the raw
 record's environment evidence. Wait for any preflight sandbox to
 disappear before the first row.
 
-For each sleep trial, read that sandbox's public power status until its
-memory snapshot exists. A finished command triggers wake and retrieves
+For each wake trial, allow 15 seconds of idle time after starting
+the memory probe, then request explicit sleep through the standalone
+API and verify the returned checkpoint. The density sweep uses
+automatic idle sleep. A finished command triggers wake and retrieves
 a random value held by the same background process through a Unix
 socket. Require the matching sequence and the original boot and
 generation. Read-only power checks run outside the timed wake.
 Report wake-to-first-command as the headline. Report the runtime's
-memory-capture pause time and idle wait plus polling separately.
+memory-capture pause time, explicit sleep request and preceding idle wait separately.
 Set `BENCH_CREATE_LOG` to the executable that accepts one ISO UTC
 start timestamp and streams the runtime node journal for this run.
 The executable must use the pinned management path. For an approved
@@ -224,7 +229,10 @@ On the shared build box run one cell per `sudo -n buildbox-kvm-root`
 invocation. For each cell, the fixture registers all six profile IDs
 and boots the selected one. It runs the same workloads and evidence
 checks, with three serial and one wake trial and the full 100-request
-burst, on a disposable two-slot KVM runtime. Both density profiles
+burst, on a disposable two-slot KVM runtime. The standard warm rehearsal
+prepares the 4 GiB warm template without keeping a pool of preallocated
+guests. An optional `BENCH_IMAGE_FINGERPRINTS` value can come from a
+completed fixture with the same release image digest. Both density profiles
 run through the first observed boundary. Save fixture logs privately
 and publish no rehearsal timings.
 

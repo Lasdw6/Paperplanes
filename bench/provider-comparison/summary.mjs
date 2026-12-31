@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 
 const operations = [
   'create', 'firstCommand', 'inspect', 'upload', 'download', 'cpu', 'disk',
-  'diskWrite', 'diskRead', 'memorySetup', 'sleep', 'sleepCapture', 'sleepIdleAndPolling', 'wake',
+  'diskWrite', 'diskRead', 'memorySetup', 'sleepIdle', 'sleep', 'sleepCapture', 'wake',
 ];
 const costCategories = [
   'sandboxHost', 'client', 'storage', 'network', 'controlPlane', 'setup',

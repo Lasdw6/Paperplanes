@@ -10,8 +10,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("agent_profile", type=Path, help="The installed agent.json on the test host")
     parser.add_argument("output", type=Path, help="An empty staging directory")
-    parser.add_argument("--pool-size", type=int, required=True, choices=(1, 2),
-                        help="Use the installed Agent profile's warm pool size")
+    parser.add_argument("--pool-size", type=int, required=True, choices=(0, 1, 2),
+                        help="Use the installed warm pool size, or 0 for a template-only rehearsal")
     args = parser.parse_args()
     if args.output.exists() and any(args.output.iterdir()):
         parser.error("the staging directory must be empty")

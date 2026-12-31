@@ -9,7 +9,16 @@ import re
 
 def launch_request(run, subnet, group, session_profile):
     tags = [{"Key": "BenchmarkRun", "Value": run}, {"Key": "Name", "Value": run + "-client"}]
-    init = "#!/bin/sh\nset -eu\n/usr/sbin/shutdown -h +420\n"
+    init = """#!/bin/sh
+set -eu
+/usr/sbin/shutdown -h +420
+agent=snap.amazon-ssm-agent.amazon-ssm-agent.service
+if systemctl cat "$agent" >/dev/null 2>&1; then
+    systemctl enable --now "$agent"
+else
+    systemctl enable --now amazon-ssm-agent.service
+fi
+"""
     return {
         "ImageId": "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
         "InstanceType": "c7i.large",
