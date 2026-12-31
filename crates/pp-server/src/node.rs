@@ -1148,6 +1148,15 @@ async fn handle_node(
                 reply_for(Err(error))
             }
             NodeRequest::RestoreDisk {
+                lease: Some(_),
+                profile,
+                ..
+            } if machine_config(vmm, &profile)
+                .is_ok_and(|config| !wait_for_image(vmm, &config, check)) =>
+            {
+                NodeReply::ImageUnchecked
+            }
+            NodeRequest::RestoreDisk {
                 id,
                 snapshot,
                 hosted,
@@ -1457,19 +1466,8 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
-            if lease_seconds.is_some() {
-                // A short check is worth waiting for. The answer has to arrive before
-                // the caller's deadline, so it takes at most half of that time.
-                let end = image
-                    + check
-                        .limit(IMAGE_CHECK_WAIT)
-                        .map_or(Duration::ZERO, |left| left / 2);
-                while !vmm.image_checked(&config) {
-                    if Instant::now() >= end || check.check().is_err() {
-                        return Ok(NodeReply::ImageUnchecked);
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+            if lease_seconds.is_some() && !wait_for_image(vmm, &config, check) {
+                return Ok(NodeReply::ImageUnchecked);
             }
             let started = match profile.start {
                 StartMode::Cold => {
@@ -1617,6 +1615,11 @@ fn start_placement(
             pp_vmm::PlacementPreparation::New => {}
         }
         let launch = (|| -> Result<(), backup::RestoreError> {
+            // A failed placement uses up its generation. Nothing happened yet, so the
+            // same order can come again.
+            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, check) {
+                return Err(BackupError::Busy.into());
+            }
             match source {
                 PlacementSource::Snapshot {
                     id: snapshot,
@@ -1684,6 +1687,22 @@ fn start_placement(
         Ok(stopped)
     })();
     reply_for(result)
+}
+
+/// Whether the image was checked in time. A short check is worth waiting for, but the
+/// answer has to arrive before the caller's deadline, so at most half of that time.
+fn wait_for_image(vmm: &dyn Vmm, config: &MachineConfig, check: CreateCheck<'_>) -> bool {
+    let end = Instant::now()
+        + check
+            .limit(IMAGE_CHECK_WAIT)
+            .map_or(Duration::ZERO, |left| left / 2);
+    while !vmm.image_checked(config) {
+        if Instant::now() >= end || check.check().is_err() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {

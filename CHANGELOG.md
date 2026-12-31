@@ -33,6 +33,8 @@
   then it reports no free places, and a hosted create gets a retryable 503 and leaves
   no failed attempt behind. Before, it was accepted and then ran out of time. If the
   check takes more than five minutes, the health report says so.
+- The same goes for a hosted restore, and a sandbox that moves to this server keeps
+  its order pending. Before, both could fail for good.
 - An expired hosted sandbox says that it expired after a host reboot. Before, it asked
   to try again.
 - After a host reboot, waking a standalone sandbox without

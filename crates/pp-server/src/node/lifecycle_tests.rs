@@ -193,6 +193,7 @@ struct TestVmm {
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     image_unchecked: Arc<AtomicBool>,
+    placement_steps: Option<Arc<Mutex<Vec<&'static str>>>>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
     reattached_paused: Arc<Mutex<Vec<Uuid>>>,
@@ -220,6 +221,7 @@ impl TestVmm {
             capacity_resource: None,
             type_capacity: None,
             image_unchecked: Arc::default(),
+            placement_steps: None,
             fail_delete: None,
             delete_gate: None,
             fail_template_cleanup: None,
@@ -227,6 +229,17 @@ impl TestVmm {
             warm_pools: Arc::default(),
             reattached_paused: Arc::default(),
         }
+    }
+}
+
+impl TestVmm {
+    fn placement_step(&self, step: &'static str) -> Result<(), VmmError> {
+        let steps = self
+            .placement_steps
+            .as_ref()
+            .ok_or_else(|| VmmError::Driver("placement is unavailable".into()))?;
+        steps.lock().unwrap().push(step);
+        Ok(())
     }
 }
 
@@ -249,6 +262,50 @@ impl Vmm for TestVmm {
 
     fn image_checked(&self, _: &MachineConfig) -> bool {
         !self.image_unchecked.load(Ordering::Acquire)
+    }
+
+    fn prepare_placement(
+        &self,
+        _: Uuid,
+        _: pp_vmm::PlacementLease,
+        _: bool,
+    ) -> Result<pp_vmm::PlacementPreparation, VmmError> {
+        self.placement_step("prepare")?;
+        Ok(pp_vmm::PlacementPreparation::New)
+    }
+
+    fn retry_placement(&self, _: Uuid, _: u64) -> Result<(), VmmError> {
+        self.placement_step("retry")
+    }
+
+    fn stage_retained_placement(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout), VmmError> {
+        self.placement_step("stage")?;
+        let disk = tempfile::NamedTempFile::new_in(&self.artifacts).map_err(driver_error)?;
+        let layout = pp_vmm::DiskLayout {
+            bytes: 0,
+            base_sha256: None,
+        };
+        Ok((pp_vmm::BackupDisk::from_staged_file(disk), layout))
+    }
+
+    fn boot_placement_disk(
+        &self,
+        _: Uuid,
+        _: &MachineConfig,
+        _: pp_vmm::BackupDisk,
+        _: &pp_vmm::DiskLayout,
+        _: pp_vmm::PlacementLease,
+        _: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        self.placement_step("boot")
+    }
+
+    fn finish_placement(&self, _: Uuid, ready: bool) -> Result<u64, VmmError> {
+        self.placement_step(if ready { "ready" } else { "failed" })?;
+        Ok(1)
     }
 
     fn admission_capacity(
@@ -5082,6 +5139,72 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             hosted::CreateOutcome::Ready { .. }
         ));
         check.join().unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let steps = Arc::<Mutex<Vec<&'static str>>>::default();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.placement_steps = Some(Arc::clone(&steps));
+    let unchecked = Arc::clone(&fixture.image_unchecked);
+    unchecked.store(true, Ordering::Release);
+    let (address, server) = serve_fixture(fixture).await;
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    spawn_blocking(move || {
+        let node = client(address);
+        let restore = |seconds| {
+            node.call(NodeRequest::RestoreDisk {
+                id: Uuid::new_v4(),
+                snapshot: Uuid::new_v4(),
+                hosted: None,
+                lease: Some((60, 60)),
+                profile: Box::new(profile.clone()),
+                register_by_us: node.create_deadline_us(),
+                expires_at_us: node.bounded_restore_deadline_us(Duration::from_secs(seconds)),
+            })
+        };
+        let id = Uuid::new_v4();
+        let place = |seconds| {
+            node.call(NodeRequest::StartPlacement {
+                id,
+                source: PlacementSource::RetainedDisk,
+                lease: pp_vmm::PlacementLease {
+                    generation: 2,
+                    boot_id: Uuid::nil(),
+                    lease: pp_vmm::VmLease {
+                        revision: 1,
+                        expires_at_ms: u64::MAX,
+                    },
+                    maximum_expires_at_ms: u64::MAX,
+                },
+                profile: Box::new(profile.clone()),
+                register_by_us: node.create_deadline_us(),
+                expires_at_us: node.bounded_restore_deadline_us(Duration::from_secs(seconds)),
+            })
+        };
+        assert!(matches!(restore(1), Ok(NodeReply::ImageUnchecked)));
+        // The generation is given back, and the API reports the order as pending.
+        assert!(matches!(place(1), Err(VmmError::SleepBusy)));
+        assert_eq!(*steps.lock().unwrap(), ["prepare", "retry"]);
+
+        unchecked.store(false, Ordering::Release);
+        assert!(matches!(
+            restore(10),
+            Ok(NodeReply::Backup(backup::Reply::Error(
+                BackupError::Disabled
+            )))
+        ));
+        steps.lock().unwrap().clear();
+        assert!(matches!(place(10), Ok(NodeReply::HostedReady { .. })));
+        assert_eq!(
+            *steps.lock().unwrap(),
+            ["prepare", "stage", "boot", "ready"]
+        );
     })
     .await
     .unwrap();
