@@ -50,26 +50,18 @@ class ManagedOwnershipTest(unittest.TestCase):
             MANAGED.Ledger(self.ledger_file).publish(retry, self.installed)
         self.assertEqual(self.installed.read_text(), "original")
 
-    def test_wrong_footprint_preserves_everything(self):
-        self.ledger.publish(self.staged, self.installed)
-        with self.assertRaises(ValueError):
-            self.ledger.remove("0" * 64)
-        self.assertEqual(self.installed.read_text(), "original")
-
     def test_removal_preserves_customer_changes(self):
         self.ledger.publish(self.staged, self.installed)
-        footprint = self.ledger.footprint()
         self.installed.write_text("customer edit")
-        self.assertEqual(self.ledger.remove(footprint), [str(self.installed)])
+        self.assertEqual(self.ledger.remove(), [str(self.installed)])
         self.assertEqual(self.installed.read_text(), "customer edit")
 
     def test_remove_owned_link_without_touching_its_target(self):
         link = self.directory / "staged-link"
         os.symlink(self.staged, link)
         self.ledger.publish(link, self.installed)
-        footprint = self.ledger.footprint()
         for _ in range(2):
-            self.assertEqual(MANAGED.Ledger(self.ledger_file).remove(footprint), [])
+            self.assertEqual(MANAGED.Ledger(self.ledger_file).remove(), [])
         self.assertFalse(self.installed.is_symlink())
         self.assertEqual(self.staged.read_text(), "original")
 
@@ -77,20 +69,18 @@ class ManagedOwnershipTest(unittest.TestCase):
         folder = self.directory / "folder"
         folder.mkdir()
         self.ledger.publish(self.staged, folder / "installed")
-        footprint = self.ledger.footprint()
-        self.assertEqual(self.ledger.remove(footprint), [])
+        self.assertEqual(self.ledger.remove(), [])
         folder.rmdir()
-        self.assertEqual(MANAGED.Ledger(self.ledger_file).remove(footprint), [])
+        self.assertEqual(MANAGED.Ledger(self.ledger_file).remove(), [])
 
     def test_identical_replacement_is_preserved(self):
         self.ledger.publish(self.staged, self.installed)
-        footprint = self.ledger.footprint()
         replacement = self.directory / "replacement"
         replacement.write_text("original")
         os.replace(replacement, self.installed)
-        self.assertEqual(self.ledger.remove(footprint), [str(self.installed)])
+        self.assertEqual(self.ledger.remove(), [str(self.installed)])
 
-    def test_interrupted_publication_does_not_allow_different_bytes(self):
+    def test_a_secret_that_was_never_published_can_be_generated_again(self):
         self.ledger.files[str(self.installed)] = {
             "state": "publishing",
             "postimage": MANAGED.postimage(self.staged),
@@ -98,10 +88,16 @@ class ManagedOwnershipTest(unittest.TestCase):
         self.ledger.save()
         retry = self.directory / "retry"
         retry.write_text("different")
-        with self.assertRaises(ValueError):
-            MANAGED.Ledger(self.ledger_file).publish(retry, self.installed)
-        self.assertFalse(self.installed.exists())
+        resumed = MANAGED.Ledger(self.ledger_file)
+        resumed.publish(retry, self.installed)
+        self.assertEqual(self.installed.read_text(), "different")
+        self.assertEqual(resumed.remove(), [])
 
+    def test_a_published_file_that_disappeared_is_not_replaced(self):
+        self.ledger.publish(self.staged, self.installed)
+        self.installed.unlink()
+        with self.assertRaises(ValueError):
+            self.ledger.publish(self.staged, self.installed)
 
     def test_release_allows_replacement_but_keeps_a_changed_file(self):
         staged = self.staged

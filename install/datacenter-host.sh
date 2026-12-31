@@ -30,10 +30,11 @@ record_baseline() {
     for path in "${directories[@]}"; do [[ -e "$path" || -L "$path" ]] || missing+=("$path"); done
     for name in paperplanes paperplanes-build; do getent passwd "$name" >/dev/null || accounts+=("$name"); done
     for name in paperplanes paperplanes-build paperplanes-node; do getent group "$name" >/dev/null || groups+=("$name"); done
-    python3 - "$baseline" "$(sysctl -n net.ipv4.ip_forward)" "${missing[*]}" "${accounts[*]}" "${groups[*]}" <<'PY'
+    python3 - "$baseline" "$(sysctl -n net.ipv4.ip_forward)" "$(sysctl -n net.ipv4.conf.all.accept_redirects)" \
+        "${missing[*]}" "${accounts[*]}" "${groups[*]}" <<'PY'
 import json, os, sys
-path, forward, directories, accounts, groups = sys.argv[1:]
-data = {"ip_forward": forward, "directories": directories.split(), "accounts": accounts.split(), "groups": groups.split()}
+path, forward, redirects, directories, accounts, groups = sys.argv[1:]
+data = {"ip_forward": forward, "accept_redirects": redirects, "directories": directories.split(), "accounts": accounts.split(), "groups": groups.split()}
 with open(path + ".new", "w") as handle:
     json.dump(data, handle, sort_keys=True)
     handle.flush()
@@ -107,7 +108,7 @@ close_profiles() {
 }
 
 # Customer sandboxes, stopped ones included. The runtime API lists only its own, so this
-# reads the same records as the uninstaller, which refuses to run while any are left.
+# reads the same records as the uninstaller.
 count_sandboxes() {
     python3 - /var/lib/paperplanes/server/runtime.sqlite3 <<'PY'
 import sqlite3
@@ -136,21 +137,72 @@ retire_probe() {
     systemctl reload paperplanes-datacenter-proxy.service
 }
 
+# Stop the runtime, then look again. A create that was already running can finish after the
+# last count. Exit status 3 means something is left: nothing was deleted, and the runtime
+# runs again so the owner can delete it.
+drain_runtime() {
+    local count path found
+    count="$(count_sandboxes)"
+    if (( count == 0 )); then
+        stop_runtime
+        count="$(count_sandboxes)"
+        for path in "$mount_dir/jails" /var/lib/paperplanes/node/jails; do
+            [[ -d "$path" ]] || continue
+            found="$(find "$path" -mindepth 2 -print -quit)"
+            if [[ -n "$found" ]]; then count=$((count + 1)); fi
+        done
+    fi
+    (( count > 0 )) || return 0
+    if ! systemctl is-active --quiet paperplanes-server.service; then start_runtime || :; fi
+    return 3
+}
+
+# Runs before the units that mount and check the approved disk are removed.
+clear_disk() {
+    local name
+    # Setup never mounted the disk, so the runtime never wrote to it.
+    managed_ownership recorded "$unit_dir/$mount_unit" || { [[ $? == 3 ]]; return; }
+    systemctl start "$mount_unit"
+    cd -- "$mount_dir"
+    on_approved_filesystem "$1" || { echo 'Another filesystem is mounted at the sandbox folder.' >&2; return 1; }
+    # Setup created this filesystem, and the runtime itself makes these folders on it.
+    for name in base-images jails snapshots warm-snapshots retained launch-assets; do
+        rm -rf --one-file-system -- "./${name:?}"
+    done
+    sync -f .
+    cd /
+}
+
+# Something the owner added since setup, such as Docker, can depend on forwarding.
+forwarding_in_use() {
+    nft list ruleset | grep -E 'type nat hook|hook forward' >/dev/null ||
+        grep -Ehs '^[[:space:]]*-?net[./]ipv4[./](ip_forward|conf[./][^=[:space:]]+[./]forwarding)[[:space:]]*=[[:space:]]*1' \
+            /etc/sysctl.conf /{etc,run,usr/local/lib,usr/lib}/sysctl.d/*.conf >/dev/null
+}
+
+restore_forwarding() {
+    local redirects
+    [[ "$(recorded ip_forward)" == 0 && "$(sysctl -n net.ipv4.ip_forward)" == 1 ]] || return 0
+    if forwarding_in_use; then
+        echo 'IPv4 forwarding stays on because other software on this server uses it.'
+        return
+    fi
+    # The kernel changes this one with forwarding. Turning forwarding on left it at 0.
+    redirects="$(sysctl -n net.ipv4.conf.all.accept_redirects)"
+    if [[ "$redirects" == 0 ]]; then redirects="$(recorded accept_redirects)"; fi
+    sysctl -q -w net.ipv4.ip_forward=0 "net.ipv4.conf.all.accept_redirects=$redirects"
+}
+
+# Prints what was kept, one item per line.
 remove_runtime() {
-    local namespace name family table keyword preserved=0
-    stop_runtime
-    if [[ -e "$unit_dir/$mount_unit" ]]; then systemctl disable "$mount_unit"; fi
+    local namespace family table keyword
+    stop_runtime >&2
+    if [[ -e "$unit_dir/$mount_unit" ]]; then systemctl disable "$mount_unit" >&2; fi
     if systemctl is-active --quiet paperplanes-datacenter-guard.service; then
-        systemctl stop paperplanes-datacenter-guard.service
+        systemctl stop paperplanes-datacenter-guard.service >&2
     fi
-    if [[ -e "$state/runtime-ownership.json" ]]; then
-        if [[ -d /var/lib/paperplanes ]]; then
-            bash "$source_dir/install/uninstall.sh" --managed-staging --approved "$(managed_ownership footprint)" ||
-                preserved=1
-        else
-            managed_ownership remove "$(managed_ownership footprint)" || preserved=1
-        fi
-    fi
+    managed_ownership remove
+    clean_managed_staging
     if command -v ip >/dev/null; then
         while read -r namespace _; do
             if [[ "$namespace" =~ ^pp-[[:xdigit:]]{32}$ ]]; then ip netns del "$namespace"; fi
@@ -163,35 +215,25 @@ remove_runtime() {
                 nft delete table "$family" "$table"
             fi
         done < <(nft list tables)
+        restore_forwarding
     fi
-    if [[ -e "$baseline" ]]; then
-        sysctl -q -w "net.ipv4.ip_forward=$(recorded ip_forward)"
-        if recorded directories | grep -Fxq /var/lib/paperplanes; then
-            # State the runtime itself creates. Anything else in these folders is kept.
-            rm -f -- /var/lib/paperplanes/server/runtime.sqlite3{,-wal,-shm,.lock} \
-                /var/lib/paperplanes/installer.lock \
-                /var/lib/paperplanes/node/{node.lock,node-boot.json,installer.lock,upgrade-handoff.lock}
-        fi
+    if recorded directories | grep -Fxq /var/lib/paperplanes; then
+        # State the runtime itself creates. Anything else in these folders is kept.
+        rm -f -- /var/lib/paperplanes/server/runtime.sqlite3{,-wal,-shm,.lock} \
+            /var/lib/paperplanes/installer.lock \
+            /var/lib/paperplanes/node/{node.lock,node-boot.json,installer.lock,upgrade-handoff.lock}
     fi
-    # The uninstaller has proved that no sandbox is left before this point. Setup created
-    # this filesystem, and these are the folders the runtime itself makes on it.
-    if (( preserved == 0 )) && mountpoint -q "$mount_dir"; then
-        for name in base-images jails snapshots warm-snapshots retained launch-assets; do
-            rm -rf --one-file-system -- "${mount_dir:?}/${name:?}"
-        done
-    fi
-    return "$preserved"
 }
 
+# Prints the folders it kept, one per line.
 hand_back_disk() {
     local path name
     if mountpoint -q "$mount_dir"; then systemctl stop "$mount_unit"; fi
     ! mountpoint -q "$mount_dir" || return 1
-    [[ -e "$baseline" ]] || { systemctl daemon-reload; return 0; }
     while read -r path; do
         # /etc/pilot also holds the connection that still has to report this result.
         [[ -n "$path" && -d "$path" && "$path" != /etc/pilot ]] || continue
-        rmdir -- "${path:?}" || echo "Kept $path because it holds other files." >&2
+        rmdir -- "${path:?}" 2>/dev/null || echo "$path/"
     done < <(recorded directories)
     while read -r name; do
         if [[ -n "$name" ]] && getent passwd "$name" >/dev/null; then userdel "$name"; fi
@@ -211,6 +253,8 @@ case "${1:-}" in
     close-profiles) close_profiles ;;
     retire-probe) retire_probe ;;
     sandboxes) count_sandboxes ;;
+    drain) drain_runtime ;;
+    clear-disk) clear_disk "$2" ;;
     remove-runtime) remove_runtime ;;
     hand-back-disk) hand_back_disk ;;
     *) exit 2 ;;

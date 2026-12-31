@@ -4,19 +4,8 @@ umask 077
 
 usage() {
     echo "Usage: $0 --recover"
-    echo "       $0 --managed-staging XFS_UUID --release vVERSION --release-checksums-sha256 SHA256 --release-artifacts-dir DIRECTORY --token-config HASHES.json --profiles-dir DIRECTORY"
+    echo "       $0 --managed-staging STAGE.json --release vVERSION --release-checksums-sha256 SHA256 --release-artifacts-dir DIRECTORY --token-config HASHES.json --profiles-dir DIRECTORY"
     echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
-}
-
-check_managed_sandbox_mount() {
-    local source type uuid fsroot
-    read -r source type uuid fsroot < <(
-        findmnt --noheadings --raw --mountpoint "$1" --output SOURCE,FSTYPE,UUID,FSROOT
-    ) || return 1
-    [[ "$source" == /dev/* && -b "$source" && "$type" == xfs && "$uuid" == "$2" && "$fsroot" == / ]] ||
-        return 1
-    [[ "$(blkid -p -s UUID -o value -- "$source")" == "$2" ]] || return 1
-    xfs_info "$1" | grep -E '(^|[[:space:]])reflink=1([[:space:],]|$)' >/dev/null
 }
 
 install_storage_dropins() {
@@ -113,6 +102,15 @@ handoff="$data/node/upgrade-handoff.json"
 
 node_lock_fd=
 
+if [[ "${1:-}" != --managed-staging && "${1:-}" != --help ]]; then
+    for record in /var/lib/pilot-assess-install/{baseline,runtime-ownership}.json; do
+        if [[ -e "$record" ]]; then
+            echo "This is a data center install. Change it from the Console. Running this installer here would break its disk and network protection." >&2
+            exit 2
+        fi
+    done
+fi
+
 if [[ "${1:-}" == --recover ]]; then
     if (( $# != 1 )); then usage >&2; exit 2; fi
     if (( EUID != 0 )); then echo "Run the installer as root." >&2; exit 1; fi
@@ -140,20 +138,10 @@ release=
 release_checksums_sha256=
 host_options=0
 managed_staging=
-managed_hosted=
 while (( $# )); do
     case "$1" in
-        --managed-hosted)
-            if (( $# < 2 )) || [[ -n "$managed_hosted" ]]; then usage >&2; exit 2; fi
-            managed_hosted="$2"
-            shift 2
-            ;;
         --managed-staging)
-            if (( $# < 2 )) || [[ -n "$managed_staging" ||
-                ! "$2" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
-                usage >&2
-                exit 2
-            fi
+            if (( $# < 2 )) || [[ -n "$managed_staging" || ! -f "$2" || -L "$2" ]]; then usage >&2; exit 2; fi
             managed_staging="$2"
             shift 2
             ;;
@@ -193,10 +181,6 @@ if [[ -n "$release_artifacts_dir" ]]; then
     fi
     release_artifacts_dir="$(realpath -- "$release_artifacts_dir")"
 fi
-if [[ -n "$managed_hosted" && ( -z "$managed_staging" || ! -f "$managed_hosted" || -L "$managed_hosted" ) ]]; then
-    echo "The hosted stage requires managed staging and the worker's staged configuration." >&2
-    exit 2
-fi
 if [[ -n "$managed_staging" ]]; then
     # shellcheck source=install/managed-staging.sh
     source "$source_dir/install/managed-staging.sh"
@@ -210,6 +194,7 @@ if [[ -n "$managed_staging" ]]; then
         echo "Managed staging requires pinned local artifacts, tokens, profiles and the standard sandbox mount." >&2
         exit 2
     fi
+    clean_managed_staging
 fi
 managed_image=false
 if [[ -z "$rootfs" ]]; then managed_image=true; fi
@@ -267,7 +252,8 @@ fi
 sandbox_dir="$(realpath -- "$sandbox_dir")"
 if [[ -n "$managed_staging" ]] &&
    { [[ "$sandbox_dir" != /var/lib/paperplanes-sandboxes ]] ||
-     ! check_managed_sandbox_mount "$sandbox_dir" "$managed_staging"; }; then
+     ! (cd -- "$sandbox_dir" && on_approved_filesystem "$(jq -er .filesystem_uuid "$managed_staging")") ||
+     ! xfs_info "$sandbox_dir" | grep -Ew 'reflink=1' >/dev/null; }; then
     echo "Stage only on the approved, directly mounted XFS filesystem with reflink enabled." >&2
     exit 2
 fi
@@ -516,9 +502,9 @@ else
     state_uuid=
     if [[ -z "$managed_staging" ]]; then
         state_uuid="$(configured_state_uuid "$state_dir")"
+        durable_install 0750 "$source_dir/install/state-mount.sh" "$sbin_dir/paperplanes-state-mount"
+        install_state_mount_check "$unit_dir" "$state_dir" "$state_uuid"
     fi
-    durable_install 0750 "$source_dir/install/state-mount.sh" "$sbin_dir/paperplanes-state-mount"
-    install_state_mount_check "$unit_dir" "$state_dir" "$state_uuid"
     if [[ -n "$state_uuid" ]]; then
         # Prepare and verify the dedicated filesystem before changing ownership.
         durable_install 0644 "$source_dir/install/paperplanes-state-fsck@.service" "$unit_dir/paperplanes-state-fsck@.service"
@@ -675,28 +661,20 @@ if [[ -n "$release" ]]; then
 else
     durable_remove "$data/release"
 fi
+if [[ -n "$managed_staging" ]]; then
+    # shellcheck source=deploy/terraform/aws/host/enroll.sh
+    source "$source_dir/deploy/terraform/aws/host/enroll.sh"
+    # shellcheck source=install/datacenter-hosted.sh
+    source "$source_dir/install/datacenter-hosted.sh"
+    stage_managed_hosted "$managed_staging"
+    release_node_lock
+    exit 0
+fi
 durable_install 0750 "$source_dir/install/uninstall.sh" "$sbin_dir/paperplanes-uninstall"
 durable_install 0750 "$source_dir/install/host-ops.py" "$sbin_dir/paperplanes-host-ops"
 for helper in upgrade_compat.py upgrade_node.py release_statement.py; do
     durable_install 0644 "$source_dir/install/$helper" "$sbin_dir/$helper"
 done
-if [[ -n "$managed_staging" ]]; then
-    durable_install 0644 "$source_dir/install/managed-ownership.py" "$sbin_dir/paperplanes-managed-ownership.py"
-    if [[ -n "$managed_hosted" ]]; then
-        # shellcheck source=deploy/terraform/aws/host/enroll.sh
-        source "$source_dir/deploy/terraform/aws/host/enroll.sh"
-        # shellcheck source=install/datacenter-hosted.sh
-        source "$source_dir/install/datacenter-hosted.sh"
-        trust_dir="$(dirname -- "$managed_hosted")"
-        trust_sha="$(jq -er .hosted_trust_sha256 "$managed_hosted")"
-        console_origin="$(jq -er .console_origin "$managed_hosted")"
-        probe_token="$(jq -er .probe_token "$managed_hosted")"
-        probe_digest="$(jq -er .probe_digest "$managed_hosted")"
-        stage_managed_hosted "$trust_dir/hosted-trust.json" "$trust_sha" "$console_origin" "$probe_token" "$probe_digest"
-    fi
-    release_node_lock
-    exit 0
-fi
 systemd-tmpfiles --create "$tmpfiles_dir/paperplanes.conf"
 systemctl daemon-reload
 with_handoff_lock durable_remove "$handoff"

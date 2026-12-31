@@ -2,8 +2,13 @@
 # Provider-neutral staging for the managed runtime and its customer TLS endpoint.
 
 stage_managed_hosted() {
-    local trust="$1" trust_sha="$2" origin="$3" probe_token="$4" probe_digest="$5"
+    local settings="$1" trust trust_sha origin probe_token probe_digest
     local host stage purpose bearer digest disk_mib
+    trust="$(dirname -- "$settings")/hosted-trust.json"
+    trust_sha="$(jq -er .hosted_trust_sha256 "$settings")" || return 1
+    origin="$(jq -er .console_origin "$settings")" || return 1
+    probe_token="$(jq -er .probe_token "$settings")" || return 1
+    probe_digest="$(jq -er .probe_digest "$settings")" || return 1
     [[ "$trust_sha" =~ ^[a-f0-9]{64}$ && "$probe_token" =~ ^[a-f0-9]{64}$ &&
        "$probe_digest" =~ ^[a-f0-9]{64}$ && "$origin" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || return 1
     printf '%s  %s\n' "$trust_sha" "$trust" | sha256sum --check --strict --status || return 1
@@ -77,7 +82,7 @@ http {
     scgi_temp_path /run/paperplanes-datacenter-proxy/scgi;
     server {
         listen 443 ssl;
-        listen [::]:443 ssl;
+$(ipv6_listener)
         server_name $host;
         if (\$host != "$host") { return 404; }
         ssl_certificate /etc/paperplanes/datacenter-tls/fullchain.pem;
@@ -117,6 +122,11 @@ PrivateDevices=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+# nginx does not start with an IPv6 listener when the kernel has IPv6 turned off.
+ipv6_listener() {
+    if [[ -e /proc/net/if_inet6 ]]; then echo '        listen [::]:443 ssl;'; fi
 }
 
 stage_stdin_file() {

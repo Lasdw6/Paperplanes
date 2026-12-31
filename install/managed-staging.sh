@@ -37,6 +37,23 @@ stage_managed_symlink() {
     ln -s -- "$3" "$1"
 }
 
+# A power cut leaves these private folders behind, sometimes with a key inside.
+clean_managed_staging() {
+    local path
+    for path in /etc/{paperplanes,paperplanes/profiles,pilot,tmpfiles.d}/.paperplanes-managed.?????? \
+        /etc/systemd/system/{,paperplanes-node.service.d/,paperplanes-server.service.d/}.paperplanes-managed.?????? \
+        /usr/local/{bin,sbin}/.paperplanes-managed.?????? \
+        /var/lib/{paperplanes,paperplanes/assets,pilot-assess-install}/.paperplanes-managed.??????; do
+        if [[ -d "$path" && ! -L "$path" ]]; then rm -rf --one-file-system -- "$path"; fi
+    done
+}
+
+# Run inside the mount. Comparing the current folder's device pins the check to
+# the filesystem that relative paths reach, even if something is mounted over it.
+on_approved_filesystem() {
+    [[ "$(findmnt --noheadings --raw --mountpoint "$PWD" --output MAJ:MIN,FSTYPE,UUID,FSROOT)" == \
+        "$(stat -c '%Hd:%Ld' .) xfs $1 /" ]]
+}
 
 managed_config_profiles() {
     local config="$1"

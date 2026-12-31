@@ -109,16 +109,17 @@ class Ledger:
         previous = self.files.get(key)
         if previous is not None:
             prior_image = previous["postimage"]
-            comparable = ("kind", "mode", "uid", "gid", "sha256", "target")
-            if any(expected.get(field) != prior_image.get(field) for field in comparable):
-                raise ValueError("The retried object does not match its recorded content.")
-            if current == prior_image and previous["state"] in ("publishing", "owned"):
+            # A stop before the link leaves nothing behind, so a new random secret may replace the recorded one.
+            if previous["state"] != "publishing" or current is not None:
+                comparable = ("kind", "mode", "uid", "gid", "sha256", "target")
+                if any(expected.get(field) != prior_image.get(field) for field in comparable):
+                    raise ValueError("The retried object does not match its recorded content.")
+                if current != prior_image or previous["state"] not in ("publishing", "owned"):
+                    raise ValueError("The installed object changed.")
                 if previous["state"] == "publishing":
                     previous["state"] = "owned"
                     self.save()
                 return
-            if previous["state"] != "publishing" or current is not None:
-                raise ValueError("The installed object changed.")
         elif current is not None:
             raise ValueError("The destination is already owned by another installation or the customer.")
         self.files[key] = {"state": "publishing", "postimage": expected}
@@ -145,12 +146,13 @@ class Ledger:
         del self.files[str(path)]
         self.save()
 
-    def footprint(self):
-        return hashlib.sha256(record_bytes({key: entry["postimage"] for key, entry in self.files.items()})).hexdigest()
+    def published(self, destination):
+        """Whether this file was ever put in place, even if someone deleted it since."""
+        entry = self.files.get(destination)
+        return entry is not None and (entry["state"] != "publishing" or os.path.lexists(destination))
 
-    def remove(self, expected_footprint):
-        if self.footprint() != expected_footprint:
-            raise ValueError("The approved footprint does not match this ownership ledger.")
+    def remove(self):
+        """Delete every owned, unchanged file. Returns the ones kept because someone changed them."""
         preserved = []
         for key, entry in sorted(self.files.items()):
             try:
@@ -187,9 +189,9 @@ def main():
     publish.add_argument("destination", type=Path)
     release = commands.add_parser("release")
     release.add_argument("destination", type=Path)
-    commands.add_parser("footprint")
-    remove = commands.add_parser("remove")
-    remove.add_argument("footprint")
+    recorded = commands.add_parser("recorded")
+    recorded.add_argument("destination")
+    commands.add_parser("remove")
     options = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("Run as root through the managed runtime worker.")
@@ -202,13 +204,11 @@ def main():
             ledger.publish(options.staged, options.destination)
         if options.command == "release":
             ledger.release(options.destination)
-        if options.command == "footprint":
-            print(ledger.footprint())
+        if options.command == "recorded":
+            return 0 if ledger.published(options.destination) else 3
         if options.command == "remove":
-            preserved = ledger.remove(options.footprint)
-            for path in preserved:
-                print(f"Preserved changed path: {path}", file=sys.stderr)
-            return int(bool(preserved))
+            for path in ledger.remove():
+                print(path)
     finally:
         os.close(lock)
     return 0
