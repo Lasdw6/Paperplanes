@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DpopKey, OutcomeUnknownError, PaperplanesClient } from '../dist/index.js';
@@ -92,8 +93,34 @@ async function setup(t, {
     : startWithOpen ? client.openRuntime({ id, origin: old.url, grantId: 'old-grant', key })
       : await client.exchangeAccess(id, key, requested);
   requested.splice(0);
-  return { runtime, client, closeClient, key, controlCalls, oldCalls, newCalls, old, target };
+  return { runtime, client, closeClient, key, controlCalls, oldCalls, newCalls, old, target, control, tls };
 }
+
+test('a listed address also reaches its extra server, with the same port and CA', async t => {
+  let extra;
+  const { control, tls, target, key, newCalls } = await setup(t, { refreshReply: (res, { moved }) => json(res, 200, moved({ origin: extra })) });
+  const { port } = new URL(target.url);
+  extra = `https://extra.runtime.example.com:${port}`;
+  t.mock.method(dns, 'lookup', (host, options, done) => {
+    assert.equal(host, 'extra.runtime.example.com');
+    return options.all ? done(null, [{ address: '127.0.0.1', family: 4 }]) : done(null, '127.0.0.1', 4);
+  });
+  const other = await tlsFixture(t);
+  for (const [main, ca, works] of [
+    [`https://runtime.example.com:${port}`, tls.cert, true],
+    [`https://runtime.example.com:${port}`, other.cert, false],
+    ['https://runtime.example.com', tls.cert, false],
+  ]) {
+    const client = new PaperplanesClient({
+      baseUrl: control.url + '/v1', allowInsecureLoopback: true, apiKey, runtimeOrigins: { [main]: { ca } },
+    });
+    t.after(() => client.close());
+    const read = async () => (await client.exchangeAccess(id, key, operations)).downloadFile('/fixture');
+    if (works) assert.equal((await read()).toString(), 'new host');
+    else await assert.rejects(read());
+  }
+  assert.equal(newCalls.length, 1);
+});
 
 for (const [label, status, code] of [
   ['connection loss', undefined, undefined],

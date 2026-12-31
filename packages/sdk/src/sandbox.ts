@@ -5,7 +5,7 @@ import type {
   SleepResult, WakeResult,
 } from './index.js';
 import type { Sandbox as SandboxResource } from './types.js';
-import { canonicalOrigin } from './transport.js';
+import { canonicalOrigin, pinFor } from './transport.js';
 
 export type SandboxInfo = SandboxResource;
 export const operations = ['exec', 'files:read', 'files:write'] as const;
@@ -185,7 +185,7 @@ export const sandbox = {
       // With an explicit pin, key-only reconnect uses the exchange endpoint and
       // does not require the account key to also have sandboxes:read.
       const origin = binding?.origin ?? (pins.length ? undefined : (await client.getSandbox(id, { signal })).sandbox.data_origin);
-      if (origin && !pins.includes(canonicalOrigin(origin, 'data'))) {
+      if (origin && !pinFor(canonicalOrigin(origin, 'data'), pins)) {
         throw new PaperplanesError('unexpected_response', pinInstruction(origin), { plane: 'control' });
       }
       const runtime = binding ? client.openRuntime(binding) : await client.exchangeAccess(id, key!, allowed, { signal });

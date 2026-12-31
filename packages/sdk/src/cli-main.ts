@@ -15,7 +15,7 @@ import { accountLocator, createRefusals } from './create.js';
 import { CliError, State, Store, type Pins } from './cli-store.js';
 import { ConnectedSandbox, extendLease, guestArgv, maxFileBytes, operations, pinInstruction, pinOrigin } from './sandbox.js';
 import { validSandboxId } from './runtime.js';
-import { canonicalOrigin } from './transport.js';
+import { canonicalOrigin, pinFor } from './transport.js';
 import { version } from './version.js';
 
 const defaultUrl = 'https://api.paperplanes.sh/v1';
@@ -234,7 +234,7 @@ function storePin(origin: string, ca: string | undefined, replace: boolean): voi
 
 async function requirePin(rawOrigin: string): Promise<void> {
   const origin = pinOrigin(rawOrigin);
-  if (Object.hasOwn(pins(), origin)) return;
+  if (pinFor(origin, Object.keys(pins()))) return;
   if (!json && stdin.isTTY && stderr.isTTY) {
     const answer = await prompt('Runtime origin ' + origin +
       ' is unpinned. Verify it against your enrollment. Trust it with system CAs? [y/N] ');

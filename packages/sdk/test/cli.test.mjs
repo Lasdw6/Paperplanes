@@ -476,6 +476,24 @@ test('run deletes a sandbox confirmed by polling even when create replay fails',
   await assertNoBindings(dir);
 });
 
+test('a pinned address also allows its extra server', { skip: Boolean(binary) }, async t => {
+  const { dir, call, ok } = await loggedIn(t);
+  const { sandbox } = await ok(['create', '--profile', 'agent']);
+  const root = join(dir, 'paperplanes-state');
+  const [scope] = await readdir(root);
+  const path = join(root, scope, `binding-${sandbox.id}.json`);
+  const saved = JSON.parse(await readFile(path, 'utf8'));
+  // Reserved names that never resolve: past the address check, the connection fails.
+  await writeFile(path, JSON.stringify({ ...saved, origin: 'https://extra.runtime.invalid' }));
+  const exec = async () => JSON.parse((await call(['--json', 'exec', sandbox.id, ...failingGuest])).stderr).error.message;
+  await ok(['pin', 'https://other.invalid']);
+  assert.match(await exec(), /ppr pin "https:\/\/extra\.runtime\.invalid"/);
+  await ok(['pin', 'https://runtime.invalid']);
+  assert.doesNotMatch(await exec(), /ppr pin/);
+  await writeFile(path, JSON.stringify(saved));
+  await ok(['rm', sandbox.id]);
+});
+
 test('expiration preserves the binding until the sandbox is actually deleted', { skip: Boolean(binary) }, async t => {
   const { call, ok, api } = await loggedIn(t);
   const { sandbox } = await ok(['create', '--profile', 'agent']);

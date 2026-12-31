@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ._protocol import (
     ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, OutcomeUnknownError, PaperplanesError, RefusedMoveError, RequestNotSentError, Response, Transport,
-    checked_origin, epoch, json_bytes, matches, server_error, unpinned_runtime_error, valid_generation, with_nonce,
+    checked_origin, epoch, json_bytes, matches, pin_for, server_error, unpinned_runtime_error, valid_generation, with_nonce,
 )
 
 
@@ -162,7 +162,8 @@ class PaperplanesClient:
             raise ValueError("Supply a lifecycle timeout between zero and 3600 seconds")
         self._timeout = timeout_seconds
         self._control = Transport(self._origin, ca_file, control=True)
-        self._data = {}
+        self._data: dict[str, Transport] = {}
+        self._runtime_cas = dict(runtime_origins or {})
         for origin, ca in (runtime_origins or {}).items():
             checked_origin(origin)
             if origin == self._origin or origin.removesuffix(":443") == self._origin.removesuffix(":443"):
@@ -171,6 +172,15 @@ class PaperplanesClient:
         self._attempts: dict[str, CreateHandle] = {}
         self._bindings: dict[str, _BindingEntry] = {}
         self._binding_lock = Lock()
+
+    def _runtime_transport(self, origin: str) -> Transport | None:
+        """The connection to an allowed runtime origin, or None for any other address."""
+        transport = self._data.get(origin)
+        if transport is None and origin.removesuffix(":443") != self._origin.removesuffix(":443"):
+            pin = pin_for(origin, self._runtime_cas)
+            if pin is not None:
+                transport = self._data.setdefault(origin, Transport(origin, self._runtime_cas[pin]))
+        return transport
 
     def _send(self, method: str, route: str, deadline: float, *, body: bytes | None = None,
               headers: dict[str, str] | None = None, key: DpopKey | None = None) -> Response:
@@ -394,7 +404,8 @@ class PaperplanesClient:
             checked_origin(origin)
         except ValueError:
             raise PaperplanesError("unexpected_response") from None
-        if origin not in self._data:
+        transport = self._runtime_transport(origin)
+        if transport is None:
             reported = origin if self._api_key.lower() not in origin.lower() else None
             error = unpinned_runtime_error(reported)
             raise RefusedMoveError(error.code, runtime_origin=error.runtime_origin)
@@ -411,7 +422,7 @@ class PaperplanesClient:
                 raise RefusedMoveError("unexpected_response")
         generation = token.generation or (prior.generation if prior else None)
         binding = RuntimeBinding(sandbox_id, origin, token.grant_id, key, generation)
-        return _Placement(binding, self._data[origin], token)
+        return _Placement(binding, transport, token)
 
     def _remember_generation(self, entry: _BindingEntry) -> Callable[[RuntimeBinding, int], None]:
         def remember(binding: RuntimeBinding, generation: int) -> None:
@@ -451,7 +462,8 @@ class PaperplanesClient:
 
     def open_runtime(self, binding: RuntimeBinding) -> "RuntimeSandbox":
         _sandbox_path(binding.sandbox_id)
-        if binding.origin not in self._data:
+        transport = self._runtime_transport(binding.origin)
+        if transport is None:
             origin = binding.origin if self._api_key.lower() not in binding.origin.lower() else None
             pin_error = unpinned_runtime_error(origin)
             if pin_error.runtime_origin:
@@ -473,7 +485,7 @@ class PaperplanesClient:
                 binding = replace(binding, generation=prior.generation or binding.generation)
             entry = self._bindings.setdefault(binding.sandbox_id, _BindingEntry(binding))
             entry.binding = binding
-        return RuntimeSandbox(binding, self._data[binding.origin], _learn_generation=self._remember_generation(entry))
+        return RuntimeSandbox(binding, transport, _learn_generation=self._remember_generation(entry))
 
 
 @dataclass(eq=False)

@@ -5,7 +5,7 @@ import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
-from ._protocol import DpopKey, PaperplanesError, epoch, matches, unpinned_runtime_error
+from ._protocol import DpopKey, PaperplanesError, epoch, matches, pin_for, unpinned_runtime_error
 from .client import (
     DEFAULT_BASE_URL, PaperplanesClient, Placement, RuntimeBinding, RuntimeSandbox, SandboxVersion, account_locator,
 )
@@ -106,7 +106,7 @@ class Sandbox:
         client, cleanup, pins = _clients(api_key, base_url, runtime_origins, delete_key,
                                          control_ca_file=control_ca_file)
         if binding is not None:
-            if not isinstance(binding.origin, str) or binding.origin not in pins:
+            if pin_for(binding.origin, pins) is None:
                 raise unpinned_runtime_error(binding.origin)
             runtime = client.open_runtime(binding)
         else:

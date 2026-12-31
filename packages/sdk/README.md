@@ -231,7 +231,9 @@ prompts a lookup through the existing access-token endpoint. Concurrent calls
 on the same handle share the lookup. Each operation makes at most one placement
 refresh and accepts a changed origin or grant only at a higher generation.
 Configure each customer-verified destination as an exact HTTPS origin in
-`runtimeOrigins`. A rejected destination is reported in
+`runtimeOrigins`. Listing
+`https://host` also allows `https://extra.host`, the address of an extra server
+that runs at busy times. A rejected destination is reported in
 `PaperplanesError.options.runtimeOrigin`.
 
 A file read can resume on the new placement. A command or file write can

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import socket
 import ssl
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -78,7 +79,8 @@ class ReconnectTest(unittest.TestCase):
         certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
                        .public_key(private_key.public_key()).serial_number(x509.random_serial_number())
                        .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=1))
-                       .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), False)
+                       .add_extension(x509.SubjectAlternativeName([
+                           x509.IPAddress(ip_address("127.0.0.1")), x509.DNSName("extra.runtime.example.com")]), False)
                        .sign(private_key, hashes.SHA256()))
         ca, pem = directory / "cert.pem", directory / "key.pem"
         ca.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
@@ -175,6 +177,34 @@ class ReconnectTest(unittest.TestCase):
                         if legacy else self.client.exchange_access(SANDBOX_ID, self.key, requested))
         requested.clear()
         return self.runtime
+
+    def test_a_listed_address_also_reaches_its_extra_server_with_the_same_port_and_ca(self):
+        extra = None
+        self.setup_reconnect(None, refresh_reply=lambda initial, moved: (200, moved(origin=extra)))
+        ca = self.client._runtime_cas[self.old]
+        port = self.target.rsplit(":", 1)[1]
+        extra = f"https://extra.runtime.example.com:{port}"
+        connect, looked_up = socket.getaddrinfo, []
+
+        def resolve(host, *args, **options):
+            looked_up.append(host)
+            return connect("127.0.0.1" if host == "extra.runtime.example.com" else host, *args, **options)
+
+        with patch("socket.getaddrinfo", resolve):
+            for main, ca_file, works in ((f"https://runtime.example.com:{port}", ca, True),
+                                         (f"https://runtime.example.com:{port}", None, False),
+                                         ("https://runtime.example.com", ca, False)):
+                client = PaperplanesClient(api_key=API_KEY, base_url=self.client._base_url, allow_insecure_loopback=True,
+                                           runtime_origins={main: ca_file})
+                with self.subTest(main=main, ca=bool(ca_file)):
+                    if works:
+                        runtime = client.exchange_access(SANDBOX_ID, self.key, OPS)
+                        self.assertEqual(runtime.download_file("/fixture"), b"new host")
+                    else:
+                        with self.assertRaises(PaperplanesError):
+                            client.exchange_access(SANDBOX_ID, self.key, OPS).download_file("/fixture")
+        self.assertEqual(len(self.new_calls), 1)
+        self.assertIn("extra.runtime.example.com", looked_up)
 
     def test_read_reconnects_on_connection_404_410_and_moved_code(self):
         for status, code in [(None, None), (404, "not_found"), (410, "lease_expired"), (409, "sandbox_moved")]:
