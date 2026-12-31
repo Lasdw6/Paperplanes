@@ -28,6 +28,8 @@ variable "deployment" {
     sandbox_volume_iops              = optional(number)
     sandbox_volume_throughput        = optional(number)
     pin_agent_capacity               = optional(bool, false)
+    sandbox_disk_limits              = optional(bool, false)
+    sleep_copy_memory                = optional(bool, false)
     max_sandboxes                    = optional(number, 16)
     availability_zones               = optional(list(string), [])
     vpc_cidr                         = optional(string, "10.74.0.0/16")

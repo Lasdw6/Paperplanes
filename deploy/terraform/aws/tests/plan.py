@@ -4,6 +4,7 @@ import base64
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,22 @@ def configured_reads(module):
             yield f"data.{resource['type']}.{resource['name']}"
     for call in module.get("module_calls", {}).values():
         yield from configured_reads(call["module"])
+
+
+def check_disk_limits(cloud_config, deployment):
+    # Existing deployments set neither and must keep their user data.
+    limits, copy = (deployment.get(key, False) for key in ("sandbox_disk_limits", "sleep_copy_memory"))
+    assert ("30-disk-limits.conf" in cloud_config) is (limits or copy)
+    throughput, iops = deployment.get("sandbox_volume_throughput", 125), deployment.get("sandbox_volume_iops", 3000)
+    expected = {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": throughput if limits else None,
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": throughput * 4 // 5 if limits else None,
+        "PP_NODE_DISK_WRITE_IOPS": iops * 4 // 5 if limits else None,
+        "PP_NODE_SLEEP_COPY_MEMORY": "true" if copy else None,
+    }
+    for name, value in expected.items():
+        assert (name in cloud_config) is (value is not None), name
+        assert value is None or re.search(rf"Environment={name}={value}\b", cloud_config), name
 
 
 def check_plan(root, deployment, case):
@@ -62,6 +79,7 @@ def check_plan(root, deployment, case):
         assert host[key][0]["encrypted"] and host[key][0]["delete_on_termination"]
     cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
     assert report["data_origin"] in cloud_config
+    check_disk_limits(cloud_config, deployment)
     assert all(r["actions"] == ["create"] for r in report["resources"])
     assert len(report["resources"]) == len(changes) + 2
     disks = [row for row in report["resources"] if row["type"] == "ebs_gp3"]
@@ -171,6 +189,7 @@ def check_pilot_plan(root, manifest, case):
     assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
     assert ("30-managed-guest-access.conf" in cloud_config) is managed
     assert ("/etc/systemd/system/paperplanes-spot.timer" in cloud_config) is spot
+    check_disk_limits(cloud_config, deployment)
     if managed:
         size = len(host["user_data_base64"])
         assert size <= 20800, f"managed {deployment['purchase']} user data has only {21844 - size} characters of headroom"
@@ -266,7 +285,10 @@ def main():
 
         pilot = json.loads((module / "deployment-v1.example.json").read_text())
         check_pilot_plan(root, pilot, "private")
+        pilot["deployment"]["sleep_copy_memory"] = True
+        check_pilot_plan(root, pilot, "private")
         pilot["deployment"].update(
+            sandbox_disk_limits=True,
             instance_type="c5n.metal",
             virtualization="metal",
             availability_zones=["us-east-2a", "us-east-2b"],
