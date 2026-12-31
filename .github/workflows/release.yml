@@ -45,8 +45,9 @@ jobs:
           PYTHONPATH=install python3 install/generate_upgrade_compat.py dist dist/vmlinux dist/guest-protocol \
             --firecracker-version "$fc_version"
           python3 install/build_host_upgrade.py dist
+          bash install/build-datacenter-source.sh HEAD dist
           (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json \
-            paperplanes-host-upgrade-linux-x86_64.tar.gz > SHA256SUMS)
+            paperplanes-host-upgrade-linux-x86_64.tar.gz paperplanes-datacenter-source.tar.gz > SHA256SUMS)
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: dist/*
@@ -81,6 +82,9 @@ jobs:
           expected=(paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json)
           if git cat-file -e "$sha:install/build_host_upgrade.py"; then
             expected+=(paperplanes-host-upgrade-linux-x86_64.tar.gz)
+          fi
+          if git cat-file -e "$sha:install/build-datacenter-source.sh"; then
+            expected+=(paperplanes-datacenter-source.tar.gz)
           fi
           bash install/publish-release.sh "$assets" "$GITHUB_REPOSITORY" "$RELEASE_VERSION" "$sha" "$report" runtime \
             "${expected[@]}"
