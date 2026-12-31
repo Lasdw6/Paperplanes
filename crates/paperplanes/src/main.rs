@@ -32,6 +32,16 @@ struct Cli {
 enum Command {
     /// Run the runtime's schema migration on a disposable SQLite database.
     CheckState { database: PathBuf },
+    /// Move an empty, stopped hosted server to another public origin.
+    MoveOrigin {
+        database: PathBuf,
+        /// The new hosted configuration, before it replaces the one in use.
+        #[arg(long)]
+        hosted_config: PathBuf,
+        /// The origin in use. Nothing changes if the runtime has another one.
+        #[arg(long)]
+        from: String,
+    },
     /// Verify held hosted sleep checkpoints without starting the node.
     #[cfg(target_os = "linux")]
     CheckSleepCutover {
@@ -298,6 +308,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 );
             }
             Store::open_checked(&database, INSTALLATION_ACCOUNT)?;
+        }
+        Command::MoveOrigin {
+            database,
+            hosted_config,
+            from,
+        } => {
+            if !database.is_file() {
+                return Err(io::Error::other("move-origin requires an existing database").into());
+            }
+            let mut store = Store::open_checked(&database, INSTALLATION_ACCOUNT)?;
+            hosted_cli::move_origin(&mut store, &hosted_config, &from)?;
         }
         #[cfg(target_os = "linux")]
         Command::CheckSleepCutover {

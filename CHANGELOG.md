@@ -26,6 +26,8 @@
   minutes, for how long, whether they keep their memory, and which command runs
   after a wake. Without saved memory, any size can sleep and each wake starts from
   disk. This needs the new type spec `sandbox-type-spec/v2`.
+- `paperplanes move-origin` gives an empty, stopped hosted server another public
+  address. Before, the address was fixed after the first start.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.

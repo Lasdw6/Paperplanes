@@ -9,7 +9,7 @@ mod teardown_fence;
 mod wake_commands;
 pub use hosted::{
     BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
-    HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
+    HostedLimits, HostedMutation, HostedReceipt, HostedRecord, OriginMove,
 };
 pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
 pub use hosted_types::{HostedTypeAdmission, HostedTypeState, HostedTypeUpdate, HostedTypeVersion};
