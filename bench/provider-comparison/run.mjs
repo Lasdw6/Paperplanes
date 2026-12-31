@@ -27,6 +27,16 @@ function env(name, pattern) {
   return value;
 }
 
+export function authorizeDensityCell(receipt, host, mode) {
+  if (!Number.isInteger(receipt?.hostMinutes?.[host]) ||
+      !receipt.unsupportedCells || typeof receipt.unsupportedCells !== 'object' || Array.isArray(receipt.unsupportedCells)) {
+    throw new Error('Set BENCH_RECEIPT to the reviewed workload receipt for this host');
+  }
+  if (Object.hasOwn(receipt.unsupportedCells[host] ?? {}, 'density-' + mode)) {
+    throw new Error('Density ' + mode + ' is not supported yet on this size');
+  }
+}
+
 export function liveConfig(args, densityMode) {
   const [provider, size, startMode, run, output] = args;
   if (args.length !== 5 || provider !== 'paperplanes' || !['small', 'standard'].includes(size) ||
@@ -40,6 +50,9 @@ export function liveConfig(args, densityMode) {
   if (!rehearsal && process.env.BENCH_LIVE_APPROVED !== '1') throw new Error('Set BENCH_LIVE_APPROVED only after go and onboarding clearance');
   const instance = env('BENCH_RUNNER_TYPE', /^[cmr][0-9][a-z]*\.(large|xlarge|[0-9]+xlarge)$/);
   const host = env('BENCH_HOST_TYPE', /^(c8i\.(2|8)xlarge|c7i\.metal-24xl)$/);
+  if (densityMode && !rehearsal) {
+    authorizeDensityCell(JSON.parse(readFileSync(env('BENCH_RECEIPT'), 'utf8')), host, densityMode);
+  }
   const imageFingerprints = env('BENCH_IMAGE_FINGERPRINTS', /^([a-f0-9]{64}:){3}[a-f0-9]{64}$/).split(':');
   return {
     provider, size, startMode, run, output, region, zone, host, instance, imageFingerprints, rehearsal,
@@ -271,6 +284,7 @@ async function main() {
   try {
     write({
       kind: 'config', provider: config.provider, size: config.size, startMode: config.startMode,
+      startupConfiguration: config.startMode === 'warm' ? 'warm-configured' : 'cold-configured',
       deployment: 'public Terraform module, not guided setup', client: releaseClient,
       run: config.run, profile: adapter.profile, host: config.host, instance: config.instance,
       region: config.region, zone: config.zone, vcpus: config.vcpus, memoryMiB: config.memoryMiB,

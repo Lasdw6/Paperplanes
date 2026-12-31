@@ -10,8 +10,10 @@ from pathlib import Path
 import runpy
 import sys
 import tempfile
+from textwrap import dedent
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from budget import MATRIX, quote
 from timeline import CELLS, STARTS, minutes, unsupported_cells
@@ -141,3 +143,47 @@ class SpotTests(unittest.TestCase):
         self.options["spot_instance_type"] = "persistent"
         with self.assertRaisesRegex(SystemExit, "One-time Spot"):
             self.verify()
+
+
+class WatchdogTests(unittest.TestCase):
+    tags = [{"Key": "BenchmarkRun", "Value": "ppbench-test1234"}]
+
+    def invoke(self, volumes):
+        body = (HERE / "network.yml").read_text().split("ZipFile: |\n", 1)[1].split("  InvokeWatchdog:", 1)[0]
+        instance = {"InstanceId": "i-125", "State": {"Name": "shutting-down"}, "Tags": self.tags}
+        pages = {
+            "describe_instances": {"Reservations": [{"Instances": [instance]}]},
+            "describe_spot_instance_requests": {"SpotInstanceRequests": []},
+            "describe_volumes": {"Volumes": volumes},
+        }
+        ec2, events, logs = Mock(), Mock(), Mock()
+        ec2.get_paginator.side_effect = lambda op: SimpleNamespace(paginate=lambda **kwargs: [pages[op]])
+        clients = {"ec2": ec2, "logs": logs, "events": events}
+        boto = SimpleNamespace(client=clients.__getitem__)
+        with patch.dict(sys.modules, {"boto3": boto}), patch.dict(
+                guard.os.environ, {"RUN": self.tags[0]["Value"], "DEADLINE": "0"}):
+            namespace = {}
+            exec(compile(dedent(body), "watchdog", "exec"), namespace)
+            result = namespace["handler"](None, None)
+        return result, ec2, events
+
+    def volume(self, volume_id, state, attachments=()):
+        return {"VolumeId": volume_id, "State": state, "Attachments": attachments, "Tags": self.tags}
+
+    def test_deletes_an_orphan_and_retires_while_ec2_deletes_other_volumes(self):
+        auto = {"InstanceId": "i-125", "State": "attached", "DeleteOnTermination": True}
+        result, ec2, events = self.invoke([
+            self.volume("vol-auto", "in-use", [auto]),
+            self.volume("vol-already-deleting", "deleting"),
+            self.volume("vol-orphan", "available"),
+        ])
+        self.assertEqual(result["pendingVolumes"], 0)
+        ec2.delete_volume.assert_called_once_with(VolumeId="vol-orphan")
+        events.disable_rule.assert_called_once_with(Name="ppbench-test1234-expiry")
+
+    def test_keeps_watching_an_attachment_that_could_become_an_orphan(self):
+        detaching = {"InstanceId": "i-125", "State": "detaching", "DeleteOnTermination": True}
+        result, ec2, events = self.invoke([self.volume("vol-detaching", "in-use", [detaching])])
+        self.assertEqual(result["pendingVolumes"], 1)
+        ec2.delete_volume.assert_not_called()
+        events.disable_rule.assert_not_called()

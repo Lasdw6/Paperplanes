@@ -58,7 +58,9 @@ runtime's **private** address and TLS origin in all measurements.
 The watchdog terminates run-tagged instances, cancels run-tagged Spot
 requests, removes run-tagged unattached volumes at each deadline, and
 deletes the run's three exact Spot log groups at shared expiry. It
-disables itself after those resources converge. Encrypted gp3 volumes
+can disable itself once the remaining volumes are deleting or attached
+with delete-on-termination to a terminating instance. Detached or
+ambiguous volumes still keep the watchdog active. Encrypted gp3 volumes
 also have delete-on-termination. Cloud-init arms a local shutdown using
 the quoted limit.
 
@@ -101,6 +103,10 @@ call and persists the approved digest and windows in `receipt.json`.
 Omit cells in its `unsupportedCells` field and publish them as
 “not supported yet on this size,” together with the observed refusal.
 Keep the timeline and receipt out of public artifacts.
+For the private Linux runner, transfer only the `hostMinutes` and
+`unsupportedCells` fields from that receipt into a file with a private
+path and export it as `BENCH_RECEIPT`. The density runner consults that
+file before opening a runtime connection.
 
 ```powershell
 $guard = 'bench/provider-comparison/aws-guard.py'
@@ -260,9 +266,36 @@ and 800 MiB/s rows leave storage headroom at their configured ceilings.
 The 4 GiB rehearsal attributed all successful starts to the warm
 template on the 800 MiB/s fixture. The 125 MiB/s rehearsal hit the
 fixture disk quota during preparation. Other snapshot work and
-concurrent I/O can still affect the outcome. Report cold fallback as cold.
+concurrent I/O can still affect the outcome. Keep the 125 MiB/s cell
+as **warm-configured** and report the observed startup per attempt.
+Use only observed warm starts in warm percentiles.
 [Alpha.27 warm template capture code](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker/warm.rs),
 [Alpha.27 Firecracker API timeout](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker.rs).
+
+### Disk space for a 4 GiB warm row
+
+Alpha.27 holds 4,100 MiB for each 4 GiB sandbox disk, including its
+4 MiB overhead. Admission also sees already written extents. For a
+conservative plan, budget twice 4,100 MiB per active guest and per
+prewarmed spare. A warm template can occupy 8,196 MiB for its guest
+disk and RAM. Warm clones hard-link the template memory and VM state.
+Allow 4 GiB for the stock root image and 1 GiB for the node reserve.
+
+| Host | Catalog slots | Data disk | Conservative use with two extra spares | Remaining before other use |
+| --- | ---: | ---: | ---: | ---: |
+| c8i.2xlarge | 7 | 89 GiB | 85.07 GiB | 3.93 GiB |
+| c8i.8xlarge | 32 | 289 GiB | 285.27 GiB | 3.73 GiB |
+| c7i.metal-24xl | 96 | 801 GiB | 797.77 GiB | 3.23 GiB |
+
+On an otherwise empty volume, preparation can need about 29 GiB before
+filesystem metadata if both the builder and captured output are fully
+allocated and reserved. Prepare one warm template at a time before the
+burst. Record actual free space on the sandbox XFS mount, including
+existing assets, prior templates and any retained checkpoints. If the
+remaining capacity cannot support the planned slots, retain its
+capacity refusals in the result. The table checks provisioned space.
+It does not establish guest capacity on a running host.
+[Alpha.27 disk admission and warm clone staging](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker.rs).
 
 ## Immediate teardown and zero-left proof
 

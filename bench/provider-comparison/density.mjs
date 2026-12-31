@@ -216,6 +216,7 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(error.message?.startsWith('Usage:') || error.message?.startsWith('Set ') ? error.message : failure(error));
+  const userMessage = /^(Usage:|Set |Density )/.test(error.message ?? '');
+  console.error(userMessage ? error.message : failure(error));
   process.exitCode = 1;
 });

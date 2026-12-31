@@ -152,6 +152,10 @@ Resources:
                   return default
               return min(default, tagged)
 
+          def tagged_for(resource, run):
+              return any(tag["Key"] == "BenchmarkRun" and tag["Value"] == run
+                         for tag in resource.get("Tags", []))
+
           def handler(event, context):
               run = os.environ["RUN"]
               deadline = int(os.environ["DEADLINE"])
@@ -159,18 +163,20 @@ Resources:
               ec2 = boto3.client("ec2")
               selected = [
                   {"Name": "tag:BenchmarkRun", "Values": [run]},
-                  {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped", "shutting-down"]},
               ]
               instances = [
                   instance
                   for page in ec2.get_paginator("describe_instances").paginate(Filters=selected)
                   for reservation in page["Reservations"]
                   for instance in reservation["Instances"]
+                  if tagged_for(instance, run)
               ]
-              for instance in instances:
-                  tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
-                  if tags.get("BenchmarkRun") != run or instance["State"]["Name"] == "shutting-down":
-                      continue
+              terminating = {
+                  instance["InstanceId"] for instance in instances
+                  if instance["State"]["Name"] in ("shutting-down", "terminated")
+              }
+              live = [instance for instance in instances if instance["InstanceId"] not in terminating]
+              for instance in live:
                   if now >= expiry(instance, deadline):
                       ec2.terminate_instances(InstanceIds=[instance["InstanceId"]])
 
@@ -181,11 +187,9 @@ Resources:
                       {"Name": "state", "Values": ["open", "active"]},
                   ])
                   for request in page["SpotInstanceRequests"]
+                  if tagged_for(request, run)
               ]
               for request in open_spot:
-                  tags = {tag["Key"]: tag["Value"] for tag in request.get("Tags", [])}
-                  if tags.get("BenchmarkRun") != run:
-                      continue
                   if now >= expiry(request, deadline):
                       ec2.cancel_spot_instance_requests(SpotInstanceRequestIds=[request["SpotInstanceRequestId"]])
 
@@ -195,15 +199,25 @@ Resources:
                       {"Name": "tag:BenchmarkRun", "Values": [run]}
                   ])
                   for volume in page["Volumes"]
+                  if tagged_for(volume, run)
               ]
+              pending_volumes = []
               for volume in volumes:
-                  tags = {tag["Key"]: tag["Value"] for tag in volume.get("Tags", [])}
-                  if (tags.get("BenchmarkRun") == run and volume["State"] == "available" and
-                          not volume["Attachments"] and now >= expiry(volume, deadline)):
+                  attachments = volume.get("Attachments", [])
+                  if volume["State"] in ("deleting", "deleted"):
+                      continue
+                  if volume["State"] == "in-use" and attachments and all(
+                          attachment.get("State") == "attached" and attachment.get("DeleteOnTermination") is True
+                          and attachment.get("InstanceId") in terminating
+                          for attachment in attachments):
+                      continue
+                  if volume["State"] == "available" and not attachments and now >= expiry(volume, deadline):
                       ec2.delete_volume(VolumeId=volume["VolumeId"])
+                      continue
+                  pending_volumes.append(volume)
 
-              # Keep polling until the exact run's billable resources have gone.
-              if now >= deadline and not instances and not open_spot and not volumes:
+              # EC2 owns deletions already in progress. Still poll ambiguous attachments and orphans.
+              if now >= deadline and not live and not open_spot and not pending_volumes:
                   logs = boto3.client("logs")
                   for suffix in ("small", "large", "metal"):
                       try:
@@ -211,7 +225,7 @@ Resources:
                       except logs.exceptions.ResourceNotFoundException:
                           pass
                   boto3.client("events").disable_rule(Name=f"{run}-expiry")
-              return {"pendingInstances": len(instances)}
+              return {"pendingInstances": len(live), "pendingVolumes": len(pending_volumes)}
   InvokeWatchdog:
     Type: AWS::Lambda::Permission
     Properties:

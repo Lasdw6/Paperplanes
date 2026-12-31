@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { observedStarts, instrumentBurst, sleepRefusals, verifyStartJournal } from './evidence.mjs';
-import { sameBoot } from './run.mjs';
+import { authorizeDensityCell, sameBoot } from './run.mjs';
 import { percentiles, summarize } from './summary.mjs';
 
 const ledger = {
@@ -105,6 +105,16 @@ test('reports only new automatic sleep refusals for the observed cohort', () => 
 
 test('rejects an unreadable startup journal before measurements', async () => {
   await assert.rejects(verifyStartJournal(process.execPath));
+});
+
+test('refuses an unsupported density cell before creating a sandbox', () => {
+  const host = 'c8i.2xlarge';
+  const receipt = { hostMinutes: { [host]: 79 }, unsupportedCells: {
+    [host]: { 'density-sleep-on': 'not supported yet on this size' },
+  } };
+  assert.throws(() => authorizeDensityCell(receipt, host, 'sleep-on'), /not supported yet on this size/);
+  assert.throws(() => authorizeDensityCell(receipt, 'c8i.8xlarge', 'sleep-off'), /reviewed workload receipt/);
+  assert.doesNotThrow(() => authorizeDensityCell(receipt, host, 'sleep-off'));
 });
 
 test('records local no-op completions and CPU for a burst', async () => {
