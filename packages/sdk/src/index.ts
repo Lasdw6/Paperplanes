@@ -40,6 +40,8 @@ export interface PaperplanesClientOptions {
 
 export interface CreateOptions extends RequestOptions {
   idempotencyKey?: string;
+  /** Wait for room when the setup allows it. True allows up to five minutes. A number is a shorter wait in milliseconds. */
+  waitForCapacity?: true | number;
   /** Supply the same key when replaying a data-bound create from another process. */
   key?: DpopKey;
 }
@@ -94,7 +96,7 @@ const createPostRefusals = new Map<number, readonly string[]>([
 ]);
 const createOperationNoEffect: readonly string[] = [
   'create_no_effect', 'capacity_exhausted', 'account_quota_exceeded', 'invalid_request',
-  'policy_denied', 'not_found', 'deadline_exceeded', 'internal_error', 'no_eligible_host',
+  'policy_denied', 'not_found', 'deadline_exceeded', 'internal_error', 'no_eligible_host', 'operation_cancelled',
 ];
 
 export class PaperplanesClient {
@@ -139,6 +141,13 @@ export class PaperplanesClient {
   /** Prepare an immutable request and client binding before any network traffic. */
   async prepareCreate(input: CreateSandbox, options: Omit<CreateOptions, 'signal'> = {}): Promise<CreateHandle> {
     const idempotencyKey = options.idempotencyKey ?? randomUUID();
+    const requestedWait = options.waitForCapacity;
+    if (requestedWait !== undefined && requestedWait !== true &&
+        (!Number.isSafeInteger(requestedWait) || requestedWait < 1 || requestedWait > 300_000)) {
+      throw new RangeError('waitForCapacity must be true or between 1 and 300000 milliseconds');
+    }
+    const capacityWaitMs = requestedWait === undefined ? undefined
+      : Math.min(requestedWait === true ? 300_000 : requestedWait, this.#timeoutMs);
     this.#validateCreate(idempotencyKey, input);
     if (!this.#accountLocator) throw new TypeError('Create requires an account API key with an account locator');
     // Capture caller-owned metadata and operations before generating the signer.
@@ -155,7 +164,7 @@ export class PaperplanesClient {
     }
     return new CreateHandle({
       baseUrl: this.#baseUrl.href, accountLocator: this.#accountLocator, preparedAt: attempt.preparedAt,
-      idempotencyKey, request, key,
+      idempotencyKey, request, key, capacityWaitMs,
     });
   }
 
@@ -164,7 +173,7 @@ export class PaperplanesClient {
     if (!(handle instanceof CreateHandle) || handle.baseUrl !== this.#baseUrl.href) {
       throw new TypeError('The create handle belongs to a different control endpoint');
     }
-    const { request: input, idempotencyKey, key, operationId, capacityReleased } = handle.snapshot();
+    const { request: input, idempotencyKey, key, operationId, capacityReleased, capacityWaitMs } = handle.snapshot();
     const knownOperation = capacityReleased === true ? undefined : operationId;
     const signal = this.#signal(options);
     const redactions = [this.#apiKey, idempotencyKey];
@@ -185,7 +194,7 @@ export class PaperplanesClient {
         wait, redactions, target: resourceId,
         onFailure: code => {
           noEffect = createOperationNoEffect.includes(code);
-          if (code === 'capacity_exhausted') {
+          if (code === 'capacity_exhausted' && capacityWaitMs === undefined) {
             recovery = new CreateHandle({ ...recovery.snapshot(), capacityReleased: true });
           }
         },
@@ -249,6 +258,13 @@ export class PaperplanesClient {
 
   async getOperation(id: string, options?: RequestOptions): Promise<Operation> {
     return this.#operation(await this.#send(this.#operationPath(id), { signal: this.#signal(options) }), id);
+  }
+
+  /** Cancel an operation that is still waiting for capacity. Already dispatched operations must be reconciled. */
+  async cancelCapacityWait(id: string, options?: RequestOptions): Promise<void> {
+    await this.#expect(await this.#send(this.#operationPath(id), {
+      method: 'DELETE', signal: this.#signal(options),
+    }), 204);
   }
 
   async patchSandbox(id: string, patch: SandboxPatch, options: RequestOptions & { etag: string }): Promise<PatchResult> {
@@ -392,7 +408,9 @@ export class PaperplanesClient {
     const send = () => {
       this.#assertReplay(handle);
       const replaySignal = AbortSignal.timeout(Math.max(0, handle.replayDeadline - Date.now()));
-      return this.#send('sandboxes', { ...request, signal: AbortSignal.any([request.signal, replaySignal]) });
+      const { capacityWaitMs } = handle.snapshot();
+      const path = capacityWaitMs === undefined ? 'sandboxes' : 'sandboxes?wait_for_capacity=' + capacityWaitMs;
+      return this.#send(path, { ...request, signal: AbortSignal.any([request.signal, replaySignal]) });
     };
     try {
       return await send();
