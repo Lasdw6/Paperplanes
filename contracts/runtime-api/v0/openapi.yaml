@@ -1629,6 +1629,15 @@ components:
       - wakes
       - refusals
       properties:
+        cannot_sleep:
+          type: object
+          description: How many sandboxes cannot sleep on this server, by reason.
+          additionalProperties:
+            type: integer
+            format: int64
+            minimum: 0
+          propertyNames:
+            type: string
         refusals:
           type: object
           additionalProperties:
@@ -1850,6 +1859,11 @@ components:
           minimum: 0
         degraded:
           type: boolean
+        last_error:
+          type:
+          - string
+          - 'null'
+          description: The most recent failure in plain words, if the owner can do something about it.
         last_error_class:
           oneOf:
           - type: 'null'
@@ -1881,6 +1895,11 @@ components:
           minimum: 0
         degraded:
           type: boolean
+        last_error:
+          type:
+          - string
+          - 'null'
+          description: The most recent failure in plain words, if the owner can do something about it.
         last_error_class:
           oneOf:
           - type: 'null'
@@ -1912,6 +1931,11 @@ components:
           minimum: 0
         degraded:
           type: boolean
+        last_error:
+          type:
+          - string
+          - 'null'
+          description: The most recent failure in plain words, if the owner can do something about it.
         last_error_class:
           oneOf:
           - type: 'null'

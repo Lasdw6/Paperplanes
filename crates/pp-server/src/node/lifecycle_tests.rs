@@ -590,6 +590,7 @@ impl Vmm for TestVmm {
             let starts = fixture.disk_starts.lock().unwrap().get(&id).copied();
             let starts = starts.unwrap_or_default();
             return Ok(SandboxPower {
+                cannot_sleep: None,
                 generation: 1,
                 boot: 1 + starts.count,
                 power: if fixture.waking.lock().unwrap().contains(&id) {
@@ -613,6 +614,7 @@ impl Vmm for TestVmm {
             return Err(VmmError::SleepUnavailable);
         }
         Ok(pp_api::power::SandboxPower {
+            cannot_sleep: None,
             generation: 1,
             boot: 2,
             power: pp_api::power::SleepState::Awake,

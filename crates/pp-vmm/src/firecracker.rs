@@ -2671,8 +2671,13 @@ impl Firecracker {
         };
         let dir = directory.join(snapshot.id.to_string());
         fs::create_dir(&dir).map_err(driver_error)?;
+        let limit = self
+            .limits
+            .disk_budget
+            .save_limit(&machine.record.config.resources);
+        let timeout = snapshot_timeout(machine.record.config.resources.memory_mb.get(), limit);
         let result = machine
-            .make_snapshot(&dir, &self.verified_bases, check.for_sandbox(id))
+            .make_snapshot(&dir, &self.verified_bases, timeout, check.for_sandbox(id))
             .and_then(|()| {
                 check.check().map_err(io::Error::other)?;
                 write_json(
@@ -3275,6 +3280,7 @@ impl Machine {
         &self,
         dir: &Path,
         bases: &rootfs::VerifiedBases,
+        timeout: Duration,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
         self.require_unparked()?;
@@ -3290,9 +3296,16 @@ impl Machine {
             fchown(&file, Some(self.uid()), Some(self.uid()))?;
         }
         let result = (|| -> io::Result<()> {
-            self.api_checked("PUT", "/snapshot/create", json!({
+            self.raw_api_with_timeout("PUT", "/snapshot/create", json!({
                 "snapshot_type": "Full", "snapshot_path": "/snapshot-state", "mem_file_path": "/snapshot-memory",
-            }), check)?;
+            }), check, timeout)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    let mib = self.record.config.resources.memory_mb;
+                    io::Error::other(format!("{SLOW_SNAPSHOT} {mib} MiB of memory took longer than {} seconds", timeout.as_secs()))
+                }
+                _ => error,
+            })?;
             fs::rename(root.join("snapshot-state"), dir.join(VM_STATE))?;
             fs::rename(root.join("snapshot-memory"), dir.join(MEMORY))?;
             let mode = if self.reserved_disk_mib.load(Ordering::Acquire) == 0 {
@@ -3316,6 +3329,47 @@ impl Machine {
         }
         result
     }
+}
+
+const SLOW_SNAPSHOT: &str = "the disk is too slow: saving";
+const MAX_SNAPSHOT_TIME: Duration = Duration::from_secs(300);
+
+// Firecracker writes all memory. Allow twice the time that takes at the disk's limit,
+// because sandboxes use the disk too.
+fn snapshot_timeout(memory_mib: u32, write_mib_per_sec: std::num::NonZeroU32) -> Duration {
+    let write = u64::from(memory_mib).div_ceil(u64::from(write_mib_per_sec.get()));
+    Duration::from_secs(10 + 2 * write).clamp(Duration::from_secs(30), MAX_SNAPSHOT_TIME)
+}
+
+// The part of an error that tells the owner what to change.
+fn plain_snapshot_error(error: &VmmError) -> Option<String> {
+    let text = error.to_string();
+    let start = text.find(SLOW_SNAPSHOT)?;
+    Some(format!(
+        "Sandboxes of this type start without a prepared template, because {}. A faster disk or less memory helps.",
+        &text[start..]
+    ))
+}
+
+#[test]
+fn a_template_gets_the_time_its_memory_needs() {
+    let seconds = |memory, limit| {
+        snapshot_timeout(memory, std::num::NonZeroU32::new(limit).unwrap()).as_secs()
+    };
+    assert_eq!(seconds(512, 125), 30);
+    // 4 GiB takes 33 seconds at 125 MiB/s.
+    assert_eq!(seconds(4096, 125), 76);
+    assert_eq!(seconds(4096, 800), 30);
+    assert_eq!(seconds(65_536, 125), 300);
+    let slow = VmmError::Driver(format!(
+        "{SLOW_SNAPSHOT} 65536 MiB of memory took longer than 300 seconds"
+    ));
+    let text = plain_snapshot_error(&slow).unwrap();
+    assert!(text.contains("65536 MiB of memory took longer than 300 seconds. A faster disk"));
+    assert_eq!(
+        plain_snapshot_error(&VmmError::Driver("/private/path".into())),
+        None
+    );
 }
 
 fn unix_time_ns() -> io::Result<u64> {

@@ -52,6 +52,16 @@ impl DiskBudget {
             .min()
     }
 
+    /// How fast one sandbox's memory can be saved. Without a configured limit, as
+    /// fast as a default AWS gp3 volume writes.
+    pub(super) fn save_limit(&self, resources: &Resources) -> NonZeroU32 {
+        let limit = self
+            .write_mib_per_sec
+            .unwrap_or(const { NonZeroU32::new(125).unwrap() });
+        self.sandbox_peak(resources)
+            .map_or(limit, |peak| peak.min(limit))
+    }
+
     pub(super) fn rate_limit(
         &self,
         resources: &Resources,

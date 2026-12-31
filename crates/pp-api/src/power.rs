@@ -59,6 +59,21 @@ pub struct SandboxPower {
     /// The last `on_wake` command. Absent until one was due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_wake: Option<OnWakeRun>,
+    /// Why this sandbox cannot sleep automatically on this server. Absent if it can,
+    /// and until that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_sleep: Option<CannotSleep>,
+}
+
+/// A reason that lasts: the sandbox is idle, but this server cannot put it to sleep.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct CannotSleep {
+    /// `abort_too_slow` or `unavailable`. More can follow.
+    pub reason: String,
+    /// The reason in plain words, and what helps.
+    pub message: String,
+    /// Unix time in milliseconds of the first refusal for this reason.
+    pub since_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -157,9 +172,26 @@ pub struct IdleSleepHealth {
     pub sleeps: u64,
     pub wakes: u64,
     pub refusals: std::collections::BTreeMap<String, u64>,
+    /// How many sandboxes cannot sleep on this server, by reason.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cannot_sleep: std::collections::BTreeMap<String, u64>,
 }
 
 impl IdleSleepRefusal {
+    /// What to tell the owner if this reason stays until the server, its disk or the
+    /// sandbox type changes. The other reasons pass by themselves.
+    pub fn lasting_message(self) -> Option<&'static str> {
+        match self {
+            Self::AbortTooSlow => Some(
+                "This server's disk is too slow to save this sandbox's memory while a request may arrive, so it does not sleep on its own. A faster disk helps, and so does a type with less memory or one that does not keep memory.",
+            ),
+            Self::Unavailable => Some(
+                "This server cannot save this sandbox's memory, so it does not sleep on its own. Its memory may take over two minutes to save. A faster disk helps, and so does a type with less memory or one that does not keep memory.",
+            ),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ActivityUnknown => "activity_unknown",

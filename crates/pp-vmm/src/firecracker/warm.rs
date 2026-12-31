@@ -1021,6 +1021,7 @@ impl WarmStarts {
                                 }
                                 Err(error) => {
                                     vmm.warm.record_health(&pool.id, Err(RecoveryErrorClass::WarmTemplate));
+                                    vmm.warm.explain_failure(&pool.id, super::plain_snapshot_error(&error));
                                     tracing::warn!(profile = %pool.id, %error, "could not prepare warm template");
                                     *retry_at = Instant::now() + PREPARE_RETRY;
                                     continue;
@@ -1159,6 +1160,16 @@ impl WarmStarts {
             Err(error) => {
                 check.record_failure(WarmPoolStatus::Failing, error, self.failure_threshold)
             }
+        }
+    }
+
+    fn explain_failure(&self, profile: &str, text: Option<String>) {
+        let mut health = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(check) = health.get_mut(profile) {
+            check.last_error = text;
         }
     }
 
