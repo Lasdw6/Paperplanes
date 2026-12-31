@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from budget import MATRIX, quote
-from timeline import CELLS, STARTS, minutes
+from timeline import CELLS, STARTS, minutes, unsupported_cells
 
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +62,14 @@ class TimelineTests(unittest.TestCase):
         data["cells"]["standard-warm"].update(observedStart="warm", serialSeconds=100)
         with self.assertRaisesRegex(ValueError, "two-hour"):
             minutes(data)
+
+    def test_verified_automatic_refusals_remove_the_cell_from_launch_windows(self):
+        data = timeline()
+        self.assertEqual(set(unsupported_cells(data)), {"c8i.2xlarge"})
+        before = minutes(data)
+        data["cells"]["density-on"].update(completed=False, refused=True)
+        self.assertEqual(set(unsupported_cells(data)), set(MATRIX))
+        self.assertLess(minutes(data)["c8i.8xlarge"], before["c8i.8xlarge"])
 
     def test_missing_or_changed_timeline_blocks_first_aws_call(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(guard, "aws_json") as aws:

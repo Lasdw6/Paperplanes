@@ -14,6 +14,7 @@ CELLS = (*STARTS, "density-off", "density-on", "density-on-125")
 DENSITY_COHORTS = {"c8i.2xlarge": 7, "c8i.8xlarge": 11, "c7i.metal-24xl": 16}
 HOST_SETUP_SECONDS = 900
 SHARED_SETUP_MINUTES = 20
+UNSUPPORTED = "not supported yet on this size"
 
 
 def seconds(value):
@@ -69,9 +70,20 @@ def capture(folder, cell):
         if not complete_probe:
             raise ValueError(f"{cell} has no completed and verified post-idle command")
         first = complete_probe[0]
+        before = first.get("schedulerBeforeIdle", {}).get("refusals", {}).get("abort_too_slow", 0)
+        after = first.get("schedulerAfterIdle", {}).get("refusals", {}).get("abort_too_slow", 0)
         result.update(cohorts=len(complete_probe), refused=first.get("error", {}).get("code") ==
-                      "density_sleep_capacity_limit")
+                      "density_sleep_capacity_limit" and after > before)
     return result
+
+
+def unsupported_cells(report):
+    cells = report["cells"]
+    return {
+        kind: {"density-sleep-on": UNSUPPORTED}
+        for kind in DENSITY_COHORTS
+        if cells["density-on-125" if kind == "c8i.2xlarge" else "density-on"].get("refused") is True
+    }
 
 
 def minutes(report):
@@ -82,8 +94,8 @@ def minutes(report):
         digest = row.get("rawSha256", "")
         if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
             raise ValueError(f"{name} is missing its raw evidence digest")
-        if row.get("cleanup") is not True or (row.get("completed") is not True and
-                                               not (name == "density-on-125" and row.get("refused") is True)):
+        accepted_refusal = name in ("density-on-125", "density-on") and row.get("refused") is True
+        if row.get("cleanup") is not True or (row.get("completed") is not True and not accepted_refusal):
             raise ValueError(f"{name} did not complete the required rehearsal")
     for cell in STARTS:
         if measurements[cell].get("observedStart") != cell.split("-")[1]:
@@ -93,14 +105,15 @@ def minutes(report):
     startup = sum(max(seconds(row["seconds"]), 1.25 * (
         100 * seconds(row["serialSeconds"]) + seconds(row["burstSeconds"]) + 5 * seconds(row["wakeSeconds"])
     )) for row in (measurements[cell] for cell in STARTS))
+    skipped = unsupported_cells(report)
     cohort = {
         name: max(100, 1.25 * seconds(measurements[name]["seconds"]) / seconds(measurements[name]["cohorts"]))
         for name in CELLS if name not in STARTS
     }
     approved = {
-        kind: ceil((HOST_SETUP_SECONDS + startup + maximum * (
-            cohort["density-off"] + cohort["density-on-125" if maximum == 7 else "density-on"]
-        )) / 60)
+        kind: ceil((HOST_SETUP_SECONDS + startup + maximum * (cohort["density-off"] + (
+            0 if kind in skipped else cohort["density-on-125" if kind == "c8i.2xlarge" else "density-on"]
+        ))) / 60)
         for kind, maximum in DENSITY_COHORTS.items()
     }
     if any(window > 120 for window in approved.values()):
@@ -122,7 +135,7 @@ def main():
                 output.write("\n")
         else:
             report = json.loads(args.timeline.read_bytes())
-        print(json.dumps({"hostMinutes": minutes(report)}, indent=2))
+        print(json.dumps({"hostMinutes": minutes(report), "unsupportedCells": unsupported_cells(report)}, indent=2))
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(str(error))
 

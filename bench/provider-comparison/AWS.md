@@ -26,8 +26,8 @@ test host's private TLS endpoint.
 Derive the runtime windows from the dry timeline before approval. It
 scales the measured serial, burst, wake and density work to the paid
 schedule, then budgets setup and teardown. It requires real 4 GiB warm
-attribution and a passing automatic sleep rehearsal, and accepts a
-verified refusal in the separate 125 MiB/s cell. The guard accepts at
+attribution and either demonstrated automatic sleep or a verified
+abort-budget refusal on a fresh node. The guard accepts at
 most two hours per runtime and seven hours for the shared schedule.
 If the dry matrix does not fit, obtain approval for a smaller matrix
 and repeat the estimate with the exact counts.
@@ -98,6 +98,8 @@ grouping the fixtures. Copy the timeline into the private run
 directory, approve its SHA-256 and set `BENCH_APPROVED_TIMELINE_SHA`
 to that lowercase digest. The guard checks it before the first AWS
 call and persists the approved digest and windows in `receipt.json`.
+Omit cells in its `unsupportedCells` field and publish them as
+“not supported yet on this size,” together with the observed refusal.
 Keep the timeline and receipt out of public artifacts.
 
 ```powershell
@@ -114,7 +116,7 @@ $from = [DateTimeOffset]::UtcNow.AddHours(-6).ToString('yyyy-MM-ddTHH:mm:ssZ')
 python $guard -- ec2 describe-spot-price-history --instance-types c8i.2xlarge c8i.8xlarge c7i.metal-24xl --availability-zone $env:BENCH_ZONE --product-descriptions 'Linux/UNIX' --start-time $from
 $receipt = Join-Path $env:BENCH_PRIVATE_DIR 'receipt.json'
 $clientMinutes = (Get-Content $receipt -Raw | ConvertFrom-Json).clientMinutes
-$env:BENCH_DEADLINE_EPOCH = [string][DateTimeOffset]::UtcNow.AddMinutes($clientMinutes).ToUnixTimeSeconds()
+$env:BENCH_DEADLINE_EPOCH = [string]([DateTimeOffset]::UtcNow.AddMinutes($clientMinutes).ToUnixTimeSeconds())
 python $guard --network create
 # Confirm CREATE_COMPLETE, with at least 30 seconds between polls.
 python $guard --network discover
@@ -245,16 +247,20 @@ meets the 20-second limit exactly. At 800 MiB/s the full plans fit.
 Those are storage-ceiling calculations. The release starts at a
 125 MiB/s estimate, uses slower recent saves when applicable, and
 can estimate fewer pages for a sparse capture. Report the refusal
-counters and actual power state from each density cohort.
-[Alpha.27 automatic-sleep capture code](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker/sleep.rs).
+counters and actual power state from each density cohort. Fresh nodes
+rehearsed with both 125 and 800 MiB/s settings refused automatic
+capture of the 2 GiB density guest before a first successful save.
+[Alpha.27's estimated save-rate implementation](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker/sleep.rs).
 
 Warm template preparation gives the guest up to five seconds to
 prepare for cloning and gives the Firecracker snapshot API up to 30
 seconds. The full 4 GiB memory write alone needs about 137 MiB/s to
 fit 30 seconds. The 125 MiB/s row cannot promise that case. The 267
 and 800 MiB/s rows leave storage headroom at their configured ceilings.
-Other snapshot work and concurrent I/O can still affect the outcome.
-Report cold fallback as cold.
+The 4 GiB rehearsal attributed all successful starts to the warm
+template on the 800 MiB/s fixture. The 125 MiB/s rehearsal hit the
+fixture disk quota during preparation. Other snapshot work and
+concurrent I/O can still affect the outcome. Report cold fallback as cold.
 [Alpha.27 warm template capture code](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker/warm.rs),
 [Alpha.27 Firecracker API timeout](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker.rs).
 

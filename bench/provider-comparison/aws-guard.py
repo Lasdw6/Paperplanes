@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from budget import CAP, MATRIX, quote
-from timeline import SHARED_SETUP_MINUTES, minutes as timeline_minutes
+from timeline import SHARED_SETUP_MINUTES, minutes as timeline_minutes, unsupported_cells
 
 
 REGION = "us-east-2"
@@ -135,14 +135,16 @@ class Run:
         if digest != approved or self.receipt.get("timelineSha256", approved) != digest:
             raise SystemExit("Dry timeline digest differs from approval or the benchmark receipt")
         try:
-            windows = timeline_minutes(json.loads(raw))
+            report = json.loads(raw)
+            windows = timeline_minutes(report)
             hours = {kind: Decimal(window) / 60 for kind, window in windows.items()}
             bound = quote(hours, Decimal(os.environ.get("BENCH_PRIOR_SPEND", "0")))
         except (AttributeError, InvalidOperation, KeyError, TypeError, ValueError) as error:
             raise SystemExit(str(error)) from None
         client_minutes = SHARED_SETUP_MINUTES + sum(window for kind, window in windows.items()
                                                     if kind not in bound["dropped"])
-        self.receipt.update(timelineSha256=digest, hostMinutes=windows, clientMinutes=client_minutes)
+        self.receipt.update(timelineSha256=digest, hostMinutes=windows, clientMinutes=client_minutes,
+                            unsupportedCells=unsupported_cells(report))
         save(self.receipt_path, self.receipt)
         save(self.directory / "budget.json", bound)
         return windows, bound
