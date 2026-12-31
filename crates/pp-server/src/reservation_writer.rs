@@ -12,7 +12,7 @@ const MAX_BATCH: usize = 128;
 
 pub(crate) enum Write {
     Reserve {
-        request: PreparedReservation,
+        request: Box<PreparedReservation>,
         key: Option<String>,
         max_per_node: u32,
         max_sandboxes: u32,
@@ -202,7 +202,7 @@ mod tests {
             let (reply, result) = mpsc::channel();
             send.send(QueuedWrite {
                 write: Write::Reserve {
-                    request: PreparedReservation::new(&sandbox).unwrap(),
+                    request: Box::new(PreparedReservation::new(&sandbox).unwrap()),
                     key: None,
                     max_per_node: 2,
                     max_sandboxes: 2,
@@ -231,7 +231,7 @@ mod tests {
         let (send_result, blocked) = mpsc::channel();
         send.send(QueuedWrite {
             write: Write::Reserve {
-                request: PreparedReservation::new(&sandbox).unwrap(),
+                request: Box::new(PreparedReservation::new(&sandbox).unwrap()),
                 key: None,
                 max_per_node: 2,
                 max_sandboxes: 2,

@@ -1653,6 +1653,7 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
                     "power" => json!({"result":"power","value":pp_api::power::SandboxPower {
                         generation: 1, boot: 1, power: pp_api::power::SleepState::Asleep, wake_reason: None,
                         snapshot_bytes: 1, pause_ms: 1, parked_at_ms: Some(2), waiting_for_boot_confirmation: false,
+                        on_wake: None,
                     }}),
                     "hosted_lease_status" if stopped.load(Ordering::SeqCst) => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
                     "hosted_lease_status" => json!({"result":"lease_status","value":"Live"}),

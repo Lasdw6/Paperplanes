@@ -6,6 +6,7 @@ mod hosted_placement;
 pub use hosted_placement::PlacementAdmission;
 mod hosted_types;
 mod teardown_fence;
+mod wake_commands;
 pub use hosted::{
     BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
     HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
@@ -19,7 +20,7 @@ pub use teardown_fence::{
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
-use pp_profile::Profile;
+use pp_profile::{OnWake, Profile};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
 };
@@ -138,6 +139,7 @@ pub struct PreparedReservation {
     sandbox: Sandbox,
     labels: String,
     timestamp: i64,
+    on_wake: Option<OnWake>,
 }
 
 impl PreparedReservation {
@@ -146,7 +148,14 @@ impl PreparedReservation {
             sandbox: sandbox.clone(),
             labels: serde_json::to_string(&sandbox.labels)?,
             timestamp: i64::try_from(sandbox.created_at_ms).map_err(|_| StoreError::Timestamp)?,
+            on_wake: None,
         })
+    }
+
+    /// Replaces the profile's `on_wake` command for this sandbox.
+    pub fn with_on_wake(mut self, on_wake: Option<OnWake>) -> Self {
+        self.on_wake = on_wake;
+        self
     }
 
     fn key_cutoff(&self) -> i64 {
@@ -473,6 +482,10 @@ impl Store {
         Ok(policy
             .map(|value| serde_json::from_str(&value))
             .transpose()?)
+    }
+
+    pub fn sandbox_on_wake(&self, id: Uuid) -> Result<Option<OnWake>, StoreError> {
+        Ok(wake_commands::sandbox(&self.db, &self.account_id, id)?.map(|(command, _)| command))
     }
 
     pub fn parked_backup_snapshot(
@@ -1068,6 +1081,7 @@ fn reserve<'a>(
          WHERE account_id = ?1 AND profile_id = ?3",
     )?
     .execute(params![account_id, sandbox.id, sandbox.profile_id])?;
+    wake_commands::assign(db, account_id, sandbox, request.on_wake.as_ref())?;
     *total += 1;
     *on_node += 1;
     Ok(Reservation::New)
@@ -1080,6 +1094,7 @@ pub(crate) fn register_profile(
 ) -> Result<(), StoreError> {
     let mut definition = profile.clone();
     definition.sleep = None;
+    definition.on_wake = None;
     let existing: Option<String> = db
         .query_row(
             "SELECT definition FROM profiles WHERE account_id = ?1 AND id = ?2",
@@ -1113,7 +1128,7 @@ pub(crate) fn register_profile(
             params![account_id, profile.id, serde_json::to_string(&policy)?],
         )?;
     }
-    Ok(())
+    wake_commands::set_profile(db, account_id, &profile.id, profile.on_wake.as_ref())
 }
 
 fn idempotent_reservation(
@@ -1131,20 +1146,25 @@ fn idempotent_reservation(
             Ok((sandbox_row(row)?, row.get::<_, bool>(7)?))
         })
         .optional()?;
-    Ok(previous.map(|(mut original, ready)| {
-        if original.profile_id != request.sandbox.profile_id
-            || original.labels != request.sandbox.labels
-        {
-            return ExistingReservation::KeyConflict;
-        }
-        if original.state != SandboxState::Dead {
-            original.state = SandboxState::Running;
-        }
-        if ready {
-            ExistingReservation::Replay(original)
-        } else {
-            ExistingReservation::Pending(original.id)
-        }
+    let Some((mut original, ready)) = previous else {
+        return Ok(None);
+    };
+    // Only a command sent with the create counts. The profile's may have changed.
+    let on_wake = wake_commands::sandbox(db, account_id, original.id)?
+        .and_then(|(command, from_create)| from_create.then_some(command));
+    if original.profile_id != request.sandbox.profile_id
+        || original.labels != request.sandbox.labels
+        || on_wake != request.on_wake
+    {
+        return Ok(Some(ExistingReservation::KeyConflict));
+    }
+    if original.state != SandboxState::Dead {
+        original.state = SandboxState::Running;
+    }
+    Ok(Some(if ready {
+        ExistingReservation::Replay(original)
+    } else {
+        ExistingReservation::Pending(original.id)
     }))
 }
 

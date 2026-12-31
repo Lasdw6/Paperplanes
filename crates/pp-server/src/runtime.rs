@@ -852,6 +852,11 @@ impl Runtime {
                 "ppr.ignore is reserved for discovery",
             ));
         }
+        if let Some(on_wake) = &request.on_wake {
+            on_wake
+                .validate()
+                .map_err(|error| RuntimeError::BadRequest(error.0))?;
+        }
         let id = Uuid::new_v4();
         CreatePhase::record(id, "mutate_wait", mutate_wait);
         let admission = CreatePhase::begin(id, "admit");
@@ -869,7 +874,7 @@ impl Runtime {
         let profile = self
             .profile(&sandbox.profile_id)?
             .filter(|_| self.installed_profiles.contains(&sandbox.profile_id));
-        let prepared = PreparedReservation::new(&sandbox)?;
+        let prepared = PreparedReservation::new(&sandbox)?.with_on_wake(request.on_wake.clone());
         CreatePhase::record(id, "admit_prepare", preparation.elapsed());
 
         if let Some(key) = key {
@@ -900,7 +905,7 @@ impl Runtime {
         let committed = self
             .reservation_writer
             .write(Write::Reserve {
-                request: prepared,
+                request: Box::new(prepared),
                 key: key.map(str::to_owned),
                 max_per_node: profile
                     .admission
@@ -1126,17 +1131,24 @@ impl Runtime {
         if sandbox.state != SandboxState::Running {
             return Err(RuntimeError::Conflict("sandbox must be running"));
         }
-        let policy = self
-            .read_store()?
-            .sandbox_sleep_policy(sandbox.id)?
-            .filter(|policy| policy.enabled)
-            .ok_or(VmmError::SleepUnavailable)?;
+        let (policy, on_wake) = {
+            let store = self.read_store()?;
+            let policy = store
+                .sandbox_sleep_policy(sandbox.id)?
+                .filter(|policy| policy.enabled)
+                .ok_or(VmmError::SleepUnavailable)?;
+            (policy, store.sandbox_on_wake(sandbox.id)?)
+        };
         // Waiting for an automatic sleep below cancels a save that already runs.
         // A repeated request must not do that to the first one.
         let _request = RequestedSleep::begin(&self.requested_sleeps, id)?;
         self.wait_for_idle_sleep(id, Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
         drop(_guard);
-        let reply = self.call_live_vm(NodeRequest::Sleep { id, policy })?;
+        let reply = self.call_live_vm(NodeRequest::Sleep {
+            id,
+            policy,
+            on_wake,
+        })?;
         if !matches!(Self::check_host_capacity(reply)?, NodeReply::Ok) {
             return Err(VmmError::Driver("unexpected sleep response".into()).into());
         }
@@ -1934,6 +1946,7 @@ mod tests {
                 &CreateSandbox {
                     profile_id: "agent".into(),
                     labels: Default::default(),
+                    on_wake: None,
                 },
                 None,
                 started,
@@ -1966,6 +1979,7 @@ mod tests {
         let request = CreateSandbox {
             profile_id: "agent".into(),
             labels: Default::default(),
+            on_wake: None,
         };
         let open = |path: &std::path::Path| Store::open(path, "crash").unwrap();
 
@@ -1991,7 +2005,7 @@ mod tests {
                 runtime
                     .reservation_writer
                     .write(Write::Reserve {
-                        request: PreparedReservation::new(&pending).unwrap(),
+                        request: Box::new(PreparedReservation::new(&pending).unwrap()),
                         key: Some("pending".into()),
                         max_per_node: 2,
                         max_sandboxes: 2,
@@ -2074,6 +2088,7 @@ mod tests {
                 &CreateSandbox {
                     profile_id: "agent".into(),
                     labels: Default::default(),
+                    on_wake: None,
                 },
                 None,
                 started,
@@ -2225,6 +2240,7 @@ mod tests {
         let request = CreateSandbox {
             profile_id: original.profile_id.clone(),
             labels: Default::default(),
+            on_wake: None,
         };
         let duplicate = state.clone().create(request.clone(), Some("claim".into()));
         tokio::pin!(duplicate);

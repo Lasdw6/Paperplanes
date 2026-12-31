@@ -268,6 +268,7 @@ struct Machine {
     recovered_internal: bool,
     recovered_internal_paused: bool,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
+    on_wake: sleep::OnWakeState,
 }
 
 pub(crate) struct SnapshotSpace {
@@ -695,6 +696,7 @@ impl Firecracker {
         vmm.load_reattached(survivors).map_err(io::Error::other)?;
         vmm.resume_interrupted_sleeps().map_err(io::Error::other)?;
         vmm.recover_waking_guests().map_err(io::Error::other)?;
+        vmm.resume_on_wake().map_err(io::Error::other)?;
         if let Some(handoff) = handoff {
             handoff.acknowledge(&state, attached)?;
         }
@@ -772,6 +774,7 @@ impl Firecracker {
                 backup_resume_failed,
                 reattached_paused: AtomicBool::new(paused && !internal),
                 updated_disk_rate_limit: Mutex::new(saved_limit),
+                on_wake: Default::default(),
             });
             {
                 let mut process = arc.process.lock().map_err(lock_error)?;
@@ -1042,6 +1045,7 @@ impl Firecracker {
             recovered_internal: false,
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
+            on_wake: Default::default(),
         });
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
@@ -1767,6 +1771,10 @@ impl Vmm for Firecracker {
         self.sleep_now(id, policy)
     }
 
+    fn set_on_wake(&self, id: Uuid, command: Option<pp_profile::OnWake>) -> Result<(), VmmError> {
+        self.machine(id)?.set_on_wake(command)
+    }
+
     fn begin_idle_sleep(&self) -> bool {
         if self.sleep_enabled
             && cfg!(target_arch = "x86_64")
@@ -2305,6 +2313,7 @@ impl Vmm for Firecracker {
         let machine = self.machine(id)?;
         drop(lookup);
         check_guest_protocol(machine.record.config.image.agent_protocol, &request)?;
+        machine.block_for_on_wake();
         let _active = machine.claim_guest(exec.then_some(id))?;
         let timeout = guest_request_timeout(&mut request);
         let counters = machine.exec_counters(exec);
@@ -2341,6 +2350,7 @@ impl Machine {
     ) -> Result<Reply, VmmError> {
         check_guest_protocol(self.record.config.image.agent_protocol, &request)?;
         let exec = matches!(&request, Request::Exec { .. });
+        self.wait_for_on_wake(deadline_us).await;
         let _active = self.claim_guest(exec.then_some(id))?;
         let timeout = guest_request_timeout(&mut request);
         let counters = self.exec_counters(exec);
@@ -4906,6 +4916,7 @@ mod tests {
             recovered_internal: false,
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
+            on_wake: Default::default(),
         }
     }
 

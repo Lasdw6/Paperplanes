@@ -1,4 +1,5 @@
 mod admission;
+mod on_wake;
 mod placement;
 mod resleep;
 

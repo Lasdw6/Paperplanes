@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 use thiserror::Error;
+use utoipa::ToSchema;
 
 pub const SCHEMA_VERSION: &str = "v0";
 // Matches MAX_SUPPORTED_VCPUS in the pinned Firecracker v1.14.1.
@@ -24,6 +25,9 @@ pub struct Profile {
     pub lifecycle: Lifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep: Option<SleepPolicy>,
+    /// Runs after every wake. Used only while the sandbox can sleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_wake: Option<OnWake>,
     pub admission: Admission,
     pub readiness: Vec<ReadinessCheck>,
     pub egress: Egress,
@@ -41,6 +45,68 @@ pub struct SleepPolicy {
     pub allow_connections: bool,
     pub max_sleep_seconds: NonZeroU32,
 }
+
+/// A command that runs in the sandbox after every wake, from memory or from disk.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OnWake {
+    /// The program and its arguments. It does not run in a shell.
+    pub argv: Vec<String>,
+    /// How long the command may run.
+    #[serde(default = "OnWake::default_timeout_ms")]
+    pub timeout_ms: u32,
+    /// How long requests wait for the command after a wake. 0 does not wait.
+    #[serde(default = "OnWake::default_wait_ms")]
+    pub wait_ms: u32,
+}
+
+impl OnWake {
+    pub const MAX_TIMEOUT_MS: u32 = 300_000;
+    pub const MAX_WAIT_MS: u32 = 10_000;
+    const MAX_ARGS: usize = 64;
+    const MAX_ARG_BYTES: usize = 8 * 1024;
+
+    fn default_timeout_ms() -> u32 {
+        30_000
+    }
+
+    fn default_wait_ms() -> u32 {
+        5_000
+    }
+
+    pub fn validate(&self) -> Result<(), InvalidOnWake> {
+        // `env` runs the command, so a program must not look like one of its
+        // options or variables.
+        let program = self.argv.first().is_some_and(|program| {
+            !program.is_empty() && !program.starts_with('-') && !program.contains('=')
+        });
+        if !program || self.argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(InvalidOnWake(
+                "on_wake needs a program name without '=' or a leading '-', and no NUL",
+            ));
+        }
+        if self.argv.len() > Self::MAX_ARGS
+            || self.argv.iter().map(String::len).sum::<usize>() > Self::MAX_ARG_BYTES
+        {
+            return Err(InvalidOnWake(
+                "on_wake accepts at most 64 arguments and 8 KiB in total",
+            ));
+        }
+        if !(1..=Self::MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(InvalidOnWake(
+                "on_wake timeout_ms must be from 1 through 300000",
+            ));
+        }
+        if self.wait_ms > Self::MAX_WAIT_MS {
+            return Err(InvalidOnWake("on_wake wait_ms cannot exceed 10000"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Error)]
+#[error("{0}")]
+pub struct InvalidOnWake(pub &'static str);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -278,6 +344,11 @@ impl Profile {
                 "warmup commands require a program and cannot contain NUL",
             ));
         }
+        if let Some(on_wake) = &self.on_wake {
+            on_wake
+                .validate()
+                .map_err(|error| ValidationError(error.0))?;
+        }
         if self.guest.image_ref.trim().is_empty() || self.guest.kernel_ref.trim().is_empty() {
             return Err(ValidationError(
                 "guest image_ref and kernel_ref are required",
@@ -397,6 +468,39 @@ mod tests {
             value["resources"]["vcpu"] = count;
             assert!(serde_json::from_value::<Profile>(value.clone()).is_err());
         }
+    }
+
+    #[test]
+    fn on_wake_is_optional_and_bounded() {
+        let mut profile = built_in_profiles().unwrap().remove(0);
+        assert!(!serde_json::to_string(&profile).unwrap().contains("on_wake"));
+        let parse = |value: &str| serde_json::from_str::<OnWake>(value).unwrap();
+        let command = parse(r#"{"argv":["/bin/start","--fast"]}"#);
+        assert_eq!((command.timeout_ms, command.wait_ms), (30_000, 5_000));
+        profile.on_wake = Some(command);
+        profile.validate().unwrap();
+        for invalid in [
+            r#"{"argv":[]}"#,
+            r#"{"argv":[""]}"#,
+            r#"{"argv":["-i"]}"#,
+            r#"{"argv":["A=1","sh"]}"#,
+            r#"{"argv":["sh","\u0000"]}"#,
+            r#"{"argv":["sh"],"timeout_ms":0}"#,
+            r#"{"argv":["sh"],"timeout_ms":300001}"#,
+            r#"{"argv":["sh"],"wait_ms":10001}"#,
+        ] {
+            profile.on_wake = Some(parse(invalid));
+            assert!(profile.validate().is_err(), "{invalid}");
+        }
+        for argv in [vec!["a".into(); 65], vec!["a".repeat(8 * 1024 + 1)]] {
+            let command = OnWake {
+                argv,
+                timeout_ms: 1,
+                wait_ms: 0,
+            };
+            assert!(command.validate().is_err());
+        }
+        assert!(serde_json::from_str::<OnWake>(r#"{"argv":["sh"],"shell":true}"#).is_err());
     }
 
     #[test]

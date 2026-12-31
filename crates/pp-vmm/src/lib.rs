@@ -479,6 +479,10 @@ pub trait Vmm: Send + Sync {
     fn sleep(&self, _id: Uuid, _policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
         Err(VmmError::SleepUnavailable)
     }
+    /// Sets the command that the next sleep saves for the wake after it.
+    fn set_on_wake(&self, _id: Uuid, _command: Option<pp_profile::OnWake>) -> Result<(), VmmError> {
+        Ok(())
+    }
     fn begin_idle_sleep(&self) -> bool {
         false
     }

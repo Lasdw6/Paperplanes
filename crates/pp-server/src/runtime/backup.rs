@@ -737,6 +737,7 @@ impl Runtime {
         Ok(CreateSandbox {
             profile_id: snapshot.source.profile_id,
             labels: snapshot.source.labels,
+            on_wake: None,
         })
     }
 

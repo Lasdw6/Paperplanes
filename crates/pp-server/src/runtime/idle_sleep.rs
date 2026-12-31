@@ -539,10 +539,12 @@ impl Runtime {
             {
                 return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Request).into());
             }
+            let on_wake = store.sandbox_on_wake(id)?;
             drop(store);
             drop(guard);
             self.call_live_vm(NodeRequest::IdleSleep {
                 id,
+                on_wake,
                 policy: current.policy,
                 attempt: IdleSleepAttempt {
                     lease_cutoff_ms: current.lease_cutoff_ms,

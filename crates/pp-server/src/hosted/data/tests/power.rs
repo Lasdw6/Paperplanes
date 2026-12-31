@@ -6,11 +6,38 @@ use crate::node::lifecycle_tests::{
 
 struct Client {
     fixture: IdleTestRuntime,
+    host: HostedState,
+    verifier: Arc<Verifier>,
     app: Router,
     target: wire::Target,
     token: String,
     key: jws::SessionSigner,
     jwk: wire::PublicJwk,
+}
+
+fn session_token(verifier: &Verifier, target: &wire::Target, jkt: &str) -> String {
+    let seconds = now_ms().unwrap() / 1000;
+    let header = wire::SessionHeader {
+        alg: "ES256".into(),
+        typ: jws::SESSION.into(),
+        kid: verifier.session_kid.clone(),
+    };
+    let claims = wire::TokenClaims {
+        iss: ORIGIN.into(),
+        aud: jws::AUDIENCE.into(),
+        account_id: target.account_id.clone(),
+        host_id: target.host_id.clone(),
+        sub: target.sandbox_id,
+        generation: target.generation,
+        operations: vec![wire::DataOperation::Exec],
+        cnf: wire::Confirmation { jkt: jkt.into() },
+        grant_id: "grant-1".into(),
+        jti: Uuid::new_v4().to_string(),
+        iat: seconds,
+        nbf: seconds,
+        exp: seconds + 60,
+    };
+    verifier.session.sign(&header, &claims).unwrap()
 }
 
 struct Answer {
@@ -48,43 +75,17 @@ impl Client {
             .unwrap();
         drop(store);
         let verifier = Arc::new(Verifier::new(trust(new_key().2)).unwrap());
-        let seconds = now_ms().unwrap() / 1000;
-        let token = verifier
-            .session
-            .sign(
-                &wire::SessionHeader {
-                    alg: "ES256".into(),
-                    typ: jws::SESSION.into(),
-                    kid: verifier.session_kid.clone(),
-                },
-                &wire::TokenClaims {
-                    iss: ORIGIN.into(),
-                    aud: jws::AUDIENCE.into(),
-                    account_id: target.account_id.clone(),
-                    host_id: target.host_id.clone(),
-                    sub: target.sandbox_id,
-                    generation: target.generation,
-                    operations: binding.operations,
-                    cnf: wire::Confirmation {
-                        jkt: binding.client_key_thumbprint,
-                    },
-                    grant_id: binding.grant_id,
-                    jti: Uuid::new_v4().to_string(),
-                    iat: seconds,
-                    nbf: seconds,
-                    exp: seconds + 60,
-                },
-            )
-            .unwrap();
+        let token = session_token(&verifier, &target, &binding.client_key_thumbprint);
+        let host = HostedState {
+            app: fixture.state.clone(),
+            enrollment: Arc::new(idle_enrollment(&fixture.profile_id)),
+            lifecycle: RuntimeToken::new("lifecycle").unwrap(),
+            customer_delete: RuntimeToken::new("delete").unwrap(),
+            placements: false,
+        };
         let app = data_router(DataState {
-            host: HostedState {
-                app: fixture.state.clone(),
-                enrollment: Arc::new(idle_enrollment(&fixture.profile_id)),
-                lifecycle: RuntimeToken::new("lifecycle").unwrap(),
-                customer_delete: RuntimeToken::new("delete").unwrap(),
-                placements: false,
-            },
-            verifier,
+            host: host.clone(),
+            verifier: Arc::clone(&verifier),
             active: Arc::default(),
             wake_holds: Arc::default(),
             upload_bodies: Arc::default(),
@@ -96,6 +97,8 @@ impl Client {
         });
         Self {
             fixture,
+            host,
+            verifier,
             app,
             target,
             token,
@@ -269,4 +272,98 @@ async fn sleep_and_wake_wait_for_the_boot_confirmation() {
     confirm(crate::machine_boot_id().unwrap()).await.unwrap();
     client.sleep(1).await;
     check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+}
+
+async fn manage(host: &HostedState, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::post(format!("/hosted/v1/sandboxes/{path}"))
+        .header(header::AUTHORIZATION, "Bearer lifecycle")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = management_router(host.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_owning_account_sees_power_and_wake_output() {
+    let mut client = Client::new().await;
+    let id = client.target.sandbox_id;
+    client.fixture.control.wake_output.lock().unwrap().insert(
+        id,
+        pp_api::power::OnWakeRun {
+            status: pp_api::power::OnWakeStatus::Succeeded,
+            source: pp_api::power::WakeSource::Memory,
+            boot: 1,
+            exit_code: Some(0),
+            duration_ms: Some(5),
+            stdout: "private output".into(),
+            stderr: String::new(),
+        },
+    );
+    let list = |account: &str, host: &str| json!({"account_id":account,"host_id":host,"limit":10});
+    let every = "list?power=1&on_wake=1";
+
+    let (status, own) = manage(&client.host, every, list("acct", "host")).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["items"][0]["target"]["sandbox_id"], id.to_string());
+    assert_eq!(own["items"][0]["power"], "awake");
+    assert_eq!(own["items"][0]["on_wake"]["stdout"], "private output");
+    // The owner gets the output only by asking for it.
+    let (_, quiet) = manage(&client.host, "list?power=1", list("acct", "host")).await;
+    assert_eq!(quiet["items"][0]["power"], "awake");
+    assert!(quiet["items"][0].get("on_wake").is_none());
+
+    // Another account's server, sharing this database.
+    let mut other = client.host.clone();
+    let mut enrollment = idle_enrollment(&client.fixture.profile_id);
+    enrollment.account_id = "other".into();
+    other.enrollment = Arc::new(enrollment);
+    let (status, empty) = manage(&other, every, list("other", "host")).await;
+    assert_eq!((status, &empty["items"]), (StatusCode::OK, &json!([])));
+
+    let mut foreign = client.target.clone();
+    foreign.account_id = "other".into();
+    for (host, target) in [
+        (&client.host, &foreign),
+        (&other, &foreign),
+        (&other, &client.target),
+    ] {
+        for path in ["get", "sleep", "wake"] {
+            let (status, body) = manage(host, path, json!({"target":target})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        }
+    }
+    for (account, host) in [("other", "host"), ("acct", "elsewhere")] {
+        let (status, body) = manage(&client.host, every, list(account, host)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    // The standalone API does not know hosted sandboxes.
+    let standalone = crate::v0_router(
+        client.fixture.state.clone(),
+        RuntimeToken::new("standalone").unwrap(),
+    );
+    let request = Request::get(format!("/v0/sandboxes/{id}/power"))
+        .header(header::AUTHORIZATION, "Bearer standalone")
+        .body(Body::empty())
+        .unwrap();
+    let response = standalone.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // A token for another account, from the same signer and the same key.
+    let jkt = jws::thumbprint(&client.jwk);
+    client.token = session_token(&client.verifier, &foreign, &jkt);
+    for action in ["sleep", "wake"] {
+        let refused = client.send(action).await.unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    }
+    assert!(client.fixture.control.parked.lock().unwrap().is_empty());
+    assert!(client.fixture.control.events.lock().unwrap().is_empty());
 }

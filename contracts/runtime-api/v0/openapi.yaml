@@ -1521,6 +1521,11 @@ components:
             type: string
           propertyNames:
             type: string
+        on_wake:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/OnWake'
+            description: Runs after every wake. Replaces the profile's command for this sandbox.
         profile_id:
           type: string
           description: Selects the installed profile that determines the sandbox's vCPU count.
@@ -1797,6 +1802,28 @@ components:
       type: string
       enum:
       - ready
+    OnWake:
+      type: object
+      description: A command that runs in the sandbox after every wake, from memory or from disk.
+      required:
+      - argv
+      properties:
+        argv:
+          type: array
+          items:
+            type: string
+          description: The program and its arguments. It does not run in a shell.
+        timeout_ms:
+          type: integer
+          format: int32
+          description: How long the command may run.
+          minimum: 0
+        wait_ms:
+          type: integer
+          format: int32
+          description: How long requests wait for the command after a wake. 0 does not wait.
+          minimum: 0
+      additionalProperties: false
     ProfileInfo:
       type: object
       required:

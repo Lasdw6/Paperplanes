@@ -25,6 +25,9 @@ pub struct CreateSandbox {
     pub profile_id: String,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Runs after every wake. Replaces the profile's command for this sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_wake: Option<pp_profile::OnWake>,
 }
 
 impl<'de> Deserialize<'de> for CreateSandbox {
@@ -38,6 +41,8 @@ impl<'de> Deserialize<'de> for CreateSandbox {
             profile_id: String,
             #[serde(default)]
             labels: BTreeMap<String, String>,
+            #[serde(default)]
+            on_wake: Option<pp_profile::OnWake>,
             // Preserve v0's handling of other unrecognized request fields.
             #[serde(default, rename = "vcpu", deserialize_with = "reject_override")]
             _vcpu: (),
@@ -48,9 +53,16 @@ impl<'de> Deserialize<'de> for CreateSandbox {
         }
 
         let Request {
-            profile_id, labels, ..
+            profile_id,
+            labels,
+            on_wake,
+            ..
         } = Request::deserialize(deserializer)?;
-        Ok(Self { profile_id, labels })
+        Ok(Self {
+            profile_id,
+            labels,
+            on_wake,
+        })
     }
 }
 

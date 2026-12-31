@@ -7,7 +7,10 @@ use std::{io::Read, num::NonZeroU32};
 mod changed;
 pub(super) mod cutover;
 mod extents;
+mod on_wake;
 mod speed;
+
+pub(super) use on_wake::OnWakeState;
 
 const DENSE_CHECKPOINT_FORMAT: u32 = 1;
 
@@ -684,6 +687,12 @@ pub(super) struct Journal {
     guest_wake_attempts: u8,
     #[serde(default)]
     cold_boot: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "on_wake::read_saved",
+        skip_serializing_if = "Option::is_none"
+    )]
+    on_wake: Option<on_wake::SavedCommand>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -2565,6 +2574,9 @@ impl Firecracker {
                     vm.releases_compute() && matches!(journal.phase, Phase::Asleep | Phase::Failed)
                 })
                 .and_then(|journal| journal.parked_at_ms),
+            on_wake: journal
+                .as_ref()
+                .and_then(|journal| vm.on_wake_report(journal)),
             waiting_for_boot_confirmation: journal.is_some_and(|journal| {
                 vm.sleep_state().is_some() && journal.compatibility.boot_id != self.boot_id
             }),
@@ -2743,6 +2755,10 @@ impl Firecracker {
                 id,
                 operation: "sleep",
             });
+        }
+        if vm.on_wake_due() {
+            tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "on_wake", "sleep refused");
+            return Err(VmmError::SleepBusy);
         }
         {
             // Arm the request flag while holding the cancellation watermark
@@ -3070,6 +3086,7 @@ impl Firecracker {
             resume_checkpoint: false,
             guest_wake_attempts: 0,
             cold_boot: previous.as_ref().and_then(Journal::cold_boot),
+            on_wake: vm.command_for_sleep(previous.as_ref())?,
         };
         // Reserve a synced awake record before pausing. Replacing the marker
         // during rollback must not require writing a new file on a full volume.
@@ -3969,7 +3986,7 @@ impl Firecracker {
 
     fn continue_wake(
         &self,
-        vm: &Machine,
+        vm: &Arc<Machine>,
         journal: &mut Journal,
         allow_memory_loss: bool,
     ) -> Result<bool, VmmError> {
@@ -4086,7 +4103,7 @@ impl Firecracker {
 
     fn finish_wake(
         &self,
-        vm: &Machine,
+        vm: &Arc<Machine>,
         journal: &mut Journal,
         allow_memory_loss: bool,
     ) -> Result<bool, VmmError> {
@@ -4105,6 +4122,7 @@ impl Firecracker {
         awake.phase = Phase::Awake;
         awake.resume_checkpoint = false;
         awake.guest_wake_attempts = 0;
+        awake.schedule_on_wake();
         // Startup finds the committed loader until both the guest and its
         // uplink are ready. No request is admitted until Awake is durable.
         let result = (|| {
@@ -4133,7 +4151,7 @@ impl Firecracker {
         vm.sleep_image_mib
             .store(awake.storage_mib(), Ordering::Release);
         vm.set_sleep_state(None);
-        vm.admit_guests();
+        vm.admit_guests_after_wake(&awake);
         Ok(awake.memory_bytes != 0)
     }
 
@@ -4244,6 +4262,7 @@ impl Firecracker {
                 recovered_internal: false,
                 recovered_internal_paused: false,
                 updated_disk_rate_limit: Mutex::new(updated),
+                on_wake: Default::default(),
             });
             vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
             self.machines()?.insert(journal.id, vm);

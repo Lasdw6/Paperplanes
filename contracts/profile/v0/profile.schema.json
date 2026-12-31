@@ -19,6 +19,17 @@
     "lifecycle": {
       "$ref": "#/$defs/Lifecycle"
     },
+    "on_wake": {
+      "description": "Runs after every wake. Used only while the sandbox can sleep.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OnWake"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "readiness": {
       "type": "array",
       "items": {
@@ -277,6 +288,37 @@
             "store_ref"
           ]
         }
+      ]
+    },
+    "OnWake": {
+      "description": "A command that runs in the sandbox after every wake, from memory or from disk.",
+      "type": "object",
+      "properties": {
+        "argv": {
+          "description": "The program and its arguments. It does not run in a shell.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "timeout_ms": {
+          "description": "How long the command may run.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30000,
+          "minimum": 0
+        },
+        "wait_ms": {
+          "description": "How long requests wait for the command after a wake. 0 does not wait.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5000,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "argv"
       ]
     },
     "ProfileVersion": {

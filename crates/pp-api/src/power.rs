@@ -56,6 +56,56 @@ pub struct SandboxPower {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_at_ms: Option<u64>,
     pub waiting_for_boot_confirmation: bool,
+    /// The last `on_wake` command. Absent until one was due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_wake: Option<OnWakeRun>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeSource {
+    Memory,
+    Disk,
+}
+
+impl WakeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OnWakeStatus {
+    Pending,
+    Running,
+    Succeeded,
+    /// It returned an error, or could not start.
+    Failed,
+    TimedOut,
+    /// The server stopped while it ran. It may have finished, and is not run again.
+    #[serde(other)]
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+pub struct OnWakeRun {
+    pub status: OnWakeStatus,
+    pub source: WakeSource,
+    pub boot: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// The end of the output, at most 4 KiB.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stdout: String,
+    /// The end of the error output, at most 4 KiB.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

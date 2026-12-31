@@ -699,6 +699,7 @@ mod tests {
             resume_checkpoint: false,
             guest_wake_attempts: 0,
             cold_boot: None,
+            on_wake: None,
         }
         .save(&jail)
         .unwrap();
