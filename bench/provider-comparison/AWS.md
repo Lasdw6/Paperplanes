@@ -30,10 +30,11 @@ doesn't fit, keep warm and cold startup, the 100-way burst, wake and
 both density modes, then reduce supporting repetitions before getting
 a new plan approved. Report the exact executed sample counts.
 
-The budget calculator includes the Spot ceilings, client, gp3 volumes
+The budget calculator prices the full two-hour runtime backup even for
+shorter reviewed windows. It includes the Spot ceilings, client, gp3 volumes
 and performance, ephemeral IPv4 addresses, estimated external data,
 requests and logs, including a watchdog polling margin. The layout
-has no manager, NAT gateway, or allocated Elastic IP. The guard holds
+has no manager, NAT gateway, hosted DNS zone, or allocated Elastic IP. The guard holds
 back $3 of the **$15** cap for cleanup and billing variance, subtracts
 prior spend, and drops metal before permitting the first plan that
 would exceed the cap. It rejects uncapped Spot, On-Demand runtime
@@ -48,7 +49,7 @@ runtime provisioning. The VPC has a direct Internet Gateway. An
 ephemeral public IPv4 address permits SSM and artifact downloads.
 Security groups expose no public ingress. The client uses the
 runtime's **private** address and TLS origin in all measurements.
-The watchdog only terminates instances with this run's tag, checks
+The watchdog terminates instances and cancels open Spot requests only for this run, checks
 the per-host and global deadlines, deletes the run's three exact
 Spot log groups after expiry, and disables itself. Encrypted gp3
 volumes are delete-on-termination. Cloud-init also arms a local
@@ -57,7 +58,9 @@ must still be removed from the recorded state during teardown.
 
 ## Workstation preflight and network
 
-Create a private directory named exactly after `BENCH_RUN`. Supply the
+Choose a unique run ID of `ppbench-` plus eight or nine lowercase
+letters or digits. Create a private directory with that exact name.
+Supply the
 expected account via `BENCH_AWS_ACCOUNT` from the private worklist.
 Set `BENCH_ZONE` to an available benchmark AZ and
 `BENCH_REVIEWED_HOURS` to the comma-separated confirmed window for
@@ -106,10 +109,13 @@ per host. Keep each Terraform state local in that private directory.
 In the scratch `root/main.tf` switch the `backend "s3"` declaration
 to an empty `backend "local" {}`. Start from
 [`deployment-v1.example.json`](../../deploy/terraform/aws/deployment-v1.example.json).
+Omit `contract_version`, `state`, `profile_revision`, `build_digest` and any
+sample IAM boundary from that hosted contract example. Keep the local
+state and let the module create the disposable runtime role.
 Set the manifest name to RUN-small, RUN-large or RUN-metal, set
 `owner` to RUN, and use `existing_network.vpc_id` and
 `existing_network.host_subnet_id` from the actual network receipt.
-Use a unique private DNS name in a disposable internal zone. Keep
+Use a unique .internal test hostname and map it to the private IP in the client hosts file from the verified receipt. Keep
 `guest_egress = "runtime-profile"`, `purchase = "spot"` and
 `pin_agent_capacity = true`. Set `virtualization` to `nested` for
 the C8i types and `metal` for C7i. Pin the correct Amazon Ubuntu
@@ -138,7 +144,7 @@ python $guard --terraform -- "-chdir=$root" apply $plan
 
 The scratch override adds only the explicit price cap, ephemeral IPv4
 for control-plane traffic, the run ownership tag and the fixed local
-shutdown. It allows evidence SSH only from the benchmark client security group. The guard inspects the exact saved plan for its cap, expiry,
+shutdown. It omits the private hosted zone and uses the same private VPC path with a host-file entry. It allows evidence SSH only from the benchmark client security group. The guard inspects the exact saved plan for its cap, expiry,
 subnet, encrypted delete-on-termination gp3 layout, cost and allowed
 resources, then records the intent and exact IDs. It refuses a second
 create after an ambiguous apply. Recover partial applies by reading the
@@ -148,7 +154,7 @@ recorded state and comparing run-tagged EC2 inventory before cleanup.
 
 Use the scoped SSM sessions to set up the host and transfer approved
 inputs. The client needs Node 24.23.0 and the checked-out harness.
-Confirm `/dev/kvm`, release and image checksums, and the private SSM
+Confirm `/dev/kvm`, release and image checksums, and the verified SSM
 connection. Stage six unique profile IDs with the released image as
 described in [the harness instructions](README.md). Keep the public
 runtime API behind TLS and private VPC ingress. The Terraform bootstrap's

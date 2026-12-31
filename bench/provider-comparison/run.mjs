@@ -27,7 +27,7 @@ function env(name, pattern) {
   return value;
 }
 
-export function liveConfig(args, density = false) {
+export function liveConfig(args, densityMode) {
   const [provider, size, startMode, run, output] = args;
   if (args.length !== 5 || provider !== 'paperplanes' || !['small', 'standard'].includes(size) ||
       !['cold', 'warm'].includes(startMode) || !/^ppbench-[a-z0-9-]{8,48}$/.test(run ?? '') || !output) {
@@ -44,7 +44,8 @@ export function liveConfig(args, density = false) {
   return {
     provider, size, startMode, run, output, region, zone, host, instance, imageFingerprints, rehearsal,
     vcpus: size === 'small' ? 1 : 2,
-    memoryMiB: density ? 2048 : size === 'small' ? 1024 : 4096,
+    memoryMiB: densityMode ? 2048 : size === 'small' ? 1024 : 4096,
+    profile: densityMode ? 'ppbench-density-' + densityMode : 'ppbench-' + size + '-' + startMode,
     createLog: env('BENCH_CREATE_LOG'),
   };
 }
@@ -273,7 +274,7 @@ async function main() {
   try {
     write({
       kind: 'config', provider: config.provider, size: config.size, startMode: config.startMode,
-      deployment: 'Public Terraform module, standalone runtime', client: releaseClient,
+      deployment: 'public Terraform module, not guided setup', client: releaseClient,
       run: config.run, profile: adapter.profile, host: config.host, instance: config.instance,
       region: config.region, zone: config.zone, vcpus: config.vcpus, memoryMiB: config.memoryMiB,
       planned: schedule, serialWorkloadCount: Math.min(schedule.serial, serialWorkloadCount), imageFingerprints: config.imageFingerprints, guestSha256: sha(script), payloadSha256: sha(bytes),

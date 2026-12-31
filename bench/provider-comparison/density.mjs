@@ -123,7 +123,7 @@ async function main() {
     return;
   }
   if (!['sleep-on', 'sleep-off'].includes(mode)) throw new Error('Usage: node density.mjs sleep-on|sleep-off ppbench-<run> <output>');
-  const config = liveConfig(['paperplanes', 'standard', 'warm', run, output], true);
+  const config = liveConfig(['paperplanes', 'standard', 'warm', run, output], mode);
   const adapter = await paperplanes(config);
   const out = resolve(config.output);
   mkdirSync(out, { mode: 0o700 });
@@ -139,7 +139,7 @@ async function main() {
   let incomplete = false;
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { interrupted = true; });
   try {
-    write({ kind: 'density-config', deployment: 'Public Terraform module, standalone runtime',
+    write({ kind: 'density-config', deployment: 'public Terraform module, not guided setup',
       client: releaseClient, mode, run, host: config.host, region: config.region, zone: config.zone,
       profile: adapter.profile, vcpus: config.vcpus, memoryMiB: config.memoryMiB, imageFingerprints: config.imageFingerprints,
       planned: counts[config.host], quietMs, scheduledAt: startedAt, rehearsal: config.rehearsal });

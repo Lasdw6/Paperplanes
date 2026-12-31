@@ -120,6 +120,21 @@ resource "aws_vpc_security_group_ingress_rule" "benchmark_evidence" {{
 }}
 """
     network.write_text(source + evidence_ssh)
+    # Use the receipt's private IP on the one client. A hosted zone would remain billable
+    # if the workstation stopped after the runtime's automatic termination.
+    endpoint = args.path.with_name("endpoint.tf")
+    source = endpoint.read_text()
+    zone = '  count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0'
+    record = '  count   = local.public ? 0 : 1'
+    if source.count(zone) != 1 or source.count(record) != 1:
+        raise SystemExit("Expected the released private DNS resources")
+    endpoint.write_text(source.replace(zone, "  count = 0").replace(record, "  count = 0"))
+    outputs = args.path.with_name("outputs.tf")
+    source = outputs.read_text()
+    zone_id = "aws_route53_record.private[0].zone_id"
+    if source.count(zone_id) != 1:
+        raise SystemExit("Expected the released private zone output")
+    outputs.write_text(source.replace(zone_id, "try(" + zone_id + ", null)"))
 
 if __name__ == "__main__":
     main()

@@ -41,7 +41,8 @@ def quote(windows, already_spent=D(0)):
         raise ValueError("Already-spent allowance must be nonnegative")
     client = (CLIENT_HOURS + WATCHDOG_HOURS) * (CLIENT_RATE + PUBLIC_IPV4_HOUR + 24 * GP3_GIB_MONTH / 730)
     other = EGRESS_GB * EGRESS_GB_USD + REQUESTS_AND_LOGS + STATE_AND_SHARED
-    host_cost = {kind: host_bound(kind, hours) for kind, hours in windows.items()}
+    # The guest shutdown is a two-hour backup even when the earlier AWS watchdog is healthy.
+    host_cost = {kind: host_bound(kind, D(2)) for kind in windows}
     total = client + other + RESERVE + already_spent + sum(host_cost.values())
     metal = "c7i.metal-24xl"
     dropped = []

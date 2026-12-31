@@ -31,7 +31,10 @@ export async function paperplanes(config) {
   }
   const operate = required('PAPERPLANES_OPERATE_TOKEN');
   const admin = required('PAPERPLANES_ADMIN_TOKEN');
-  const profile = required('BENCH_PROFILE');
+  const profile = config.profile;
+  if (process.env.BENCH_PROFILE && process.env.BENCH_PROFILE !== profile) {
+    throw new Error('BENCH_PROFILE differs from the requested benchmark variant');
+  }
   const { PaperplanesHttpClient } = await loadReleaseClient(required('BENCH_RUNTIME_CLIENT'));
   const client = new PaperplanesHttpClient(origin);
   const sandboxes = '/v0/sandboxes';

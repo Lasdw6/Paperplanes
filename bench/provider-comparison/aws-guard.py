@@ -38,7 +38,7 @@ READ = {
 HOST_RESOURCES = {
     "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream", "aws_iam_instance_profile",
     "aws_iam_role", "aws_iam_role_policy", "aws_instance", "aws_key_pair",
-    "aws_launch_template", "aws_route53_record", "aws_route53_zone", "aws_security_group",
+    "aws_launch_template", "aws_security_group",
     "aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule",
 }
 
@@ -110,7 +110,7 @@ def exact_path(root, value):
 class Run:
     def __init__(self):
         self.run = os.environ.get("BENCH_RUN", "")
-        if not re.fullmatch(r"ppbench-[a-z0-9-]{8,35}", self.run):
+        if not re.fullmatch(r"ppbench-[a-z0-9-]{8,9}", self.run):
             raise SystemExit("Set BENCH_RUN to the private receipt's unique benchmark identifier")
         self.directory = Path(os.environ["BENCH_PRIVATE_DIR"]).resolve()
         if not self.directory.is_dir() or self.directory.name != self.run:
@@ -416,7 +416,7 @@ class Run:
                     entry.update(
                         instance=host["id"],
                         volumes=[block["volume_id"] for block in host["root_block_device"] + host["ebs_block_device"]],
-                        interface=host["primary_network_interface_id"],
+                        interface=host["primary_network_interface_id"], privateIp=host["private_ip"],
                         spotRequest=host.get("spot_instance_request_id"),
                     )
                 entry["ids"] = {row["address"]: row["values"]["id"] for row in found if row["values"].get("id")}
