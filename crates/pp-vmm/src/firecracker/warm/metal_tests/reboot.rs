@@ -36,8 +36,20 @@ fn shut_down(vmm: Arc<Firecracker>, reaper: crate::firecracker::ExitReaper, awak
         .iter()
         .map(|id| vmm.machine(*id).unwrap().directory.clone())
         .collect();
+    let groups: Vec<_> = vmm
+        .machines()
+        .unwrap()
+        .values()
+        .map(|vm| crate::firecracker::host::cgroup_root().join(vm.record.id.to_string()))
+        .collect();
     drop(reaper);
     assert!(Arc::into_inner(vmm).is_some());
+    // No process outlives a real reboot.
+    for group in groups {
+        wait_for(|| {
+            !fs::read_to_string(group.join("cgroup.procs")).is_ok_and(|all| !all.is_empty())
+        });
+    }
     let earlier = serde_json::json!(Uuid::new_v4());
     for jail in jails {
         let path = jail.join("retain.json");
