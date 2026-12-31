@@ -16,6 +16,10 @@
   to sleep, answers `lifecycle_busy` with `Retry-After` instead of `conflict`. The
   sandbox still exists, and the delete can be ordered again. The answer now comes
   before the deadline of the request.
+- A server can be closed to new sandboxes, prove that it is empty and be marked
+  for retirement, with signed orders and receipts. A lease deadline can keep every
+  sandbox within the time a server is meant to run. Off by default. See
+  `docs/hosted-runtime.md`.
 
 ## v0.1.0-alpha.28
 

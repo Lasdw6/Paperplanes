@@ -15,7 +15,7 @@ use axum::{
 };
 use pp_api::power::{SandboxPower, SleepState};
 use pp_vmm::{VmmError, create_clock_us};
-use runtime::hosted::from_ms;
+use runtime::{elastic::ElasticSwitch, hosted::from_ms};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::watch;
 
@@ -194,6 +194,26 @@ pub fn hosted_routers(
     max_sandboxes: NonZeroU32,
     config: HostedOptions,
 ) -> Result<HostedRouters, RuntimeError> {
+    hosted_routers_with_elastic(
+        store,
+        standalone,
+        profiles,
+        node,
+        max_sandboxes,
+        config,
+        ElasticSwitch::from_env()?,
+    )
+}
+
+pub fn hosted_routers_with_elastic(
+    store: Store,
+    standalone: RuntimeToken,
+    profiles: &[Profile],
+    node: Option<NodeClient>,
+    max_sandboxes: NonZeroU32,
+    config: HostedOptions,
+    elastic: ElasticSwitch,
+) -> Result<HostedRouters, RuntimeError> {
     let credentials = [
         &standalone,
         &config.management.lifecycle,
@@ -233,6 +253,13 @@ pub fn hosted_routers(
         return Err(RuntimeError::Conflict(
             "hosted signing root differs from the pinned enrollment",
         ));
+    }
+    if elastic.enabled {
+        state
+            .app
+            .runtime
+            .enable_elastic(&state.enrollment, elastic)?;
+        state.elastic = Some(Uuid::new_v4());
     }
     let data = DataState {
         host: state.clone(),

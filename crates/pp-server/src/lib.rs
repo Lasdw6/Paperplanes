@@ -6,8 +6,9 @@ mod guest_slots;
 mod hosted;
 pub use hosted::{
     DataTrust, HostedDataCredentials, HostedLifecycle, HostedManagementCredentials, HostedOptions,
-    HostedRouters, hosted_lifecycle, hosted_routers,
+    HostedRouters, hosted_lifecycle, hosted_routers, hosted_routers_with_elastic,
 };
+pub use runtime::elastic::ElasticSwitch;
 pub use runtime::hosted::{HostedEnrollment, HostedProfile};
 mod http_error;
 mod http_timing;

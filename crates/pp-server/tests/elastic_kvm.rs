@@ -1,0 +1,937 @@
+//! Closing, emptying and retiring a server with real sandboxes. The node runs
+//! in its own process so a test can kill it at any point.
+#![cfg(target_os = "linux")]
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use pp_api::elastic::{self, Admission, BlockReason, ReceiptResult};
+use pp_server::{
+    DataTrust, ElasticSwitch, HostedDataCredentials, HostedManagementCredentials, HostedOptions,
+    NodeClient, RuntimeToken, hosted_routers_with_elastic, node_router_shared,
+};
+use pp_store::Store;
+use pp_vmm::firecracker::{DiskBudget, Firecracker, HostLimits};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const NODE: &str = "kvm-elastic-node";
+const SLOTS: NonZeroU32 = NonZeroU32::new(6).unwrap();
+const STATUS: &str = "/hosted/v1/elastic";
+
+fn required(name: &str) -> PathBuf {
+    PathBuf::from(env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
+}
+
+/// The node process. Tests start it through this same test binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "started by the other tests in this file"]
+async fn node_process() {
+    let Some(work) = env::var_os("PP_ELASTIC_NODE_WORK").map(PathBuf::from) else {
+        return;
+    };
+    let directory = required("PP_WARM_POOL_TEST_DIR");
+    let binary = required("PP_WARM_POOL_TEST_FIRECRACKER");
+    let volume = directory.join("s");
+    pp_vmm::firecracker::fence_node_startup_networks(&volume, &binary, SLOTS.get()).unwrap();
+    let mut vmm = Firecracker::open(
+        &directory.join("assets"),
+        &work.join("state"),
+        &volume,
+        &work.join("db"),
+        &required("PP_WARM_POOL_TEST_JAILER"),
+        &binary,
+        HostLimits {
+            max_sandboxes: SLOTS,
+            oversubscription: Default::default(),
+            memory_reserve_mib: 0,
+            disk_reserve_mib: 0,
+            disk_budget: DiskBudget {
+                bandwidth_mib_per_sec: NonZeroU32::new(500).unwrap(),
+                read_mib_per_sec: None,
+                write_mib_per_sec: None,
+                read_iops: None,
+                write_iops: None,
+                burst_credit_mib: 3072,
+                peak_mib_per_sec: None,
+                ops_per_sec: None,
+                active_sandboxes: SLOTS,
+                max_weight_vcpus: NonZeroU16::MIN,
+            },
+            network_setup_concurrency: NonZeroUsize::new(2).unwrap(),
+        },
+    )
+    .unwrap();
+    vmm.set_sleep_options(true, 1);
+    let vmm = Arc::new(vmm);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    vmm.prepare_warm_profiles(&profiles(&work)).unwrap();
+    let router = node_router_shared(vmm, RuntimeToken::new(NODE).unwrap());
+    let socket = work.join("n.sock");
+    let _ = fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    axum::serve(listener, router).await.unwrap();
+}
+
+fn profiles(work: &Path) -> Vec<pp_profile::Profile> {
+    serde_json::from_slice(&fs::read(work.join("profiles.json")).unwrap()).unwrap()
+}
+
+struct Key(EcdsaKeyPair, Vec<u8>);
+
+impl Key {
+    fn new() -> Self {
+        let random = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &random).unwrap();
+        Self(key, pkcs8)
+    }
+
+    fn jwk(&self) -> pp_api::hosted::PublicJwk {
+        let point = self.0.public_key().as_ref();
+        pp_api::hosted::PublicJwk {
+            kty: "EC".into(),
+            crv: "P-256".into(),
+            x: B64.encode(&point[1..33]),
+            y: B64.encode(&point[33..]),
+        }
+    }
+
+    fn sign(&self, typ: &str, kid: &str, claims: &Value) -> String {
+        let head = json!({"alg": "ES256", "typ": typ, "kid": kid}).to_string();
+        let input = format!("{}.{}", B64.encode(head), B64.encode(claims.to_string()));
+        let signature = self.0.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
+        format!("{input}.{}", B64.encode(signature.as_ref()))
+    }
+}
+
+struct Server {
+    app: Router,
+    node: Child,
+    root: Key,
+    signer: Key,
+    session: Key,
+    deadline_ms: Option<u64>,
+    operations: u32,
+    directory: PathBuf,
+    work: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.node.kill();
+        let _ = self.node.wait();
+        // A failed test leaves its VMs to the outer process namespace.
+    }
+}
+
+#[derive(Clone)]
+struct Client(Router);
+
+impl Client {
+    async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let bearer = match path {
+            "/hosted/v1/sandboxes/delete" => "delete",
+            "/hosted/v1/signer-set" => "signers",
+            _ => "lifecycle",
+        };
+        let response = self
+            .0
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn create(&self, metadata: Value, seconds: u32) -> Value {
+        let operation = Uuid::new_v4();
+        self.call(
+            "POST",
+            "/hosted/v1/sandboxes",
+            json!({"attempt": {"account_id": "account", "host_id": "host",
+                    "attempt_key": operation, "operation_id": operation},
+                "budget": budget(60_000), "profile_id": "agent", "profile_revision": "rev-1",
+                "metadata": metadata, "timeout_seconds": seconds}),
+        )
+        .await
+        .1
+    }
+
+    async fn ready(&self) -> Value {
+        self.ready_with(json!({}), 1800).await
+    }
+
+    async fn ready_with(&self, metadata: Value, seconds: u32) -> Value {
+        let created = self.create(metadata, seconds).await;
+        assert_eq!(created["state"], "ready", "{created}");
+        created["sandbox"]["target"].clone()
+    }
+
+    async fn sleep(&self, target: &Value) -> (StatusCode, Value) {
+        self.call(
+            "POST",
+            "/hosted/v1/sandboxes/sleep",
+            json!({"target": target}),
+        )
+        .await
+    }
+
+    async fn asleep(&self, target: &Value) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, body) = self.sleep(target).await;
+            if status == StatusCode::OK {
+                return;
+            }
+            assert!(Instant::now() < deadline, "sleep: {status} {body}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn wake(&self, target: &Value) -> (StatusCode, Value) {
+        self.call(
+            "POST",
+            "/hosted/v1/sandboxes/wake",
+            json!({"target": target}),
+        )
+        .await
+    }
+
+    async fn delete(&self, target: &Value) -> (StatusCode, Value) {
+        self.call(
+            "POST",
+            "/hosted/v1/sandboxes/delete",
+            json!({"target": target, "operation_id": format!("delete-{}", Uuid::new_v4()),
+                "originating_key_id": "signer", "budget": budget(30_000)}),
+        )
+        .await
+    }
+
+    async fn deleted(&self, target: &Value) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let (status, body) = self.delete(target).await;
+            if status == StatusCode::OK && body["state"] == "absent" {
+                return;
+            }
+            assert!(Instant::now() < deadline, "delete: {status} {body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn status(&self) -> elastic::Status {
+        let (status, body) = self.call("GET", STATUS, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// Asks for a receipt of the current epoch and verifies it like a caller.
+    async fn receipt(&self) -> elastic::Receipt {
+        let status = self.status().await;
+        let nonce = Uuid::new_v4().to_string();
+        let (code, body) = self
+            .call(
+                "POST",
+                "/hosted/v1/elastic/inventory",
+                json!({"account_id": "account", "host_id": "host", "boot_id": status.boot_id,
+                    "epoch": status.state.epoch, "nonce": nonce, "budget": budget(20_000)}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let token = body["receipt"].as_str().unwrap();
+        let (input, signature) = token.rsplit_once('.').unwrap();
+        let mut key = vec![4];
+        key.extend(B64.decode(&status.receipt_key.public_jwk.x).unwrap());
+        key.extend(B64.decode(&status.receipt_key.public_jwk.y).unwrap());
+        ring::signature::UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key)
+            .verify(input.as_bytes(), &B64.decode(signature).unwrap())
+            .unwrap();
+        let claims = B64.decode(input.split_once('.').unwrap().1).unwrap();
+        let receipt: elastic::Receipt = serde_json::from_slice(&claims).unwrap();
+        assert_eq!(receipt.nonce, nonce);
+        assert_eq!(receipt.runtime_instance, status.runtime_instance);
+        assert_eq!(
+            receipt.result == ReceiptResult::Empty,
+            receipt.blockers.is_empty()
+        );
+        receipt
+    }
+}
+
+fn budget(ms: u64) -> Value {
+    json!({"deadline_ms": pp_vmm::unix_millis().unwrap() + ms, "remaining_ms": ms})
+}
+
+fn reasons(receipt: &elastic::Receipt) -> Vec<BlockReason> {
+    receipt.blockers.iter().map(|item| item.reason).collect()
+}
+
+impl Server {
+    async fn start(warm: bool) -> Self {
+        let directory = required("PP_WARM_POOL_TEST_DIR");
+        let work = tempfile::Builder::new()
+            .prefix("el-")
+            .tempdir_in(&directory)
+            .unwrap();
+        for name in ["db", "state"] {
+            fs::create_dir(work.path().join(name)).unwrap();
+        }
+        let mut agent = pp_profile::built_in_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.id == "agent")
+            .unwrap();
+        agent.resources.memory_mb = 256_u32.try_into().unwrap();
+        agent.start = if warm {
+            pp_profile::StartMode::Warm {
+                pool_size: Some(1),
+                warmup: vec![vec!["/bin/true".into()]],
+            }
+        } else {
+            pp_profile::StartMode::Cold
+        };
+        fs::write(
+            work.path().join("profiles.json"),
+            serde_json::to_vec(&[agent]).unwrap(),
+        )
+        .unwrap();
+        let node = Self::spawn_node(work.path());
+        let mut server = Self {
+            app: Router::new(),
+            node,
+            root: Key::new(),
+            signer: Key::new(),
+            session: Key::new(),
+            deadline_ms: None,
+            operations: 0,
+            directory,
+            work,
+        };
+        server.wait_for_node().await;
+        server.restart_runtime().await;
+        let set = server.root.sign(
+            "pp-signers+jwt",
+            "root",
+            &json!({"account_id": "account", "root_id": "root", "version": 1,
+                "signers": [{"kid": "signer", "public_jwk": server.signer.jwk()}]}),
+        );
+        let client = server.client();
+        let (status, body) = client
+            .call(
+                "PUT",
+                "/hosted/v1/signer-set",
+                json!({"account_id": "account", "host_id": "host", "signed_set": set}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = client
+            .call(
+                "PUT",
+                "/hosted/v1/sleep-policy",
+                json!({"account_id": "account", "host_id": "host", "profile_id": "agent",
+                    "policy": {"enabled": true, "idle_seconds": 3600, "allow_background": true,
+                        "allow_connections": false, "max_sleep_seconds": 86400}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        server
+    }
+
+    fn spawn_node(work: &Path) -> Child {
+        Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "node_process", "--nocapture"])
+            .env("PP_ELASTIC_NODE_WORK", work)
+            .spawn()
+            .unwrap()
+    }
+
+    async fn wait_for_node(&mut self) {
+        let socket = self.work.path().join("n.sock");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert!(
+                self.node.try_wait().unwrap().is_none(),
+                "the node process stopped"
+            );
+            assert!(Instant::now() < deadline, "the node did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn kill_node(&mut self) {
+        self.node.kill().unwrap();
+        self.node.wait().unwrap();
+    }
+
+    async fn start_node(&mut self) {
+        self.node = Self::spawn_node(self.work.path());
+        self.wait_for_node().await;
+    }
+
+    async fn restart_runtime(&mut self) {
+        self.app = Router::new();
+        let work = self.work.path().to_path_buf();
+        let trust = DataTrust {
+            bootstrap_issuer: "https://paperplanes.sh".into(),
+            root: self.root.jwk(),
+            session_issuer: "https://host.example.test".into(),
+            session_kid: "local-session".into(),
+            session_key_pkcs8: self.session.1.clone(),
+        };
+        let switch = ElasticSwitch {
+            enabled: true,
+            lease_deadline_ms: self.deadline_ms,
+        };
+        self.app = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let store = loop {
+                match Store::open(&work.join("runtime.sqlite"), "local") {
+                    Ok(store) => break store,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            let socket = work.join("n.sock");
+            let uid = fs::metadata(&socket).unwrap().uid();
+            hosted_routers_with_elastic(
+                store,
+                RuntimeToken::new("standalone").unwrap(),
+                &profiles(&work),
+                Some(NodeClient::new(socket, uid, NODE.into()).unwrap()),
+                SLOTS,
+                HostedOptions {
+                    enrollment: serde_json::from_value(json!({
+                        "account_id": "account", "host_id": "host",
+                        "data_origin": "https://host.example.test", "trust_root_id": "root",
+                        "profiles": {"agent": {"revision": "rev-1",
+                            "lease": {"default_seconds": 1800, "maximum_seconds": 86400}}}
+                    }))
+                    .unwrap(),
+                    management: HostedManagementCredentials {
+                        lifecycle: RuntimeToken::new("lifecycle").unwrap(),
+                        customer_delete: RuntimeToken::new("delete").unwrap(),
+                    },
+                    data: HostedDataCredentials {
+                        trust_admin: RuntimeToken::new("signers").unwrap(),
+                        local_operator: RuntimeToken::new("operator").unwrap(),
+                    },
+                    trust,
+                },
+                switch,
+            )
+            .unwrap()
+            .management
+        })
+        .await
+        .unwrap();
+    }
+
+    fn client(&self) -> Client {
+        Client(self.app.clone())
+    }
+
+    async fn order(&mut self, action: &str, mut order: Value) -> elastic::Outcome {
+        self.operations += 1;
+        order["operation_id"] = json!(format!("{action}-{}", self.operations));
+        let client = self.client();
+        let now = pp_vmm::unix_millis().unwrap() / 1000;
+        let signed = self.signer.sign(
+            &format!("pp-elastic-{action}+jwt"),
+            "signer",
+            &json!({"iss": "https://paperplanes.sh", "aud": elastic::ORDER_AUDIENCE, "iat": now,
+                "exp": now + 240, "account_id": "account", "host_id": "host",
+                "boot_id": client.status().await.boot_id, "order": order}),
+        );
+        let (status, body) = client
+            .call(
+                "POST",
+                &format!("{STATUS}/{action}"),
+                json!({"signed_order": signed, "budget": budget(30_000)}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    async fn set(&mut self, action: &str) -> elastic::Outcome {
+        let epoch = self.client().status().await.state.epoch;
+        self.order(action, json!({"epoch": epoch})).await
+    }
+
+    async fn open(&mut self) {
+        let outcome = self.set("open").await;
+        assert!(
+            matches!(&outcome, elastic::Outcome::Applied { state, .. }
+                if state.admission == Admission::Open),
+            "{outcome:?}"
+        );
+    }
+
+    async fn close(&mut self) {
+        let outcome = self.set("close").await;
+        assert!(
+            matches!(&outcome, elastic::Outcome::Applied { state, .. }
+                if state.admission == Admission::Closed),
+            "{outcome:?}"
+        );
+    }
+
+    async fn retire(&mut self, receipt: &elastic::Receipt) -> elastic::Outcome {
+        self.order(
+            "retire",
+            json!({"epoch": receipt.epoch,
+                "receipt": {"nonce": receipt.nonce, "sequence": receipt.sequence}}),
+        )
+        .await
+    }
+
+    async fn refuses_to_retire(&mut self, receipt: &elastic::Receipt, expected: elastic::Refusal) {
+        let outcome = self.retire(receipt).await;
+        assert!(
+            matches!(&outcome, elastic::Outcome::Refused { reason, .. } if *reason == expected),
+            "{outcome:?}"
+        );
+    }
+
+    /// Everything on the volume that could belong to a sandbox, found without
+    /// the code under test. A test without a warm pool expects none at the end.
+    fn sandbox_files(&self) -> Vec<PathBuf> {
+        let volume = self.directory.join("s");
+        let list = |directory: PathBuf| -> Vec<PathBuf> {
+            fs::read_dir(directory).map_or_else(
+                |_| Vec::new(),
+                |entries| entries.map(|entry| entry.unwrap().path()).collect(),
+            )
+        };
+        let mut found = list(volume.join("retained"));
+        found.extend(list(volume.join("snapshots")));
+        for build in list(volume.join("jails")) {
+            found.extend(list(build));
+        }
+        found
+    }
+
+    /// A receipt taken at any moment must never call a server empty while a
+    /// sandbox still has files on it.
+    async fn checked_receipt(&self) -> elastic::Receipt {
+        let before = self.sandbox_files();
+        let receipt = self.client().receipt().await;
+        if receipt.blockers.is_empty() {
+            let after = self.sandbox_files();
+            assert!(
+                after.is_empty(),
+                "an empty receipt with files on disk: before {before:?}, after {after:?}"
+            );
+        }
+        receipt
+    }
+
+    async fn becomes_empty(&self) -> elastic::Receipt {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let receipt = self.checked_receipt().await;
+            if receipt.blockers.is_empty() {
+                return receipt;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still blocked by {:?}; files {:?}",
+                receipt.blockers,
+                self.sandbox_files()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Every sandbox the catalog still lists, in any state.
+    async fn listed(&self) -> Vec<Value> {
+        let (status, body) = self
+            .client()
+            .call(
+                "POST",
+                "/hosted/v1/sandboxes/list",
+                json!({"account_id": "account", "host_id": "host", "limit": 100}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}"))
+            .iter()
+            .filter(|sandbox| sandbox["state"] != "deleted")
+            .map(|sandbox| sandbox["target"].clone())
+            .collect()
+    }
+
+    async fn delete_all(&self) {
+        for target in self.listed().await {
+            self.client().deleted(&target).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn closing_races_with_creates_wakes_and_deletes() {
+    let mut server = Server::start(false).await;
+    let status = server.client().status().await;
+    assert_eq!(status.state.admission, Admission::Verifying);
+    assert_eq!(
+        server.client().create(json!({}), 60).await["reason"],
+        "draining"
+    );
+    server.open().await;
+
+    for round in 0..3_u64 {
+        let client = server.client();
+        let (sleeper, doomed) = tokio::join!(client.ready(), client.ready());
+        client.asleep(&sleeper).await;
+        let creates: Vec<_> = (0..3)
+            .map(|index| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(index * 40 * round)).await;
+                    client.create(json!({}), 1800).await
+                })
+            })
+            .collect();
+        let wake = tokio::spawn({
+            let (client, sleeper) = (client.clone(), sleeper.clone());
+            async move { client.wake(&sleeper).await }
+        });
+        let delete = tokio::spawn({
+            let (client, doomed) = (client.clone(), doomed.clone());
+            async move { client.deleted(&doomed).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30 * round)).await;
+        server.close().await;
+        while !(wake.is_finished()
+            && delete.is_finished()
+            && creates.iter().all(|c| c.is_finished()))
+        {
+            // The sleeping sandbox is never deleted, so nothing may say empty.
+            assert!(!reasons(&server.checked_receipt().await).is_empty());
+        }
+        let (status, woken) = wake.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{woken}");
+        assert_eq!(woken["memory_restored"], true, "{woken}");
+        delete.await.unwrap();
+        let mut accepted = 1;
+        for create in creates {
+            let outcome = create.await.unwrap();
+            match outcome["state"].as_str().unwrap() {
+                "ready" => accepted += 1,
+                "rejected" => assert_eq!(outcome["reason"], "draining"),
+                _ => panic!("{outcome}"),
+            }
+        }
+        assert_eq!(server.listed().await.len(), accepted);
+        assert_eq!(client.create(json!({}), 60).await["reason"], "draining");
+
+        // Existing sandboxes can still sleep and wake while the server is closed.
+        client.asleep(&sleeper).await;
+        assert!(reasons(&server.checked_receipt().await).contains(&BlockReason::Sleeping));
+        assert_eq!(client.wake(&sleeper).await.0, StatusCode::OK);
+        assert!(reasons(&server.checked_receipt().await).contains(&BlockReason::Awake));
+        if round < 2 {
+            server.delete_all().await;
+            server.open().await;
+        }
+    }
+
+    let blocked = server.checked_receipt().await;
+    server
+        .refuses_to_retire(&blocked, elastic::Refusal::ReceiptStale)
+        .await;
+    server.delete_all().await;
+    let empty = server.becomes_empty().await;
+    let outcome = server.retire(&empty).await;
+    assert!(
+        matches!(&outcome, elastic::Outcome::Applied { state, .. }
+            if state.admission == Admission::Retiring),
+        "{outcome:?}"
+    );
+    server.kill_node();
+    server.start_node().await;
+    server.restart_runtime().await;
+    let outcome = server.set("open").await;
+    assert!(
+        matches!(
+            outcome,
+            elastic::Outcome::Refused {
+                reason: elastic::Refusal::Retiring,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        server.client().create(json!({}), 60).await["reason"],
+        "draining"
+    );
+    assert!(server.checked_receipt().await.blockers.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn killing_the_node_at_any_step_never_hides_a_sandbox() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    for step in ["create", "sleep", "wake", "delete"] {
+        for delay_ms in [0, 15, 60, 200, 600] {
+            let client = server.client();
+            let target = if step == "create" {
+                Value::Null
+            } else {
+                client.ready().await
+            };
+            if step == "wake" {
+                client.asleep(&target).await;
+            }
+            let running = tokio::spawn({
+                let (client, target) = (client.clone(), target.clone());
+                async move {
+                    match step {
+                        "create" => client.create(json!({}), 1800).await,
+                        "sleep" => client.sleep(&target).await.1,
+                        "wake" => client.wake(&target).await.1,
+                        _ => client.delete(&target).await.1,
+                    }
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            server.kill_node();
+            server.close().await;
+            let down = server.checked_receipt().await;
+            assert_eq!(down.node_instance, None);
+            assert!(reasons(&down).contains(&BlockReason::InventoryUnavailable));
+            let answer = running.await.unwrap();
+
+            server.start_node().await;
+            let had_files = !server.sandbox_files().is_empty();
+            let receipt = server.checked_receipt().await;
+            eprintln!(
+                "{step} killed after {delay_ms} ms: {answer}; files {had_files}; {:?}",
+                receipt.blockers
+            );
+            if delay_ms == 60 {
+                server.restart_runtime().await;
+                server.checked_receipt().await;
+            }
+            server.delete_all().await;
+            server.becomes_empty().await;
+            server.open().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn receipts_do_not_outlive_a_restart_or_an_epoch() {
+    use elastic::Refusal::ReceiptStale;
+
+    let mut server = Server::start(false).await;
+    server.open().await;
+    server.close().await;
+    let before_node = server.becomes_empty().await;
+    server.kill_node();
+    server.start_node().await;
+    server.refuses_to_retire(&before_node, ReceiptStale).await;
+
+    let before_runtime = server.becomes_empty().await;
+    server.restart_runtime().await;
+    server
+        .refuses_to_retire(&before_runtime, ReceiptStale)
+        .await;
+
+    let before_epoch = server.becomes_empty().await;
+    server.open().await;
+    let target = server.client().ready().await;
+    server.close().await;
+    server
+        .refuses_to_retire(&before_epoch, elastic::Refusal::EpochChanged)
+        .await;
+    let forged = elastic::Receipt {
+        epoch: server.client().status().await.state.epoch,
+        ..before_epoch
+    };
+    server.refuses_to_retire(&forged, ReceiptStale).await;
+
+    server.client().deleted(&target).await;
+    let older = server.becomes_empty().await;
+    let newest = server.becomes_empty().await;
+    server.refuses_to_retire(&older, ReceiptStale).await;
+    assert!(matches!(
+        server.retire(&newest).await,
+        elastic::Outcome::Applied { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn kept_and_protected_sandboxes_block_and_no_lease_passes_the_deadline() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let client = server.client();
+    let releases = env::var("PP_HOSTED_RECLAIM_FINISHED").as_deref() == Ok("1");
+    assert_eq!(
+        client.status().await.disk_at_lease_end,
+        if releases {
+            elastic::DiskAtLeaseEnd::Deleted
+        } else {
+            elastic::DiskAtLeaseEnd::Kept
+        }
+    );
+    let expiring = client.ready_with(json!({}), 5).await;
+    let protected = client.ready_with(json!({"ppr.ignore": "true"}), 1800).await;
+    server.close().await;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let receipt = server.checked_receipt().await;
+        let found = reasons(&receipt);
+        assert!(found.contains(&BlockReason::Protected), "{found:?}");
+        let ended = receipt
+            .blockers
+            .iter()
+            .any(|item| item.reason == BlockReason::Awake && item.count == 1);
+        if ended && found.contains(&BlockReason::ExpiredDisk) != releases {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{found:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    if !releases {
+        let found = reasons(&server.checked_receipt().await);
+        assert!(found.contains(&BlockReason::LocalDisk), "{found:?}");
+    }
+
+    let status = client.status().await;
+    server.deadline_ms = Some(pp_vmm::unix_millis().unwrap() + 120_000);
+    drop(client);
+    server.restart_runtime().await;
+    let client = server.client();
+    assert_eq!(client.status().await.state.epoch, status.state.epoch);
+    server.open().await;
+    assert_eq!(
+        client.create(json!({}), 1800).await["reason"],
+        "invalid_lease"
+    );
+    let short = client.ready_with(json!({}), 10).await;
+    let (_, sandbox) = client
+        .call("POST", "/hosted/v1/sandboxes/get", json!({"target": short}))
+        .await;
+    let (_, refused) = client
+        .call(
+            "PATCH",
+            "/hosted/v1/sandboxes",
+            json!({"target": short, "budget": budget(10_000), "mutation_id": "extend",
+                "expected_revision": sandbox["revision"], "expires_at": "2099-01-01T00:00:00Z"}),
+        )
+        .await;
+    assert_eq!(refused["reason"], "invalid_lease", "{refused}");
+    server.close().await;
+
+    let (_, sandbox) = client
+        .call(
+            "POST",
+            "/hosted/v1/sandboxes/get",
+            json!({"target": protected}),
+        )
+        .await;
+    let (status, body) = client
+        .call(
+            "PATCH",
+            "/hosted/v1/sandboxes",
+            json!({"target": protected, "budget": budget(10_000), "mutation_id": "release",
+                "expected_revision": sandbox["revision"], "metadata": {}}),
+        )
+        .await;
+    assert_eq!(body["state"], "applied", "{status} {body}");
+    for target in [&short, &protected, &expiring] {
+        client.deleted(target).await;
+    }
+    let empty = server.becomes_empty().await;
+    assert!(matches!(
+        server.retire(&empty).await,
+        elastic::Outcome::Applied { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn unused_pool_machines_do_not_block_and_unknown_files_do() {
+    let mut server = Server::start(true).await;
+    server.open().await;
+    let target = server.client().ready().await;
+    server.close().await;
+    assert!(reasons(&server.client().receipt().await).contains(&BlockReason::Awake));
+    server.client().deleted(&target).await;
+
+    // Pool machines come and go without a sandbox. Files alone prove nothing here.
+    let empties = async |server: &Server| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let receipt = server.client().receipt().await;
+            if receipt.blockers.is_empty() && !server.sandbox_files().is_empty() {
+                return receipt;
+            }
+            assert!(Instant::now() < deadline, "{:?}", receipt.blockers);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    empties(&server).await;
+    server.kill_node();
+    server.start_node().await;
+    empties(&server).await;
+
+    let stray = server.directory.join("s/retained/copy-of-a-disk");
+    fs::write(&stray, "customer data").unwrap();
+    assert_eq!(
+        reasons(&server.client().receipt().await),
+        [BlockReason::Unclassified]
+    );
+    fs::remove_file(&stray).unwrap();
+    let empty = empties(&server).await;
+    assert!(matches!(
+        server.retire(&empty).await,
+        elastic::Outcome::Applied { .. }
+    ));
+}

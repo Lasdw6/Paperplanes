@@ -1,3 +1,5 @@
+mod elastic;
+
 use super::*;
 use crate::node::NodeReply;
 use pp_api::placement as wire_placement;

@@ -2,6 +2,7 @@
 
 mod backup;
 mod contract;
+pub mod elastic;
 pub mod hosted;
 pub mod placement;
 pub mod power;

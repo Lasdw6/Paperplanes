@@ -63,6 +63,7 @@ pub(crate) enum NodeRequest {
     Describe,
     PlacementBoot,
     Inventory,
+    RetirementCensus,
     Diagnostics,
     VerifyTypeApproval {
         approval: serde_json::Value,
@@ -279,6 +280,12 @@ pub(crate) enum NodeReply {
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup: Option<(backup::Policy, BackupHealth)>,
+    },
+    RetirementCensus {
+        boot_id: Uuid,
+        instance: Uuid,
+        backups: bool,
+        blockers: pp_api::elastic::Blockers,
     },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
@@ -733,9 +740,40 @@ struct NodeState {
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
     capacity_probe: Arc<Semaphore>,
+    /// New for every node process.
+    instance: Uuid,
 }
 
 impl NodeState {
+    fn retirement_census(&self) -> Result<NodeReply, VmmError> {
+        use pp_api::elastic::BlockReason;
+
+        let boot_id = self
+            .vmm
+            .placement_boot_id()
+            .ok_or_else(|| driver_error("machine boot ID is unavailable"))?;
+        // Creates are counted before the disks they might still write.
+        let creating = self.creates.lock().map_err(driver_error)?.active.len();
+        let mut blockers = self
+            .backup
+            .as_ref()
+            .map(|backup| backup.retirement_blockers())
+            .transpose()
+            .map_err(driver_error)?
+            .unwrap_or_default();
+        blockers.add(
+            BlockReason::UnfinishedCreate,
+            u32::try_from(creating).unwrap_or(u32::MAX),
+        );
+        blockers.merge(&self.vmm.retirement_census()?);
+        Ok(NodeReply::RetirementCensus {
+            boot_id,
+            instance: self.instance,
+            backups: self.backup.is_some(),
+            blockers,
+        })
+    }
+
     fn schedule_placement_prune(&self, id: Uuid, after: u64) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -795,6 +833,7 @@ pub fn node_router_with_backup(
         auth,
         backup,
         capacity_probe: Arc::new(Semaphore::new(1)),
+        instance: Uuid::new_v4(),
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let state = state.clone();
@@ -1130,6 +1169,7 @@ async fn handle_node(
                     })
                 }
             }
+            NodeRequest::RetirementCensus => reply_for(state.retirement_census()),
             NodeRequest::SupersedePlacement { id, generation } => reply_for(
                 vmm.retire_placement_through(id, generation)
                     .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
@@ -1416,6 +1456,9 @@ pub(crate) fn apply(
         }
         NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
+        NodeRequest::RetirementCensus => {
+            return Err(driver_error("storage inventory needs a node process"));
+        }
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
         NodeRequest::VerifyTypeApproval { approval } => {
             return Ok(NodeReply::TypeApprovalVerified(

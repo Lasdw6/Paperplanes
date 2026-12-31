@@ -76,6 +76,10 @@ pub(super) fn valid_thumbprint(value: &str) -> bool {
     value.len() == 43 && B64.decode(value).is_ok_and(|decoded| decoded.len() == 32)
 }
 
+pub(super) fn encode(value: impl AsRef<[u8]>) -> String {
+    B64.encode(value)
+}
+
 pub(super) fn digest(value: impl AsRef<[u8]>) -> String {
     B64.encode(Sha256::digest(value))
 }

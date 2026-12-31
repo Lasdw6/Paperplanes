@@ -1,5 +1,6 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
+mod census;
 mod checks;
 mod extents;
 mod fence;

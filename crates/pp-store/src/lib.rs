@@ -1,6 +1,8 @@
 //! SQLite persistence for the self-hosted runtime.
 
 mod boot_confirmation;
+mod elastic;
+pub use elastic::{ElasticCensus, ElasticOrder, ElasticReceipt, ElasticWitness};
 mod hosted;
 mod hosted_data;
 mod hosted_placement;
@@ -991,6 +993,7 @@ impl Store {
 
 #[derive(Default)]
 struct AdmissionCounts<'a> {
+    leased: bool,
     total: Option<u32>,
     per_profile: HashMap<(&'a str, &'a str), u32>,
 }
@@ -1032,6 +1035,9 @@ fn reserve<'a>(
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM hosted_enrollment WHERE draining = 1)")?
         .query_row([], |row| row.get::<_, bool>(0))?
     {
+        return Err(StoreError::HostedDraining);
+    }
+    if elastic::refuses(db, counts.leased)? {
         return Err(StoreError::HostedDraining);
     }
 

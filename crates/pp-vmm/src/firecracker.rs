@@ -3,6 +3,7 @@
 mod amx;
 mod backup;
 mod capacity;
+mod census;
 mod host;
 mod launch_assets;
 mod leases;
@@ -2349,6 +2350,10 @@ impl Vmm for Firecracker {
             numa_nodes,
             network_ownership,
         })
+    }
+
+    fn retirement_census(&self) -> Result<pp_api::elastic::Blockers, VmmError> {
+        self.retirement_census()
     }
 
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
