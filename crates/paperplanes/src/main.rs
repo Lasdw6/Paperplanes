@@ -215,6 +215,10 @@ enum Command {
         /// Most CPU time a guest may use and still sleep, in percent of one CPU.
         #[arg(long, env = "PP_NODE_SLEEP_CPU_PERCENT", default_value_t = pp_vmm::firecracker::SLEEP_CPU_PERCENT, value_parser = clap::value_parser!(u8).range(1..=100))]
         sleep_cpu_percent: u8,
+        /// Let sandboxes sleep automatically whose memory takes long to save. A request
+        /// that arrives during such a save stops it at once.
+        #[arg(long, env = "PP_NODE_SLEEP_COPY_MEMORY", default_value_t = false)]
+        sleep_copy_memory: bool,
         /// Number of sleeping sandboxes for which new creates leave room.
         #[arg(long, env = "PP_NODE_WAKE_RESERVE_SLOTS", default_value_t = 1)]
         wake_reserve_slots: u32,
@@ -459,6 +463,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             network_setup_concurrency,
             sleep_enabled,
             sleep_cpu_percent,
+            sleep_copy_memory,
             wake_reserve_slots,
             network_pool_size,
             jailer,
@@ -514,6 +519,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             };
             vmm.set_sleep_options(sleep_enabled, wake_reserve_slots);
             vmm.set_sleep_cpu_percent(sleep_cpu_percent);
+            vmm.set_sleep_copies_memory(sleep_copy_memory);
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let vmm = std::sync::Arc::new(vmm);
             let reaper = vmm.start_exit_reaper()?;

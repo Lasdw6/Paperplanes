@@ -67,7 +67,8 @@ need to reconnect after wake.
 The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
-it would take more than 20 seconds to abort. The runtime counts the memory this
+it would take more than 20 seconds to abort, unless the server
+[copies the memory itself](#large-memory-on-a-slow-disk). The runtime counts the memory this
 save will write, which is the whole guest unless it can skip some of it.
 For a repeat sleep it counts memory the guest changed or read since the wake,
 plus everything the last image stored, because pages still in the page cache
@@ -101,6 +102,7 @@ settings it was created with.
 | Sleep despite open connections, `allow_connections` | yes or no | no | profile, type |
 | [Command after a wake](#run-a-command-after-every-wake), `on_wake` | up to 5 minutes, requests wait at most 10 seconds | none | profile, type, sandbox |
 | CPU use that keeps a sandbox awake, `PP_NODE_SLEEP_CPU_PERCENT` | up to 100% of one CPU | 20% | server |
+| Copy large memory in small steps, `PP_NODE_SLEEP_COPY_MEMORY` | true or false | false | server |
 
 **The CPU rule.** By default, a job that steadily uses 25% of one CPU keeps its sandbox
 awake, and one that uses 15% does not. The rule looks at CPU use only. A background
@@ -117,6 +119,31 @@ Use `on_wake` to start them. A server that is rolled back to an older release ke
 the memory again.
 
 The lease keeps running in both cases, and a sandbox is retired when it ends.
+
+### Large memory on a slow disk
+
+Firecracker saves memory in one step that cannot be stopped. A request that arrives
+meanwhile waits for all of it, so a sandbox does not sleep automatically if that could
+take more than 20 seconds. At 125 MiB/s, this affects most sandboxes with 2 GiB of
+memory or more.
+
+With `PP_NODE_SLEEP_COPY_MEMORY=true`, the node copies the memory of these sandboxes
+itself, in small steps. A request stops the copy, and the sandbox continues with the
+memory it had. How long the request waits does not depend on the memory size. All
+other sleeps, and sleeps you ask for, work as before.
+
+- The node compares the finished copy with the sandbox's memory before it uses it.
+- The copy uses at most three quarters of the disk's write limit. It gives way to
+  other sandboxes that use the disk, but keeps a quarter for itself. Without a
+  configured limit it counts with 125 MiB/s.
+- If the copy cannot finish within the longest allowed pause of two minutes, or before
+  the lease needs the time, the sandbox stays awake. For the next 15 minutes the node
+  expects the lower speed.
+- It works only with the released Firecracker 1.14.1 for x86-64, which the node checks
+  by its content. It does not cover sandboxes with more than 3 GiB, unless they started
+  from a warm template or woke from sleep.
+- The saved files have the usual format, so an older runtime can wake them. Turn the
+  setting off and restart the node to go back. Sandboxes that are asleep stay asleep.
 
 ### Many sandboxes at once
 
@@ -429,9 +456,8 @@ Two ways around that were rejected:
 - Letting the VM process own the shared file, so that the kernel answers differently,
   would let one sandbox's VM process change the memory that others start from.
 
-It would be safe if Firecracker could save the VM state without writing memory, and
-the runtime then found the changed pages itself. That needs a change to Firecracker.
-Zeroes are still left out of the first image, and later sleeps save only changes.
+Zeroes are still left out of the first image, and later sleeps save only changes. The
+copy described below could later save only the changed pages here too.
 
 Both kinds of capture then deallocate blocks after confirming every byte in the
 block is zero. This step only saves space. It stops when the remaining pause
