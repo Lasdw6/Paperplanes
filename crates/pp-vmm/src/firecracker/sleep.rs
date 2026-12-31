@@ -2,7 +2,7 @@
 use super::*;
 use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState};
 use pp_guest::{ACTIVITY_SAMPLE_MS, ActivityUsage};
-use std::{io::Read, num::NonZeroU32};
+use std::{collections::VecDeque, io::Read, num::NonZeroU32};
 
 mod changed;
 pub(super) mod cutover;
@@ -55,9 +55,9 @@ struct SaveRate {
 
 #[derive(Default)]
 pub(super) struct SaveRates {
-    recent: std::collections::VecDeque<SaveRate>,
+    recent: VecDeque<SaveRate>,
     // Kept apart, so that small saves never push out a slow large one.
-    large: std::collections::VecDeque<SaveRate>,
+    large: VecDeque<SaveRate>,
     failure: Option<SaveRate>,
     // Measured in MiB/s without a save, because the assumed speed refused one.
     measured: Option<(Instant, u64)>,
@@ -332,12 +332,25 @@ pub(super) fn sleep_lock_before<'a, T>(
     deadline: Instant,
     check: impl Fn() -> Result<(), VmmError>,
 ) -> Result<MutexGuard<'a, T>, VmmError> {
+    sleep_lock_in_turn(lock, deadline, || true, check)
+}
+
+fn sleep_lock_in_turn<'a, T>(
+    lock: &'a Mutex<T>,
+    deadline: Instant,
+    my_turn: impl Fn() -> bool,
+    check: impl Fn() -> Result<(), VmmError>,
+) -> Result<MutexGuard<'a, T>, VmmError> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(VmmError::SleepBusy);
         }
         check()?;
+        if !my_turn() {
+            thread::sleep(remaining.min(Duration::from_millis(25)));
+            continue;
+        }
         match lock.try_lock() {
             Ok(guard) => return Ok(guard),
             Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
@@ -2311,11 +2324,117 @@ fn reset_cold_retry(
     Ok(false)
 }
 
-struct WakeSlot<'a>(&'a AtomicUsize);
+/// Hands out the wake slots in the order in which sandboxes first asked.
+/// Callers ask again until they get one, so nothing waits here with a lock held.
+#[derive(Default)]
+pub(super) struct WakeQueue {
+    pub(super) active: usize,
+    pub(super) waiting: VecDeque<(Uuid, Instant)>,
+}
+
+impl WakeQueue {
+    const SLOTS: usize = 2;
+    // A caller that stopped asking does not hold up the others.
+    const STILL_ASKING: Duration = Duration::from_millis(500);
+    // It keeps its place for a while, in case its next try is on the way.
+    const KEEP_PLACE: Duration = Duration::from_secs(5);
+
+    fn claim(&mut self, id: Uuid, now: Instant) -> bool {
+        self.waiting
+            .retain(|(_, asked)| now.saturating_duration_since(*asked) < Self::KEEP_PLACE);
+        let ahead = self
+            .waiting
+            .iter()
+            .take_while(|(waiting, _)| *waiting != id)
+            .filter(|(_, asked)| Self::asking(*asked, now))
+            .count();
+        if ahead < Self::SLOTS.saturating_sub(self.active) {
+            self.waiting.retain(|(waiting, _)| *waiting != id);
+            self.active += 1;
+            return true;
+        }
+        match self.waiting.iter_mut().find(|(waiting, _)| *waiting == id) {
+            Some((_, asked)) => *asked = now,
+            None => self.waiting.push_back((id, now)),
+        }
+        false
+    }
+
+    fn asking(asked: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(asked) < Self::STILL_ASKING
+    }
+
+    fn busy(&self, now: Instant) -> bool {
+        self.active > 0
+            || self
+                .waiting
+                .iter()
+                .any(|(_, asked)| Self::asking(*asked, now))
+    }
+}
+
+struct WakeSlot<'a>(&'a Mutex<WakeQueue>);
+
+impl<'a> WakeSlot<'a> {
+    fn claim(queue: &'a Mutex<WakeQueue>, id: Uuid) -> Option<Self> {
+        let claimed = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim(id, Instant::now());
+        // Dropping a slot locks the queue, so one exists only after a claim.
+        claimed.then(|| Self(queue))
+    }
+}
 
 impl Drop for WakeSlot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active -= 1;
+    }
+}
+
+/// Requested sleeps waiting to save, oldest first. One image is written at a time.
+#[derive(Default)]
+pub(super) struct SaveQueue(Mutex<VecDeque<Uuid>>);
+
+impl SaveQueue {
+    fn join(&self, instance: Uuid) -> SaveTurn<'_> {
+        self.entries().push_back(instance);
+        SaveTurn {
+            queue: self,
+            instance,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries().is_empty()
+    }
+
+    fn entries(&self) -> MutexGuard<'_, VecDeque<Uuid>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct SaveTurn<'a> {
+    queue: &'a SaveQueue,
+    instance: Uuid,
+}
+
+impl SaveTurn<'_> {
+    fn is_next(&self) -> bool {
+        self.queue.entries().front() == Some(&self.instance)
+    }
+}
+
+impl Drop for SaveTurn<'_> {
+    fn drop(&mut self) {
+        self.queue
+            .entries()
+            .retain(|instance| *instance != self.instance);
     }
 }
 
@@ -2822,6 +2941,22 @@ impl Firecracker {
         Ok(())
     }
 
+    fn wakes_are_due(&self) -> bool {
+        self.wake_queue
+            .lock()
+            .map_or(true, |queue| queue.busy(Instant::now()))
+    }
+
+    // Requested sleeps go before automatic ones.
+    fn idle_writer(&self) -> Result<MutexGuard<'_, SaveRates>, VmmError> {
+        if !self.save_queue.is_empty() {
+            return Err(VmmError::SleepBusy);
+        }
+        self.sleep_writer
+            .try_lock()
+            .map_err(|_| VmmError::SleepBusy)
+    }
+
     fn check_idle_capture(
         &self,
         vm: &Machine,
@@ -2830,7 +2965,7 @@ impl Firecracker {
     ) -> Result<(), VmmError> {
         self.check_capture_cancelled(vm, automatic)?;
         if automatic.is_some()
-            && ((before_pause && self.wake_slots.load(Ordering::Acquire) > 0)
+            && ((before_pause && self.wakes_are_due())
                 || check_spot_drain().is_err()
                 || crate::retained_cutover_held())
         {
@@ -2973,12 +3108,12 @@ impl Firecracker {
         };
         if automatic.is_some() {
             self.check_idle_capture(vm, automatic, true)?;
-            let mut writer = self
-                .sleep_writer
-                .try_lock()
-                .map_err(|_| VmmError::SleepBusy)?;
+            let mut writer = self.idle_writer()?;
             plan_capture(&mut writer)?;
-            self.check_disk(&*self.machines()?, image_mib)
+            // Sleep frees memory for other sandboxes, which also need a disk.
+            // Leave room for one more of this size.
+            let room = image_mib + disk_mib(&vm.record.config.resources);
+            self.check_disk(&*self.machines()?, room)
                 .map_err(space_error)?;
         }
         let timeout = || probe_timeout(automatic.is_some(), until);
@@ -3043,15 +3178,21 @@ impl Firecracker {
         };
         self.check_idle_capture(vm, automatic, true)?;
         let mut writer = if automatic.is_some() {
-            self.sleep_writer
-                .try_lock()
-                .map_err(|_| VmmError::SleepBusy)?
+            self.idle_writer()?
         } else {
-            sleep_lock_before(
+            let turn = self.save_queue.join(vm.record.id);
+            let deadline = Instant::now() + SLEEP_OPERATION_WAIT;
+            sleep_lock_in_turn(
                 &self.sleep_writer,
-                Instant::now() + SLEEP_OPERATION_WAIT,
+                deadline,
+                || turn.is_next(),
                 || self.check_idle_capture(vm, automatic, true),
-            )?
+            )
+            .map_err(|error| match error {
+                // Other sandboxes are still saving. This one is not in use.
+                VmmError::SleepBusy if Instant::now() >= deadline => VmmError::SleepStorageBusy,
+                error => error,
+            })?
         };
         let CapturePlan {
             capture: planned,
@@ -3711,7 +3852,7 @@ impl Firecracker {
             journal.cold_attempts = 0;
             journal.retry_cold_at_ms = 0;
         }
-        let _wake_slot = self.claim_wake_slot()?;
+        let _wake_slot = WakeSlot::claim(&self.wake_queue, id).ok_or(VmmError::SleepBusy)?;
         let prior = vm.sleep_state_before_wake(&journal);
         self.warm.prioritize(
             self,
@@ -4163,16 +4304,6 @@ impl Firecracker {
         Ok(awake.memory_bytes != 0)
     }
 
-    fn claim_wake_slot(&self) -> Result<WakeSlot<'_>, VmmError> {
-        const CONCURRENT_WAKES: usize = 2;
-        self.wake_slots
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < CONCURRENT_WAKES).then_some(active + 1)
-            })
-            .map_err(|_| VmmError::SleepBusy)?;
-        Ok(WakeSlot(&self.wake_slots))
-    }
-
     fn reserve_wake(&self, vm: &Machine) -> Result<(), VmmError> {
         self.host_network
             .check_egress_capacity(&vm.record.config.egress)
@@ -4571,6 +4702,107 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wakes_start_in_the_order_they_were_asked_for() {
+        let mut queue = WakeQueue::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let ids: Vec<_> = (0..5).map(|_| Uuid::new_v4()).collect();
+        assert!(!queue.busy(start));
+        assert!(queue.claim(ids[0], at(0)) && queue.claim(ids[1], at(0)));
+        for id in &ids[2..] {
+            assert!(!queue.claim(*id, at(10)));
+        }
+        queue.active -= 1;
+        // The last one asks first and still waits for its turn.
+        assert!(!queue.claim(ids[4], at(60)));
+        assert!(!queue.claim(ids[3], at(60)));
+        assert!(queue.claim(ids[2], at(60)));
+        // Nobody asks for the next place any more, so it does not hold up the rest.
+        queue.active -= 1;
+        assert!(queue.claim(ids[4], at(700)));
+        queue.active = 0;
+        assert!(!queue.busy(at(700)));
+        assert!(queue.claim(ids[3], at(800)));
+        queue.active = 0;
+        assert!(queue.waiting.is_empty() && !queue.busy(at(800)));
+
+        // A sandbox that keeps asking is served, however many come after it.
+        queue.active = WakeQueue::SLOTS;
+        assert!(!queue.claim(ids[0], at(1_000)));
+        for step in 1..50 {
+            let now = at(1_000 + step * 50);
+            assert!(!queue.claim(Uuid::new_v4(), now));
+            assert!(!queue.claim(ids[0], now));
+        }
+        assert!(queue.busy(at(3_450)));
+        queue.active -= 1;
+        assert!(!queue.claim(Uuid::new_v4(), at(3_450)));
+        assert!(queue.claim(ids[0], at(3_460)));
+        // Forgotten places do not pile up.
+        queue.claim(ids[1], at(60_000));
+        assert!(queue.waiting.len() <= 1);
+    }
+
+    #[test]
+    fn a_refused_wake_leaves_the_queue_usable() {
+        let (done, finished) = std::sync::mpsc::channel();
+        // In a thread, because a mistake here blocks for ever.
+        thread::spawn(move || {
+            let queue = Mutex::new(WakeQueue::default());
+            let first = WakeSlot::claim(&queue, Uuid::new_v4()).unwrap();
+            let _second = WakeSlot::claim(&queue, Uuid::new_v4()).unwrap();
+            let id = Uuid::new_v4();
+            assert!(WakeSlot::claim(&queue, id).is_none());
+            assert_eq!(queue.lock().unwrap().active, 2);
+            drop(first);
+            assert!(WakeSlot::claim(&queue, id).is_some());
+            assert_eq!(queue.lock().unwrap().active, 1);
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn requested_sleeps_save_in_order() {
+        let queue = SaveQueue::default();
+        let writer = Mutex::new(Vec::new());
+        let ids: Vec<_> = (0..4).map(|_| Uuid::new_v4()).collect();
+        let busy = writer.lock().unwrap();
+        thread::scope(|scope| {
+            for (position, id) in ids.iter().enumerate() {
+                let (queue, writer) = (&queue, &writer);
+                scope.spawn(move || {
+                    let turn = queue.join(*id);
+                    let result = sleep_lock_in_turn(
+                        writer,
+                        Instant::now() + Duration::from_secs(20),
+                        || turn.is_next(),
+                        // The second one is cancelled by a request.
+                        || {
+                            if position == 1 {
+                                Err(VmmError::SleepBusy)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    );
+                    if let Ok(mut saved) = result {
+                        saved.push(position);
+                    }
+                });
+                while !queue.entries().contains(id) && position != 1 {
+                    thread::yield_now();
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+            assert!(!queue.is_empty());
+            drop(busy);
+        });
+        assert_eq!(*writer.lock().unwrap(), [0, 2, 3]);
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn held_sleep_recovery_refuses_to_treat_a_missing_journal_as_a_departed_vm() {

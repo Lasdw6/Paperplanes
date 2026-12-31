@@ -180,7 +180,8 @@ pub struct Firecracker {
     sleep_cpu_percent: u8,
     sleep_writer: Arc<Mutex<sleep::SaveRates>>,
     idle_sleep_epoch: Mutex<u64>,
-    wake_slots: AtomicUsize,
+    wake_queue: Mutex<sleep::WakeQueue>,
+    save_queue: sleep::SaveQueue,
     wake_reserve_slots: u32,
     _lock: File,
 }
@@ -682,7 +683,8 @@ impl Firecracker {
             sleep_cpu_percent: SLEEP_CPU_PERCENT,
             sleep_writer: Arc::default(),
             idle_sleep_epoch: Mutex::new(0),
-            wake_slots: AtomicUsize::new(0),
+            wake_queue: Mutex::default(),
+            save_queue: sleep::SaveQueue::default(),
             wake_reserve_slots: 1,
             _lock: lock,
         };
