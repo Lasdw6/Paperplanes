@@ -1,0 +1,241 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Isolated Paperplanes benchmark network, Session Manager and expiry
+Parameters:
+  Run:
+    Type: String
+    AllowedPattern: 'ppbench-[a-z0-9-]{8,9}'
+  Zone:
+    Type: AWS::EC2::AvailabilityZone::Name
+  Deadline:
+    Type: Number
+    Description: Fixed shared UTC expiry in Unix seconds
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.93.0.0/24
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.93.0.0/26
+      AvailabilityZone: !Ref Zone
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Internet:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  AttachInternet:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Network
+      InternetGatewayId: !Ref Internet
+  Table:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Route:
+    Type: AWS::EC2::Route
+    DependsOn: AttachInternet
+    Properties:
+      RouteTableId: !Ref Table
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Internet
+  Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref Table
+  ClientGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Benchmark client outbound TLS and private evidence SSH
+      VpcId: !Ref Network
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: 10.93.0.0/24}
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  ClientRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  ClientProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref ClientRole]
+  WatchdogRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${Run}-expiry
+      ScheduleExpression: rate(5 minutes)
+      Targets:
+        - {Id: Expiry, Arn: !GetAtt Watchdog.Arn}
+  WatchdogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: private-expiry
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeSpotInstanceRequests, ec2:DescribeVolumes]
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:CancelSpotInstanceRequests
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:spot-instances-request/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/BenchmarkRun: !Ref Run
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/BenchmarkRun: !Ref Run
+              - Effect: Allow
+                Action: ec2:DeleteVolume
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/BenchmarkRun: !Ref Run
+              - Effect: Allow
+                Action: logs:DeleteLogGroup
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/paperplanes/${Run}-small/spot:*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/paperplanes/${Run}-large/spot:*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/paperplanes/${Run}-metal/spot:*
+              - Effect: Allow
+                Action: events:DisableRule
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${Run}-expiry
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Watchdog:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt WatchdogRole.Arn
+      Timeout: 40
+      Environment:
+        Variables:
+          RUN: !Ref Run
+          DEADLINE: !Ref Deadline
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+      Code:
+        ZipFile: |
+          import datetime
+          import os
+          import time
+
+          import boto3
+
+          def expiry(resource, default):
+              tags = {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
+              try:
+                  tagged = datetime.datetime.fromisoformat(tags["PaperplanesTestExpiresAt"]).timestamp()
+              except (KeyError, ValueError):
+                  return default
+              return min(default, tagged)
+
+          def tagged_for(resource, run):
+              return any(tag["Key"] == "BenchmarkRun" and tag["Value"] == run
+                         for tag in resource.get("Tags", []))
+
+          def handler(event, context):
+              run = os.environ["RUN"]
+              deadline = int(os.environ["DEADLINE"])
+              now = time.time()
+              ec2 = boto3.client("ec2")
+              selected = [
+                  {"Name": "tag:BenchmarkRun", "Values": [run]},
+              ]
+              instances = [
+                  instance
+                  for page in ec2.get_paginator("describe_instances").paginate(Filters=selected)
+                  for reservation in page["Reservations"]
+                  for instance in reservation["Instances"]
+                  if tagged_for(instance, run)
+              ]
+              terminating = {
+                  instance["InstanceId"] for instance in instances
+                  if instance["State"]["Name"] in ("shutting-down", "terminated")
+              }
+              live = [instance for instance in instances if instance["InstanceId"] not in terminating]
+              for instance in live:
+                  if now >= expiry(instance, deadline):
+                      ec2.terminate_instances(InstanceIds=[instance["InstanceId"]])
+
+              open_spot = [
+                  request
+                  for page in ec2.get_paginator("describe_spot_instance_requests").paginate(Filters=[
+                      {"Name": "tag:BenchmarkRun", "Values": [run]},
+                      {"Name": "state", "Values": ["open", "active"]},
+                  ])
+                  for request in page["SpotInstanceRequests"]
+                  if tagged_for(request, run)
+              ]
+              for request in open_spot:
+                  if now >= expiry(request, deadline):
+                      ec2.cancel_spot_instance_requests(SpotInstanceRequestIds=[request["SpotInstanceRequestId"]])
+
+              volumes = [
+                  volume
+                  for page in ec2.get_paginator("describe_volumes").paginate(Filters=[
+                      {"Name": "tag:BenchmarkRun", "Values": [run]}
+                  ])
+                  for volume in page["Volumes"]
+                  if tagged_for(volume, run)
+              ]
+              pending_volumes = []
+              for volume in volumes:
+                  attachments = volume.get("Attachments", [])
+                  if volume["State"] in ("deleting", "deleted"):
+                      continue
+                  if volume["State"] == "in-use" and attachments and all(
+                          attachment.get("State") == "attached" and attachment.get("DeleteOnTermination") is True
+                          and attachment.get("InstanceId") in terminating
+                          for attachment in attachments):
+                      continue
+                  if volume["State"] == "available" and not attachments and now >= expiry(volume, deadline):
+                      ec2.delete_volume(VolumeId=volume["VolumeId"])
+                      continue
+                  pending_volumes.append(volume)
+
+              # EC2 owns deletions already in progress. Still poll ambiguous attachments and orphans.
+              if now >= deadline and not live and not open_spot and not pending_volumes:
+                  logs = boto3.client("logs")
+                  for suffix in ("small", "large", "metal"):
+                      try:
+                          logs.delete_log_group(logGroupName=f"/paperplanes/{run}-{suffix}/spot")
+                      except logs.exceptions.ResourceNotFoundException:
+                          pass
+                  boto3.client("events").disable_rule(Name=f"{run}-expiry")
+              return {"pendingInstances": len(live), "pendingVolumes": len(pending_volumes)}
+  InvokeWatchdog:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Watchdog
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WatchdogRule.Arn
+Outputs:
+  BenchmarkVpc: {Value: !Ref Network}
+  BenchmarkSubnet: {Value: !Ref Subnet}
+  BenchmarkClientGroup: {Value: !Ref ClientGroup}
+  BenchmarkClientProfile: {Value: !Ref ClientProfile}
+  BenchmarkWatchdog: {Value: !Ref Watchdog}
