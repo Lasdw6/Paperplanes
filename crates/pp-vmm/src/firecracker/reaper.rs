@@ -1,14 +1,70 @@
 use super::{Firecracker, Machine, driver_error, lock_error};
 use crate::VmmError;
 use std::{
-    io::{self, Write},
+    collections::HashMap,
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, TryLockError, atomic::Ordering},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+use uuid::Uuid;
+
+/// A hosted sandbox whose VM ends by itself is archived, and nothing brings it
+/// back. A VM that ends because the server goes down must not look like that, and
+/// it can end before this process hears of the shutdown. So the exit waits this
+/// long, and then the system says whether it is going down.
+const EXIT_SETTLES_AFTER: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+pub(super) struct Exits {
+    /// The node or the whole server is stopping. An exit from now on is left for
+    /// the next start, which knows whether the server rebooted.
+    stopping: AtomicBool,
+    /// When a VM that nobody stopped was first seen to be gone.
+    unexpected: Mutex<HashMap<Uuid, Instant>>,
+}
+
+fn system_is_stopping() -> bool {
+    let run = || -> io::Result<String> {
+        let mut child = Command::new("systemctl")
+            .arg("is-system-running")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut state = String::new();
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing output"))?
+            .read_to_string(&mut state)?;
+        Ok(state)
+    };
+    match run() {
+        Ok(state) => state.trim() == "stopping",
+        Err(error) => {
+            tracing::warn!(%error, "could not ask whether the system is shutting down");
+            false
+        }
+    }
+}
 
 pub(super) struct ExitEvents(OwnedFd);
 
@@ -125,8 +181,54 @@ impl Firecracker {
         })
     }
 
+    /// Call this as soon as the node is told to stop.
+    pub fn keep_exits_for_next_start(&self) {
+        self.exits.stopping.store(true, Ordering::Release);
+    }
+
+    fn exit_is_final(&self, machine: &Machine) -> Result<bool, VmmError> {
+        self.exit_is_final_when(machine, system_is_stopping)
+    }
+
+    fn exit_is_final_when(
+        &self,
+        machine: &Machine,
+        system_is_stopping: impl FnOnce() -> bool,
+    ) -> Result<bool, VmmError> {
+        if machine.internal.load(Ordering::Acquire) || machine.lease_expired.load(Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        if self.exits.stopping.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !machine.retain_disk.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let id = machine.record.id;
+        let first_seen = *self
+            .exits
+            .unexpected
+            .lock()
+            .map_err(lock_error)?
+            .entry(id)
+            .or_insert_with(Instant::now);
+        if first_seen.elapsed() < EXIT_SETTLES_AFTER {
+            return Ok(false);
+        }
+        if system_is_stopping() {
+            self.keep_exits_for_next_start();
+        }
+        Ok(!self.exits.stopping.load(Ordering::Acquire))
+    }
+
     fn reap_exits(&self) -> Result<bool, VmmError> {
         let machines: Vec<_> = self.machines()?.values().cloned().collect();
+        self.exits
+            .unexpected
+            .lock()
+            .map_err(lock_error)?
+            .retain(|id, _| machines.iter().any(|machine| machine.record.id == *id));
         let mut retry = false;
         for machine in machines {
             match self.reap_or_expire_sleep(&machine) {
@@ -153,6 +255,9 @@ impl Firecracker {
             && !machine.process_exited().map_err(driver_error)?
         {
             return Ok(false);
+        }
+        if !machine.exited.load(Ordering::Acquire) && !self.exit_is_final(machine)? {
+            return Ok(true);
         }
         let _lifecycle = match machine.lifecycle.try_lock() {
             Ok(lock) => lock,

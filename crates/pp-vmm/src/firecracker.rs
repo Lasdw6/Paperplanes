@@ -158,6 +158,7 @@ pub struct Firecracker {
     launch_assets: launch_assets::LaunchAssets,
     machines: Arc<Mutex<HashMap<Uuid, Arc<Machine>>>>,
     exit_events: Arc<reaper::ExitEvents>,
+    exits: reaper::Exits,
     leases: leases::LeaseMonitor,
     boot_id: Uuid,
     snapshot_disk_mib: Arc<AtomicU64>,
@@ -679,6 +680,7 @@ impl Firecracker {
             launch_assets: launch_assets::LaunchAssets::open(&sandbox_dir)?,
             machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
+            exits: Default::default(),
             leases: leases::LeaseMonitor::start()?,
             boot_id,
             snapshot_disk_mib: Arc::new(AtomicU64::new(0)),
@@ -4624,8 +4626,14 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
 fn delete_jail_directory(dir: &Path) -> io::Result<()> {
     let tombstone = dir.with_extension("deleting");
     let parent = File::open(dir.parent().expect("VM directory has a parent"))?;
+    #[cfg(test)]
+    sleep::checkpoint_test_fault("delete_stopped");
     match fs::rename(dir, &tombstone) {
-        Ok(()) => parent.sync_all()?,
+        Ok(()) => {
+            parent.sync_all()?;
+            #[cfg(test)]
+            sleep::checkpoint_test_fault("delete_renamed");
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }

@@ -47,7 +47,7 @@ enum FixtureSleepSupport {
 #[derive(Default)]
 pub(crate) struct IdleSleepFixture {
     sleep_support: FixtureSleepSupport,
-    operations: Mutex<Option<Vec<String>>>,
+    pub(crate) operations: Mutex<Option<Vec<String>>>,
     upload_busy: AtomicBool,
     reported_upload_busy: AtomicUsize,
     snapshots: Mutex<HashMap<Uuid, pp_api::StateSnapshot>>,
@@ -92,6 +92,9 @@ pub(crate) struct IdleSleepFixture {
     backup_policy: Mutex<Option<backup::Policy>>,
     fail_begin: AtomicBool,
     fail_after_commit: AtomicBool,
+    /// Runs once after the node kept a sleeping placement, before its answer.
+    pub(crate) after_keep: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) placement_boot: AtomicBool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -496,7 +499,17 @@ impl Vmm for TestVmm {
         _kept: pp_vmm::KeptPlacement,
     ) -> Result<bool, VmmError> {
         let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
-        Ok(fixture.parked.lock().unwrap().contains_key(&id))
+        let kept = fixture.parked.lock().unwrap().contains_key(&id);
+        if let Some(after) = fixture.after_keep.lock().unwrap().take() {
+            after();
+        }
+        Ok(kept)
+    }
+
+    fn placement_boot_id(&self) -> Option<Uuid> {
+        let fixture = self.idle_sleep.as_ref()?;
+        let known = fixture.placement_boot.load(Ordering::Acquire);
+        known.then(crate::machine_boot_id).flatten()
     }
 
     fn power_inventory(&self) -> Result<pp_vmm::PowerInventory, VmmError> {
@@ -4237,6 +4250,53 @@ async fn a_delete_needs_no_confirmation_from_a_control_plane_without_orders() {
         *fixture.control.events.lock().unwrap(),
         [(id, "backup"), (id, "delete")]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_a_power_cut_interrupted_is_not_undone_by_the_reboot() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let id = target.sandbox_id;
+        let earlier = Uuid::new_v4();
+        runtime.sleep(id, true).unwrap();
+        runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, earlier)
+            .unwrap();
+        let delete = || {
+            runtime.hosted_delete(hosted::Delete {
+                target: target.clone(),
+                operation_id: "interrupted".into(),
+                originating_key_id: "key".into(),
+                budget: idle_request_budget(),
+            })
+        };
+        // The node still has the sandbox when the power goes.
+        control.delete_busy.store(true, Ordering::Release);
+        delete().unwrap_err();
+        control.delete_busy.store(false, Ordering::Release);
+        assert!(control.parked.lock().unwrap().contains_key(&id));
+
+        for _ in 0..2 {
+            runtime.confirm_unordered_placements().unwrap();
+            let store = runtime.read_store().unwrap();
+            let record = store.hosted_record(&target).unwrap().unwrap();
+            assert_eq!(record.boot_id, Some(earlier));
+            drop(store);
+            runtime.wake_hosted(&target, true).unwrap_err();
+        }
+        assert!(control.parked.lock().unwrap().contains_key(&id));
+        assert!(matches!(
+            delete().unwrap(),
+            hosted::DeleteOutcome::Absent { .. }
+        ));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

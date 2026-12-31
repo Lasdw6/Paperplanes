@@ -108,20 +108,32 @@ impl Client {
     }
 
     fn send(&self, action: &str) -> tokio::task::JoinHandle<Answer> {
+        self.request("POST", action, Body::empty())
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        action: &str,
+        body: Body,
+    ) -> tokio::task::JoinHandle<Answer> {
         let route = format!("{PREFIX}{}/{action}", self.target.sandbox_id);
         let proof = sign_proof(
             &self.key,
             &self.jwk,
-            "POST",
+            method,
             &format!("https://host.example{route}"),
             now_ms().unwrap() / 1000,
             Some(&self.token),
             None,
         );
-        let request = Request::post(route)
+        let request = Request::builder()
+            .method(method)
+            .uri(route)
             .header(header::AUTHORIZATION, format!("DPoP {}", self.token))
             .header(DPOP, proof)
-            .body(Body::empty())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
             .unwrap();
         let app = self.app.clone();
         tokio::spawn(async move {
@@ -444,4 +456,196 @@ async fn a_hosted_sandbox_starts_from_disk_after_a_confirmed_reboot() {
     // No consent is needed, and the reply says what happened.
     check_wake(&client.send("wake").await.unwrap(), 2, true, true);
     check_wake(&client.send("wake").await.unwrap(), 2, false, true);
+}
+
+/// The first order arrives after the node took the new boot and before the server
+/// wrote that down. The order decides then, and nothing but another order can start
+/// or serve the sandbox.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_during_the_first_confirmation_after_a_reboot_decides() {
+    use super::placement::{CONFIRM, SUPERSEDE, header, post_json, signed};
+    use pp_api::placement as order;
+    use std::sync::atomic::Ordering;
+
+    for confirms in [true, false] {
+        let mut client = Client::new().await;
+        client.sleep(1).await;
+        client.host.placements = true;
+        let (_, signer, jwk) = new_key();
+        let signer = Arc::new(signer);
+        let target = client.target.clone();
+        let id = target.sandbox_id;
+        let control = Arc::clone(&client.fixture.control);
+        control.placement_boot.store(true, Ordering::Release);
+        let earlier = Uuid::new_v4();
+        let runtime = Arc::clone(&client.fixture.state.runtime);
+        {
+            let mut store = runtime.store().unwrap();
+            let set = wire::SignerSetClaims {
+                account_id: target.account_id.clone(),
+                root_id: "root".into(),
+                version: 1,
+                signers: vec![wire::Signer {
+                    kid: "key".into(),
+                    public_jwk: jwk,
+                }],
+            };
+            store
+                .install_hosted_signers(&target.host_id, &set, b"fixture", "fixture")
+                .unwrap();
+            store.confirm_placement(&target, earlier).unwrap();
+        }
+        let data = DataState {
+            host: client.host.clone(),
+            verifier: Arc::clone(&client.verifier),
+            active: Arc::default(),
+            wake_holds: Arc::default(),
+            upload_bodies: Arc::default(),
+            sleep_requests: Arc::default(),
+            credentials: Arc::new(HostedDataCredentials {
+                trust_admin: RuntimeToken::new("signers").unwrap(),
+                local_operator: RuntimeToken::new("operator").unwrap(),
+            }),
+        };
+        let management = management_router(client.host.clone()).merge(management::router(data));
+        let send = {
+            let (management, signer, target) =
+                (management.clone(), Arc::clone(&signer), target.clone());
+            move |path: &'static str, kind: &'static str, boot: Uuid, body: Value| {
+                let (management, signer, target) =
+                    (management.clone(), Arc::clone(&signer), target.clone());
+                async move {
+                    let now = now_ms().unwrap() / 1000;
+                    let claims = json!({"iss":"https://paperplanes.sh", "aud":order::AUDIENCE,
+                        "iat":now, "exp":now + 240, "boot_id":boot, "target":target, "order":body});
+                    signed(&management, &signer, path, &header(kind), &claims).await
+                }
+            }
+        };
+
+        // This order was meant for the earlier boot. It changes nothing except that
+        // this server now waits for its control plane.
+        let late = send.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (told, answered) = std::sync::mpsc::channel();
+        *control.after_keep.lock().unwrap() = Some(Box::new(move || {
+            let status = std::thread::spawn(move || {
+                handle.block_on(late(CONFIRM, order::CONFIRM, earlier, json!({})))
+            })
+            .join()
+            .unwrap()
+            .0;
+            told.send(status).unwrap();
+        }));
+        *control.operations.lock().unwrap() = Some(Vec::new());
+        let confirm_all = || {
+            let runtime = Arc::clone(&runtime);
+            tokio::task::spawn_blocking(move || runtime.confirm_unordered_placements().unwrap())
+        };
+        confirm_all().await.unwrap();
+        assert_eq!(answered.recv().unwrap(), StatusCode::CONFLICT);
+        assert!(
+            control
+                .operations
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|operation| operation == "keep_sleeping_placement"),
+            "the node took the new boot"
+        );
+        let recorded_boot = || {
+            let store = runtime.read_store().unwrap();
+            store.hosted_record(&target).unwrap().unwrap().boot_id
+        };
+        assert_eq!(recorded_boot(), Some(earlier));
+        confirm_all().await.unwrap();
+        assert_eq!(recorded_boot(), Some(earlier));
+
+        let exec = || Body::from(json!({"argv":["true"]}).to_string());
+        let standalone = v0_router(
+            client.fixture.state.clone(),
+            RuntimeToken::new("standalone").unwrap(),
+        );
+        let refused_everywhere = async |allowed: &[StatusCode], reason: Option<&str>| {
+            *control.operations.lock().unwrap() = Some(Vec::new());
+            for (method, action, body) in [
+                ("POST", "exec", exec()),
+                ("GET", "files?path=/etc/hostname", Body::empty()),
+                ("PUT", "files?path=/root/new", Body::from("new")),
+                ("POST", "sleep", Body::empty()),
+                ("POST", "wake", Body::empty()),
+            ] {
+                let answer = client.request(method, action, body).await.unwrap();
+                assert!(
+                    allowed.contains(&answer.status),
+                    "{method} {action}: {} {}",
+                    answer.status,
+                    answer.body
+                );
+                assert_eq!(
+                    answer
+                        .headers
+                        .get("x-paperplanes-queue-reason")
+                        .map(|value| value.to_str().unwrap()),
+                    reason,
+                    "{method} {action}"
+                );
+            }
+            let wake = json!({"target":target, "allow_memory_loss":true});
+            let (answer, body) =
+                post_json(&management, "/hosted/v1/sandboxes/wake", "lifecycle", wake).await;
+            assert!(!answer.is_success(), "{answer} {body}");
+            for action in ["wake", "resume", "pause", "exec", "sleep"] {
+                let path = format!("/v0/sandboxes/{id}/{action}");
+                let body = match action {
+                    "wake" => json!({"allow_memory_loss":true}),
+                    _ => json!({"argv":["true"]}),
+                };
+                let (answer, body) = post_json(&standalone, &path, "standalone", body).await;
+                assert_eq!(answer, StatusCode::NOT_FOUND, "{action} {body}");
+            }
+            let maintained = Arc::clone(&runtime);
+            tokio::task::spawn_blocking(move || {
+                maintained.reconcile_node().unwrap();
+                maintained.confirm_unordered_placements().unwrap();
+            })
+            .await
+            .unwrap();
+            // None of it reached the guest.
+            let operations = control.operations.lock().unwrap().take().unwrap();
+            for started in ["wake", "exec", "guest", "resume", "restore", "start"] {
+                assert!(
+                    !operations.iter().any(|one| one.contains(started)),
+                    "{operations:?}"
+                );
+            }
+            assert!(control.parked.lock().unwrap().contains_key(&id));
+        };
+        refused_everywhere(
+            &[StatusCode::SERVICE_UNAVAILABLE],
+            Some("waiting_for_boot_confirmation"),
+        )
+        .await;
+
+        let boot = crate::machine_boot_id().unwrap();
+        if confirms {
+            let (status, body) = send(CONFIRM, order::CONFIRM, boot, json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(recorded_boot(), Some(boot));
+            check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+        } else {
+            // The same sandbox runs elsewhere from here on. This node cannot stop its
+            // copy yet, and that copy still never starts.
+            let mut successor = target.clone();
+            successor.generation += 1;
+            successor.host_id = "another-host".into();
+            let body = json!({"successor":successor});
+            let (status, body) = send(SUPERSEDE, order::SUPERSEDE, boot, body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            refused_everywhere(&[StatusCode::GONE, StatusCode::NOT_FOUND], None).await;
+        }
+    }
 }

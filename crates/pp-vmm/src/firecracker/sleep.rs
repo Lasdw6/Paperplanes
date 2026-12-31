@@ -675,7 +675,7 @@ fn zero_scan_deadline(pause_limit: Duration, verify: Duration, save: Duration) -
 }
 
 #[cfg(test)]
-fn checkpoint_test_fault(point: &str) {
+pub(super) fn checkpoint_test_fault(point: &str) {
     if std::env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok(point) {
         std::process::exit(72);
     }

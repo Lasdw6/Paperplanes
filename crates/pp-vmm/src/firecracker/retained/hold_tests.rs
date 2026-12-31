@@ -89,6 +89,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
         launch_assets: launch_assets::LaunchAssets::open(path).unwrap(),
         machines: Arc::new(Mutex::new(HashMap::new())),
         exit_events: Arc::new(reaper::ExitEvents::new().unwrap()),
+        exits: Default::default(),
         leases: leases::LeaseMonitor::start().unwrap(),
         boot_id: Uuid::nil(),
         snapshot_disk_mib: Arc::new(AtomicU64::new(0)),

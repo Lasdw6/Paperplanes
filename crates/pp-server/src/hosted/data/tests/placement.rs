@@ -9,8 +9,8 @@ use std::sync::{
 };
 
 const PLACE: &str = "/hosted/v1/placements";
-const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
-const CONFIRM: &str = "/hosted/v1/placements/confirm";
+pub(super) const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
+pub(super) const CONFIRM: &str = "/hosted/v1/placements/confirm";
 
 #[derive(Default)]
 struct NodeFixture {
@@ -167,7 +167,7 @@ fn place(target: &wire::Target) -> Value {
     )
 }
 
-fn header(kind: &str) -> Value {
+pub(super) fn header(kind: &str) -> Value {
     json!({"alg":"ES256","typ":kind,"kid":"key"})
 }
 
@@ -195,7 +195,12 @@ fn fallback(target: &wire::Target, generation: u64, snapshot: Uuid) -> Value {
     wire
 }
 
-async fn post_json(app: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn post_json(
+    app: &Router,
+    path: &str,
+    bearer: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
@@ -217,7 +222,7 @@ async fn post_json(app: &Router, path: &str, bearer: &str, body: Value) -> (Stat
     )
 }
 
-async fn signed(
+pub(super) async fn signed(
     app: &Router,
     signer: &jws::SessionSigner,
     path: &str,
@@ -245,8 +250,6 @@ async fn waits_for_confirmation(app: &Router) -> bool {
     assert!(features(app).await.get("placement").is_none());
     let reply = features_at(app, "/hosted/v1/features?placement=1").await;
     assert_eq!(reply["placement"]["boot_id"], reply["boot_id"]);
-    let database = reply["placement"]["database_id"].as_str().unwrap();
-    assert!(Uuid::parse_str(database).is_ok());
     reply["placement"]["waits_for_confirmation"]
         .as_bool()
         .unwrap()

@@ -5,63 +5,25 @@
 //! control plane that never sent one here cannot confirm anything either, so its
 //! sandboxes must not wait for it. The first valid order changes that for good.
 //!
-//! The table appears with that first order. An upgrade that is rolled back can then
-//! keep its database, because a runtime without the table sees the same schema and
-//! always waits for the confirmation.
+//! It is a row in `hosted_mutations`, which holds other lasting facts about the
+//! server too. It must not add a table: if an upgrade fails, the updater keeps the
+//! live database only while its tables are the ones it saved. An older runtime ignores
+//! the row and always waits for the confirmation.
 
 use super::{Store, StoreError};
-use rusqlite::{OptionalExtension, params};
-use uuid::Uuid;
+use rusqlite::params;
 
-const TABLE: &str = "
-    CREATE TABLE IF NOT EXISTS hosted_boot_confirmations (
-        account_id TEXT NOT NULL,
-        host_id TEXT NOT NULL,
-        PRIMARY KEY (account_id, host_id),
-        FOREIGN KEY (account_id, host_id) REFERENCES hosted_enrollment(account_id, host_id)
-    ) STRICT;";
-
-const IDENTITY: &str = "
-    CREATE TABLE IF NOT EXISTS hosted_database (
-        one INTEGER PRIMARY KEY CHECK (one = 1),
-        id TEXT NOT NULL
-    ) STRICT;";
+const PURPOSE: &str = "boot-confirmation";
 
 impl Store {
-    /// Gives this database a random name. A control plane then notices a new one. A
-    /// copy of the disk has the same name.
-    pub(super) fn name_hosted_database(&self) -> Result<(), StoreError> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute_batch(IDENTITY)?;
-        tx.execute(
-            "INSERT INTO hosted_database (one, id) VALUES (1, ?1) ON CONFLICT DO NOTHING",
-            params![Uuid::new_v4().to_string()],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn hosted_database_id(&self) -> Result<Option<Uuid>, StoreError> {
-        if !super::wake_commands::exists(&self.db, "hosted_database")? {
-            return Ok(None);
-        }
-        let id: Option<String> = self
-            .db
-            .query_row("SELECT id FROM hosted_database", [], |row| row.get(0))
-            .optional()?;
-        Ok(id.and_then(|id| id.parse().ok()))
-    }
-
     /// Durable when this returns. Nothing takes it back.
     pub fn require_boot_confirmation(&self, account: &str, host: &str) -> Result<(), StoreError> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute_batch(TABLE)?;
-        tx.execute(
-            "INSERT INTO hosted_boot_confirmations (account_id, host_id) VALUES (?1, ?2)
-             ON CONFLICT DO NOTHING",
-            params![account, host],
+        self.db.execute(
+            "INSERT INTO hosted_mutations
+                 (account_id, host_id, purpose, resource_id, mutation_id, fingerprint, outcome)
+             VALUES (?1, ?2, ?3, ?2, 'required', X'', 'true') ON CONFLICT DO NOTHING",
+            params![account, host, PURPOSE],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -70,14 +32,13 @@ impl Store {
         account: &str,
         host: &str,
     ) -> Result<bool, StoreError> {
-        let saved = super::wake_commands::exists(&self.db, "hosted_boot_confirmations")?
-            && self
-                .db
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM hosted_boot_confirmations
-                     WHERE account_id=?1 AND host_id=?2)",
-                )?
-                .query_row(params![account, host], |row| row.get(0))?;
+        let saved = self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM hosted_mutations
+                 WHERE account_id=?1 AND host_id=?2 AND purpose=?3)",
+            )?
+            .query_row(params![account, host, PURPOSE], |row| row.get(0))?;
         Ok(saved || self.accepted_placement_order(account, host)?)
     }
 
@@ -102,6 +63,7 @@ impl Store {
 mod tests {
     use super::*;
     use pp_api::hosted::Target;
+    use uuid::Uuid;
 
     fn enrolled(path: &std::path::Path) -> Store {
         let store = Store::open(path, "local").unwrap();
@@ -141,13 +103,21 @@ mod tests {
     }
 
     #[test]
-    fn each_database_has_a_name_of_its_own() {
+    fn a_failed_upgrade_can_keep_the_database_of_an_armed_server() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("store.db");
-        let name = enrolled(&path).hosted_database_id().unwrap().unwrap();
-        assert_eq!(enrolled(&path).hosted_database_id().unwrap(), Some(name));
-        let other = enrolled(&directory.path().join("other.db"));
-        assert_ne!(other.hosted_database_id().unwrap(), Some(name));
+        let store = enrolled(&directory.path().join("store.db"));
+        let tables = || -> Vec<String> {
+            let mut all = store
+                .db
+                .prepare("SELECT coalesce(sql, name) FROM sqlite_schema ORDER BY name")
+                .unwrap();
+            let rows = all.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let before = tables();
+        store.require_boot_confirmation("account", "host").unwrap();
+        assert!(store.boot_confirmation_required("account", "host").unwrap());
+        assert_eq!(tables(), before);
     }
 
     #[test]

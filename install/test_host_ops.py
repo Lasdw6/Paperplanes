@@ -2560,6 +2560,7 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'account_key','key','later');
                 INSERT INTO hosted_attempts VALUES ('a','h','attempt','op',X'01','a',NULL,0,'{"state":"fenced_no_effect"}');
                 INSERT INTO hosted_mutations VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
+                INSERT INTO hosted_mutations VALUES ('a','h','boot-confirmation','h','required',X'','true');
                 INSERT INTO hosted_type_versions (
                     account_id, type_id, revision, catalog_id, spec, created_at_ms, internet_authorized_version)
                     VALUES ('a','alias','revision','catalog-alias','{}',1,1);

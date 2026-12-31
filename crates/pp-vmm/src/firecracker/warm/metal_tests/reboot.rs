@@ -393,3 +393,169 @@ fn a_reboot_does_not_revive_what_was_already_ended() {
         vmm.delete(id).unwrap();
     }
 }
+
+/// Runs `case` in another process until it stops at `point`. The node and its VMs are
+/// gone then, and every record names an earlier boot.
+fn cut_power(fixture: &Fixture, case: &str, point: &str, id: Uuid, asleep: bool) {
+    let exit = Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", case, "--nocapture"])
+        .env("PP_SLEEP_TEST_FAULT", point)
+        .env("PP_SLEEP_TEST_ID", id.to_string())
+        .env("PP_SLEEP_TEST_ASLEEP", asleep.to_string())
+        .status()
+        .unwrap();
+    assert_eq!(exit.code(), Some(72), "{point}");
+    let earlier = serde_json::json!(Uuid::new_v4());
+    for entry in fs::read_dir(fixture.jails()).unwrap() {
+        let jail = entry.unwrap();
+        let name = jail.file_name().into_string().unwrap();
+        let physical = name.trim_end_matches(".deleting");
+        let processes = crate::firecracker::host::cgroup_root()
+            .join(physical)
+            .join("cgroup.procs");
+        wait_for(|| !fs::read_to_string(&processes).is_ok_and(|all| !all.is_empty()));
+        for (file, field) in [
+            ("sleep.json", "/compatibility/boot_id"),
+            ("retain.json", "/boot_deadline/boot_id"),
+        ] {
+            let path = jail.path().join(file);
+            if let Ok(bytes) = fs::read(&path) {
+                let mut record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                *record.pointer_mut(field).unwrap() = earlier.clone();
+                write_json(&path, &record).unwrap();
+            }
+        }
+    }
+    let boot = fixture.directory.join("state/node-boot.json");
+    assert!(boot.exists());
+    write_json(&boot, &earlier).unwrap();
+}
+
+/// Memory that was only partly saved, or that belongs to an older disk, is never used.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_power_cut_during_a_sleep_or_wake_starts_from_disk() {
+    const CASE: &str = "firecracker::warm::metal_tests::reboot::a_power_cut_during_a_sleep_or_wake_starts_from_disk";
+    let fixture = Fixture::from_env();
+    if let Ok(id) = env::var("PP_SLEEP_TEST_ID") {
+        let vmm = sleep_enabled_fixture(&fixture);
+        let id = id.parse().unwrap();
+        sleep_hosted(&vmm, id);
+        vmm.wake(id, false).unwrap();
+        panic!("fault was not reached");
+    }
+    for point in [
+        "paused",
+        "sparsified",
+        "saved",
+        "loaded",
+        "consumed",
+        "resumed",
+    ] {
+        eprintln!("power cut at {point}");
+        let id = Uuid::new_v4();
+        cut_power(&fixture, CASE, point, id, false);
+        let vmm = sleep_enabled_fixture(&fixture);
+        let _reaper = vmm.start_exit_reaper().unwrap();
+        assert!(matches!(
+            vmm.wake(id, true),
+            Err(VmmError::BootConfirmationRequired)
+        ));
+        assert!(vmm.keep_sleeping_placement(id, first()).unwrap(), "{point}");
+        check_disk_start(&vmm, id);
+        vmm.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_power_cut_during_a_delete_leaves_nothing_that_starts() {
+    const CASE: &str = "firecracker::warm::metal_tests::reboot::a_power_cut_during_a_delete_leaves_nothing_that_starts";
+    let fixture = Fixture::from_env();
+    if let Ok(id) = env::var("PP_SLEEP_TEST_ID") {
+        let vmm = sleep_enabled_fixture(&fixture);
+        let id = id.parse().unwrap();
+        if env::var("PP_SLEEP_TEST_ASLEEP").as_deref() == Ok("true") {
+            sleep_hosted(&vmm, id);
+        } else {
+            setup_sleep_guest(&vmm, id);
+            vmm.install_hosted_lease(id, 600, 900).unwrap();
+        }
+        vmm.delete(id).unwrap();
+        panic!("fault was not reached");
+    }
+    for (point, asleep) in [
+        ("delete_stopped", false),
+        ("delete_stopped", true),
+        ("delete_renamed", false),
+        ("delete_renamed", true),
+    ] {
+        eprintln!("power cut at {point}, asleep: {asleep}");
+        let id = Uuid::new_v4();
+        cut_power(&fixture, CASE, point, id, asleep);
+        let vmm = sleep_enabled_fixture(&fixture);
+        let _reaper = vmm.start_exit_reaper().unwrap();
+        let left = vmm.power_inventory().unwrap();
+        assert!(left.awake.is_empty());
+        if point == "delete_stopped" {
+            // The files are complete. The server remembers the delete, so it never
+            // confirms this one, and the repeated delete removes it.
+            assert!(left.sleeping.contains_key(&id));
+            assert!(matches!(
+                vmm.wake(id, true),
+                Err(VmmError::BootConfirmationRequired)
+            ));
+        } else {
+            assert!(left.sleeping.is_empty());
+            assert!(!vmm.keep_sleeping_placement(id, first()).unwrap());
+        }
+        vmm.delete(id).unwrap();
+        assert!(vmm.power_inventory().unwrap().sleeping.is_empty());
+        assert_eq!(fs::read_dir(fixture.jails()).unwrap().count(), 0);
+    }
+}
+
+/// The system can end the guests before it stops the node, or the other way round.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_that_ends_while_the_node_stops_is_not_archived() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let reaper = vmm.start_exit_reaper().unwrap();
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    exec(&vmm, id, "echo kept >/root/on-disk; sync");
+    vmm.install_hosted_lease(id, 600, 900).unwrap();
+    let jail = vmm.machine(id).unwrap().directory.clone();
+    signal_exit(&vmm, id);
+    thread::sleep(Duration::from_millis(600));
+    // The node hears of the shutdown only now.
+    vmm.keep_exits_for_next_start();
+    thread::sleep(Duration::from_secs(2));
+    assert!(jail.exists());
+    assert!(!vmm.retained_dir.join(id.to_string()).exists());
+    shut_down(vmm, reaper, &[id]);
+
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    assert!(vmm.keep_sleeping_placement(id, first()).unwrap());
+    check_disk_start(&vmm, id);
+
+    // Without a shutdown, a guest that ends is archived as before.
+    signal_exit(&vmm, id);
+    wait_for(|| vmm.retained_dir.join(id.to_string()).exists());
+    assert!(matches!(
+        vmm.hosted_lease_status(id).unwrap(),
+        LeaseStatus::Retired { expired: false, .. }
+    ));
+    assert!(!vmm.keep_sleeping_placement(id, first()).unwrap());
+    vmm.delete(id).unwrap();
+}
+
+fn signal_exit(vmm: &Firecracker, id: Uuid) {
+    let vm = vmm.machine(id).unwrap();
+    let physical = vm.record.id.to_string();
+    let group = crate::firecracker::host::cgroup_root().join(physical);
+    fs::write(group.join("cgroup.kill"), "1").unwrap();
+    wait_for(|| vm.process_exited().unwrap());
+}

@@ -111,7 +111,6 @@ impl Store {
              VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
             params![account, host, origin],
         )?;
-        self.name_hosted_database()?;
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM hosted_enrollment
              WHERE account_id = ?1 AND host_id = ?2 AND origin = ?3)",
