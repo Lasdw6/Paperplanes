@@ -434,8 +434,23 @@ fn cut_power(fixture: &Fixture, case: &str, point: &str, id: Uuid, asleep: bool)
 /// Memory that was only partly saved, or that belongs to an older disk, is never used.
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
-fn a_power_cut_during_a_sleep_or_wake_starts_from_disk() {
-    const CASE: &str = "firecracker::warm::metal_tests::reboot::a_power_cut_during_a_sleep_or_wake_starts_from_disk";
+fn a_power_cut_during_a_sleep_starts_from_disk() {
+    check_power_cuts(
+        "a_power_cut_during_a_sleep_starts_from_disk",
+        ["paused", "sparsified", "saved"],
+    );
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_power_cut_during_a_wake_starts_from_disk() {
+    check_power_cuts(
+        "a_power_cut_during_a_wake_starts_from_disk",
+        ["loaded", "consumed", "resumed"],
+    );
+}
+
+fn check_power_cuts(test: &str, points: [&str; 3]) {
     let fixture = Fixture::from_env();
     if let Ok(id) = env::var("PP_SLEEP_TEST_ID") {
         let vmm = sleep_enabled_fixture(&fixture);
@@ -444,24 +459,22 @@ fn a_power_cut_during_a_sleep_or_wake_starts_from_disk() {
         vmm.wake(id, false).unwrap();
         panic!("fault was not reached");
     }
-    for point in [
-        "paused",
-        "sparsified",
-        "saved",
-        "loaded",
-        "consumed",
-        "resumed",
-    ] {
+    let case = format!("firecracker::warm::metal_tests::reboot::{test}");
+    for point in points {
         eprintln!("power cut at {point}");
         let id = Uuid::new_v4();
-        cut_power(&fixture, CASE, point, id, false);
+        cut_power(&fixture, &case, point, id, false);
         let vmm = sleep_enabled_fixture(&fixture);
         let _reaper = vmm.start_exit_reaper().unwrap();
         assert!(matches!(
             vmm.wake(id, true),
             Err(VmmError::BootConfirmationRequired)
         ));
-        assert!(vmm.keep_sleeping_placement(id, first()).unwrap(), "{point}");
+        let kept = crate::KeptPlacement {
+            lease_maximum_ms: Some(crate::unix_millis().unwrap() + 800_000),
+            ..first()
+        };
+        assert!(vmm.keep_sleeping_placement(id, kept).unwrap(), "{point}");
         check_disk_start(&vmm, id);
         vmm.delete(id).unwrap();
     }
@@ -538,7 +551,11 @@ fn a_guest_that_ends_while_the_node_stops_is_not_archived() {
 
     let vmm = sleep_enabled_fixture(&fixture);
     let _reaper = vmm.start_exit_reaper().unwrap();
-    assert!(vmm.keep_sleeping_placement(id, first()).unwrap());
+    let kept = crate::KeptPlacement {
+        lease_maximum_ms: Some(crate::unix_millis().unwrap() + 800_000),
+        ..first()
+    };
+    assert!(vmm.keep_sleeping_placement(id, kept).unwrap());
     check_disk_start(&vmm, id);
 
     // Without a shutdown, a guest that ends is archived as before.

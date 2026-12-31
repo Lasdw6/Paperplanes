@@ -4626,13 +4626,20 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
 fn delete_jail_directory(dir: &Path) -> io::Result<()> {
     let tombstone = dir.with_extension("deleting");
     let parent = File::open(dir.parent().expect("VM directory has a parent"))?;
+    // The jails of template VMs are deleted here too.
     #[cfg(test)]
-    sleep::checkpoint_test_fault("delete_stopped");
+    let hosted = retained::hosted_lease_sandbox(dir).is_ok_and(|id| id.is_some());
+    #[cfg(test)]
+    if hosted {
+        sleep::checkpoint_test_fault("delete_stopped");
+    }
     match fs::rename(dir, &tombstone) {
         Ok(()) => {
             parent.sync_all()?;
             #[cfg(test)]
-            sleep::checkpoint_test_fault("delete_renamed");
+            if hosted {
+                sleep::checkpoint_test_fault("delete_renamed");
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),

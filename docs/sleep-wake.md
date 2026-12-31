@@ -282,7 +282,26 @@ can do that, so the rule depends on the control plane:
 Runtimes before 0.1.0-alpha.28 always wait, and archive the disk of a sandbox that
 was awake. If such a server rebooted before its upgrade, sleeping sandboxes work
 again after the upgrade. Those that were awake stay `stopped`: requests get a 404,
-and the disk stays on the server until the sandbox is deleted.
+and the disk stays on the server until the sandbox is deleted, or until
+[disk release](hosted-runtime.md#finished-sandbox-disks) removes it if that is on.
+
+#### Files of a sandbox that stays stopped
+
+Its disk counts against the free space and `retained_disk_limit_mib`. Delete the
+sandbox to remove the disk. To copy files off it first, mount it read-only as root
+on the server. `ID` is the sandbox ID, and the retained folder is on the sandbox
+volume, usually `/var/lib/paperplanes-sandboxes`:
+
+```sh
+sudo mkdir -p /mnt/old
+sudo mount -o ro,noload,loop /var/lib/paperplanes-sandboxes/retained/ID/root/rootfs-upper.ext4 /mnt/old
+# copy what you need, then
+sudo umount /mnt/old
+```
+
+Files that the sandbox changed or added are in `/mnt/old/upper`. Files that come from
+the image are not on this disk. Do not mount it writable or move it while the sandbox
+exists.
 
 ### Recovery during wake
 
