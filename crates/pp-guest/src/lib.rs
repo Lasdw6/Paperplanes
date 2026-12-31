@@ -123,6 +123,85 @@ impl HealthReply {
     }
 }
 
+/// How long one activity sample can take: the guest's five waits of 150 ms, and
+/// more if it was short of CPU time.
+pub const ACTIVITY_SAMPLE_MS: std::ops::RangeInclusive<u32> = 750..=3000;
+
+/// What the guest did during one activity sample. The host decides what counts
+/// as busy.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ActivityUsage {
+    pub sample_ms: u32,
+    /// CPU time used by all vCPUs, plus stolen time if work was waiting.
+    pub cpu_ms: u32,
+    /// Another task was running or waiting for a CPU at every reading.
+    pub always_runnable: bool,
+    pub disk_kib: u32,
+    /// The sample is split into this many parts.
+    pub parts: u8,
+    /// The parts in which a disk was used.
+    pub disk_parts: u8,
+}
+
+#[test]
+fn activity_reports_work_between_old_and_new_versions() {
+    // The reply as hosts and guests before `usage` knew it.
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(tag = "status", content = "value", rename_all = "snake_case")]
+    enum Before {
+        SleepActivity {
+            background_processes: Option<usize>,
+            network_may_be_active: Option<bool>,
+            vmgenid: bool,
+            cpu_busy_percent: Option<u8>,
+        },
+    }
+    let usage = ActivityUsage {
+        sample_ms: 750,
+        cpu_ms: 20,
+        always_runnable: false,
+        disk_kib: 108,
+        parts: 5,
+        disk_parts: 1,
+    };
+    let reply = |usage| Reply::SleepActivity {
+        background_processes: Some(3),
+        network_may_be_active: Some(false),
+        vmgenid: true,
+        cpu_busy_percent: Some(100),
+        usage,
+    };
+    let sent = serde_json::to_string(&reply(Some(usage))).unwrap();
+    let Before::SleepActivity {
+        background_processes,
+        network_may_be_active,
+        vmgenid,
+        cpu_busy_percent,
+    } = serde_json::from_str(&sent).unwrap();
+    assert_eq!(
+        (background_processes, network_may_be_active, vmgenid),
+        (Some(3), Some(false), true)
+    );
+    assert_eq!(cpu_busy_percent, Some(100));
+    assert!(matches!(
+        serde_json::from_str(&sent).unwrap(),
+        Reply::SleepActivity { usage: Some(received), .. } if received == usage
+    ));
+
+    let old = serde_json::to_string(&Before::SleepActivity {
+        background_processes: Some(3),
+        network_may_be_active: Some(false),
+        vmgenid: true,
+        cpu_busy_percent: Some(100),
+    })
+    .unwrap();
+    assert!(matches!(
+        serde_json::from_str(&old).unwrap(),
+        Reply::SleepActivity { usage: None, .. }
+    ));
+    assert_eq!(serde_json::to_string(&reply(None)).unwrap(), old);
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
 pub enum Reply {
@@ -132,7 +211,13 @@ pub enum Reply {
         background_processes: Option<usize>,
         network_may_be_active: Option<bool>,
         vmgenid: bool,
+        /// 100 if either disk was used at all. Hosts that know `usage` use that
+        /// instead.
         cpu_busy_percent: Option<u8>,
+        /// Older guests omit this and older hosts ignore it. Also absent if the
+        /// guest got too little CPU time to tell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<ActivityUsage>,
     },
     ClonePrepared,
     ClonePreparedWithRecovery,

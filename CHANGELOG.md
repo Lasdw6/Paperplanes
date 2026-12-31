@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
+  awake. This needs an image with the new guest agent. Older images keep working,
+  and new images work on older hosts.
+- A sleep request asks a busy guest again for about five seconds before it returns
+  the conflict. Automatic sleep tries a busy guest again after a few seconds,
+  not after a whole new idle period.
+- `PP_NODE_SLEEP_CPU_PERCENT` sets how much CPU time a guest may use and still
+  sleep, in percent of one CPU. The default of 20 lets a sandbox with an idle
+  browser sleep. Before, the limit was 5% of all vCPUs: a sandbox with one to three
+  vCPUs may now use more, and one with more than four may use less.
 - Automatic sleep of a large sandbox is no longer refused forever with
   `abort_too_slow` on a fast disk whose write limit is configured. The runtime
   measures the disk for about half a second after such a refusal, at most once an

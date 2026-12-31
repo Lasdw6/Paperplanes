@@ -95,6 +95,7 @@ use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+pub use sleep::SLEEP_CPU_PERCENT;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -176,6 +177,7 @@ pub struct Firecracker {
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     sleep_enabled: bool,
+    sleep_cpu_percent: u8,
     sleep_writer: Arc<Mutex<sleep::SaveRates>>,
     idle_sleep_epoch: Mutex<u64>,
     wake_slots: AtomicUsize,
@@ -676,6 +678,7 @@ impl Firecracker {
                 cpu_model,
             },
             sleep_enabled: false,
+            sleep_cpu_percent: SLEEP_CPU_PERCENT,
             sleep_writer: Arc::default(),
             idle_sleep_epoch: Mutex::new(0),
             wake_slots: AtomicUsize::new(0),
@@ -1761,7 +1764,7 @@ impl Vmm for Firecracker {
     }
 
     fn sleep(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
-        self.park(id, policy, None)
+        self.sleep_now(id, policy)
     }
 
     fn begin_idle_sleep(&self) -> bool {
@@ -1783,7 +1786,7 @@ impl Vmm for Firecracker {
         policy: pp_profile::SleepPolicy,
         attempt: crate::IdleSleepAttempt,
     ) -> Result<(), VmmError> {
-        self.park(id, policy, Some(attempt))
+        self.park(id, policy, Some(attempt), crate::create_clock_us(), None)
     }
 
     fn cancel_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {
