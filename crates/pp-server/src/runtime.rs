@@ -1214,7 +1214,26 @@ impl Runtime {
         }
     }
 
+    /// Tries again for a moment, so that two calls at once both succeed.
     pub(crate) fn wake(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        const RETRY_FOR: Duration = Duration::from_secs(2);
+        let started = Instant::now();
+        loop {
+            match self.wake_once(id, hosted, allow_memory_loss) {
+                Err(RuntimeError::Driver(VmmError::SleepBusy)) if started.elapsed() < RETRY_FOR => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn wake_once(
         &self,
         id: Uuid,
         hosted: bool,

@@ -122,7 +122,8 @@ The lease keeps running in both cases, and a sandbox is retired when it ends.
 
 - Two sandboxes can wake at the same time. The others get a slot in the order in
   which they first asked. A request to a hosted sandbox's data address waits for
-  its turn. The wake endpoints return a conflict instead. Ask again: the place is
+  its turn. `POST /v0/sandboxes/{id}/wake` waits up to two seconds, and the hosted
+  management API does not wait. Both then return a conflict. Ask again: the place is
   kept for five seconds, and a caller that pauses for more than half a second lets
   others go first.
 - The node saves one sandbox at a time. Requested sleeps are saved in order and

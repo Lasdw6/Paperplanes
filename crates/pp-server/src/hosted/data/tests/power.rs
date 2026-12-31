@@ -274,6 +274,22 @@ async fn sleep_and_wake_wait_for_the_boot_confirmation() {
     check_wake(&client.send("wake").await.unwrap(), 1, false, false);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_save_queue_is_reported_and_can_be_retried() {
+    let client = Client::new().await;
+    *client.fixture.control.sleep_reply.lock().unwrap() =
+        Some(crate::node::NodeReply::SleepStorageBusy);
+    let refused = client.send("sleep").await.unwrap();
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        refused.headers["x-paperplanes-queue-reason"],
+        "sleep_storage"
+    );
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    assert!(client.fixture.control.parked.lock().unwrap().is_empty());
+    client.sleep(1).await;
+}
+
 async fn manage(host: &HostedState, path: &str, body: Value) -> (StatusCode, Value) {
     let request = Request::post(format!("/hosted/v1/sandboxes/{path}"))
         .header(header::AUTHORIZATION, "Bearer lifecycle")
