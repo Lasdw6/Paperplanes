@@ -13,9 +13,9 @@ use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKe
 
 type Gate = &'static LocalKey<RefCell<Option<SaveTestGate>>>;
 
-const MARKER: &str = "grep -qx present /dev/shm/marker";
+pub(super) const MARKER: &str = "grep -qx present /dev/shm/marker";
 
-fn boot(node: &Firecracker, memory_mib: u32) -> (Uuid, Arc<Machine>) {
+pub(super) fn boot(node: &Firecracker, memory_mib: u32) -> (Uuid, Arc<Machine>) {
     let (_, mut config) = profile_and_config(node);
     config.resources.memory_mb = NonZeroU32::new(memory_mib).unwrap();
     let id = Uuid::new_v4();
@@ -42,7 +42,11 @@ fn automatic(node: &Firecracker, id: Uuid) -> Result<(), VmmError> {
 }
 
 // `left` is the time until the lease ends, counted again for each attempt.
-fn automatic_within(node: &Firecracker, id: Uuid, left: Option<Duration>) -> Result<(), VmmError> {
+pub(super) fn automatic_within(
+    node: &Firecracker,
+    id: Uuid,
+    left: Option<Duration>,
+) -> Result<(), VmmError> {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let attempt = crate::IdleSleepAttempt {
@@ -164,7 +168,7 @@ fn evict_base(vm: &Machine) {
     assert_eq!(result, 0);
 }
 
-fn assert_clean_after_refusal(node: &Firecracker, id: Uuid, vm: &Machine) {
+pub(super) fn assert_clean_after_refusal(node: &Firecracker, id: Uuid, vm: &Machine) {
     assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
     assert!(vm.alive().unwrap());
     assert!(!vm.root().join("sleep-memory").exists());

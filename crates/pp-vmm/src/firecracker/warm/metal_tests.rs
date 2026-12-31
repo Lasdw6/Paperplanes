@@ -1,4 +1,5 @@
 mod admission;
+mod copy;
 mod crowd;
 mod disk_sleep;
 mod on_wake;

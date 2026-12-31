@@ -120,6 +120,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
         },
         sleep_enabled: false,
         sleep_cpu_percent: SLEEP_CPU_PERCENT,
+        sleep_copies_memory: false,
         sleep_writer: Arc::default(),
         idle_sleep_epoch: Mutex::new(0),
         wake_queue: Mutex::default(),
