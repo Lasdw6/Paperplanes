@@ -63,6 +63,13 @@ def postimage(path):
     return {**stamp, "kind": "file", "sha256": digest}
 
 
+def changed(path, entry):
+    try:
+        return postimage(secure_path(path)) != entry["postimage"]
+    except (OSError, ValueError):
+        return True
+
+
 class Ledger:
     def __init__(self, path):
         self.path = secure_path(path)
@@ -157,7 +164,10 @@ class Ledger:
         for key, entry in sorted(self.files.items()):
             if key.startswith("/etc/pilot/"):
                 # The hosted Pilot reads these when it starts, and it still has to report the
-                # removal, even after a restart. The install worker deletes them with that Pilot.
+                # removal, even after a restart. The install worker deletes them with that Pilot,
+                # and keeps the ones listed here. Tokens never stay.
+                if not key.endswith(".token") and os.path.lexists(key) and changed(key, entry):
+                    preserved.append(key)
                 continue
             try:
                 path = secure_path(key)

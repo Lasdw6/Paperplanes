@@ -137,42 +137,74 @@ retire_probe() {
     systemctl reload paperplanes-datacenter-proxy.service
 }
 
-# Sandboxes that still have files. A prepared one that nobody was given is marked as internal,
-# and the runtime changes the mark before it answers a create.
-count_jails() {
-    local jail count=0
-    while IFS= read -r -d '' jail; do
-        [[ "$(jq -r .owner "$jail/vm.json" 2>/dev/null)" == internal ]] || count=$((count + 1))
-    done < <(find "$mount_dir/jails" /var/lib/paperplanes/node/jails -mindepth 2 -maxdepth 2 -print0 2>/dev/null)
-    echo "$count"
+# Enter the approved disk. Status 3 means setup never mounted it, so the runtime never wrote to it.
+enter_disk() {
+    local code=0
+    managed_ownership recorded "$unit_dir/$mount_unit" || code=$?
+    (( code == 0 )) || return "$code"
+    systemctl start "$mount_unit" && cd -- "$mount_dir" || return 1
+    on_approved_filesystem "$1" || { echo 'Another filesystem is mounted at the sandbox folder.' >&2; return 1; }
+}
+
+# Any process in the group that holds every virtual machine. They outlive a runtime that was killed.
+vm_processes() {
+    local events=/sys/fs/cgroup/paperplanes-vms/cgroup.events try
+    # A virtual machine that is being stopped needs a moment to end.
+    for (( try = 0; try < 20; try++ )); do
+        [[ -e "$events" ]] || return 1
+        ! grep -qx 'populated 0' "$events" || return 1
+        sleep 0.5
+    done
+    return 0
+}
+
+# Status 3 means a sandbox is left, and any other failure means this could not find out. A prepared
+# sandbox that nobody was given is marked as internal, and the runtime changes the mark before it
+# answers a create. Without a process, a prepared one is only files.
+nothing_left() {
+    local count jail root jails=()
+    count="$(count_sandboxes)" || return 1
+    (( count == 0 )) || return 3
+    if vm_processes; then echo 'A virtual machine is still running.' >&2; return 3; fi
+    for root in "$mount_dir" /var/lib/paperplanes/node; do
+        [[ -d "$root" ]] || continue
+        mapfile -d '' -O "${#jails[@]}" -t jails < <(find "$root" -mindepth 3 -maxdepth 3 -path "$root/jails/*" -print0)
+        wait "$!" || return 1
+    done
+    for jail in "${jails[@]}"; do
+        if [[ "$(jq -r .owner "$jail/vm.json" 2>/dev/null)" != internal ]]; then
+            echo "A sandbox still has files in $jail." >&2
+            return 3
+        fi
+    done
 }
 
 # Stop the runtime, then look again. A create that was already running can finish after the
-# last count. Exit status 3 means something is left: nothing was deleted, and the runtime
-# runs again so the owner can delete it.
+# last count. Exit status 3 means something is left and 4 that the disk cannot be checked.
+# Nothing was deleted, and the runtime runs again so the owner can delete what is left.
 drain_runtime() {
-    local count jails
+    local count code=0
     count="$(count_sandboxes)"
-    if (( count == 0 )); then
+    if (( count > 0 )); then
+        code=3
+    else
+        enter_disk "$1" || code=$?
+        (( code == 0 || code == 3 )) || return 4
         stop_runtime
-        # Assigned on their own, so a count that fails ends the step.
-        count="$(count_sandboxes)"
-        jails="$(count_jails)"
-        count=$((count + jails))
+        code=0
+        nothing_left || code=$?
     fi
-    (( count > 0 )) || return 0
+    (( code > 0 )) || return 0
     if ! systemctl is-active --quiet paperplanes-server.service; then start_runtime || :; fi
-    return 3
+    return "$code"
 }
 
 # Runs before the units that mount and check the approved disk are removed.
 clear_disk() {
-    local name
-    # Setup never mounted the disk, so the runtime never wrote to it.
-    managed_ownership recorded "$unit_dir/$mount_unit" || { [[ $? == 3 ]]; return; }
-    systemctl start "$mount_unit"
-    cd -- "$mount_dir"
-    on_approved_filesystem "$1" || { echo 'Another filesystem is mounted at the sandbox folder.' >&2; return 1; }
+    local name code=0
+    enter_disk "$1" || code=$?
+    (( code != 3 )) || return 0
+    (( code == 0 )) || return 1
     # Setup created this filesystem, and the runtime itself makes these folders on it.
     for name in base-images jails snapshots warm-snapshots retained launch-assets; do
         rm -rf --one-file-system -- "./${name:?}"
@@ -181,9 +213,12 @@ clear_disk() {
     cd /
 }
 
-# Something the owner added since setup, such as Docker, can depend on forwarding.
+# Something the owner added since setup, such as Docker, can depend on forwarding. It then
+# translates addresses, has its own bridge or tunnel, or a setting turns forwarding on. Forward
+# rules alone prove nothing, because a firewall such as ufw always adds them.
 forwarding_in_use() {
-    nft list ruleset | grep -E 'type nat hook|hook forward' >/dev/null ||
+    nft list ruleset | grep 'type nat hook' >/dev/null ||
+        ip -details link show | grep -E '^ +(bridge|wireguard|tun) ' >/dev/null ||
         grep -Ehs '^[[:space:]]*-?net[./]ipv4[./](ip_forward|conf[./][^=[:space:]]+[./]forwarding)[[:space:]]*=[[:space:]]*1' \
             /etc/sysctl.conf /{etc,run,usr/local/lib,usr/lib}/sysctl.d/*.conf >/dev/null
 }
@@ -261,7 +296,7 @@ case "${1:-}" in
     close-profiles) close_profiles ;;
     retire-probe) retire_probe ;;
     sandboxes) count_sandboxes ;;
-    drain) drain_runtime ;;
+    drain) drain_runtime "$2" ;;
     clear-disk) clear_disk "$2" ;;
     remove-runtime) remove_runtime ;;
     hand-back-disk) hand_back_disk ;;

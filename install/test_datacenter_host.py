@@ -40,6 +40,9 @@ SETUP = """
 export PATH=/stub:/usr/sbin:/usr/bin
 state=/var/lib/pilot-assess-install data=/var/lib/paperplanes disk=/var/lib/paperplanes-sandboxes
 host() { bash /src/install/datacenter-host.sh "$@" 2>/run/stderr || echo "exit $?"; }
+drain() { host drain UUID; }
+# One line for everything that holds the runtime's virtual machines, as the kernel shows it.
+vms() { mkdir -p /sys/fs/cgroup/paperplanes-vms; printf 'populated %s\nfrozen 0\n' "$1" >/sys/fs/cgroup/paperplanes-vms/cgroup.events; }
 own() { echo "$2" >"$1.new"; python3 /src/install/managed-ownership.py publish "$1.new" "$1"; rm "$1.new"; }
 sandbox() { python3 -c 'import sqlite3; c=sqlite3.connect("/var/lib/paperplanes/server/runtime.sqlite3"); c.execute("insert into hosted_sandboxes values(1, json_object(\\"state\\", ?))", ["'"$1"'"]); c.commit()'; }
 rmdir $data/server $data/node $data $disk
@@ -49,7 +52,7 @@ own '/etc/systemd/system/var-lib-paperplanes\\x2dsandboxes.mount' unit
 own /etc/paperplanes/server.env MAX_SANDBOXES=1
 own /etc/paperplanes/node.env SANDBOX_DIR=/x
 python3 -c 'import sqlite3; c=sqlite3.connect("/var/lib/paperplanes/server/runtime.sqlite3"); c.execute("create table sandboxes(id,deleted,dead,labels)"); c.execute("create table hosted_sandboxes(id,summary)"); c.commit()'
-"""
+""".replace("UUID", UUID)
 
 
 def namespaces():
@@ -80,9 +83,9 @@ class DatacenterHostTest(unittest.TestCase):
     def test_a_sandbox_created_during_the_drain_is_never_deleted(self):
         lines = self.run_case("""
             declare -f sandbox >/run/late-create; echo 'sandbox running; rm /run/late-create' >>/run/late-create
-            host drain; cat $disk/snapshots/image; ls $data/server
+            drain; cat $disk/snapshots/image; ls $data/server
             tail -n 1 /run/systemctl
-            host drain""")
+            drain""")
         self.assertEqual(lines[:3], ["exit 3", "customer", "runtime.sqlite3"])
         # The owner can only delete it while the runtime runs.
         self.assertTrue(lines[3].startswith("start ") and "paperplanes-server.service" in lines[3], lines)
@@ -91,22 +94,61 @@ class DatacenterHostTest(unittest.TestCase):
     def test_a_count_that_fails_after_the_stop_ends_the_drain(self):
         lines = self.run_case("""
             echo "echo damaged >$data/server/runtime.sqlite3" >/run/late-create
-            host drain; cat $disk/snapshots/image""")
-        self.assertEqual(lines, ["exit 1", "customer"])
+            drain; cat $disk/snapshots/image; tail -n 1 /run/systemctl""")
+        self.assertEqual(lines[:2], ["exit 1", "customer"])
+        # The owner needs the runtime to find out what is wrong.
+        self.assertTrue(lines[2].startswith("start "), lines)
 
     def test_a_leftover_jail_stops_the_drain(self):
         lines = self.run_case("""
-            mkdir -p $disk/jails/firecracker/one; host drain; ls $data/server
-            rm -r $disk/jails; host drain; echo done""")
+            mkdir -p $disk/jails/firecracker/one; drain; ls $data/server
+            rm -r $disk/jails; drain; echo done""")
         self.assertEqual(lines, ["exit 3", "runtime.sqlite3", "done"])
 
     def test_prepared_sandboxes_left_by_a_power_cut_do_not_stop_the_drain(self):
         lines = self.run_case("""
             mkdir -p $disk/jails/firecracker/{one,two}
             echo '{"owner":"internal"}' | tee $disk/jails/firecracker/{one,two}/vm.json >/dev/null
-            host drain; echo drained
-            echo '{"owner":{"sandbox":"two"}}' >$disk/jails/firecracker/two/vm.json; host drain""")
+            drain; echo drained
+            echo '{"owner":{"sandbox":"two"}}' >$disk/jails/firecracker/two/vm.json; drain""")
         self.assertEqual(lines, ["drained", "exit 3"])
+
+    def test_a_prepared_sandbox_that_still_runs_stops_the_drain(self):
+        lines = self.run_case("""
+            mkdir -p $disk/jails/firecracker/one; echo '{"owner":"internal"}' >$disk/jails/firecracker/one/vm.json
+            vms 1; drain; ls $disk/jails/firecracker/one; tail -n 1 /run/systemctl
+            vms 0; drain; echo drained""")
+        self.assertEqual(lines[:2], ["exit 3", "vm.json"])
+        # The runtime ends it when it starts again.
+        self.assertTrue(lines[2].startswith("start ") and "paperplanes-node.service" in lines[2], lines)
+        self.assertEqual(lines[3:], ["drained"])
+
+    def test_a_virtual_machine_that_is_just_ending_does_not_stop_the_drain(self):
+        lines = self.run_case("""
+            vms 1; (sleep 1; vms 0) & drain; echo drained""")
+        self.assertEqual(lines, ["drained"])
+
+    def test_a_drain_that_cannot_look_at_the_disk_refuses(self):
+        lines = self.run_case("""
+            touch /run/no-disk; drain; grep -c -- --now /run/systemctl || :
+            rm /run/no-disk; echo "$(stat -c %Hd:%Ld $disk) xfs 99999999-1111-4222-8333-444455556666 /" >/run/mounted
+            drain; rm /run/mounted; drain; echo drained""")
+        # It never even stopped the runtime.
+        self.assertEqual(lines, ["exit 4", "0", "exit 4", "drained"])
+
+    def test_a_search_that_fails_is_never_an_empty_disk(self):
+        lines = self.run_case("""
+            printf '#!/bin/bash\\n/usr/bin/find "$@"; exit 1\\n' >/run/find; chmod 755 /run/find
+            PATH=/run:$PATH; drain; tail -n 1 /run/systemctl""")
+        self.assertEqual(lines[0], "exit 1")
+        self.assertTrue(lines[1].startswith("start "), lines)
+
+    def test_a_drain_before_the_first_mount_needs_no_disk(self):
+        lines = self.run_case("""
+            unit='/etc/systemd/system/var-lib-paperplanes\\x2dsandboxes.mount'
+            rm "$unit"; sed -i '/x2dsandboxes/s/"state":"owned"}}/"state":"publishing"}}/' $state/runtime-ownership.json
+            touch /run/no-disk; drain; echo drained""")
+        self.assertEqual(lines, ["drained"])
 
     def test_removal_finishes_and_lists_an_edited_file(self):
         lines = self.run_case("""
@@ -123,6 +165,14 @@ class DatacenterHostTest(unittest.TestCase):
             own /etc/pilot/hosted-lifecycle.token secret
             host remove-runtime; ls /etc/paperplanes; cat /etc/pilot/hosted-lifecycle.token""")
         self.assertEqual(lines, ["secret"])
+
+    def test_a_changed_file_of_the_hosted_pilot_is_listed(self):
+        lines = self.run_case("""
+            own /etc/pilot/hosted-lifecycle.token secret; own /etc/pilot/datacenter-host v1
+            host remove-runtime; echo changed | tee -a /etc/pilot/* >/dev/null
+            host remove-runtime; rm /etc/pilot/*; host remove-runtime""")
+        # A token is deleted with the Pilot that uses it, even when someone changed it.
+        self.assertEqual(lines, ["/etc/pilot/datacenter-host"])
 
     def test_only_the_approved_filesystem_is_cleared(self):
         lines = self.run_case(f"""
@@ -157,10 +207,17 @@ class DatacenterHostTest(unittest.TestCase):
             sysctl -qw net.ipv4.ip_forward=1; host remove-runtime; values
             sysctl -qw net.ipv4.ip_forward=1
             nft 'add table ip nat; add chain ip nat POSTROUTING { type nat hook postrouting priority 100; }'
+            host remove-runtime; values; nft flush ruleset
+            sysctl -qw net.ipv4.ip_forward=1; ip link add br0 type bridge
+            host remove-runtime; values; ip link delete br0
+            nft 'add table ip filter; add chain ip filter FORWARD { type filter hook forward priority 0; policy drop; }'
             host remove-runtime; values""")
         self.assertEqual(lines[0], "0 0")
-        self.assertIn("forwarding stays on", lines[1])
-        self.assertEqual(lines[2], "1 0")
+        for kept in (1, 3):
+            self.assertIn("forwarding stays on", lines[kept])
+            self.assertEqual(lines[kept + 1], "1 0")
+        # A firewall alone, such as ufw, does not route anything.
+        self.assertEqual(lines[5:], ["0 0"])
 
     def test_folders_from_a_power_cut_are_removed(self):
         lines = self.run_case("""
