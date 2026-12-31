@@ -9,8 +9,8 @@ use std::sync::{
 };
 
 const PLACE: &str = "/hosted/v1/placements";
-const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
-const CONFIRM: &str = "/hosted/v1/placements/confirm";
+pub(super) const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
+pub(super) const CONFIRM: &str = "/hosted/v1/placements/confirm";
 
 #[derive(Default)]
 struct NodeFixture {
@@ -167,7 +167,7 @@ fn place(target: &wire::Target) -> Value {
     )
 }
 
-fn header(kind: &str) -> Value {
+pub(super) fn header(kind: &str) -> Value {
     json!({"alg":"ES256","typ":kind,"kid":"key"})
 }
 
@@ -195,7 +195,12 @@ fn fallback(target: &wire::Target, generation: u64, snapshot: Uuid) -> Value {
     wire
 }
 
-async fn post_json(app: &Router, path: &str, bearer: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn post_json(
+    app: &Router,
+    path: &str,
+    bearer: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
@@ -217,7 +222,7 @@ async fn post_json(app: &Router, path: &str, bearer: &str, body: Value) -> (Stat
     )
 }
 
-async fn signed(
+pub(super) async fn signed(
     app: &Router,
     signer: &jws::SessionSigner,
     path: &str,
@@ -237,10 +242,24 @@ async fn signed(
 }
 
 async fn features(app: &Router) -> Value {
+    features_at(app, "/hosted/v1/features").await
+}
+
+async fn waits_for_confirmation(app: &Router) -> bool {
+    // Released Pilots refuse fields they do not know, so they never see this one.
+    assert!(features(app).await.get("placement").is_none());
+    let reply = features_at(app, "/hosted/v1/features?placement=1").await;
+    assert_eq!(reply["placement"]["boot_id"], reply["boot_id"]);
+    reply["placement"]["waits_for_confirmation"]
+        .as_bool()
+        .unwrap()
+}
+
+async fn features_at(app: &Router, path: &str) -> Value {
     let response = app
         .clone()
         .oneshot(
-            axum::http::Request::get("/hosted/v1/features")
+            axum::http::Request::get(path)
                 .header("authorization", "Bearer lifecycle")
                 .body(Body::empty())
                 .unwrap(),
@@ -317,6 +336,8 @@ async fn placement_http_rejects_each_untrusted_order_field() {
             .0,
         StatusCode::FORBIDDEN
     );
+    // Only an accepted signature for this server and account counts as an order.
+    assert!(!waits_for_confirmation(app).await);
     let mut successor = target.clone();
     successor.generation += 1;
     let mut command = claims(&target, json!({"successor":successor}));
@@ -333,6 +354,8 @@ async fn placement_http_rejects_each_untrusted_order_field() {
         .0,
         StatusCode::CONFLICT
     );
+    // It counts even if it came for an earlier boot and changed nothing here.
+    assert!(waits_for_confirmation(app).await);
     assert_eq!(node.starts.load(Ordering::SeqCst), 0);
     assert_eq!(
         signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order)

@@ -109,7 +109,7 @@ pub(crate) enum NodeRequest {
     },
     KeepSleepingPlacement {
         id: Uuid,
-        generation: u64,
+        kept: pp_vmm::KeptPlacement,
     },
     PlacementFinalSnapshot {
         id: Uuid,
@@ -1369,9 +1369,9 @@ pub(crate) fn apply(
     check: CreateCheck<'_>,
 ) -> Result<NodeReply, VmmError> {
     match request {
-        NodeRequest::KeepSleepingPlacement { id, generation } => {
+        NodeRequest::KeepSleepingPlacement { id, kept } => {
             return Ok(NodeReply::PlacementKept {
-                asleep: vmm.keep_sleeping_placement(id, generation)?,
+                asleep: vmm.keep_sleeping_placement(id, kept)?,
             });
         }
         NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),

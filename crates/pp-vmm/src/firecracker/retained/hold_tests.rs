@@ -40,7 +40,7 @@ fn with_held_archive(test: &str, check: impl FnOnce(&Firecracker, Uuid)) {
     });
 }
 
-fn seed_archive(archive: &Path, id: Uuid) {
+pub(in crate::firecracker) fn seed_archive(archive: &Path, id: Uuid) {
     fs::create_dir_all(archive).unwrap();
     write_json(
         &archive.join(MARKER),
@@ -89,6 +89,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
         launch_assets: launch_assets::LaunchAssets::open(path).unwrap(),
         machines: Arc::new(Mutex::new(HashMap::new())),
         exit_events: Arc::new(reaper::ExitEvents::new().unwrap()),
+        exits: Default::default(),
         leases: leases::LeaseMonitor::start().unwrap(),
         boot_id: Uuid::nil(),
         snapshot_disk_mib: Arc::new(AtomicU64::new(0)),

@@ -2775,7 +2775,7 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
                 ));
             }
         } else {
-            assert!(!vmm.keep_sleeping_placement(id, 1).unwrap());
+            assert!(!vmm.keep_sleeping_placement(id, reboot::first()).unwrap());
             assert!(matches!(
                 vmm.wake(id, false),
                 Err(VmmError::WakeMemoryLossRequired)

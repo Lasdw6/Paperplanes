@@ -158,6 +158,7 @@ pub struct Firecracker {
     launch_assets: launch_assets::LaunchAssets,
     machines: Arc<Mutex<HashMap<Uuid, Arc<Machine>>>>,
     exit_events: Arc<reaper::ExitEvents>,
+    exits: reaper::Exits,
     leases: leases::LeaseMonitor,
     boot_id: Uuid,
     snapshot_disk_mib: Arc<AtomicU64>,
@@ -578,6 +579,12 @@ impl Firecracker {
         let boot_record = state.join("node-boot.json");
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
+        let metadata = SnapshotMetadata {
+            format_version: SNAPSHOT_FORMAT_VERSION.into(),
+            vmm: "firecracker".into(),
+            vmm_version: version,
+            cpu_model,
+        };
         let mut sleepers =
             fence_inventory_error(sleep::recover(&instances, &cgroups, boot_id), || {
                 host_network.fence_inventory_links()
@@ -596,7 +603,18 @@ impl Firecracker {
                 if let Some(hook) = sleep::AFTER_RECOVER.with(std::cell::RefCell::take) {
                     hook();
                 }
-                let inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                let mut inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                if rebooted {
+                    let slots = sleepers.iter().map(|(record, _)| record.slot).collect();
+                    sleep::park_after_reboot(
+                        &instances,
+                        &state,
+                        boot_id,
+                        slots,
+                        &mut inventory.1,
+                        |record| sleep::disk_compatibility(boot_id, &metadata, &binary, record),
+                    );
+                }
                 let known = sleepers
                     .iter()
                     .map(|(record, _)| record.id)
@@ -662,6 +680,7 @@ impl Firecracker {
             launch_assets: launch_assets::LaunchAssets::open(&sandbox_dir)?,
             machines: Arc::new(Mutex::new(HashMap::new())),
             exit_events: Arc::new(reaper::ExitEvents::new()?),
+            exits: Default::default(),
             leases: leases::LeaseMonitor::start()?,
             boot_id,
             snapshot_disk_mib: Arc::new(AtomicU64::new(0)),
@@ -675,12 +694,7 @@ impl Firecracker {
             limits,
             volume_io,
             fd_capacity: host::vm_fd_capacity()?,
-            metadata: SnapshotMetadata {
-                format_version: SNAPSHOT_FORMAT_VERSION.into(),
-                vmm: "firecracker".into(),
-                vmm_version: version,
-                cpu_model,
-            },
+            metadata,
             sleep_enabled: false,
             sleep_cpu_percent: SLEEP_CPU_PERCENT,
             sleep_copies_memory: false,
@@ -1991,8 +2005,12 @@ impl Vmm for Firecracker {
         self.retire_placement_at_or_below(id, generation)
     }
 
-    fn keep_sleeping_placement(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
-        self.keep_sleeper_after_reboot(id, generation)
+    fn keep_sleeping_placement(
+        &self,
+        id: Uuid,
+        kept: crate::KeptPlacement,
+    ) -> Result<bool, VmmError> {
+        self.keep_sleeper_after_reboot(id, kept)
     }
 
     fn supersede_placement(&self, id: Uuid) -> Result<(), VmmError> {
@@ -4608,8 +4626,21 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
 fn delete_jail_directory(dir: &Path) -> io::Result<()> {
     let tombstone = dir.with_extension("deleting");
     let parent = File::open(dir.parent().expect("VM directory has a parent"))?;
+    // The jails of template VMs are deleted here too.
+    #[cfg(test)]
+    let hosted = retained::hosted_lease_sandbox(dir).is_ok_and(|id| id.is_some());
+    #[cfg(test)]
+    if hosted {
+        sleep::checkpoint_test_fault("delete_stopped");
+    }
     match fs::rename(dir, &tombstone) {
-        Ok(()) => parent.sync_all()?,
+        Ok(()) => {
+            parent.sync_all()?;
+            #[cfg(test)]
+            if hosted {
+                sleep::checkpoint_test_fault("delete_renamed");
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }

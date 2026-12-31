@@ -249,9 +249,8 @@ for that boot. A request waiting for wake can hold for up to 30 seconds,
 with at most eight holds per sandbox and 64 per host. While sleep is
 enabled, upload bodies are limited separately: 64 per host, and for each sandbox
 the running plus waiting operations its guest accepts. After a host
-reboot, saved memory is not used. A hosted sandbox stays asleep and keeps its ID.
-Requests get a retryable 503 with reason `waiting_for_boot_confirmation` until
-the placement is confirmed. After that the next request starts it from disk. A
+reboot, saved memory is not used. See
+[After a server reboot](#after-a-server-reboot) for hosted sandboxes. A
 standalone sandbox never starts from disk by itself. Commands, file requests and
 wakes return 409 until its owner sends `"allow_memory_loss":true`. If the saved memory cannot be read for 20
 seconds, wake treats it as lost. A check that starts more than five minutes after
@@ -260,6 +259,49 @@ the image. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or
 `PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
+
+### After a server reboot
+
+Hosted sandboxes keep their IDs and files. One that was asleep stays asleep. One
+that was awake counts as asleep, also on a server where sleep is off. Nothing
+starts by itself: the next request starts the sandbox from its disk, with a higher
+`boot` and the usual `paperplanes-wake-reason`. Programs and memory from before
+the reboot are gone. A sandbox whose lease ended during the reboot is expired, and
+one that had stopped before stays stopped.
+
+A sandbox may only start here if it was not started on another server meanwhile.
+Only a signed [placement order](../contracts/runtime-api/hosted-placement-v1/README.md)
+can do that, so the rule depends on the control plane:
+
+- It never sent this server an order. The runtime then keeps its sandboxes by
+  itself, within seconds after the start. Until then a request gets the 503 below.
+- It sent at least one valid order. From then on every reboot needs a signed
+  confirmation for each sandbox. Requests get a retryable 503 with reason
+  `waiting_for_boot_confirmation` until it arrives.
+
+Runtimes before 0.1.0-alpha.28 always wait, and archive the disk of a sandbox that
+was awake. If such a server rebooted before its upgrade, sleeping sandboxes work
+again after the upgrade. Those that were awake stay `stopped`: requests get a 404,
+and the disk stays on the server until the sandbox is deleted, or until
+[disk release](hosted-runtime.md#finished-sandbox-disks) removes it if that is on.
+
+#### Files of a sandbox that stays stopped
+
+Its disk counts against the free space and `retained_disk_limit_mib`. Delete the
+sandbox to remove the disk. To copy files off it first, mount it read-only as root
+on the server. `ID` is the sandbox ID, and the retained folder is on the sandbox
+volume, usually `/var/lib/paperplanes-sandboxes`:
+
+```sh
+sudo mkdir -p /mnt/old
+sudo mount -o ro,noload,loop /var/lib/paperplanes-sandboxes/retained/ID/root/rootfs-upper.ext4 /mnt/old
+# copy what you need, then
+sudo umount /mnt/old
+```
+
+Files that the sandbox changed or added are in `/mnt/old/upper`. Files that come from
+the image are not on this disk. Do not mount it writable or move it while the sandbox
+exists.
 
 ### Recovery during wake
 
@@ -293,7 +335,7 @@ The table covers a standalone node restart. Other events behave as follows:
 | Hosted node restart | The VM stops. Wake loads the checkpoint again | The VM stops. The memory is lost and wake starts from disk |
 | Firecracker exits | Wake loads the checkpoint again | The memory is lost. Wake starts from disk under the memory-loss rules |
 | Guest never acknowledges wake | Not applicable | Once three tries have failed, a wake that allows memory loss stops the VM and the next one starts from disk. Without that consent the VM stays and wake asks for it |
-| Host reboot | Hosted sandboxes wait for placement confirmation, stay asleep, and then start from disk. Standalone sandboxes start from disk with consent | Same |
+| Host reboot | Hosted sandboxes stay asleep and start from disk at their next request, [once they may](#after-a-server-reboot). Standalone sandboxes start from disk with consent | Same |
 | Upgrade hold | New wakes wait for the upgrade to finish | The upgrade waits for the wake to finish |
 | Lease renewal | The wake continues with the new lease | Same |
 

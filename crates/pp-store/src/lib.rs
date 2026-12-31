@@ -1,5 +1,6 @@
 //! SQLite persistence for the self-hosted runtime.
 
+mod boot_confirmation;
 mod hosted;
 mod hosted_data;
 mod hosted_placement;

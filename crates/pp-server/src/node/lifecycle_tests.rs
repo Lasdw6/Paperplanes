@@ -47,7 +47,7 @@ enum FixtureSleepSupport {
 #[derive(Default)]
 pub(crate) struct IdleSleepFixture {
     sleep_support: FixtureSleepSupport,
-    operations: Mutex<Option<Vec<String>>>,
+    pub(crate) operations: Mutex<Option<Vec<String>>>,
     upload_busy: AtomicBool,
     reported_upload_busy: AtomicUsize,
     snapshots: Mutex<HashMap<Uuid, pp_api::StateSnapshot>>,
@@ -92,6 +92,9 @@ pub(crate) struct IdleSleepFixture {
     backup_policy: Mutex<Option<backup::Policy>>,
     fail_begin: AtomicBool,
     fail_after_commit: AtomicBool,
+    /// Runs once after the node kept a sleeping placement, before its answer.
+    pub(crate) after_keep: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) placement_boot: AtomicBool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -490,9 +493,23 @@ impl Vmm for TestVmm {
         self.idle_sleep.is_some()
     }
 
-    fn keep_sleeping_placement(&self, id: Uuid, _generation: u64) -> Result<bool, VmmError> {
+    fn keep_sleeping_placement(
+        &self,
+        id: Uuid,
+        _kept: pp_vmm::KeptPlacement,
+    ) -> Result<bool, VmmError> {
         let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
-        Ok(fixture.parked.lock().unwrap().contains_key(&id))
+        let kept = fixture.parked.lock().unwrap().contains_key(&id);
+        if let Some(after) = fixture.after_keep.lock().unwrap().take() {
+            after();
+        }
+        Ok(kept)
+    }
+
+    fn placement_boot_id(&self) -> Option<Uuid> {
+        let fixture = self.idle_sleep.as_ref()?;
+        let known = fixture.placement_boot.load(Ordering::Acquire);
+        known.then(crate::machine_boot_id).flatten()
     }
 
     fn power_inventory(&self) -> Result<pp_vmm::PowerInventory, VmmError> {
@@ -3992,6 +4009,12 @@ async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
                 runtime.wake_hosted(&target, true),
                 Err(RuntimeError::Driver(VmmError::BootConfirmationRequired))
             ));
+            // From here on only the signed confirmation may move it.
+            runtime
+                .store()
+                .unwrap()
+                .require_boot_confirmation(&target.account_id, &target.host_id)
+                .unwrap();
             *retired.operations.lock().unwrap() = Some(Vec::new());
             let confirmed = runtime.confirm_placement(&target, boot);
             let operations = retired.operations.lock().unwrap().take().unwrap();
@@ -4147,6 +4170,136 @@ async fn a_standalone_sandbox_starts_from_disk_only_with_consent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_control_plane_that_sent_an_order_has_to_confirm_a_reboot() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    for ordered in [false, true] {
+        let target = create_idle_hosted_attempt(&fixture, format!("ordered-{ordered}")).await;
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || {
+            let boot = crate::machine_boot_id().unwrap();
+            runtime.sleep(target.sandbox_id, true).unwrap();
+            let earlier = Uuid::new_v4();
+            {
+                let store = runtime.store().unwrap();
+                if ordered {
+                    store
+                        .require_boot_confirmation(&target.account_id, &target.host_id)
+                        .unwrap();
+                }
+                store.confirm_placement(&target, earlier).unwrap();
+            }
+            runtime.confirm_unordered_placements().unwrap();
+            let store = runtime.read_store().unwrap();
+            let record = store.hosted_record(&target).unwrap().unwrap();
+            assert_eq!(record.boot_id, Some(if ordered { earlier } else { boot }));
+            assert_eq!(record.sandbox.state, hosted::SandboxState::Running);
+            drop(store);
+            // Nothing woke by itself.
+            assert_eq!(
+                runtime.power(target.sandbox_id).unwrap().power,
+                pp_api::power::SleepState::Asleep
+            );
+            if ordered {
+                assert!(matches!(
+                    runtime.wake_hosted(&target, true),
+                    Err(RuntimeError::Driver(VmmError::BootConfirmationRequired))
+                ));
+            } else {
+                runtime.wake_hosted(&target, true).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_needs_no_confirmation_from_a_control_plane_without_orders() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            on_stop: true,
+            hosted: true,
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let id = target.sandbox_id;
+    spawn_blocking(move || {
+        runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, Uuid::new_v4())
+            .unwrap();
+        let request = hosted::Delete {
+            target,
+            operation_id: "unordered-delete".into(),
+            originating_key_id: "key".into(),
+            budget: idle_request_budget(),
+        };
+        assert!(matches!(
+            runtime.hosted_delete(request).unwrap(),
+            hosted::DeleteOutcome::Absent { .. }
+        ));
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *fixture.control.events.lock().unwrap(),
+        [(id, "backup"), (id, "delete")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_that_a_power_cut_interrupted_is_not_undone_by_the_reboot() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let id = target.sandbox_id;
+        let earlier = Uuid::new_v4();
+        runtime.sleep(id, true).unwrap();
+        runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, earlier)
+            .unwrap();
+        let delete = || {
+            runtime.hosted_delete(hosted::Delete {
+                target: target.clone(),
+                operation_id: "interrupted".into(),
+                originating_key_id: "key".into(),
+                budget: idle_request_budget(),
+            })
+        };
+        // The node still has the sandbox when the power goes.
+        control.delete_busy.store(true, Ordering::Release);
+        delete().unwrap_err();
+        control.delete_busy.store(false, Ordering::Release);
+        assert!(control.parked.lock().unwrap().contains_key(&id));
+
+        for _ in 0..2 {
+            runtime.confirm_unordered_placements().unwrap();
+            let store = runtime.read_store().unwrap();
+            let record = store.hosted_record(&target).unwrap().unwrap();
+            assert_eq!(record.boot_id, Some(earlier));
+            drop(store);
+            runtime.wake_hosted(&target, true).unwrap_err();
+        }
+        assert!(control.parked.lock().unwrap().contains_key(&id));
+        assert!(matches!(
+            delete().unwrap(),
+            hosted::DeleteOutcome::Absent { .. }
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_sleeper_frees_its_slot_and_is_counted_once() {
     let fixture = IdleTestRuntime::with_profile_limit(
         None,
@@ -4223,6 +4376,11 @@ async fn hosted_delete_preserves_a_final_capture_owed_on_an_unconfirmed_boot() {
             originating_key_id: "key".into(),
             budget: idle_request_budget(),
         };
+        runtime
+            .store()
+            .unwrap()
+            .require_boot_confirmation(&target.account_id, &target.host_id)
+            .unwrap();
         assert!(matches!(
             runtime.hosted_delete(request.clone()),
             Err(RuntimeError::Driver(VmmError::BootConfirmationRequired))

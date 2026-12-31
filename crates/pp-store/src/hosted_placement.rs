@@ -375,6 +375,35 @@ impl Store {
         Ok(())
     }
 
+    /// Running sandboxes that were last confirmed in another boot, or never.
+    pub fn unconfirmed_placements(&self, boot: Uuid) -> Result<Vec<Target>, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(h.summary,'$.target') FROM hosted_sandboxes h
+                 JOIN sandboxes s ON s.account_id=h.runtime_account_id AND s.id=h.sandbox_id
+                 WHERE h.runtime_account_id=?1 AND h.boot_id IS NOT ?2
+                   AND json_extract(h.summary,'$.state')='running'
+                   AND s.ready=1 AND s.deleted=0 AND json_type(s.labels,'$.\"ppr.ignore\"') IS NULL",
+            )?
+            .query_map(params![self.account_id, boot], |row| {
+                super::hosted::deserialize_column(row, 0)
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// `confirm_placement` for a control plane that never sent an order.
+    pub fn confirm_unordered_placement(
+        &self,
+        target: &Target,
+        boot: Uuid,
+    ) -> Result<bool, StoreError> {
+        if self.boot_confirmation_required(&target.account_id, &target.host_id)? {
+            return Ok(false);
+        }
+        self.confirm_placement(target, boot)
+    }
+
     pub fn confirm_placement(&self, target: &Target, boot: Uuid) -> Result<bool, StoreError> {
         Ok(self.db.execute(
             "UPDATE hosted_sandboxes SET boot_id=?4 WHERE runtime_account_id=?1 AND sandbox_id=?2

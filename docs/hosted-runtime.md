@@ -226,7 +226,8 @@ would wake a held sandbox receive a retryable response. Keep enough lease
 and checkpoint time for verification. Expired leases are retired once the
 hold is released. If saved memory expires during verification, the upgrade
 rolls back and reports the affected sandbox. A host reboot before commit
-also rolls back. Hosted wakes then require placement confirmation. Resolve
+also rolls back. Hosted wakes then follow the rules for
+[a server reboot](sleep-wake.md#after-a-server-reboot). Resolve
 an incompatible checkpoint while the runtime is online. A hosted cutover
 can interrupt host API service.
 

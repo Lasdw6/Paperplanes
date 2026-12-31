@@ -508,6 +508,16 @@ fn placement_journals(
     }))
 }
 
+/// Whether the last launch of this sandbox finished and still counts. A sandbox
+/// that was never placed by an order has no journal.
+pub(super) fn launch_stands(state: &Path, id: Uuid) -> io::Result<bool> {
+    match read_json::<Launch>(&state.join(format!("placement-{id}.json"))) {
+        Ok(saved) => Ok(!saved.fenced && saved.ready_at_ms.is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn prune_deleted_journals(state: &Path, boot: Uuid) -> io::Result<()> {
     for entry in placement_journals(state)? {
         let (id, path) = entry?;

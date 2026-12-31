@@ -53,6 +53,15 @@ fn authorize<T: DeserializeOwned>(
     {
         return Err(denied());
     }
+    // From the first valid order on, this server waits for a confirmation after each
+    // reboot. That must be on disk before the control plane can rely on an answer.
+    let known = store.boot_confirmation_required(&enrollment.account_id, &enrollment.host_id)?;
+    drop(store);
+    if !known {
+        runtime
+            .store()?
+            .require_boot_confirmation(&enrollment.account_id, &enrollment.host_id)?;
+    }
     let Some(boot_id) = runtime.placement_boot_id() else {
         return Err(RuntimeError::Backup(pp_api::BackupError::Busy));
     };

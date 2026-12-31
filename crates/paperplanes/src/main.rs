@@ -538,6 +538,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         shutdown().await;
+                        shutdown_vmm.keep_exits_for_next_start();
                         if let Some(backup) = backup {
                             backup.stop();
                         }
