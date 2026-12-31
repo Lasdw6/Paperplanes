@@ -1793,7 +1793,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
         CAPTURE_TIME_USED, CHANGE_LOADED_IMAGE, Capture, HOLD_SAVED_SOURCE, LAST_CAPTURE,
         PAUSE_SAVE_TEST, SaveTestGate,
     };
-    use pp_api::power::SleepState;
+    use pp_api::power::{IdleSleepRefusal, SleepState};
 
     let captured = || LAST_CAPTURE.with(|value| value.take());
     let fixture = Fixture::from_env();
@@ -1903,7 +1903,19 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
                         release: proceed,
                     })
                 });
-                node.idle_sleep(cold, sleep_policy(), attempt)
+                // Only an attempt that reaches the save tests this.
+                let deadline = Instant::now() + Duration::from_secs(35);
+                loop {
+                    let result = node.idle_sleep(cold, sleep_policy(), attempt);
+                    let busy = matches!(
+                        result,
+                        Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
+                    );
+                    if !busy || Instant::now() > deadline {
+                        break result;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
             });
             saving.recv_timeout(Duration::from_secs(40)).unwrap();
             if swap {
