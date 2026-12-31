@@ -305,6 +305,9 @@ case "${1:-}" in
     start) start_runtime ;;
     close-profiles) close_profiles ;;
     retire-probe) retire_probe ;;
+    # Pilot asks this before it changes the server. A release that knows it can stage a runtime
+    # next to a proxy that Pilot installed.
+    managed-address) ;;
     sandboxes) count_sandboxes ;;
     drain) drain_runtime "$2" ;;
     clear-disk) clear_disk "$2" ;;
