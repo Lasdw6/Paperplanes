@@ -2141,6 +2141,7 @@ mod tests {
             recovered_internal: false,
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
+            on_wake: Default::default(),
         })
     }
 

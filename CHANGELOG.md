@@ -6,6 +6,9 @@
   address, with `POST /data/v1/sandboxes/{id}/sleep` and `/wake`. Repeating either
   is safe. The SDKs have `sleep()` and `wake()`, and the CLI has `ppr sleep` and
   `ppr wake`.
+- A sandbox can run a command after every wake. Set `on_wake` when you create it or
+  in its profile. The command knows whether the sandbox kept its memory or started
+  from disk, and its result shows in the sandbox's power status.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.

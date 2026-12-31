@@ -125,6 +125,8 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         policy: pp_profile::SleepPolicy,
         attempt: pp_vmm::IdleSleepAttempt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_wake: Option<pp_profile::OnWake>,
     },
     CancelIdleSleep {
         id: Uuid,
@@ -137,6 +139,8 @@ pub(crate) enum NodeRequest {
     Sleep {
         id: Uuid,
         policy: pp_profile::SleepPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_wake: Option<pp_profile::OnWake>,
     },
     Wake {
         id: Uuid,
@@ -1451,7 +1455,14 @@ pub(crate) fn apply(
         NodeRequest::SetPaused { id, paused: true } => vmm.pause(id)?,
         NodeRequest::SetPaused { id, paused: false } => vmm.resume(id)?,
         NodeRequest::SleepSupported => return Ok(NodeReply::SleepSupported(vmm.sleep_available())),
-        NodeRequest::Sleep { id, policy } => vmm.sleep(id, policy)?,
+        NodeRequest::Sleep {
+            id,
+            policy,
+            on_wake,
+        } => {
+            vmm.set_on_wake(id, on_wake)?;
+            vmm.sleep(id, policy)?;
+        }
         NodeRequest::BeginIdleSleep => {
             return Ok(NodeReply::SleepSupported(vmm.begin_idle_sleep()));
         }
@@ -1459,7 +1470,11 @@ pub(crate) fn apply(
             id,
             policy,
             attempt,
-        } => vmm.idle_sleep(id, policy, attempt)?,
+            on_wake,
+        } => {
+            vmm.set_on_wake(id, on_wake)?;
+            vmm.idle_sleep(id, policy, attempt)?;
+        }
         NodeRequest::CancelIdleSleep {
             id,
             attempt,

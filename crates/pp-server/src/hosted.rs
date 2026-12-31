@@ -583,6 +583,7 @@ async fn features(
     let mut capabilities = vec!["backup_self_test", "sandbox_types"];
     if supported {
         capabilities.insert(1, "sandbox_sleep_wake");
+        capabilities.push("sandbox_on_wake");
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
@@ -650,7 +651,10 @@ async fn sleep(
             .app
             .mutate(move |runtime| {
                 runtime.hosted_get(&request.target)?;
-                runtime.sleep(request.target.sandbox_id, true)
+                let mut power = runtime.sleep(request.target.sandbox_id, true)?;
+                // Only the list reports it, to clients that ask.
+                power.on_wake = None;
+                Ok(power)
             })
             .await?,
     ))
@@ -784,6 +788,7 @@ async fn list(
     input: Payload<wire::List>,
 ) -> HostedResponse<serde_json::Value> {
     let include_power = query_flag(query.as_deref(), "power=1");
+    let include_on_wake = include_power && query_flag(query.as_deref(), "on_wake=1");
     let include_release = query.as_deref() == Some("disk_released=1")
         || (include_power && query_flag(query.as_deref(), "disk_released=1"));
     let request = payload(&state.lifecycle, &headers, input)?;
@@ -839,7 +844,10 @@ async fn list(
                             }
                             if include_power && runtime.sleep_enabled() {
                                 match runtime.power(*id) {
-                                    Ok(power) => {
+                                    Ok(mut power) => {
+                                        if !include_on_wake {
+                                            power.on_wake = None;
+                                        }
                                         let value = serde_json::to_value(power)
                                             .map_err(pp_store::StoreError::from)?;
                                         if let (Some(item), serde_json::Value::Object(power)) =

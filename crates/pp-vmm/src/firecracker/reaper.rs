@@ -144,7 +144,8 @@ impl Firecracker {
         if machine.sleep_state().is_some() {
             return self.expire_sleep(machine);
         }
-        self.reap_exit(machine)
+        let on_wake = self.retry_on_wake(machine);
+        Ok(self.reap_exit(machine)? || on_wake)
     }
 
     fn reap_exit(&self, machine: &Arc<Machine>) -> Result<bool, VmmError> {

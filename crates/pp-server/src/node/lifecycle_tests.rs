@@ -68,6 +68,7 @@ pub(crate) struct IdleSleepFixture {
     hold: Mutex<Option<IdleSleepGate>>,
     pub(crate) explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
     in_use: AtomicBool,
+    pub(crate) wake_output: Mutex<HashMap<Uuid, pp_api::power::OnWakeRun>>,
     pub(crate) lost_memory: Mutex<std::collections::HashSet<Uuid>>,
     disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
     waking: Mutex<std::collections::HashSet<Uuid>>,
@@ -80,6 +81,7 @@ pub(crate) struct IdleSleepFixture {
     retired: Mutex<std::collections::HashSet<Uuid>>,
     waiter: tokio::sync::Notify,
     cancelled: Mutex<HashMap<Uuid, u64>>,
+    on_wake: Mutex<HashMap<Uuid, Option<pp_profile::OnWake>>>,
     cancellation: tokio::sync::Notify,
     pub(crate) parked: Mutex<HashMap<Uuid, u64>>,
     park_epoch: std::sync::atomic::AtomicU64,
@@ -410,6 +412,13 @@ impl Vmm for TestVmm {
         Ok(())
     }
 
+    fn set_on_wake(&self, id: Uuid, command: Option<pp_profile::OnWake>) -> Result<(), VmmError> {
+        if let Some(fixture) = self.idle_sleep.as_ref() {
+            fixture.on_wake.lock().unwrap().insert(id, command);
+        }
+        Ok(())
+    }
+
     fn sleep(&self, id: Uuid, _: pp_profile::SleepPolicy) -> Result<(), VmmError> {
         let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
         let started = pp_vmm::create_clock_us();
@@ -591,6 +600,7 @@ impl Vmm for TestVmm {
                 pause_ms: 0,
                 parked_at_ms,
                 waiting_for_boot_confirmation: false,
+                on_wake: fixture.wake_output.lock().unwrap().get(&id).cloned(),
             });
         }
         if self.accepted_disk_wake.is_none() {
@@ -605,6 +615,7 @@ impl Vmm for TestVmm {
             pause_ms: 0,
             parked_at_ms: None,
             waiting_for_boot_confirmation: false,
+            on_wake: None,
         })
     }
 
@@ -1170,6 +1181,7 @@ async fn reattached_pause_degrades_health_only_for_a_running_catalog_entry() {
         let request = CreateSandbox {
             profile_id: profile.id.clone(),
             labels: Default::default(),
+            on_wake: None,
         };
         let runtime = Runtime::new(
             Store::in_memory("reattached-pause").unwrap(),
@@ -2193,6 +2205,7 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
     let request = CreateSandbox {
         profile_id: profile.id.clone(),
         labels: Default::default(),
+        on_wake: None,
     };
     let runtime = spawn_blocking({
         let profile = profile.clone();
@@ -2326,6 +2339,7 @@ async fn check_expired_create(started_before_cleanup: bool) {
         let request = CreateSandbox {
             profile_id: profile.id.clone(),
             labels: Default::default(),
+            on_wake: None,
         };
         let mut node = client(address);
         node.create_window = Duration::from_millis(250);
@@ -2383,7 +2397,7 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
     spawn_blocking(move || {
         let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
         profile.start = StartMode::Warm { pool_size: None, warmup: Vec::new() };
-        let request = CreateSandbox { profile_id: profile.id.clone(), labels: Default::default() };
+        let request = CreateSandbox { profile_id: profile.id.clone(), labels: Default::default(), on_wake: None };
         let runtime = Runtime::new(
             Store::in_memory("warm-template-cleanup").unwrap(), &[profile],
             Some(client(address)), NonZeroU32::MIN,
@@ -2434,6 +2448,7 @@ async fn reconciliation_overlaps_deletes_and_preserves_capacity_until_cleanup() 
         let request = CreateSandbox {
             profile_id: profile.id.clone(),
             labels: Default::default(),
+            on_wake: None,
         };
         let mut store = Store::in_memory("continue-reconciliation").unwrap();
         store
@@ -2553,6 +2568,7 @@ async fn reconciliation_rechecks_a_sandbox_that_woke_during_inventory() {
         let request = CreateSandbox {
             profile_id: profile.id.clone(),
             labels: Default::default(),
+            on_wake: None,
         };
         let runtime = Runtime::new(
             Store::in_memory("inventory-race").unwrap(),
@@ -2595,6 +2611,7 @@ async fn reconciliation_preserves_owned_creates_and_keyed_replays() {
         let request = CreateSandbox {
             profile_id: profile.id.clone(),
             labels: Default::default(),
+            on_wake: None,
         };
         let runtime = Runtime::new(
             Store::in_memory("unpublished").unwrap(),
@@ -2808,7 +2825,11 @@ async fn idle_sleep_runtime_restarts_tracks_requests_and_bypasses_a_slow_probe()
     let (state, oldest, newer, disabled) = thread::spawn(move || {
         let state = open();
         let create = |profile_id: String, labels| {
-            let request = CreateSandbox { profile_id, labels };
+            let request = CreateSandbox {
+                profile_id,
+                labels,
+                on_wake: None,
+            };
             let CreateOutcome::Ready(sandbox, _) = state
                 .runtime
                 .create(&request, None, Instant::now(), Instant::now())
@@ -2825,6 +2846,7 @@ async fn idle_sleep_runtime_restarts_tracks_requests_and_bypasses_a_slow_probe()
         let extra = CreateSandbox {
             profile_id: profile,
             labels: Default::default(),
+            on_wake: None,
         };
         assert!(matches!(
             state
@@ -3061,6 +3083,7 @@ impl IdleTestRuntime {
                     &CreateSandbox {
                         profile_id,
                         labels: Default::default(),
+                        on_wake: None,
                     },
                     None,
                     Instant::now(),
@@ -3237,6 +3260,85 @@ async fn idle_guest_wakes_after_a_lost_sleep_response() {
         StatusCode::OK
     );
     assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_sleep_sends_the_command_from_create() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let create = |key: &'static str, on_wake: serde_json::Value| {
+        let app = crate::v0_router(fixture.state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        let mut body = serde_json::json!({ "profile_id": fixture.profile_id });
+        if !on_wake.is_null() {
+            body["on_wake"] = on_wake;
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v0/sandboxes")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (status, body["id"].as_str().map(|id| id.parse().unwrap()))
+        }
+    };
+    let command = serde_json::json!({"argv": ["/bin/refresh"], "wait_ms": 250});
+    let (status, id) = create("same", command.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: Uuid = id.unwrap();
+    assert_eq!(create("same", command).await.1, Some(id));
+    assert_eq!(
+        create("same", serde_json::Value::Null).await.0,
+        StatusCode::CONFLICT
+    );
+    for invalid in [
+        serde_json::json!({"argv": []}),
+        serde_json::json!({"argv": ["sh"], "wait_ms": 10_001}),
+        serde_json::json!({"argv": ["sh"], "shell": true}),
+    ] {
+        assert_eq!(create("bad", invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+    let expected = Some(pp_profile::OnWake {
+        argv: vec!["/bin/refresh".into()],
+        timeout_ms: 30_000,
+        wait_ms: 250,
+    });
+    fixture.run(fixture.claim().await).await.unwrap();
+    assert_eq!(
+        fixture.control.on_wake.lock().unwrap().remove(&id),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        fixture.call("GET", id, "/files?path=/test").await.unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.call("POST", id, "/sleep").await.unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.control.on_wake.lock().unwrap().remove(&id),
+        Some(expected)
+    );
+    let plain = fixture.create().await;
+    assert_eq!(
+        fixture.call("POST", plain, "/sleep").await.unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.control.on_wake.lock().unwrap().remove(&plain),
+        Some(None)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4963,10 +5065,16 @@ async fn background_expiry_after_restart_waits_for_backup_policy() {
         .await;
         let id = target.sandbox_id;
         if sleeping {
-            spawn_blocking(move || client(address).call(NodeRequest::Sleep { id, policy }))
-                .await
-                .unwrap()
-                .unwrap();
+            spawn_blocking(move || {
+                client(address).call(NodeRequest::Sleep {
+                    id,
+                    policy,
+                    on_wake: None,
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
             assert!(control.parked.lock().unwrap().contains_key(&id));
             fs::write(&hold, b"cutover").unwrap();
         } else {

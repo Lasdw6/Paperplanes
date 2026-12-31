@@ -142,6 +142,7 @@ impl TypeSpec {
         profile.start = StartMode::Cold;
         profile.lifecycle = Lifecycle::Delete;
         profile.sleep = None;
+        profile.on_wake = None;
         // Public type admission applies max_per_server across all revisions.
         // The node's disk share uses the server density, independent of this cap.
         profile.admission.max_per_node = limit;

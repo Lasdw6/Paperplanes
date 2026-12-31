@@ -440,3 +440,61 @@ following from the repository root as a user with sudo access.
 ```sh
 sudo --preserve-env=PP_TEST_SLEEP_KVM_DIR,PP_WARM_POOL_TEST_JAILER,PP_WARM_POOL_TEST_FIRECRACKER,PP_TEST_SLEEP_WRITER,PP_TEST_RUNTIME_BINARY,PP_TEST_SLEEP_CANDIDATE,PP_TEST_SLEEP_INCOMPATIBLE unshare --mount --propagation private env PP_TEST_SLEEP_REQUIRE_KVM=1 PYTHONPATH=install python3 -B -m unittest -v test_host_ops.CutoverTest -k executor_
 ```
+
+## Run a command after every wake
+
+Set `on_wake` in a create request or in a profile. It runs after every wake, and
+not after the first start. Use it to refresh what goes stale while a sandbox
+sleeps, such as connections, tokens and caches, or to start services again after a
+start from disk.
+
+```json
+{
+  "profile_id": "agent",
+  "on_wake": {
+    "argv": ["/bin/sh", "-c", "/root/after-wake.sh"],
+    "timeout_ms": 30000,
+    "wait_ms": 5000
+  }
+}
+```
+
+The command runs as root, like any command sent to the sandbox. It gets two
+variables:
+
+- `PAPERPLANES_WAKE` is `memory` if the sandbox kept its memory, and `disk` if it
+  started from its disk. After `disk`, no process from before is running.
+- `PAPERPLANES_BOOT` is the boot number, which grows with each start from disk.
+
+`argv` names a program and its arguments, and no shell reads it. It can hold up to
+64 arguments and 8 KiB. The image needs the `env` program, which practically every
+image has.
+
+Requests wait for the command, but at most `wait_ms`: 5 seconds by default, 10
+seconds at most, and 0 to not wait. Then they run beside it. A request never uses
+up its own time to start by waiting. The wake call itself returns at once. The
+command is stopped after `timeout_ms`: 30 seconds by default, 5 minutes at most.
+
+The command counts as a running command, so the sandbox stays awake until it ends.
+A process it leaves behind counts as background work, which keeps the sandbox awake
+unless `allow_background` is set.
+
+`GET /v0/sandboxes/{id}/power` shows the last run under `on_wake`: its `status`,
+`source`, `boot`, `exit_code`, `duration_ms` and the last 4 KiB of its output. A
+command that fails does not fail the wake. The status is one of:
+
+- `pending` or `running`
+- `succeeded`, for exit code 0
+- `failed`, for any other exit code or if it could not start
+- `timed_out`
+- `interrupted`, if the server stopped while it ran
+
+The command starts at most once for each wake. If the server stops before the
+command started, it starts when the server is back. If the server stops while it
+runs, it may have finished, and it is not run again.
+
+A sandbox keeps the command it was created with. A changed profile applies to new
+sandboxes. One restored from a snapshot gets its profile's command. A command
+applies from the next sleep, so a sandbox that already slept when the server was
+upgraded wakes without it. Hosted clients see the result in lists requested with
+`power=1&on_wake=1`, from servers that report `sandbox_on_wake`.
