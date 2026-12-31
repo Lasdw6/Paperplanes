@@ -1,5 +1,6 @@
 mod admission;
 mod crowd;
+mod disk_sleep;
 mod on_wake;
 mod placement;
 mod reboot;

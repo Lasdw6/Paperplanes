@@ -84,6 +84,40 @@ uses the wake path. Standalone data
 requests can restore memory automatically. Starting a standalone sandbox
 from disk still requires an explicit wake with consent.
 
+### Settings and limits
+
+Set these per profile with `sleep` and `on_wake`, or per sandbox type with
+[the second type spec](../contracts/runtime-api/sandbox-types/v2/README.md). A type's
+settings replace the profile's. They apply to new sandboxes. A sandbox keeps the
+settings it was created with.
+
+| Setting | Values | Default | Where |
+| --- | --- | --- | --- |
+| Sleep on or off | | off | profile, type |
+| Idle time before sleep, `idle_seconds` | types: 1 minute to 1 day | none | profile, type |
+| Keep the memory, `keep_memory` | yes or no | yes | type |
+| Longest time that saved memory is kept, `max_sleep_seconds` | types: 1 minute to 1 day | none | profile, type |
+| Sleep despite background work, `allow_background` | yes or no | no | profile, type |
+| Sleep despite open connections, `allow_connections` | yes or no | no | profile, type |
+| [Command after a wake](#run-a-command-after-every-wake), `on_wake` | up to 5 minutes, requests wait at most 10 seconds | none | profile, type, sandbox |
+| CPU use that keeps a sandbox awake, `PP_NODE_SLEEP_CPU_PERCENT` | up to 100% of one CPU | 20% | server |
+
+**The CPU rule.** By default, a job that steadily uses 25% of one CPU keeps its sandbox
+awake, and one that uses 15% does not. The rule looks at CPU use only. A background
+process, a running command or an open connection keeps the sandbox awake whatever it
+uses, unless the setting above allows it.
+
+**Without saved memory.** With `keep_memory` off, sleep flushes the disk and ends the
+VM. The same checks decide whether the sandbox may sleep. It needs no disk space for
+memory, any memory size can sleep, and the sleep has no time limit of its own. Each
+wake starts from the disk with a higher boot number and the reason
+`memory_not_kept`, and needs no consent. Programs get no signal to shut down, as when
+a machine loses power, so they must be able to start again from what is on the disk.
+Use `on_wake` to start them. A server that is rolled back to an older release keeps
+the memory again.
+
+The lease keeps running in both cases, and a sandbox is retired when it ends.
+
 ### Many sandboxes at once
 
 - Two sandboxes can wake at the same time. The others get a slot in the order in
@@ -105,8 +139,10 @@ from disk still requires an explicit wake with consent.
 for automatic sleeps, wakes observed by the scheduler and refusals by reason.
 Health also shows whether the support check is starting, ready, or disabled.
 Restart the API if the node gains sleep support after reporting sleep disabled.
-Saved memory is discarded after `max_sleep_seconds`. After that, a standalone
-sandbox can start from disk once its owner accepts memory loss.
+Saved memory is discarded after `max_sleep_seconds`. The sandbox then shows as
+`wake_failed`, keeps its disk and does not run. The next request starts a hosted
+sandbox from disk. A standalone sandbox can start from disk once its owner accepts
+memory loss.
 
 On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `POST /v0/sandboxes/{id}/wake` with `{"allow_memory_loss":false}`, and
@@ -356,7 +392,7 @@ you repair it.
 
 These guests use a full capture:
 
-- warm-template clones, until they have slept and woken once
+- warm-template clones, until they have slept and woken once ([why](#the-first-sleep-of-a-clone))
 - guests with host swap
 - the first sleep of each VM after a runtime restart, unless the VM starts
   after the restart
@@ -369,6 +405,23 @@ The 3 GiB limit works around Firecracker 1.14.1. On x86 a larger guest has two
 memory slots. If the first slot ends with untouched pages, a partial save
 writes the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
 ([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)).
+
+#### The first sleep of a clone
+
+A sandbox started from a warm template saves all its memory on its first sleep, and
+not only what differs from the template. Firecracker 1.14.1 finds the pages to save
+by asking the kernel which ones are in memory. All clones share one template file and
+its cached pages, so nearly every page counts, whether the sandbox changed it or not.
+Two ways around that were rejected:
+
+- A copy of the template for each sandbox loses the shared cache. Starts get slower
+  and use more memory.
+- Letting the VM process own the shared file, so that the kernel answers differently,
+  would let one sandbox's VM process change the memory that others start from.
+
+It would be safe if Firecracker could save the VM state without writing memory, and
+the runtime then found the changed pages itself. That needs a change to Firecracker.
+Zeroes are still left out of the first image, and later sleeps save only changes.
 
 Both kinds of capture then deallocate blocks after confirming every byte in the
 block is zero. This step only saves space. It stops when the remaining pause

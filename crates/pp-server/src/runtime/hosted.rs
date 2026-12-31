@@ -356,7 +356,9 @@ impl Runtime {
         } else {
             None
         };
+        let mut type_sleep = None;
         let (policy, profile, max_per_node, versioned) = if let Some(selection) = selection {
+            type_sleep = Some(selection.sleep);
             (
                 Some(selection.lease),
                 Some(selection.profile),
@@ -405,7 +407,8 @@ impl Runtime {
             state: SandboxState::Running,
             labels: request.metadata.clone(),
             created_at_ms: now,
-        })?;
+        })?
+        .with_type_sleep(type_sleep);
         let lease_seconds = policy.as_ref().map_or(0, |policy| {
             request.timeout_seconds.unwrap_or(policy.default_seconds)
         });

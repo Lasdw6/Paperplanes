@@ -362,6 +362,8 @@ fn sleep_lock_in_turn<'a, T>(
 }
 
 const MAX_CAPTURE_PAUSE: Duration = Duration::from_secs(120);
+// A sandbox that sleeps without its memory is paused only to record that.
+const DISK_ONLY_PAUSE: Duration = Duration::from_secs(5);
 // A checkpoint that stays unreadable for this long is treated as lost.
 const MAX_UNREADABLE_MS: u64 = 20_000;
 // A check that starts this long after the last failure belongs to a separate
@@ -706,6 +708,10 @@ pub(super) struct Journal {
         skip_serializing_if = "Option::is_none"
     )]
     on_wake: Option<on_wake::SavedCommand>,
+    // The sandbox sleeps without its memory by choice, so nobody has to accept
+    // the loss again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    memory_dropped: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -2682,8 +2688,14 @@ impl Firecracker {
             boot: journal.as_ref().map_or(1, |journal| journal.boot),
             power: vm.sleep_state().unwrap_or(SleepState::Awake),
             wake_reason: journal.as_ref().and_then(|journal| {
-                (journal.cold_boot() == Some(journal.boot))
-                    .then(|| "memory_checkpoint_unavailable".into())
+                (journal.cold_boot() == Some(journal.boot)).then(|| {
+                    if journal.memory_dropped {
+                        "memory_not_kept"
+                    } else {
+                        "memory_checkpoint_unavailable"
+                    }
+                    .into()
+                })
             }),
             pause_ms: journal.as_ref().map_or(0, |journal| journal.pause_ms),
             snapshot_bytes: journal
@@ -2994,7 +3006,8 @@ impl Firecracker {
         let peak = budget.sandbox_peak(&vm.record.config.resources);
         let save_limit = sandbox_write_limit(write_limit, peak);
         let full_pause = capture_pause_budget(image_mib, save_limit, read_limit);
-        if full_pause > MAX_CAPTURE_PAUSE && vm.capture_plan().0 == Capture::Full {
+        let keep_memory = !vm.sleep_drops_memory.load(Ordering::Acquire);
+        if keep_memory && full_pause > MAX_CAPTURE_PAUSE && vm.capture_plan().0 == Capture::Full {
             tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "save_too_slow", image_mib, save_limit, read_limit, "sleep refused");
             return Err(VmmError::SleepTooSlow { mib: image_mib });
         }
@@ -3106,7 +3119,7 @@ impl Firecracker {
                 }
             })
         };
-        if automatic.is_some() {
+        if automatic.is_some() && keep_memory {
             self.check_idle_capture(vm, automatic, true)?;
             let mut writer = self.idle_writer()?;
             plan_capture(&mut writer)?;
@@ -3177,12 +3190,15 @@ impl Firecracker {
             sampled
         };
         self.check_idle_capture(vm, automatic, true)?;
-        let mut writer = if automatic.is_some() {
-            self.idle_writer()?
+        // Without an image to write, there is nothing to wait for.
+        let mut writer = if !keep_memory {
+            None
+        } else if automatic.is_some() {
+            Some(self.idle_writer()?)
         } else {
             let turn = self.save_queue.join(vm.record.id);
             let deadline = Instant::now() + SLEEP_OPERATION_WAIT;
-            sleep_lock_in_turn(
+            let writer = sleep_lock_in_turn(
                 &self.sleep_writer,
                 deadline,
                 || turn.is_next(),
@@ -3192,15 +3208,26 @@ impl Firecracker {
                 // Other sandboxes are still saving. This one is not in use.
                 VmmError::SleepBusy if Instant::now() >= deadline => VmmError::SleepStorageBusy,
                 error => error,
-            })?
+            })?;
+            Some(writer)
         };
         let CapturePlan {
             capture: planned,
             save_mib,
             pause: pause_budget,
             ..
-        } = plan_capture(&mut writer)?;
-        let _disk = self.reserve_sleep_disk(vm).map_err(space_error)?;
+        } = match &mut writer {
+            Some(writer) => plan_capture(writer)?,
+            None => CapturePlan {
+                capture: Capture::Fresh,
+                save_mib: 0,
+                abort: Duration::ZERO,
+                pause: DISK_ONLY_PAUSE,
+            },
+        };
+        let _disk = keep_memory
+            .then(|| self.reserve_sleep_disk(vm).map_err(space_error))
+            .transpose()?;
         let compatibility = self
             .sleep_compatibility(vm, Some(DENSE_CHECKPOINT_FORMAT))
             .map_err(driver_error)?;
@@ -3223,7 +3250,12 @@ impl Firecracker {
             original_disk_mib: Some(vm.reserved_disk_mib.load(Ordering::Acquire)),
             state_bytes: 0,
             boot,
-            asleep_until_ms: now.saturating_add(u64::from(policy.max_sleep_seconds.get()) * 1000),
+            // Only saved memory expires.
+            asleep_until_ms: if keep_memory {
+                now.saturating_add(u64::from(policy.max_sleep_seconds.get()) * 1000)
+            } else {
+                u64::MAX
+            },
             digests: None,
             parked_at_ms: previous.as_ref().and_then(|journal| journal.parked_at_ms),
             lease,
@@ -3233,11 +3265,13 @@ impl Firecracker {
             guest_wake_attempts: 0,
             cold_boot: previous.as_ref().and_then(Journal::cold_boot),
             on_wake: vm.command_for_sleep(previous.as_ref())?,
+            memory_dropped: !keep_memory,
         };
         // Reserve a synced awake record before pausing. Replacing the marker
         // during rollback must not require writing a new file on a full volume.
         let mut awake = journal.clone();
         awake.phase = Phase::Awake;
+        awake.memory_dropped = false;
         let rollback = tempfile::Builder::new()
             .prefix(".sleep-rollback-")
             .tempfile_in(&vm.directory)
@@ -3289,122 +3323,6 @@ impl Firecracker {
             #[cfg(test)]
             checkpoint_test_fault("paused");
             discard_files(vm.root(), RemoveCheckpoint::Incomplete).map_err(capture_error)?;
-            // The plan can also be a full capture where a smaller one is possible.
-            let (possible, now_mib) = vm.capture_plan();
-            let mut capture = if possible == planned {
-                planned
-            } else {
-                Capture::Full
-            };
-            let files = vm.create_sleep_files().map_err(storage_error)?;
-            if capture == Capture::OnBase
-                && !vm.reflink_sleep_base(&files[0]).map_err(storage_error)?
-            {
-                capture = Capture::Full;
-            }
-            if automatic.is_some() && capture != planned {
-                // The abort budget did not allow for a full save.
-                return Err(VmmError::SleepBusy);
-            }
-            // The guest ran on after the plan was made. Let it go on if what must
-            // be saved by now can no longer finish in time.
-            let pause = match capture {
-                Capture::Full => full_pause,
-                Capture::Fresh => fresh_pause(full_pause, now_mib, save, read),
-                Capture::OnBase => vm.repeat_work(now_mib).pause(save, read),
-            };
-            if pause > pause_budget.max(pause_limit) {
-                return Err(VmmError::SleepBusy);
-            }
-            #[cfg(test)]
-            LAST_CAPTURE.with(|value| value.set(Some(capture)));
-            #[cfg(test)]
-            on_base_test_fault("reflinked");
-            #[cfg(test)]
-            if let Some(gate) = PAUSE_REFLINK_TEST.with(|slot| slot.borrow_mut().take()) {
-                gate.entered.send(()).unwrap();
-                gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
-            }
-            // Copying the base says nothing about the speed of the disk.
-            let saving = Instant::now();
-            let cgroup = host::cgroup_root().join(vm.record.id.to_string());
-            let written_before = disk_writes(&cgroup);
-            let paused = paused_since.map_or(Duration::ZERO, |start| saving - start);
-            // Firecracker finishes a save that times out, and the guest stays
-            // paused until then. So a slow disk may use all the time there is.
-            let timeout = pause_limit.saturating_sub(paused);
-            #[cfg(test)]
-            LAST_SAVE_TIMEOUT.with(|value| value.set(timeout));
-            (journal.memory_bytes, journal.state_bytes) = vm
-                .save_sleep_files(files, timeout, capture)
-                .inspect_err(|error| {
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                    ) {
-                        let mib = if capture == Capture::Full {
-                            image_mib
-                        } else {
-                            save_mib
-                        };
-                        let reached = written_before
-                            .ok()
-                            .filter(|_| still_saving(error))
-                            .zip(disk_writes(&cgroup).ok())
-                            .and_then(|(before, after)| {
-                                reached_rate(write, before, after, saving.elapsed())
-                            });
-                        writer.ran_out_of_time(
-                            save_limit,
-                            write_limit,
-                            mib,
-                            reached,
-                            Instant::now(),
-                        );
-                    }
-                })
-                .map_err(storage_error)?;
-            let saved = Instant::now();
-            #[cfg(test)]
-            on_base_test_fault("diffed");
-            let memory = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(vm.root().join(SLEEP_MEMORY))
-                .map_err(storage_error)?;
-            // Blocks shared with the base were not written by this save.
-            let written = match capture {
-                Capture::Full => Some((journal.memory_bytes, 0)),
-                Capture::Fresh => {
-                    Some((memory.metadata().map_err(storage_error)?.blocks() * 512, 0))
-                }
-                Capture::OnBase => extents::unshared_bytes(&memory).map_err(storage_error)?,
-            };
-            // A save that a request interrupts still measured the disk.
-            if let Some((written, pieces)) = written {
-                let mib = (written + journal.state_bytes).div_ceil(MIB);
-                let elapsed = saved.duration_since(saving);
-                writer.saved(
-                    save_limit,
-                    write_limit,
-                    mib,
-                    elapsed,
-                    write.sequential_share(mib, pieces),
-                    saved,
-                );
-            }
-            // Pages moved to swap during the save would be missing from it.
-            if capture != Capture::Full && vm.capture_plan().0 != capture {
-                return Err(VmmError::SleepBusy);
-            }
-            self.check_idle_capture(vm, automatic, false)?;
-            #[cfg(test)]
-            if FAIL_IDLE_DIGEST.with(std::cell::Cell::get) {
-                return Err(VmmError::Driver(
-                    "digest must not start after cancellation".into(),
-                ));
-            }
             let paused_for = || {
                 let elapsed = paused_since.map_or(Duration::ZERO, |start| start.elapsed());
                 #[cfg(test)]
@@ -3417,83 +3335,201 @@ impl Firecracker {
                 }
                 Ok(())
             };
-            let check = || {
-                check_pause()?;
-                self.check_capture_cancelled(vm, automatic)
-            };
-            let scan_deadline = zero_scan_deadline(
-                pause_limit,
-                verify_time(image_mib, read_limit),
-                saved.duration_since(saving),
-            );
-            let out_of_time = || paused_for() >= scan_deadline;
-            // The next sleep can copy this image, and would add to its pieces.
-            // Short holes in a copy would do the same.
-            let shortest_hole = if capture == Capture::OnBase {
-                extents::PIECE
-            } else {
-                1
-            };
-            let scanning = Instant::now();
-            let capture_bytes = extents::remove_zero_blocks(
-                &memory,
-                journal.memory_bytes,
-                shortest_hole,
-                &out_of_time,
-                &check,
-                &storage_error,
-            )?;
-            let mut joined_bytes = 0;
-            if capture == Capture::OnBase {
-                // Leave time to compare what is rewritten, and for the digest. It
-                // reads the image again, which can take as long as the scan did.
-                let deadline = zero_scan_deadline(
+            if let Some(writer) = &mut writer {
+                // The plan can also be a full capture where a smaller one is possible.
+                let (possible, now_mib) = vm.capture_plan();
+                let mut capture = if possible == planned {
+                    planned
+                } else {
+                    Capture::Full
+                };
+                let files = vm.create_sleep_files().map_err(storage_error)?;
+                if capture == Capture::OnBase
+                    && !vm.reflink_sleep_base(&files[0]).map_err(storage_error)?
+                {
+                    capture = Capture::Full;
+                }
+                if automatic.is_some() && capture != planned {
+                    // The abort budget did not allow for a full save.
+                    return Err(VmmError::SleepBusy);
+                }
+                // The guest ran on after the plan was made. Let it go on if what must
+                // be saved by now can no longer finish in time.
+                let pause = match capture {
+                    Capture::Full => full_pause,
+                    Capture::Fresh => fresh_pause(full_pause, now_mib, save, read),
+                    Capture::OnBase => vm.repeat_work(now_mib).pause(save, read),
+                };
+                if pause > pause_budget.max(pause_limit) {
+                    return Err(VmmError::SleepBusy);
+                }
+                #[cfg(test)]
+                LAST_CAPTURE.with(|value| value.set(Some(capture)));
+                #[cfg(test)]
+                on_base_test_fault("reflinked");
+                #[cfg(test)]
+                if let Some(gate) = PAUSE_REFLINK_TEST.with(|slot| slot.borrow_mut().take()) {
+                    gate.entered.send(()).unwrap();
+                    gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
+                }
+                // Copying the base says nothing about the speed of the disk.
+                let saving = Instant::now();
+                let cgroup = host::cgroup_root().join(vm.record.id.to_string());
+                let written_before = disk_writes(&cgroup);
+                let paused = paused_since.map_or(Duration::ZERO, |start| saving - start);
+                // Firecracker finishes a save that times out, and the guest stays
+                // paused until then. So a slow disk may use all the time there is.
+                let timeout = pause_limit.saturating_sub(paused);
+                #[cfg(test)]
+                LAST_SAVE_TIMEOUT.with(|value| value.set(timeout));
+                (journal.memory_bytes, journal.state_bytes) = vm
+                    .save_sleep_files(files, timeout, capture)
+                    .inspect_err(|error| {
+                        if !matches!(
+                            error.kind(),
+                            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                        ) {
+                            let mib = if capture == Capture::Full {
+                                image_mib
+                            } else {
+                                save_mib
+                            };
+                            let reached = written_before
+                                .ok()
+                                .filter(|_| still_saving(error))
+                                .zip(disk_writes(&cgroup).ok())
+                                .and_then(|(before, after)| {
+                                    reached_rate(write, before, after, saving.elapsed())
+                                });
+                            writer.ran_out_of_time(
+                                save_limit,
+                                write_limit,
+                                mib,
+                                reached,
+                                Instant::now(),
+                            );
+                        }
+                    })
+                    .map_err(storage_error)?;
+                let saved = Instant::now();
+                #[cfg(test)]
+                on_base_test_fault("diffed");
+                let memory = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(vm.root().join(SLEEP_MEMORY))
+                    .map_err(storage_error)?;
+                // Blocks shared with the base were not written by this save.
+                let written = match capture {
+                    Capture::Full => Some((journal.memory_bytes, 0)),
+                    Capture::Fresh => {
+                        Some((memory.metadata().map_err(storage_error)?.blocks() * 512, 0))
+                    }
+                    Capture::OnBase => extents::unshared_bytes(&memory).map_err(storage_error)?,
+                };
+                // A save that a request interrupts still measured the disk.
+                if let Some((written, pieces)) = written {
+                    let mib = (written + journal.state_bytes).div_ceil(MIB);
+                    let elapsed = saved.duration_since(saving);
+                    writer.saved(
+                        save_limit,
+                        write_limit,
+                        mib,
+                        elapsed,
+                        write.sequential_share(mib, pieces),
+                        saved,
+                    );
+                }
+                // Pages moved to swap during the save would be missing from it.
+                if capture != Capture::Full && vm.capture_plan().0 != capture {
+                    return Err(VmmError::SleepBusy);
+                }
+                self.check_idle_capture(vm, automatic, false)?;
+                #[cfg(test)]
+                if FAIL_IDLE_DIGEST.with(std::cell::Cell::get) {
+                    return Err(VmmError::Driver(
+                        "digest must not start after cancellation".into(),
+                    ));
+                }
+                let check = || {
+                    check_pause()?;
+                    self.check_capture_cancelled(vm, automatic)
+                };
+                let scan_deadline = zero_scan_deadline(
                     pause_limit,
                     verify_time(image_mib, read_limit),
-                    scanning.elapsed(),
+                    saved.duration_since(saving),
                 );
-                let out_of_time = |written: u64| {
-                    paused_for() + verify_time(written.div_ceil(MIB), read_limit) >= deadline
+                let out_of_time = || paused_for() >= scan_deadline;
+                // The next sleep can copy this image, and would add to its pieces.
+                // Short holes in a copy would do the same.
+                let shortest_hole = if capture == Capture::OnBase {
+                    extents::PIECE
+                } else {
+                    1
                 };
-                joined_bytes = extents::join_pieces(
+                let scanning = Instant::now();
+                let capture_bytes = extents::remove_zero_blocks(
                     &memory,
                     journal.memory_bytes,
+                    shortest_hole,
                     &out_of_time,
                     &check,
                     &storage_error,
                 )?;
+                let mut joined_bytes = 0;
+                if capture == Capture::OnBase {
+                    // Leave time to compare what is rewritten, and for the digest. It
+                    // reads the image again, which can take as long as the scan did.
+                    let deadline = zero_scan_deadline(
+                        pause_limit,
+                        verify_time(image_mib, read_limit),
+                        scanning.elapsed(),
+                    );
+                    let out_of_time = |written: u64| {
+                        paused_for() + verify_time(written.div_ceil(MIB), read_limit) >= deadline
+                    };
+                    joined_bytes = extents::join_pieces(
+                        &memory,
+                        journal.memory_bytes,
+                        &out_of_time,
+                        &check,
+                        &storage_error,
+                    )?;
+                    #[cfg(test)]
+                    on_base_test_fault("joined");
+                    vm.check_changed_pages(&check)?;
+                    #[cfg(test)]
+                    on_base_test_fault("compared");
+                }
+                let sparse = capture_bytes.is_some();
+                let allocated_bytes = memory.metadata().map_err(storage_error)?.blocks() * 512;
+                if sparse {
+                    journal.stored_memory_bytes = Some(allocated_bytes);
+                    journal.compatibility.checkpoint_format = Some(super::SLEEP_CHECKPOINT_FORMAT);
+                }
+                let capture_bytes = match capture {
+                    Capture::Full => journal.memory_bytes,
+                    Capture::Fresh => capture_bytes.unwrap_or(allocated_bytes),
+                    Capture::OnBase => written.map_or(allocated_bytes, |(bytes, _)| bytes),
+                };
+                let (digests, bytes_read) =
+                    snapshot_digests_checked(vm.root(), sparse, check, storage_error)?;
+                journal.digests = Some(digests);
+                tracing::debug!(
+                    ?capture,
+                    memory_capture_bytes = capture_bytes,
+                    memory_joined_bytes = joined_bytes,
+                    memory_storage_bytes = journal.memory_storage_bytes(),
+                    memory_verify_bytes = bytes_read,
+                    "captured sleep image"
+                );
                 #[cfg(test)]
-                on_base_test_fault("joined");
-                vm.check_changed_pages(&check)?;
+                checkpoint_test_fault("sparsified");
                 #[cfg(test)]
-                on_base_test_fault("compared");
+                on_base_test_fault("base_sparsified");
             }
-            let sparse = capture_bytes.is_some();
-            let allocated_bytes = memory.metadata().map_err(storage_error)?.blocks() * 512;
-            if sparse {
-                journal.stored_memory_bytes = Some(allocated_bytes);
-                journal.compatibility.checkpoint_format = Some(super::SLEEP_CHECKPOINT_FORMAT);
-            }
-            let capture_bytes = match capture {
-                Capture::Full => journal.memory_bytes,
-                Capture::Fresh => capture_bytes.unwrap_or(allocated_bytes),
-                Capture::OnBase => written.map_or(allocated_bytes, |(bytes, _)| bytes),
-            };
-            let (digests, bytes_read) =
-                snapshot_digests_checked(vm.root(), sparse, check, storage_error)?;
-            journal.digests = Some(digests);
-            tracing::debug!(
-                ?capture,
-                memory_capture_bytes = capture_bytes,
-                memory_joined_bytes = joined_bytes,
-                memory_storage_bytes = journal.memory_storage_bytes(),
-                memory_verify_bytes = bytes_read,
-                "captured sleep image"
-            );
-            #[cfg(test)]
-            checkpoint_test_fault("sparsified");
-            #[cfg(test)]
-            on_base_test_fault("base_sparsified");
             check_pause()?;
             self.check_idle_capture(vm, automatic, false)?;
             self.check_sleep_upgrade(id)?;
@@ -3825,6 +3861,7 @@ impl Firecracker {
         {
             return Err(VmmError::NotFound(id));
         }
+        let allow_memory_loss = allow_memory_loss || journal.memory_dropped;
         // Only a hosted sandbox can have moved to another server while this one
         // was down. A standalone owner confirms by accepting the memory loss.
         if journal.compatibility.boot_id != self.boot_id {
@@ -4402,6 +4439,7 @@ impl Firecracker {
                 recovered_internal_paused: false,
                 updated_disk_rate_limit: Mutex::new(updated),
                 on_wake: Default::default(),
+                sleep_drops_memory: AtomicBool::new(false),
             });
             vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
             self.machines()?.insert(journal.id, vm);

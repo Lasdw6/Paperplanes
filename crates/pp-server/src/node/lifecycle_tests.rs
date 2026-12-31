@@ -5306,6 +5306,7 @@ async fn background_expiry_after_restart_waits_for_backup_policy() {
                     id,
                     policy,
                     on_wake: None,
+                    keep_memory: true,
                 })
             })
             .await

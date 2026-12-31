@@ -270,6 +270,7 @@ struct Machine {
     recovered_internal_paused: bool,
     updated_disk_rate_limit: Mutex<Option<DiskRateLimit>>,
     on_wake: sleep::OnWakeState,
+    sleep_drops_memory: AtomicBool,
 }
 
 pub(crate) struct SnapshotSpace {
@@ -777,6 +778,7 @@ impl Firecracker {
                 reattached_paused: AtomicBool::new(paused && !internal),
                 updated_disk_rate_limit: Mutex::new(saved_limit),
                 on_wake: Default::default(),
+                sleep_drops_memory: AtomicBool::new(false),
             });
             {
                 let mut process = arc.process.lock().map_err(lock_error)?;
@@ -1048,6 +1050,7 @@ impl Firecracker {
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
             on_wake: Default::default(),
+            sleep_drops_memory: AtomicBool::new(false),
         });
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
         machines.insert(id, Arc::clone(&machine));
@@ -1775,6 +1778,13 @@ impl Vmm for Firecracker {
 
     fn set_on_wake(&self, id: Uuid, command: Option<pp_profile::OnWake>) -> Result<(), VmmError> {
         self.machine(id)?.set_on_wake(command)
+    }
+
+    fn set_keep_memory(&self, id: Uuid, keep: bool) -> Result<(), VmmError> {
+        self.machine(id)?
+            .sleep_drops_memory
+            .store(!keep, Ordering::Release);
+        Ok(())
     }
 
     fn begin_idle_sleep(&self) -> bool {
@@ -4923,6 +4933,7 @@ mod tests {
             recovered_internal_paused: false,
             updated_disk_rate_limit: Mutex::new(None),
             on_wake: Default::default(),
+            sleep_drops_memory: AtomicBool::new(false),
         }
     }
 

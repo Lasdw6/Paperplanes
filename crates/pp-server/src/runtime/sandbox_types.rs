@@ -1,13 +1,19 @@
 use super::{Runtime, RuntimeError, hosted::HostedEnrollment};
 use pp_api::hosted::LeasePolicy;
-use pp_profile::{Egress, EgressMode, Lifecycle, Profile, Resources, StartMode};
-use pp_store::{HostedTypeState, HostedTypeUpdate, HostedTypeVersion, Store, StoreError};
+use pp_profile::{
+    Egress, EgressMode, Lifecycle, OnWake, Profile, Resources, SleepPolicy, StartMode,
+};
+use pp_store::{
+    HostedTypeState, HostedTypeUpdate, HostedTypeVersion, Store, StoreError, TypeSleep,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+const SPEC_V1: &str = "sandbox-type-spec/v1";
+const SPEC_V2: &str = "sandbox-type-spec/v2";
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +31,69 @@ struct TypeResources {
     vcpu: NonZeroU16,
 }
 
+/// How sandboxes of a type sleep. New in the second version of the spec.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SleepSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_connections: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_seconds: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_sleep_seconds: Option<NonZeroU32>,
+    mode: SleepMode,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SleepMode {
+    Never,
+    Fixed,
+}
+
+impl SleepSpec {
+    /// The policy, and whether sleep keeps the memory.
+    fn policy(self) -> Result<Option<(SleepPolicy, bool)>, TypeError> {
+        const DAY: u32 = 86_400;
+        match self {
+            Self {
+                mode: SleepMode::Never,
+                allow_background: None,
+                allow_connections: None,
+                idle_seconds: None,
+                keep_memory: None,
+                max_sleep_seconds: None,
+            } => Ok(None),
+            Self {
+                mode: SleepMode::Fixed,
+                allow_background: Some(allow_background),
+                allow_connections: Some(allow_connections),
+                idle_seconds: Some(idle_seconds),
+                keep_memory: Some(keep_memory),
+                max_sleep_seconds: Some(max_sleep_seconds),
+            } if (60..=DAY).contains(&idle_seconds.get())
+                && (60..=DAY).contains(&max_sleep_seconds.get()) =>
+            {
+                Ok(Some((
+                    SleepPolicy {
+                        enabled: true,
+                        idle_seconds,
+                        allow_background,
+                        allow_connections,
+                        max_sleep_seconds,
+                    },
+                    keep_memory,
+                )))
+            }
+            _ => Err(TypeError::Invalid),
+        }
+    }
+}
+
 // Fields are declared in canonical key order, including nested objects.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +103,13 @@ pub(crate) struct TypeSpec {
     pub lease: LeasePolicy,
     #[serde(deserialize_with = "required_nullable")]
     pub max_per_server: Option<NonZeroU32>,
+    // `Some(None)` is an explicit null, which every v2 spec without a command has.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    on_wake: Option<Option<OnWake>>,
     resources: TypeResources,
     schema: String,
     #[serde(default, deserialize_with = "present", skip_serializing)]
@@ -80,18 +156,59 @@ impl From<TypeError> for RuntimeError {
 
 impl TypeSpec {
     fn canonical(&self) -> Result<String, TypeError> {
-        serde_json::to_string(self).map_err(|_| TypeError::Invalid)
+        let mut spec = serde_json::to_string(self).map_err(|_| TypeError::Invalid)?;
+        if self.schema == SPEC_V2 {
+            // `sleep` is the last key.
+            let sleep =
+                serde_json::to_string(&self.sleep_spec()?).map_err(|_| TypeError::Invalid)?;
+            spec.truncate(spec.len() - 1);
+            spec.push_str(&format!(r#","sleep":{sleep}}}"#));
+        }
+        Ok(spec)
+    }
+
+    fn sleep_spec(&self) -> Result<SleepSpec, TypeError> {
+        self.sleep
+            .as_ref()
+            .and_then(|sleep| SleepSpec::deserialize(sleep).ok())
+            .ok_or(TypeError::Invalid)
+    }
+
+    /// What this type says about sleep. With the first spec, sandboxes never sleep.
+    fn sleep(&self) -> Result<TypeSleep, TypeError> {
+        if self.schema != SPEC_V2 {
+            return Ok(TypeSleep::default());
+        }
+        let on_wake = self.on_wake.clone().ok_or(TypeError::Invalid)?;
+        if let Some(command) = &on_wake {
+            command.validate().map_err(|_| TypeError::Invalid)?;
+        }
+        let policy = self.sleep_spec()?.policy()?;
+        // Without sleep there is no wake to run a command after.
+        if policy.is_none() && on_wake.is_some() {
+            return Err(TypeError::Invalid);
+        }
+        Ok(TypeSleep {
+            policy: policy.map(|(policy, _)| policy),
+            keep_memory: policy.is_none_or(|(_, keep_memory)| keep_memory),
+            on_wake,
+        })
     }
 
     fn verify(&self, revision: &str) -> Result<String, TypeError> {
         let canonical = self.canonical()?;
         let digest = Sha256::digest(canonical.as_bytes());
         if revision != format!("sha256-{digest:x}")
-            || self.schema != "sandbox-type-spec/v1"
+            || !match self.schema.as_str() {
+                SPEC_V1 => self.on_wake.is_none(),
+                SPEC_V2 => true,
+                _ => false,
+            }
             || self.base != "agent"
         {
             return Err(TypeError::Invalid);
         }
+        self.sleep()?;
         if self.lease.maximum_seconds > 86_400 {
             return Err(TypeError::LimitExceeded);
         }
@@ -195,6 +312,7 @@ pub(crate) struct TypePutResult {
 
 pub(super) struct TypeSelection {
     pub profile: Arc<Profile>,
+    pub sleep: TypeSleep,
     pub lease: LeasePolicy,
     pub limit: u32,
 }
@@ -243,6 +361,7 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::MissingProfile(version.catalog_id))?;
         Ok(Some(TypeSelection {
             profile,
+            sleep: spec.sleep()?,
             lease: spec.lease,
             limit: limit.unwrap_or(self.max_sandboxes).get(),
         }))
@@ -433,7 +552,10 @@ impl Runtime {
                 self.check_hosted_type_profile(profile, spec.internet == Internet::Open)?;
                 spec.check_limits(self.max_sandboxes)?;
             }
-            if spec.sleep.is_some() {
+            // The first spec only reserved the key.
+            let reserved = spec.schema == SPEC_V1 && spec.sleep.is_some();
+            let sleeps = spec.sleep()?.policy.is_some();
+            if reserved || (sleeps && !stopping && !self.sleep_enabled()) {
                 return Err(TypeError::SleepUnavailable.into());
             }
         }

@@ -1,0 +1,89 @@
+{
+  "never_sleeps": {
+    "spec": {
+      "base": "agent",
+      "internet": "blocked",
+      "lease": {
+        "default_seconds": 3600,
+        "maximum_seconds": 86400
+      },
+      "max_per_server": null,
+      "on_wake": null,
+      "resources": {
+        "disk_mb": 8192,
+        "memory_mb": 2048,
+        "shm_mb": 256,
+        "vcpu": 2
+      },
+      "schema": "sandbox-type-spec/v2",
+      "sleep": {
+        "mode": "never"
+      }
+    },
+    "revision": "sha256-db9746bae955b27a01c6e9a9a41488d8f06bcbcefdffbf7a43d803f395524325"
+  },
+  "keeps_memory": {
+    "spec": {
+      "base": "agent",
+      "internet": "blocked",
+      "lease": {
+        "default_seconds": 3600,
+        "maximum_seconds": 86400
+      },
+      "max_per_server": null,
+      "on_wake": null,
+      "resources": {
+        "disk_mb": 8192,
+        "memory_mb": 2048,
+        "shm_mb": 256,
+        "vcpu": 2
+      },
+      "schema": "sandbox-type-spec/v2",
+      "sleep": {
+        "allow_background": false,
+        "allow_connections": false,
+        "idle_seconds": 300,
+        "keep_memory": true,
+        "max_sleep_seconds": 3600,
+        "mode": "fixed"
+      }
+    },
+    "revision": "sha256-caa2d05e0a4ef7d7a7839c2b8689821be9f7d4f137c731da5227c6ae7accc507"
+  },
+  "starts_from_disk": {
+    "spec": {
+      "base": "agent",
+      "internet": "blocked",
+      "lease": {
+        "default_seconds": 3600,
+        "maximum_seconds": 86400
+      },
+      "max_per_server": null,
+      "on_wake": {
+        "argv": [
+          "/bin/sh",
+          "-c",
+          "/root/after-wake.sh"
+        ],
+        "timeout_ms": 30000,
+        "wait_ms": 5000
+      },
+      "resources": {
+        "disk_mb": 8192,
+        "memory_mb": 2048,
+        "shm_mb": 256,
+        "vcpu": 2
+      },
+      "schema": "sandbox-type-spec/v2",
+      "sleep": {
+        "allow_background": false,
+        "allow_connections": true,
+        "idle_seconds": 900,
+        "keep_memory": false,
+        "max_sleep_seconds": 3600,
+        "mode": "fixed"
+      }
+    },
+    "revision": "sha256-61acfc857ddcf25942091a099f77219d7730658b20ca98a69dd86cd7e1055e4d"
+  }
+}

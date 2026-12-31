@@ -8,8 +8,9 @@ directory describe both the runtime endpoint and the Pilot operation.
 
 V1 canonical specs use UTF-8 JSON with sorted keys, no insignificant whitespace
 and integer numbers. The revision is the SHA-256 digest in lowercase hexadecimal
-with the sha256- prefix. All v1 keys are required. Sleep is reserved for a future
-schema. Enrollment continues to supply the original Agent profile and revision.
+with the sha256- prefix. All v1 keys are required. Sandboxes of a
+v1 type never sleep. [The second spec](../v2/README.md) has sleep settings.
+Enrollment continues to supply the original Agent profile and revision.
 Its stop and offer requests use baseline: true and omit the spec.
 
 The runtime checks type, version, image and node limits. Managed installations
