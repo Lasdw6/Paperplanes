@@ -75,6 +75,7 @@
   slightly slower. Prepared sandboxes are rebuilt after the update. Sandboxes made
   before it still see AMX, also after a wake, until they start from disk. Recreate
   them if they run AI or heavy maths software.
+  Going back to alpha.27 brings the fault back.
 
 ## v0.1.0-alpha.27
 

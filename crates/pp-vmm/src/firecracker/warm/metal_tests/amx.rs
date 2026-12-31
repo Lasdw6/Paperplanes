@@ -1,7 +1,7 @@
 //! Firecracker 1.14.1 forgets part of the AMX state of a restored guest. A program
 //! that first uses AMX after that silently loses its data. New guests do not see AMX.
 use super::*;
-use crate::firecracker::amx::host_has_amx;
+use crate::firecracker::amx::host_template;
 
 const PROBE: &str = include_str!("amx.c");
 const SHOW: &str = "PP_TEST_SHOW_AMX";
@@ -97,8 +97,8 @@ fn node_with_room(fixture: &Fixture) -> (Arc<Firecracker>, Profile, MachineConfi
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn an_update_replaces_prepared_machines_that_show_amx() {
-    if !host_has_amx() {
-        eprintln!("SKIPPED: this processor has no AMX");
+    if host_template().unwrap().is_none() {
+        eprintln!("SKIPPED: KVM offers no AMX here");
         return;
     }
     let fixture = Fixture::from_env();
