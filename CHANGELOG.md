@@ -24,6 +24,11 @@
 - A hosted sandbox whose VM ends because the server shuts down is no longer taken for
   one that exited by itself. Depending on timing, a normal reboot archived it as
   `stopped`. A VM that really exits is now archived about a second later than before.
+- A hosted create that failed only answers with reasons from the published contract.
+  Since alpha.27 one that ran out of time answered `deadline_exceeded`, which released
+  Pilots refuse, so customers saw `result_unavailable`. It now answers
+  `readiness_failed`, also for creates that alpha.27 saved. The log keeps the exact
+  reason.
 - An expired hosted sandbox says that it expired after a host reboot. Before, it asked
   to try again.
 - After a host reboot, waking a standalone sandbox without

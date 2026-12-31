@@ -285,6 +285,81 @@ fn hosted_error_codes_are_listed_in_the_schema() {
     }
 }
 
+/// The saved reason can say more than callers may see: released Pilots refuse a whole
+/// answer with a reason that `hosted-v1` does not list. Runtime 0.1.0-alpha.27 also
+/// saved such reasons.
+fn published(mut outcome: wire::CreateOutcome) -> wire::CreateOutcome {
+    if let wire::CreateOutcome::Failed { reason, .. } = &mut outcome {
+        *reason = published_reason(reason).into();
+    }
+    outcome
+}
+
+fn published_reason(saved: &str) -> &str {
+    match saved {
+        "readiness_failed" | "creation_failed" | "interrupted_create" | "policy_denied" => saved,
+        "deadline_exceeded" => "readiness_failed",
+        "placement_interrupted" | "deleted_during_placement" => "interrupted_create",
+        // Listed by the contracts for revision-changing restores and for placements.
+        "restore_disk_size_mismatch" => saved,
+        _ if saved.starts_with("newer_snapshot:") || saved.starts_with("unreadable_snapshot:") => {
+            saved
+        }
+        _ => "creation_failed",
+    }
+}
+
+#[test]
+fn create_answers_only_have_reasons_that_the_schema_lists() {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/hosted-v1/schema.json"
+    ))
+    .unwrap();
+    let listed = |values: &serde_json::Value, reason: &str| {
+        let values = values["enum"].as_array().unwrap();
+        values.iter().any(|value| value == reason)
+    };
+    // Every `fail_hosted` in this workspace, and one that nobody has written yet.
+    for saved in [
+        "deadline_exceeded",
+        "readiness_failed",
+        "policy_denied",
+        "interrupted_create",
+        "deleted_during_placement",
+        "placement_interrupted",
+        "a_later_reason",
+    ] {
+        let failed = &schema["$defs"]["Failed"]["properties"]["reason"];
+        let reason = published_reason(saved);
+        assert!(listed(failed, reason), "{saved}: {reason}");
+    }
+    let types: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/sandbox-types/v1/hosted-types.schema.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        types["$defs"]["RestoreDiskSizeMismatchOutcome"]["properties"]["reason"]["const"],
+        published_reason("restore_disk_size_mismatch")
+    );
+    use wire::RejectionReason::*;
+    for reason in [
+        Capacity,
+        ProfileUnavailable,
+        PolicyDenied,
+        InvalidLease,
+        IdempotencyConflict,
+        Draining,
+        TeardownDraining,
+        DeadlineExceeded,
+    ] {
+        let reason = serde_json::to_value(reason).unwrap();
+        assert!(listed(
+            &schema["$defs"]["RejectionReason"],
+            reason.as_str().unwrap()
+        ));
+    }
+}
+
 type Payload<T> = Result<Json<T>, JsonRejection>;
 type HostedResponse<T> = Result<Json<T>, HostedFailure>;
 
@@ -367,14 +442,14 @@ async fn admit_create(
     }
     let deadline = cap_budget(&mut request.budget)?;
     if snapshot.is_some() {
-        return Ok(Json(
+        return Ok(Json(published(
             state
                 .app
                 .backup(move |runtime| {
                     runtime.hosted_create(&state.enrollment, request, snapshot, deadline)
                 })
                 .await?,
-        ));
+        )));
     }
     // The short guard caps local queuing. The caller's bounded operation deadline
     // includes that time and remains authoritative for actual provisioning.
@@ -384,7 +459,7 @@ async fn admit_create(
         .await?;
     // Unlike the standalone create handler, a disconnected caller does not cancel
     // this blocking worker. The durable attempt remains available for lookup.
-    Ok(Json(
+    Ok(Json(published(
         state
             .app
             .run(move |runtime| {
@@ -392,7 +467,7 @@ async fn admit_create(
                 runtime.hosted_create(&state.enrollment, request, None, deadline)
             })
             .await?,
-    ))
+    )))
 }
 
 #[derive(serde::Deserialize)]
@@ -507,7 +582,7 @@ async fn status(
         }));
     }
     if request.fence_if_missing {
-        return Ok(Json(
+        return Ok(Json(published(
             state
                 .app
                 .mutate(move |runtime| {
@@ -517,14 +592,14 @@ async fn status(
                     )?)
                 })
                 .await?,
-        ));
+        )));
     }
-    Ok(Json(
+    Ok(Json(published(
         state
             .app
             .run(move |runtime| Ok(runtime.read_store()?.hosted_attempt(&request.attempt)?))
             .await?,
-    ))
+    )))
 }
 
 async fn get_sandbox(

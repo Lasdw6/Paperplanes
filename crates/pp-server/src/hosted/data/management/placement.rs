@@ -1,4 +1,5 @@
 use super::*;
+use crate::hosted::published;
 use pp_api::placement;
 use serde::de::DeserializeOwned;
 
@@ -86,7 +87,7 @@ async fn place(
 ) -> HostedResponse<pp_api::hosted::CreateOutcome> {
     let mut request = payload(&state.host.lifecycle, &headers, input)?;
     let deadline = cap_budget(&mut request.budget)?;
-    Ok(Json(
+    Ok(Json(published(
         state
             .host
             .app
@@ -97,7 +98,7 @@ async fn place(
             })
             .await
             .map_err(placement_failure)?,
-    ))
+    )))
 }
 
 async fn confirm(
