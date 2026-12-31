@@ -847,6 +847,16 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
     }
     let off = sleep_failure(pp_vmm::VmmError::SleepUnavailable.into());
     assert_eq!((off.0, off.1), (StatusCode::CONFLICT, "sleep_unavailable"));
+    let resting = pp_vmm::VmmError::DiskStartResting {
+        left: Duration::from_millis(119_500),
+    };
+    let resting = DataFailure::from(resting).into_response();
+    assert_eq!(resting.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resting.headers()[header::RETRY_AFTER], "120");
+    assert_eq!(
+        resting.headers()["x-paperplanes-queue-reason"],
+        "disk_start_failed"
+    );
     assert!(state.active.lock().unwrap().is_empty());
     let check = |status, code, retry| {
         let app = app.clone();
@@ -1170,7 +1180,7 @@ fn wake_holds_cap_each_sandbox_and_total_and_release_dropped_requests() {
         .collect::<Vec<_>>();
     assert!(matches!(
         WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT),
-        Err(DataFailure(_, "guest_queue_timeout", _, _))
+        Err(DataFailure(_, "guest_queue_timeout", ..))
     ));
     drop(first.pop());
     first.push(WakeHold::acquire(&holds, sandbox, WakeHold::SANDBOX_LIMIT).unwrap());

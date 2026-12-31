@@ -376,8 +376,8 @@ impl DataState {
                     Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => {
                         Err(DataFailure::wake_queue("waiting_for_boot_confirmation"))
                     }
-                    Err(RuntimeError::Driver(VmmError::ColdWakeExhausted)) => {
-                        Err(DataFailure::wake_queue("disk_start_failed"))
+                    Err(RuntimeError::Driver(error @ VmmError::DiskStartResting { .. })) => {
+                        Err(error.into())
                     }
                     Err(_) => Err(DataFailure::wake_queue("wake_unavailable")),
                 }
@@ -564,7 +564,7 @@ async fn retry_sleep_dispatch<T, F: std::future::Future<Output = Result<T, DataF
         }
         // SleepBusy is returned by the node before the guest call is sent.
         match dispatch(request.clone(), remaining).await {
-            Err(DataFailure(_, _, _, Some(reason))) if reason == "sleep_transition" => {}
+            Err(DataFailure(_, _, _, Some(reason), _)) if reason == "sleep_transition" => {}
             result => return result,
         }
     }
@@ -1041,7 +1041,14 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 #[derive(Debug)]
-struct DataFailure(StatusCode, &'static str, &'static str, Option<String>);
+/// Status, code, message, a value for a header, and how long to wait before the next try.
+struct DataFailure(
+    StatusCode,
+    &'static str,
+    &'static str,
+    Option<String>,
+    Option<Duration>,
+);
 
 impl DataFailure {
     const TOKEN: Self = Self(
@@ -1049,11 +1056,13 @@ impl DataFailure {
         "invalid_token",
         "Invalid data credential",
         None,
+        None,
     );
     const PROOF: Self = Self(
         StatusCode::UNAUTHORIZED,
         "invalid_dpop_proof",
         "Invalid DPoP proof",
+        None,
         None,
     );
     const SCOPE: Self = Self(
@@ -1061,11 +1070,13 @@ impl DataFailure {
         "insufficient_scope",
         "Operation is outside the grant",
         None,
+        None,
     );
     const REVOKED: Self = Self(
         StatusCode::FORBIDDEN,
         "grant_revoked",
         "Grant revoked",
+        None,
         None,
     );
     const HIDDEN: Self = Self(
@@ -1073,13 +1084,27 @@ impl DataFailure {
         "not_found",
         "Resource not found",
         None,
+        None,
     );
-    const MOVED: Self = Self(StatusCode::GONE, "sandbox_moved", "Sandbox moved", None);
-    const EXPIRED: Self = Self(StatusCode::GONE, "lease_expired", "Lease expired", None);
+    const MOVED: Self = Self(
+        StatusCode::GONE,
+        "sandbox_moved",
+        "Sandbox moved",
+        None,
+        None,
+    );
+    const EXPIRED: Self = Self(
+        StatusCode::GONE,
+        "lease_expired",
+        "Lease expired",
+        None,
+        None,
+    );
     const INVALID: Self = Self(
         StatusCode::BAD_REQUEST,
         "invalid_request",
         "Invalid data request",
+        None,
         None,
     );
     const NO_SLEEP: Self = Self(
@@ -1087,11 +1112,13 @@ impl DataFailure {
         "sleep_unavailable",
         "Sleep is off for this sandbox",
         None,
+        None,
     );
     const SLEEP_TOO_SLOW: Self = Self(
         StatusCode::CONFLICT,
         "sleep_unavailable",
         "This sandbox has too much memory to save quickly enough on this server",
+        None,
         None,
     );
     const IN_USE: Self = Self(
@@ -1099,11 +1126,13 @@ impl DataFailure {
         "sandbox_in_use",
         "The sandbox is in use and stayed awake",
         None,
+        None,
     );
     const UNAVAILABLE: Self = Self(
         StatusCode::SERVICE_UNAVAILABLE,
         "result_unavailable",
         "Result unavailable",
+        None,
         None,
     );
 
@@ -1113,6 +1142,7 @@ impl DataFailure {
             "guest_queue_timeout",
             "Waiting for sandbox wake",
             Some(reason.into()),
+            None,
         )
     }
 
@@ -1122,6 +1152,7 @@ impl DataFailure {
             "use_dpop_nonce",
             "Use the runtime nonce",
             Some(value.to_owned()),
+            None,
         )
     }
 }
@@ -1139,10 +1170,15 @@ impl From<VmmError> for DataFailure {
     fn from(error: VmmError) -> Self {
         match error {
             VmmError::SleepBusy => Self::wake_queue("sleep_transition"),
+            VmmError::DiskStartResting { left } => Self {
+                4: Some(left),
+                ..Self::wake_queue("disk_start_failed")
+            },
             VmmError::GuestBusy => Self(
                 StatusCode::CONFLICT,
                 "guest_busy",
                 "Sandbox guest operation limit reached",
+                None,
                 None,
             ),
             VmmError::GuestQueueFull => Self(
@@ -1150,11 +1186,13 @@ impl From<VmmError> for DataFailure {
                 "guest_queue_full",
                 "Guest operation queue is full",
                 None,
+                None,
             ),
             VmmError::GuestQueueTimeout => Self(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "guest_queue_timeout",
                 "Guest operation worker wait expired",
+                None,
                 None,
             ),
             _ => Self::UNAVAILABLE,
@@ -1191,7 +1229,7 @@ impl IntoResponse for DataFailure {
             }
         }
         if matches!(self.1, "guest_queue_full" | "guest_queue_timeout") {
-            http_error::set_retry_after(&mut response);
+            http_error::set_retry_after(&mut response, self.4);
             if let Some(reason) = self.3
                 && let Ok(value) = HeaderValue::from_str(&reason)
             {

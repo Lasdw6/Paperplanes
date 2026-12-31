@@ -35,6 +35,10 @@
   check takes more than five minutes, the health report says so.
 - The same goes for a hosted restore, and a sandbox that moves to this server keeps
   its order pending. Before, both could fail for good.
+- A hosted sandbox that failed to start from disk three times is no longer given up
+  until someone wakes it. It rests for 1, 2, 5 and then 15 minutes, and the first
+  request after each rest tries once more. The 503 `disk_start_failed` says in
+  `Retry-After` when that is. An explicit wake still starts at once.
 - An expired hosted sandbox says that it expired after a host reboot. Before, it asked
   to try again.
 - After a host reboot, waking a standalone sandbox without

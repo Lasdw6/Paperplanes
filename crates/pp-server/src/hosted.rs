@@ -194,7 +194,7 @@ impl IntoResponse for HostedFailure {
                 | HostedFailureCode::CreateQueueFull
                 | HostedFailureCode::CreateQueueTimeout
         ) {
-            http_error::set_retry_after(&mut response);
+            http_error::set_retry_after(&mut response, None);
         }
         response
     }

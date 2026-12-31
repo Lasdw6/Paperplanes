@@ -259,7 +259,11 @@ pub(crate) enum NodeReply {
     SleepStorageBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
+    // From a node that has not restarted since the update.
     ColdWakeExhausted,
+    DiskStartResting {
+        left_ms: u64,
+    },
     BootConfirmationRequired,
     SleepCheckpointIncompatible,
     Inventory {
@@ -616,7 +620,12 @@ impl NodeClient {
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
-            NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
+            NodeReply::ColdWakeExhausted => Err(VmmError::DiskStartResting {
+                left: Duration::from_secs(60),
+            }),
+            NodeReply::DiskStartResting { left_ms } => Err(VmmError::DiskStartResting {
+                left: Duration::from_millis(left_ms),
+            }),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::SleepCheckpointIncompatible => Err(VmmError::SleepCheckpointIncompatible),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
@@ -1242,7 +1251,9 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
-        Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
+        Err(VmmError::DiskStartResting { left }) => NodeReply::DiskStartResting {
+            left_ms: left.as_millis().try_into().unwrap_or(u64::MAX),
+        },
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::SleepCheckpointIncompatible) => NodeReply::SleepCheckpointIncompatible,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
@@ -1757,6 +1768,33 @@ mod tests {
                 resource: None,
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_resting_sandbox_says_when_the_next_disk_start_is_allowed() {
+        let resting = |left| {
+            let reply = reply_for(Err(VmmError::DiskStartResting { left }));
+            serde_json::to_value(Envelope::new(reply)).unwrap()
+        };
+        let mut older = resting(Duration::ZERO);
+        older["message"] = serde_json::json!({"result": "cold_wake_exhausted"});
+        for (wire, seconds) in [
+            (resting(Duration::from_millis(59_001)), "60"),
+            (resting(Duration::from_secs(900)), "900"),
+            (resting(Duration::ZERO), "1"),
+            // A node that runs the version before has no pause to tell.
+            (older, "60"),
+        ] {
+            let wire = serde_json::from_value(wire).unwrap();
+            let Err(error) = NodeClient::decode_reply(wire) else {
+                panic!("a failed start was accepted");
+            };
+            let response = axum::response::IntoResponse::into_response(
+                crate::http_error::HttpError::from(crate::runtime::RuntimeError::Driver(error)),
+            );
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], seconds);
+        }
     }
 
     #[tokio::test]

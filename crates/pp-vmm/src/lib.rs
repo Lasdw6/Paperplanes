@@ -309,8 +309,8 @@ pub enum VmmError {
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,
-    #[error("sandbox could not start from disk after three attempts")]
-    ColdWakeExhausted,
+    #[error("sandbox could not start from disk, next try in {} seconds", left.as_secs())]
+    DiskStartResting { left: std::time::Duration },
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
     #[error("sleep checkpoint format or guest protocol is incompatible with this runtime")]
