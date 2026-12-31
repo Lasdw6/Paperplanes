@@ -7,11 +7,11 @@ import json
 import re
 
 
-def launch_request(run, subnet, group, session_profile):
+def launch_request(run, subnet, group, session_profile, minutes):
     tags = [{"Key": "BenchmarkRun", "Value": run}, {"Key": "Name", "Value": run + "-client"}]
-    init = """#!/bin/sh
+    init = f"""#!/bin/sh
 set -eu
-/usr/sbin/shutdown -h +420
+/usr/sbin/shutdown -h +{minutes}
 agent=snap.amazon-ssm-agent.amazon-ssm-agent.service
 if systemctl cat "$agent" >/dev/null 2>&1; then
     systemctl enable --now "$agent"
@@ -48,6 +48,7 @@ def main():
     parser.add_argument("subnet")
     parser.add_argument("group")
     parser.add_argument("session_profile")
+    parser.add_argument("minutes", type=int, choices=range(1, 421), metavar="MINUTES")
     args = parser.parse_args()
     if not re.fullmatch(r"ppbench-[a-z0-9-]{8,48}", args.run):
         parser.error("run must be a unique ppbench identifier")
@@ -55,7 +56,7 @@ def main():
         parser.error("expected the new temporary VPC's client subnet ID")
     if not re.fullmatch(r"sg-[0-9a-f]+", args.group):
         parser.error("expected the new temporary client security group ID")
-    request = launch_request(args.run, args.subnet, args.group, args.session_profile)
+    request = launch_request(args.run, args.subnet, args.group, args.session_profile, args.minutes)
     print(json.dumps(request, indent=2))
 
 

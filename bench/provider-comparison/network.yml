@@ -94,7 +94,7 @@ Resources:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: [ec2:DescribeInstances, ec2:DescribeSpotInstanceRequests]
+                Action: [ec2:DescribeInstances, ec2:DescribeSpotInstanceRequests, ec2:DescribeVolumes]
                 Resource: '*'
               - Effect: Allow
                 Action: ec2:CancelSpotInstanceRequests
@@ -105,6 +105,12 @@ Resources:
               - Effect: Allow
                 Action: ec2:TerminateInstances
                 Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/BenchmarkRun: !Ref Run
+              - Effect: Allow
+                Action: ec2:DeleteVolume
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
                 Condition:
                   StringEquals:
                     ec2:ResourceTag/BenchmarkRun: !Ref Run
@@ -138,6 +144,14 @@ Resources:
 
           import boto3
 
+          def expiry(resource, default):
+              tags = {tag["Key"]: tag["Value"] for tag in resource.get("Tags", [])}
+              try:
+                  tagged = datetime.datetime.fromisoformat(tags["PaperplanesTestExpiresAt"]).timestamp()
+              except (KeyError, ValueError):
+                  return default
+              return min(default, tagged)
+
           def handler(event, context):
               run = os.environ["RUN"]
               deadline = int(os.environ["DEADLINE"])
@@ -157,11 +171,7 @@ Resources:
                   tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
                   if tags.get("BenchmarkRun") != run or instance["State"]["Name"] == "shutting-down":
                       continue
-                  expiry = deadline
-                  if tags.get("PaperplanesTestExpiresAt"):
-                      host_expiry = datetime.datetime.fromisoformat(tags["PaperplanesTestExpiresAt"]).timestamp()
-                      expiry = min(expiry, host_expiry)
-                  if now >= expiry:
+                  if now >= expiry(instance, deadline):
                       ec2.terminate_instances(InstanceIds=[instance["InstanceId"]])
 
               open_spot = [
@@ -176,16 +186,24 @@ Resources:
                   tags = {tag["Key"]: tag["Value"] for tag in request.get("Tags", [])}
                   if tags.get("BenchmarkRun") != run:
                       continue
-                  expiry = deadline
-                  if tags.get("PaperplanesTestExpiresAt"):
-                      host_expiry = datetime.datetime.fromisoformat(tags["PaperplanesTestExpiresAt"]).timestamp()
-                      expiry = min(expiry, host_expiry)
-                  if now >= expiry:
+                  if now >= expiry(request, deadline):
                       ec2.cancel_spot_instance_requests(SpotInstanceRequestIds=[request["SpotInstanceRequestId"]])
 
-              # Retry until the EC2 instances and their delete-on-termination volumes are gone.
-              # Expiry cleanup addresses only log groups this stack's role names explicitly.
-              if now >= deadline and not instances and not open_spot:
+              volumes = [
+                  volume
+                  for page in ec2.get_paginator("describe_volumes").paginate(Filters=[
+                      {"Name": "tag:BenchmarkRun", "Values": [run]}
+                  ])
+                  for volume in page["Volumes"]
+              ]
+              for volume in volumes:
+                  tags = {tag["Key"]: tag["Value"] for tag in volume.get("Tags", [])}
+                  if (tags.get("BenchmarkRun") == run and volume["State"] == "available" and
+                          not volume["Attachments"] and now >= expiry(volume, deadline)):
+                      ec2.delete_volume(VolumeId=volume["VolumeId"])
+
+              # Keep polling until the exact run's billable resources have gone.
+              if now >= deadline and not instances and not open_spot and not volumes:
                   logs = boto3.client("logs")
                   for suffix in ("small", "large", "metal"):
                       try:

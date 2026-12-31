@@ -37,6 +37,20 @@ export async function collectStarts(observer, since, ids, write) {
   return missing;
 }
 
+export async function verifyStartJournal(observer) {
+  const since = new Date(Date.now() - 3_600_000).toISOString();
+  const { stdout } = await exec(observer, [since], { maxBuffer: 32 * 1024 * 1024, timeout: 30_000 });
+  if (!stdout.trim() || stdout.trim() === '-- No entries --') {
+    throw new Error('Runtime journal returned no entries');
+  }
+}
+
+export function sleepRefusals(before, after) {
+  return Object.fromEntries(Object.entries(after?.refusals ?? {})
+    .map(([reason, total]) => [reason, total - (before?.refusals?.[reason] ?? 0)])
+    .filter(([, count]) => count > 0));
+}
+
 function cpuTotals() {
   return cpus().reduce((totals, cpu) => ({
     idle: totals.idle + cpu.times.idle,

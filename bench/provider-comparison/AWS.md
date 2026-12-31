@@ -23,17 +23,18 @@ test host's private TLS endpoint.
 | c8i.8xlarge | $0.90 | 32 | 289 / 3200 / 267 |
 | c7i.metal-24xl | $1.60 | 96 | 801 / 9600 / 800 |
 
-Set the three runtime windows from the build-box dry timeline plus
-bootstrap and teardown margin. The guard accepts at most two hours per
-runtime and seven hours for the shared schedule. If the dry matrix
-doesn't fit, keep warm and cold startup, the 100-way burst, wake and
-both density modes, then reduce supporting repetitions before getting
-a new plan approved. Report the exact executed sample counts.
+Derive the runtime windows from the dry timeline before approval. It
+scales the measured serial, burst, wake and density work to the paid
+schedule, then budgets setup and teardown. It requires real 4 GiB warm
+attribution and a passing automatic sleep rehearsal, and accepts a
+verified refusal in the separate 125 MiB/s cell. The guard accepts at
+most two hours per runtime and seven hours for the shared schedule.
+If the dry matrix does not fit, obtain approval for a smaller matrix
+and repeat the estimate with the exact counts.
 
-The budget calculator prices the full two-hour runtime backup even for
-shorter reviewed windows. It includes the Spot ceilings, client, gp3 volumes
-and performance, ephemeral IPv4 addresses, estimated external data,
-requests and logs, including a watchdog polling margin. The layout
+The budget prices those same runtime and client windows. It includes
+the Spot ceilings, client, gp3 volumes and performance, ephemeral IPv4
+addresses, estimated external data, requests and logs. The layout
 has no manager, NAT gateway, hosted DNS zone, or allocated Elastic IP. The guard holds
 back $3 of the **$15** cap for cleanup and billing variance, subtracts
 prior spend, and drops metal before permitting the first plan that
@@ -43,18 +44,33 @@ receipts and produce actual Spot and counterfactual On-Demand cost
 views using the same windows. A price spike can interrupt Spot. Carry
 forward interrupted cells and their spend. [EC2 Spot behavior](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/how-spot-instances-work.html).
 
+The cost bound verifies that six extra minutes across the scheduled
+resources fit inside the $3 reserve. This includes a five-minute expiry
+poll plus one minute for execution. Keep the actual cleanup and billing
+receipts.
+
 The outer [CloudFormation stack](network.yml) creates only the dedicated
 network, the client Session Manager profile and a watchdog **before**
 runtime provisioning. The VPC has a direct Internet Gateway. An
 ephemeral public IPv4 address permits SSM and artifact downloads.
 Security groups expose no public ingress. The client uses the
 runtime's **private** address and TLS origin in all measurements.
-The watchdog terminates instances and cancels open Spot requests only for this run, checks
-the per-host and global deadlines, deletes the run's three exact
-Spot log groups after expiry, and disables itself. Encrypted gp3
-volumes are delete-on-termination. Cloud-init also arms a local
-shutdown independently of the workstation. The VPC and IAM resources
-must still be removed from the recorded state during teardown.
+The watchdog terminates run-tagged instances, cancels run-tagged Spot
+requests, removes run-tagged unattached volumes at each deadline, and
+deletes the run's three exact Spot log groups at shared expiry. It
+disables itself after those resources converge. Encrypted gp3 volumes
+also have delete-on-termination. Cloud-init arms a local shutdown using
+the quoted limit.
+
+After a crash the operator still removes the network stack and the
+runtime Terraform resources, including the VPC, IGW, subnet, route
+table, security groups, launch templates, IAM resources, key pairs,
+disabled rule, watchdog, and CloudFormation metadata. Their idle
+allocation cost in this layout is $0 per day. The active costs are in
+the quote for compute, disks, IPv4, traffic, logs and invocations.
+[VPC pricing](https://aws.amazon.com/vpc/pricing/),
+[CloudFormation pricing](https://aws.amazon.com/cloudformation/pricing/),
+[EventBridge pricing](https://aws.amazon.com/eventbridge/pricing/).
 
 ## Workstation preflight and network
 
@@ -62,15 +78,27 @@ Choose a unique run ID of `ppbench-` plus eight or nine lowercase
 letters or digits. Create a private directory with that exact name.
 Supply the
 expected account via `BENCH_AWS_ACCOUNT` from the private worklist.
-Set `BENCH_ZONE` to an available benchmark AZ and
-`BENCH_REVIEWED_HOURS` to the comma-separated confirmed window for
-small nested, large nested, and metal. Set `BENCH_PRIOR_SPEND` to
+Set `BENCH_ZONE` to an available benchmark AZ. Set `BENCH_PRIOR_SPEND` to
 any already incurred benchmark spend outside those windows. Set
-`BENCH_DEADLINE_EPOCH` to the fixed UTC Unix expiration at most seven
-hours after stack creation. Keep those values, logs and receipts
+`BENCH_DEADLINE_EPOCH` to the fixed UTC Unix expiration using the
+approved client minutes in the receipt. Keep those values, logs and receipts
 private. The wrapper serializes approved requests under the workstation
 lock and uses the designated AWS profile. All operations begin by
 verifying the account.
+
+```sh
+# Build box only. Each subdirectory holds the matching private raw.jsonl and summary.json.
+python3 bench/provider-comparison/timeline.py "$PRIVATE_OUTPUT/rehearsal-timeline.json" --capture "$REHEARSAL_CELLS"
+```
+
+Name the input subdirectories `small-cold`, `small-warm`,
+`standard-cold`, `standard-warm`, `density-off`, `density-on`, and
+`density-on-125`. Preserve the summary file modification times when
+grouping the fixtures. Copy the timeline into the private run
+directory, approve its SHA-256 and set `BENCH_APPROVED_TIMELINE_SHA`
+to that lowercase digest. The guard checks it before the first AWS
+call and persists the approved digest and windows in `receipt.json`.
+Keep the timeline and receipt out of public artifacts.
 
 ```powershell
 $guard = 'bench/provider-comparison/aws-guard.py'
@@ -84,6 +112,9 @@ python $guard -- service-quotas get-service-quota --service-code vpc --quota-cod
 python $guard -- ec2 describe-spot-instance-requests --filters 'Name=state,Values=open,active'
 $from = [DateTimeOffset]::UtcNow.AddHours(-6).ToString('yyyy-MM-ddTHH:mm:ssZ')
 python $guard -- ec2 describe-spot-price-history --instance-types c8i.2xlarge c8i.8xlarge c7i.metal-24xl --availability-zone $env:BENCH_ZONE --product-descriptions 'Linux/UNIX' --start-time $from
+$receipt = Join-Path $env:BENCH_PRIVATE_DIR 'receipt.json'
+$clientMinutes = (Get-Content $receipt -Raw | ConvertFrom-Json).clientMinutes
+$env:BENCH_DEADLINE_EPOCH = [string][DateTimeOffset]::UtcNow.AddMinutes($clientMinutes).ToUnixTimeSeconds()
 python $guard --network create
 # Confirm CREATE_COMPLETE, with at least 30 seconds between polls.
 python $guard --network discover
@@ -131,12 +162,14 @@ $deployment = Join-Path $env:BENCH_MANUAL_MODULE 'deployment.tfvars.json'
 $plan = Join-Path $env:BENCH_MANUAL_MODULE 'create.tfplan'
 $planJson = Join-Path $env:BENCH_MANUAL_MODULE 'create.plan.json'
 $cap = 'bench/provider-comparison/spot-cap.py'
-$benchNetwork = (Get-Content (Join-Path $env:BENCH_PRIVATE_DIR 'receipt.json') -Raw | ConvertFrom-Json).network
-python $cap stage $env:BENCH_HOST_TYPE $env:BENCH_SPOT_CEILING (Join-Path $env:BENCH_MANUAL_MODULE 'compute.tf') --client-group $benchNetwork.BenchmarkClientGroup
+$receipt = Get-Content (Join-Path $env:BENCH_PRIVATE_DIR 'receipt.json') -Raw | ConvertFrom-Json -AsHashtable
+$benchNetwork = $receipt.network
+$hostMinutes = $receipt.hostMinutes[$env:BENCH_HOST_TYPE]
+python $cap stage $env:BENCH_HOST_TYPE $env:BENCH_SPOT_CEILING (Join-Path $env:BENCH_MANUAL_MODULE 'compute.tf') --client-group $benchNetwork.BenchmarkClientGroup --minutes $hostMinutes
 python $guard --terraform -- "-chdir=$root" init -input=false
 python $guard --terraform -- "-chdir=$root" plan -input=false "-var-file=$deployment" "-out=$plan"
 terraform "-chdir=$root" show -json $plan | Set-Content -Encoding utf8NoBOM $planJson
-python $cap verify $env:BENCH_HOST_TYPE $env:BENCH_SPOT_CEILING $planJson
+python $cap verify $env:BENCH_HOST_TYPE $env:BENCH_SPOT_CEILING $planJson --minutes $hostMinutes
 Get-FileHash -Algorithm SHA256 $plan
 # Set BENCH_APPROVED_PLAN_SHA to the lowercase SHA-256 of the reviewed plan.
 python $guard --terraform -- "-chdir=$root" apply $plan
@@ -156,7 +189,9 @@ Use the scoped SSM sessions to set up the host and transfer approved
 inputs. The client needs Node 24.23.0 and the checked-out harness.
 Confirm `/dev/kvm`, release and image checksums, and the verified SSM
 connection. Stage six unique profile IDs with the released image as
-described in [the harness instructions](README.md). Keep the public
+described in [the harness instructions](README.md). Configure the
+benchmark-only systemd drop-in with the actual planned volume limits.
+Keep the public
 runtime API behind TLS and private VPC ingress. The Terraform bootstrap's
 temporary local scoped tokens are available only on the test host.
 
@@ -190,7 +225,38 @@ exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$PPBENCH_RUNTIME_SSH" \
   sudo -n journalctl --unit=paperplanes-node --since="$1" --output=cat --no-pager
 ```
 
-Preserve only sanitized per-attempt startup attribution in the report.
+Before the first measured row, run this command on the client with
+`"$BENCH_CREATE_LOG" '1 hour ago' >"$PRIVATE_EVIDENCE/startup-journal.preflight"`
+and check the private file is nonempty.
+If it fails or is empty, immediately destroy that runtime using the
+receipt steps below. Both live harness entry points also check the
+journal before measuring. Preserve only sanitized per-attempt startup
+attribution in the report.
+
+## Released storage limits
+
+Alpha.27 refuses an automatic sleep plan when its predicted request
+abort time exceeds 20 seconds. For full capture it computes
+`ceil((guest MiB + 16) / effective write MiB/s) + 4 seconds`.
+The minimum effective rates are 65, 129 and 257 MiB/s for 1, 2 and
+4 GiB respectively. The 125 MiB/s row can refuse a 2 GiB full
+capture even at one guest. At sustained 267 MiB/s the 4 GiB full plan
+meets the 20-second limit exactly. At 800 MiB/s the full plans fit.
+Those are storage-ceiling calculations. The release starts at a
+125 MiB/s estimate, uses slower recent saves when applicable, and
+can estimate fewer pages for a sparse capture. Report the refusal
+counters and actual power state from each density cohort.
+[Alpha.27 automatic-sleep capture code](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker/sleep.rs).
+
+Warm template preparation gives the guest up to five seconds to
+prepare for cloning and gives the Firecracker snapshot API up to 30
+seconds. The full 4 GiB memory write alone needs about 137 MiB/s to
+fit 30 seconds. The 125 MiB/s row cannot promise that case. The 267
+and 800 MiB/s rows leave storage headroom at their configured ceilings.
+Other snapshot work and concurrent I/O can still affect the outcome.
+Report cold fallback as cold.
+[Alpha.27 warm template capture code](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker/warm.rs),
+[Alpha.27 Firecracker API timeout](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-vmm/src/firecracker.rs).
 
 ## Immediate teardown and zero-left proof
 

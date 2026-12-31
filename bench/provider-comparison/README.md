@@ -41,17 +41,22 @@ for variant in "$HOME/ppbench-profiles/variants/"*.json; do
   sudo install -o root -g paperplanes -m 0640 "$variant" "/etc/paperplanes/profiles/$id.json"
 done
 sudo install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
-printf '[Service]\nEnvironment=PP_NODE_SLEEP_ENABLED=true\nEnvironment=RUST_LOG=info,pp_create=info\n' |
+# BENCH_HOST_TYPE is the runtime type from the reviewed plan.
+python3 bench/provider-comparison/budget.py --node-drop-in "$BENCH_HOST_TYPE" |
   sudo tee /etc/systemd/system/paperplanes-node.service.d/50-benchmark.conf >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl stop paperplanes-server
 sudo systemctl restart paperplanes-node
 sudo systemctl start paperplanes-server
+sudo systemctl show --property=Environment --value paperplanes-node |
+  tr ' ' '\n' |
+  grep -E '^PP_NODE_DISK_(BANDWIDTH_MIB_PER_SEC|READ_MIB_PER_SEC|WRITE_MIB_PER_SEC|READ_IOPS|WRITE_IOPS)='
 curl -fsS http://127.0.0.1:8080/v0/healthz |
   jq '.recovery | {reconciliation, warm_pools, idle_sleep}'
 ```
 
-Read back the six IDs and keep their original definitions. If inactive
+Compare the effective limits with the reviewed volume before running
+the first trial. Read back the six IDs and keep their original definitions. If inactive
 warm pools compete for a small host's resources, stage only the selected
 definition for that node run, preserving the stored catalog and keeping
 the same exact file when switching back. Wait for reconciliation and,
@@ -138,7 +143,9 @@ There are five fresh idle-sleep and resume trials in each cell.
 `summary.json` reports nearest-rank p50/p95/p99 in milliseconds over
 all successful observations for each operation, along with failed
 and the planned attempt counts for each group. Report response and error counts with
-every distribution. Five wake samples can describe an observed tail
+every distribution. Publish startup and operation percentiles by
+observed mode, preserving the unknown bucket and failed request
+counts. Five wake samples can describe an observed tail
 and have no claim to a stable p99. Runtime configuration, provider
 responses and timestamps determine what the run can support. A
 failed attempt, invalid image or unresolved cleanup makes the
@@ -167,7 +174,7 @@ node density.mjs sleep-off "$RUN_OFF" "results/$RUN_OFF"
 node density.mjs sleep-on "$RUN_ON" "results/$RUN_ON"
 ```
 
-The density knee is the last *tested* count before the first refusal,
+Report the **highest tested count that passed this short check** before the first refusal,
 failed evidence check, or material increase of the **slowest**
 observed command. A timing increase is material when it exceeds both
 25% and 50 ms relative to the same mode's one-guest baseline. This
@@ -175,10 +182,13 @@ applies to create-to-first-command, active first-command latency, and
 first-command latency after the quiet window. The candidate counts
 start with the grid in `density.mjs` and refine the first passing/failing interval by halving it. Report the passing count and next failed
 count as a bracket. Also report whether first failure was admission,
-CPU delivery, sleep capacity or timing. Label runs that hit the
+CPU delivery, sleep capacity or timing. Report the automatic sleep
+refusal counts for each cohort, including the first attempted guest.
+Label runs that hit the
 configured end of the sweep. Post-idle numbers combine wake and exec
 for sleeping guests. The 20% figure applies during the CPU phase.
-Absolute awake and sleep-mode latencies are both required before
+Mark measured baseline refusals and leave the sleep-on passing count
+empty when none qualified. Absolute awake and sleep-mode latencies are both required before
 concluding how much density sleep buys.
 
 ## Cost
@@ -233,7 +243,8 @@ burst, on a disposable two-slot KVM runtime. The standard warm rehearsal
 attempts to prepare the 4 GiB warm template without keeping a pool of
 preallocated guests and records the observed startup mode. An optional
 `BENCH_IMAGE_FINGERPRINTS` value can come from a completed fixture with
-the same release image digest. Both density profiles
+the same release image digest. Set `BENCH_REHEARSAL_POOL_SIZE=1` when the
+fixture has the disk space for a preallocated 4 GiB guest. Both density profiles
 run through the first observed boundary. Save fixture logs privately
 and publish no rehearsal timings.
 

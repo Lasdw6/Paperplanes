@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { command, destroy, failure, liveConfig, reject, sameBoot, setupGuest, sweep, waitForEmpty } from './run.mjs';
 import { percentiles } from './summary.mjs';
 import { paperplanes, releaseClient } from './paperplanes.mjs';
-import { collectStarts } from './evidence.mjs';
+import { collectStarts, sleepRefusals, verifyStartJournal } from './evidence.mjs';
 
 const counts = {
   'c8i.2xlarge': [1, 2, 3, 4, 5, 6, 7],
@@ -118,6 +118,7 @@ async function cohort(adapter, config, count, sleep, live, ids, write) {
   }
   record.measured = !record.error ||
     ['density_capacity_limit', 'density_cpu_delivery_limit', 'density_sleep_capacity_limit'].includes(record.error.code);
+  record.sleepRefusals = sleepRefusals(record.schedulerBeforeIdle, record.schedulerAfterIdle);
   record.stats = { create: collect(record.created), active: collect(record.active), idle: collect(record.idle) };
   return record;
 }
@@ -152,6 +153,7 @@ async function main() {
     const health = await adapter.health();
     write({ kind: 'preflight-health', ...health });
     if (health.sleep !== 'ready') reject('runtime_health_preflight_failed');
+    await verifyStartJournal(config.createLog).catch(() => reject('startup_journal_preflight_failed'));
     async function check(count) {
       await waitForEmpty(adapter);
       const row = await cohort(adapter, config, count, mode === 'sleep-on', live, ids, write);
@@ -201,8 +203,9 @@ async function main() {
     const firstFailure = ranked.find(row => !row.passes);
     const result = {
       mode, host: config.host, counts: rows.map(row => ({
-        count: row.count, passes: row.passes, stats: row.stats, error: row.error,
+        count: row.count, passes: row.passes, stats: row.stats, error: row.error, sleepRefusals: row.sleepRefusals,
       })),
+      densityLabel: 'highest tested count that passed this short check',
       highestPassingMeasuredCount: ranked.filter(row => row.passes).at(-1)?.count ?? null,
       firstFailingMeasuredCount: firstFailure?.count ?? null,
       sandboxCleanupVerified: zero, interrupted, completed: !interrupted && !incomplete && Boolean(rows[0]?.passes),

@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 import { summarize } from './summary.mjs';
 import { paperplanes, releaseClient } from './paperplanes.mjs';
-import { collectStarts, instrumentBurst } from './evidence.mjs';
+import { collectStarts, instrumentBurst, verifyStartJournal } from './evidence.mjs';
 
 const planned = { serial: 100, burst: 100, sleep: 5 };
 const serialWorkloadCount = 12;
@@ -284,6 +284,7 @@ async function main() {
     if (health.sleep !== 'ready' || (config.startMode === 'cold' && health.warm !== null)) {
       reject('runtime_health_preflight_failed');
     }
+    await verifyStartJournal(config.createLog).catch(() => reject('startup_journal_preflight_failed'));
     for (let index = 1; index <= schedule.serial && !interrupted; index++) {
       await sample(adapter, config, 'serial', index, live, ids, write);
       // No later serial request can overlap an unresolved live sandbox.

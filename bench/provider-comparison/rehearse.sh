@@ -13,6 +13,7 @@ mkdir -p "$fixture/node-profiles" "$fixture/db"
 slots=2
 pool_size=1
 if [[ $variant == standard-warm ]]; then pool_size=0; fi
+pool_size=${BENCH_REHEARSAL_POOL_SIZE:-$pool_size}
 base=$(realpath "$fixture/assets/agent-rootfs.ext4")
 case "$base" in
   "$fixture"/s/base-images/*) chown root:root "$base"; chmod 0444 "$base" ;;

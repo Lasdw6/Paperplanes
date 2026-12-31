@@ -34,7 +34,8 @@ def instances(module):
         yield from instances(child)
 
 
-def verify(plan, kind, ceiling, *, expected_subnet=None, expected_run=None, expected_client_group=None):
+def verify(plan, kind, ceiling, *, shutdown_minutes, expected_subnet=None, expected_run=None,
+           expected_client_group=None):
     candidates = list(instances(plan["planned_values"]["root_module"]))
     if len(candidates) != 1:
         raise SystemExit("Expected one runtime instance in the manual plan")
@@ -67,8 +68,11 @@ def verify(plan, kind, ceiling, *, expected_subnet=None, expected_run=None, expe
         cloud_init = gzip.decompress(base64.b64decode(values["user_data_base64"], validate=True))
     except (KeyError, TypeError, ValueError, OSError):
         raise SystemExit("Plan has no readable cloud-init deadline") from None
-    if b"/usr/sbin/shutdown" not in cloud_init or b"+120" not in cloud_init:
-        raise SystemExit("Plan does not include the local two-hour shutdown")
+    separator = rb"""[\s,"'\[\]-]+"""
+    shutdown = (rb"/usr/sbin/shutdown" + separator + rb"-h" + separator +
+                rb"\+" + str(shutdown_minutes).encode() + rb"(?![0-9])")
+    if not re.search(shutdown, cloud_init):
+        raise SystemExit("Plan does not include the local shutdown from the approved dry timeline")
     return values
 
 
@@ -80,11 +84,14 @@ def main():
     parser.add_argument("path", type=Path,
                         help="compute.tf in the scratch deployment, or terraform show -json output")
     parser.add_argument("--client-group", help="Owned client security group from the network receipt")
+    parser.add_argument("--minutes", type=int, required=True, metavar="MINUTES")
     args = parser.parse_args()
+    if not 0 < args.minutes <= 120:
+        parser.error("The approved runtime window must be within two hours")
     if args.ceiling > LIMITS[args.kind]:
         parser.error("price exceeds the runbook's per-host ceiling")
     if args.action == "verify":
-        verify(json.loads(args.path.read_text()), args.kind, args.ceiling)
+        verify(json.loads(args.path.read_text()), args.kind, args.ceiling, shutdown_minutes=args.minutes)
         print(f"Verified {args.kind} with USD {args.ceiling}/hour Spot maximum and boot-time shutdown")
         return
     if not re.fullmatch(r"sg-[0-9a-f]+", args.client_group or ""):
@@ -98,7 +105,7 @@ def main():
             "max_price" in original or "instance_initiated_shutdown_behavior" in original):
         raise SystemExit("Expected the released uncapped Spot and bootstrap configuration")
     addition = f'        max_price                      = "{args.ceiling:f}"\n'
-    deadline = '    runcmd = [["/usr/sbin/shutdown", "-h", "+120"], ["/usr/local/sbin/paperplanes-bootstrap"]]'
+    deadline = f'    runcmd = [["/usr/sbin/shutdown", "-h", "+{args.minutes}"], ["/usr/local/sbin/paperplanes-bootstrap"]]'
     shutdown = '  instance_initiated_shutdown_behavior = "terminate"\n'
     args.path.write_text(original.replace(marker, marker + addition)
                          .replace(bootstrap, deadline).replace(instance, shutdown + instance)

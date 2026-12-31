@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { observedStarts, instrumentBurst } from './evidence.mjs';
+import { observedStarts, instrumentBurst, sleepRefusals, verifyStartJournal } from './evidence.mjs';
 import { sameBoot } from './run.mjs';
 import { percentiles, summarize } from './summary.mjs';
 
@@ -82,6 +82,29 @@ test('classifies runtime phases and prefers proof of a cold fallback', () => {
     'INFO pp_create: sandbox=' + miss + ' phase="warm_pool_miss"',
   ].join('\n');
   assert.deepEqual([...observedStarts(lines)], [[pooled, 'warm'], [disk, 'cold']]);
+});
+
+test('excludes cold fallbacks and unknown starts from warm operation percentiles', t => {
+  const rows = [10, 90, 120].map((ms, index) => ({
+    kind: 'sample', group: 'serial', index: index + 1, ok: true, ttiMs: ms,
+    usefulMs: ms, usableSandboxMs: ms, metrics: { firstCommand: { ok: true, ms } },
+  }));
+  const result = report(t, [...rows,
+    { kind: 'observed-start', group: 'serial', index: 1, observed: 'warm' },
+    { kind: 'observed-start', group: 'serial', index: 2, observed: 'cold' },
+  ]).groups.serial;
+  assert.equal(result.byObservedStart.warm.p99, 10);
+  assert.equal(result.metricsByObservedStart.cold.firstCommand.p99, 90);
+  assert.equal(result.metricsByObservedStart.unknown.firstCommand.p99, 120);
+});
+
+test('reports only new automatic sleep refusals for the observed cohort', () => {
+  assert.deepEqual(sleepRefusals({ refusals: { abort_too_slow: 2, busy: 1 } },
+    { refusals: { abort_too_slow: 5, busy: 1 } }), { abort_too_slow: 3 });
+});
+
+test('rejects an unreadable startup journal before measurements', async () => {
+  await assert.rejects(verifyStartJournal(process.execPath));
 });
 
 test('records local no-op completions and CPU for a burst', async () => {

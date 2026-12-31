@@ -3,9 +3,10 @@
 
 import argparse
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,8 @@ import runpy
 import subprocess
 import time
 
-from budget import CAP, CLIENT_HOURS, MATRIX, quote
+from budget import CAP, MATRIX, quote
+from timeline import SHARED_SETUP_MINUTES, minutes as timeline_minutes
 
 
 REGION = "us-east-2"
@@ -124,16 +126,33 @@ class Run:
             raise SystemExit("Expected the dedicated Ohio benchmark AZ")
 
     def budget(self):
-        windows = [Decimal(value) for value in os.environ["BENCH_REVIEWED_HOURS"].split(",")]
-        bound = quote(dict(zip(MATRIX, windows, strict=True)), Decimal(os.environ.get("BENCH_PRIOR_SPEND", "0")))
+        timeline = self.directory / "rehearsal-timeline.json"
+        approved = os.environ.get("BENCH_APPROVED_TIMELINE_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", approved) or not timeline.is_file():
+            raise SystemExit("A reviewed dry timeline and its SHA-256 are required before launch")
+        raw = timeline.read_bytes()
+        digest = sha256(raw).hexdigest()
+        if digest != approved or self.receipt.get("timelineSha256", approved) != digest:
+            raise SystemExit("Dry timeline digest differs from approval or the benchmark receipt")
+        try:
+            windows = timeline_minutes(json.loads(raw))
+            hours = {kind: Decimal(window) / 60 for kind, window in windows.items()}
+            bound = quote(hours, Decimal(os.environ.get("BENCH_PRIOR_SPEND", "0")))
+        except (AttributeError, InvalidOperation, KeyError, TypeError, ValueError) as error:
+            raise SystemExit(str(error)) from None
+        client_minutes = SHARED_SETUP_MINUTES + sum(window for kind, window in windows.items()
+                                                    if kind not in bound["dropped"])
+        self.receipt.update(timelineSha256=digest, hostMinutes=windows, clientMinutes=client_minutes)
+        save(self.receipt_path, self.receipt)
         save(self.directory / "budget.json", bound)
-        return dict(zip(MATRIX, windows, strict=True)), bound
+        return windows, bound
 
     def network_create(self):
         self.budget()
         deadline = int(os.environ["BENCH_DEADLINE_EPOCH"])
-        if not time.time() + 300 < deadline <= time.time() + float(CLIENT_HOURS) * 3600:
-            raise SystemExit("Expected a fixed network deadline within seven hours")
+        expected_seconds = self.receipt["clientMinutes"] * 60
+        if not expected_seconds - 240 <= deadline - time.time() <= expected_seconds:
+            raise SystemExit("The shared deadline must match the timeline and costed client allocation")
         stack = aws_json(
             "cloudformation", "create-stack", "--stack-name", self.run, "--template-body", "file://" + str(HERE / "network.yml"),
             "--capabilities", "CAPABILITY_IAM", "--tags", "Key=BenchmarkRun,Value=" + self.run,
@@ -186,8 +205,11 @@ class Run:
             raise SystemExit("The shared client is already recorded")
         network = self.network()
         launch = runpy.run_path(str(HERE / "launch-runner.py"))["launch_request"]
+        minutes = ceil((self.receipt["deadline"] - time.time()) / 60)
+        if not 0 < minutes <= self.receipt["clientMinutes"]:
+            raise SystemExit("The shared client deadline is missing or expired")
         candidate = launch(self.run, network["BenchmarkSubnet"], network["BenchmarkClientGroup"],
-                           network["BenchmarkClientProfile"])
+                           network["BenchmarkClientProfile"], minutes)
         self.receipt["clientIntent"] = True
         save(self.receipt_path, self.receipt)
         result = aws_json("ec2", "run-instances", "--cli-input-json", json.dumps(candidate))
@@ -356,7 +378,7 @@ class Run:
         ceiling, disk, iops, throughput = MATRIX[kind]
         verify = runpy.run_path(str(HERE / "spot-cap.py"))["verify"]
         values = verify(plan, kind, ceiling, expected_subnet=network["BenchmarkSubnet"], expected_run=self.run,
-                        expected_client_group=network["BenchmarkClientGroup"])
+                        expected_client_group=network["BenchmarkClientGroup"], shutdown_minutes=windows[kind])
         suffix = dict(zip(MATRIX, ("small", "large", "metal"), strict=True))[kind]
         name = self.run + "-" + suffix
         logs = [row["change"]["after"].get("name") for row in changes if row["type"] == "aws_cloudwatch_log_group"]
@@ -364,8 +386,14 @@ class Run:
             raise SystemExit("Terraform log inventory differs from the watchdog's exact scope")
         if values["tags"].get("PaperplanesDeployment") != name:
             raise SystemExit("Runtime deployment name is outside the expiry schedule")
+        volume_tags = values.get("volume_tags", {})
+        if any(volume_tags.get(key) != values["tags"].get(key)
+               for key in ("BenchmarkRun", "PaperplanesTestExpiresAt")):
+            raise SystemExit("The watchdog requires the exact run and host expiry on both volumes")
         expires = datetime.fromisoformat(values["tags"]["PaperplanesTestExpiresAt"]).timestamp()
-        if not time.time() < expires <= min(self.receipt["deadline"], time.time() + float(windows[kind]) * 3600):
+        remaining_seconds = expires - time.time()
+        window_seconds = windows[kind] * 60
+        if not window_seconds - 240 <= remaining_seconds <= window_seconds or expires > self.receipt["deadline"]:
             raise SystemExit("Runtime expiry must fit the reviewed window and shared deadline")
         data, = values["ebs_block_device"]
         operating_system, = values["root_block_device"]
@@ -450,8 +478,8 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     mutate = args.terraform or args.network or args.client or args.terminate or args.session or args.audit_receipt
     reserved = {"--profile", "--region", "--endpoint-url", "--no-sign-request", "--no-verify-ssl", "--debug"}
-    if (not mutate and tuple(command[:2]) not in READ or
-            any(word.split("=")[0] in reserved for word in command) or (mutate and args.region != REGION)):
+    if (not mutate and tuple(command[:2]) not in READ or args.region != REGION or
+            any(word.split("=")[0] in reserved for word in command)):
         parser.error("Only the benchmark's explicit AWS operations are allowed")
     if tuple(command[:2]) == ("ssm", "get-parameter") and command[2:] != [
         "--name", "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
@@ -462,13 +490,15 @@ def main():
     expected = os.environ.get("BENCH_AWS_ACCOUNT", "")
     if not re.fullmatch(r"[0-9]{12}", expected):
         parser.error("Set BENCH_AWS_ACCOUNT from the private worklist rules")
+    run = Run()
+    if args.network == "create" or args.client or (not mutate and "stack" not in run.receipt):
+        run.budget()
     identity = aws_json("sts", "get-caller-identity")
     if identity.get("Account") != expected:
         raise SystemExit("AWS account check failed")
     if not mutate:
         print(aws(command, args.region), end="")
         return
-    run = Run()
     if args.network == "create":
         run.network_create()
     elif args.network == "discover":

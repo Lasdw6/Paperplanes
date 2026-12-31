@@ -54,18 +54,21 @@ export function summarize(raw, ledger) {
     const rows = samples.filter(sample => sample.group === group);
     const ttiMetric = sample => ({ ok: sample.ttiMs !== undefined, ms: sample.ttiMs });
     const tti = stats(rows, ttiMetric);
-    const byObservedStart = Object.fromEntries(['warm', 'cold', 'unknown'].map(mode => [
-      mode, stats(rows.filter(row => starts.get(row.group + '-' + row.index) === mode), ttiMetric),
-    ]));
-    const metrics = Object.fromEntries(operations.map(operation => [operation, stats(rows, sample => {
+    const metricsFor = selected => Object.fromEntries(operations.map(operation => [operation, stats(selected, sample => {
       if (operation === 'diskRead' && sample.disk) return { ok: true, ms: sample.disk.readMs };
       if (operation === 'diskWrite' && sample.disk) return { ok: true, ms: sample.disk.writeMs };
       return sample.metrics[operation];
     })]));
+    const modes = ['warm', 'cold', 'unknown'];
+    const samplesByStart = Object.fromEntries(modes.map(mode => [
+      mode, rows.filter(row => (starts.get(row.group + '-' + row.index) ?? 'unknown') === mode),
+    ]));
+    const byObservedStart = Object.fromEntries(modes.map(mode => [mode, stats(samplesByStart[mode], ttiMetric)]));
+    const metricsByObservedStart = Object.fromEntries(modes.map(mode => [mode, metricsFor(samplesByStart[mode])]));
     return [group, {
       planned, completed: rows.length, missing: planned - rows.length,
       passed: rows.filter(row => row.ok).length, failures: rows.filter(row => !row.ok).length,
-      tti, byObservedStart, metrics,
+      tti, byObservedStart, metrics: metricsFor(rows), metricsByObservedStart,
     }];
   }));
   const usefulHours = samples.reduce((sum, row) => sum + row.usefulMs, 0) / 3_600_000;
