@@ -26,6 +26,18 @@ class InstallTest(unittest.TestCase):
                                          "enrollment-fixture", str(script), fresh], env=env)
                 self.assertEqual(result.returncode, 0 if enabled else 1)
 
+    def test_data_center_and_aws_servers_get_the_same_hosted_settings(self):
+        def lines(script, first, last):
+            text = (self.root / script).read_text(encoding="utf-8")
+            text = text[text.index(first):]
+            return [line.strip().replace("\\$", "$") for line in text[:text.index(last)].split("\n") if line.strip()]
+
+        for first, last in ((r"jq --argjson retained", "}' \"$"), ("location /data/v1/ {", "}")):
+            aws = lines("deploy/terraform/aws/host/enroll.sh", first, last)
+            data_center = lines("install/hosted-config.sh", first, last)
+            self.assertGreater(len(aws), 5)
+            self.assertEqual(aws[1:], data_center[1:])
+
     def test_wrong_release_checksum_is_reported(self):
         source = (self.root / "install/install.sh").read_text(encoding="utf-8")
         checks = source[source.index("checksum_failed() {"):source.index("    if grep -q '  guest-protocol$'")] + "fi\n"

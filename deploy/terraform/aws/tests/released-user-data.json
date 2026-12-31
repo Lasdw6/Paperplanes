@@ -1,0 +1,15 @@
+{
+  "release": "v0.1.0-alpha.27",
+  "user_data_sha256": {
+    "private": "150e48fddead23f08c3bd8aab19a97ec3007c25084797824bb40ff14dcf7551a",
+    "private-spot": "0f83746576283ed1227c5b24bfa0a0e942c2bca196686789c37493a874662629",
+    "public": "8d32ae2461e3dcd189d456cac1555e7b6ec8eb191527e5225a83ca6e7efda153",
+    "public-sized": "2c97c238f437874692ccd16c3131f4f919de700593734a151195e614e2f7f387",
+    "public-spot": "e0664fa87883893bf605336521fa7c1cdc884d2c2005e85c2f85d3ddac54d46c",
+    "public-metal": "8d32ae2461e3dcd189d456cac1555e7b6ec8eb191527e5225a83ca6e7efda153",
+    "public-internet": "c19497df1966b0834d5006357770613d9674698c4b854dd00158a1f9ff9b9147",
+    "public-managed": "d2c5a37a45a7d79cf348db2c8bb67a525f9c9176f4fc73630d22b3dd34d2fa01",
+    "public-managed-spot": "6b4ca5d773c485f26d1a7f126b6015b68a7f34bef076b14552aef2aa05ae4122",
+    "public-managed-internet": "8e44cf80f03b6b5558baac5b7d8302ecf72a6724cbde90322432f2c6e6df29de"
+  }
+}

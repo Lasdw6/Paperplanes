@@ -2,6 +2,7 @@
 """Validate real, offline Terraform plans with synthetic credentials."""
 import base64
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from required_actions import check_plan_actions
 
 MODULE = Path(__file__).resolve().parents[1]
 CLI = MODULE / "deployment.py"
+RELEASED_USER_DATA = MODULE / "tests/released-user-data.json"
 
 
 def run(cwd, *args):
@@ -208,7 +210,73 @@ def check_pilot_plan(root, manifest, case):
     print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
 
 
+def released_deployments():
+    """Settings that deployments of the last release can have. Do not follow the examples."""
+    private = {
+        "name": "paperplanes-host", "account_id": "123456789012", "region": "us-east-2",
+        "ami_id": "ami-0123456789abcdef0", "instance_type": "c8i.8xlarge", "virtualization": "nested",
+        "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC",
+        "purchase": "on-demand", "sandbox_volume_gib": 289, "max_sandboxes": 32,
+        "availability_zones": ["us-east-2a"],
+        "endpoint": {"mode": "private", "hostname": "sandbox.runtime.example.com"},
+        "runtime": {"tag": "v1.0.0", "commit": "a" * 40, "checksums_sha256": "a" * 64},
+        "pilot": {"tag": "v1.0.0", "archive_sha256": "b" * 64},
+        "state": {"bucket": "bucket", "key": "host.tfstate", "region": "us-east-2", "dynamodb_table": "table"},
+    }
+    public = {**private, "availability_zones": ["us-east-2a", "us-east-2b"], "endpoint": {
+        "mode": "public", "hostname": "sandboxes.example.org", "public_zone_id": "Z0123456789",
+        "public_certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001"}}
+    metal = {"instance_type": "c5n.metal", "virtualization": "metal"}
+    volume = {"pin_agent_capacity": True, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267}
+    return {
+        "private": private,
+        "private-spot": {**private, "purchase": "spot"},
+        "public": public,
+        "public-sized": {**public, **volume},
+        "public-spot": {**public, "purchase": "spot"},
+        "public-metal": {**public, **metal},
+        "public-internet": {**public, "guest_egress": "internet"},
+        "public-managed": {**public, **volume, "managed_guest_egress": True},
+        "public-managed-spot": {**public, **volume, "managed_guest_egress": True, "purchase": "spot"},
+        "public-managed-internet": {**public, **volume, "managed_guest_egress": True, "guest_egress": "internet"},
+    }
+
+
+def check_released_user_data(root, update):
+    """Terraform replaces a running server, and deletes its sandboxes, when its user data changes."""
+    digests = {}
+    for name, deployment in released_deployments().items():
+        tfvars = root / f"released-{name}.tfvars.json"
+        tfvars.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
+        plan = root / f"released-{name}.tfplan"
+        run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color",
+            f"-var-file={tfvars}", f"-out={plan}")
+        shown = json.loads(run(root, "terraform", "show", "-json", str(plan)))
+        host = next(r["change"]["after"] for r in shown["resource_changes"] if r["type"] == "aws_instance")
+        assert host["user_data_replace_on_change"] is True
+        # Compression can differ between Terraform versions, so compare what it holds.
+        digests[name] = hashlib.sha256(gzip.decompress(base64.b64decode(host["user_data_base64"]))).hexdigest()
+    if update:
+        released = {"release": update, "user_data_sha256": digests}
+        RELEASED_USER_DATA.write_text(json.dumps(released, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"Recorded the user data of {len(digests)} deployments for {update}.")
+        return
+    released = json.loads(RELEASED_USER_DATA.read_text(encoding="utf-8"))
+    expected = released["user_data_sha256"]
+    changed = sorted(name for name in expected.keys() | digests.keys() if expected.get(name) != digests.get(name))
+    assert not changed, f"""This will replace running servers and delete their sandboxes.
+The user data differs from {released['release']} for: {', '.join(changed)}.
+Put new content behind a setting that is off by default, or in a file that is not in the user data.
+If servers really must be replaced, say so in the upgrade notes of the next release, with the
+steps to drain them first. Then record the new user data:
+  python3 deploy/terraform/aws/tests/plan.py --record-user-data NEXT_RELEASE"""
+    print(f"The user data of {len(digests)} deployments is unchanged since {released['release']}.")
+
+
 def main():
+    if len(sys.argv) not in (1, 3) or sys.argv[1:2] not in ([], ["--record-user-data"]):
+        sys.exit("usage: plan.py [--record-user-data RELEASE]")
+    record = sys.argv[2] if len(sys.argv) == 3 else None
     # Deliberately isolate this process from any AWS account or configured endpoint.
     for name in list(os.environ):
         if name.startswith(("AWS_", "TF_CLI_ARGS")):
@@ -268,6 +336,9 @@ def main():
         existing = run(module, "terraform", "test", "-no-color").strip()
         assert "1 passed, 0 failed" in existing, existing
         print(existing)
+        check_released_user_data(root, record)
+        if record:
+            return
         deployment = json.loads((root / "deployment.example.tfvars.json").read_text())["deployment"]
         deployment["ami_id"] = "ami-0123456789abcdef0"
         deployment["ssh_public_key"] = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC"
