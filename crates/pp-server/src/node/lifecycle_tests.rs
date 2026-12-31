@@ -290,12 +290,12 @@ impl Vmm for TestVmm {
     fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
         if self.delay_launch_once.swap(false, Ordering::AcqRel) {
             check.check()?;
-            thread::sleep(Duration::from_millis(350));
+            thread::sleep(FIRST_CREATE_WINDOW + Duration::from_millis(100));
         }
         check.check()?;
         self.start(id)?;
         if self.delay_after_launch_once.swap(false, Ordering::AcqRel) {
-            thread::sleep(Duration::from_millis(350));
+            thread::sleep(FIRST_CREATE_WINDOW + Duration::from_millis(100));
         }
         Ok(())
     }
@@ -2359,6 +2359,9 @@ async fn a_vm_started_during_an_expired_claim_is_cleaned_up_before_ack() {
     check_expired_create(true).await;
 }
 
+// Long enough for a busy machine to reach the launch before it ends.
+const FIRST_CREATE_WINDOW: Duration = Duration::from_secs(4);
+
 async fn check_expired_create(started_before_cleanup: bool) {
     let artifacts = tempfile::tempdir().unwrap();
     let fixture = TestVmm::new(artifacts.path().to_owned());
@@ -2378,8 +2381,9 @@ async fn check_expired_create(started_before_cleanup: bool) {
             labels: Default::default(),
             on_wake: None,
         };
-        let mut node = client(address);
-        node.create_window = Duration::from_millis(250);
+        let mut node = client_with_timeout(address, Duration::from_secs(60));
+        // Only the first create has to run out of time.
+        *node.first_create_window.get_mut().unwrap() = Some(FIRST_CREATE_WINDOW);
         let runtime = Runtime::new(
             Store::in_memory("expire-launch").unwrap(),
             &[profile],
@@ -2732,11 +2736,16 @@ async fn a_hosted_create_that_runs_out_of_time_reports_its_deadline() {
                     .pin_hosted_enrollment("acct", "host", &enrollment.data_origin)
                     .unwrap()
             );
-            let runtime =
-                Runtime::new(store, &[profile], Some(client(address)), NonZeroU32::MIN).unwrap();
+            let runtime = Runtime::new(
+                store,
+                &[profile],
+                Some(client_with_timeout(address, Duration::from_secs(60))),
+                NonZeroU32::MIN,
+            )
+            .unwrap();
             // The slow launch sleeps past this deadline. The other launch fails
             // at once because the fixture cannot install a lease.
-            let budget = Duration::from_millis(if slow { 200 } else { 30_000 });
+            let budget = Duration::from_secs(if slow { 2 } else { 30 });
             let outcome = runtime
                 .hosted_create(&enrollment, request, None, Instant::now() + budget)
                 .unwrap();

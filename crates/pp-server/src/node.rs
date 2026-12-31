@@ -322,7 +322,8 @@ pub struct NodeClient {
     endpoint: String,
     token: String,
     agent: ureq::Agent,
-    create_window: Duration,
+    #[cfg(test)]
+    first_create_window: std::sync::Mutex<Option<Duration>>,
     #[cfg(target_os = "linux")]
     guest_socket: Option<(std::path::PathBuf, u32)>,
 }
@@ -365,14 +366,23 @@ impl NodeClient {
             endpoint,
             token,
             agent,
-            create_window: NODE_REQUEST_TIMEOUT,
+            #[cfg(test)]
+            first_create_window: Default::default(),
             #[cfg(target_os = "linux")]
             guest_socket: None,
         })
     }
 
+    fn create_window(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(window) = self.first_create_window.lock().unwrap().take() {
+            return window;
+        }
+        NODE_REQUEST_TIMEOUT
+    }
+
     pub(crate) fn create_deadline_us(&self) -> u64 {
-        create_clock_us() + self.create_window.as_micros() as u64
+        create_clock_us() + self.create_window().as_micros() as u64
     }
 
     pub(crate) fn restore_deadline_us(&self) -> u64 {
@@ -384,7 +394,7 @@ impl NodeClient {
     }
 
     pub(crate) fn bounded_create_deadline_us(&self, remaining: Duration) -> u64 {
-        create_clock_us() + remaining.min(self.create_window).as_micros() as u64
+        create_clock_us() + remaining.min(self.create_window()).as_micros() as u64
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
