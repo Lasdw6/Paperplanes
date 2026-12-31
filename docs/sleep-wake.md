@@ -115,8 +115,7 @@ memory, any memory size can sleep, and the sleep has no time limit of its own. E
 wake starts from the disk with a higher boot number and the reason
 `memory_not_kept`, and needs no consent. Programs get no signal to shut down, as when
 a machine loses power, so they must be able to start again from what is on the disk.
-Use `on_wake` to start them. A server that is rolled back to an older release keeps
-the memory again.
+Use `on_wake` to start them.
 
 The lease keeps running in both cases, and a sandbox is retired when it ends.
 
@@ -142,8 +141,8 @@ other sleeps, and sleeps you ask for, work as before.
 - It works only with the released Firecracker 1.14.1 for x86-64, which the node checks
   by its content. It does not cover sandboxes with more than 3 GiB, unless they started
   from a warm template or woke from sleep.
-- The saved files have the usual format, so an older runtime can wake them. Turn the
-  setting off and restart the node to go back. Sandboxes that are asleep stay asleep.
+- The saved files have the usual format. Turn the setting off and restart the node to
+  stop using it. Sandboxes that are asleep stay asleep.
 
 ### Many sandboxes at once
 
@@ -205,7 +204,9 @@ seconds. Two sleep requests can wait for one sandbox at a time. A wake request
 waits up to 30 seconds, like any other request. `started_from_disk` is true only
 if the sandbox started from disk during that request. Waking a sandbox that is
 already awake returns false. `boot` goes up by one with every start from disk, so
-compare it if an earlier reply was lost. When the wait runs out, or the
+compare it if an earlier reply was lost. The `paperplanes-wake-reason` header is
+different: after a start from disk it is repeated for that whole boot, also on
+requests that woke nothing. When the wait runs out, or the
 server is busy, the reply is a retryable 503.
 
 | Refusal | Meaning |
@@ -287,14 +288,11 @@ can do that, so the rule depends on the control plane:
   confirmation for each sandbox. Requests get a retryable 503 with reason
   `waiting_for_boot_confirmation` until it arrives.
 
-Runtimes before 0.1.0-alpha.28 always wait, and archive the disk of a sandbox that
-was awake. If such a server rebooted before its upgrade, sleeping sandboxes work
-again after the upgrade. Those that were awake stay `stopped`: requests get a 404,
-and the disk stays on the server until the sandbox is deleted, or until
-[disk release](hosted-runtime.md#finished-sandbox-disks) removes it if that is on.
-
 #### Files of a sandbox that stays stopped
 
+A hosted sandbox whose VM ended by itself stays stopped: requests get a 404, and its
+disk stays on the server until the sandbox is deleted, or until
+[disk release](hosted-runtime.md#finished-sandbox-disks) removes it if that is on.
 Its disk counts against the free space and `retained_disk_limit_mib`. Delete the
 sandbox to remove the disk. To copy files off it first, mount it read-only as root
 on the server. `ID` is the sandbox ID, and the retained folder is on the sandbox

@@ -28,6 +28,13 @@ pub(super) fn first() -> crate::KeptPlacement {
     }
 }
 
+/// No process outlives a real reboot. A killed VM leaves cgroup.procs at once, but
+/// the node counts it as live until the kernel has taken it down.
+fn wait_until_gone(physical: Uuid) {
+    let cgroups = crate::firecracker::host::cgroup_root();
+    wait_for(|| !crate::firecracker::survivor_populated(&cgroups, physical).unwrap());
+}
+
 /// Stops the node, which ends every hosted VM as a shutdown does, and makes the
 /// records say that the machine was in another boot.
 fn shut_down(vmm: Arc<Firecracker>, reaper: crate::firecracker::ExitReaper, awake: &[Uuid]) {
@@ -36,20 +43,15 @@ fn shut_down(vmm: Arc<Firecracker>, reaper: crate::firecracker::ExitReaper, awak
         .iter()
         .map(|id| vmm.machine(*id).unwrap().directory.clone())
         .collect();
-    let groups: Vec<_> = vmm
+    let vms: Vec<_> = vmm
         .machines()
         .unwrap()
         .values()
-        .map(|vm| crate::firecracker::host::cgroup_root().join(vm.record.id.to_string()))
+        .map(|vm| vm.record.id)
         .collect();
     drop(reaper);
     assert!(Arc::into_inner(vmm).is_some());
-    // No process outlives a real reboot.
-    for group in groups {
-        wait_for(|| {
-            !fs::read_to_string(group.join("cgroup.procs")).is_ok_and(|all| !all.is_empty())
-        });
-    }
+    vms.into_iter().for_each(wait_until_gone);
     let earlier = serde_json::json!(Uuid::new_v4());
     for jail in jails {
         let path = jail.join("retain.json");
@@ -422,10 +424,7 @@ fn cut_power(fixture: &Fixture, case: &str, point: &str, id: Uuid, asleep: bool)
         let jail = entry.unwrap();
         let name = jail.file_name().into_string().unwrap();
         let physical = name.trim_end_matches(".deleting");
-        let processes = crate::firecracker::host::cgroup_root()
-            .join(physical)
-            .join("cgroup.procs");
-        wait_for(|| !fs::read_to_string(&processes).is_ok_and(|all| !all.is_empty()));
+        wait_until_gone(physical.parse().unwrap());
         for (file, field) in [
             ("sleep.json", "/compatibility/boot_id"),
             ("retain.json", "/boot_deadline/boot_id"),
