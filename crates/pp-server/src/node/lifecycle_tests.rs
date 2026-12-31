@@ -124,7 +124,7 @@ impl IdleSleepFixture {
         (probe, release)
     }
 
-    fn hold_backup(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(crate) fn hold_backup(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, started) = oneshot::channel();
         let (release, proceed) = oneshot::channel();
         *self.backup_gate.lock().unwrap() = Some((entered, proceed));
@@ -3227,7 +3227,9 @@ impl IdleTestRuntime {
         tokio::spawn(async move { app.oneshot(request).await.unwrap().status() })
     }
 
-    async fn claim(&self) -> (Uuid, pp_store::IdleSleepCandidate, pp_vmm::IdleSleepAttempt) {
+    pub(crate) async fn claim(
+        &self,
+    ) -> (Uuid, pp_store::IdleSleepCandidate, pp_vmm::IdleSleepAttempt) {
         let runtime = Arc::clone(&self.state.runtime);
         spawn_blocking(move || {
             runtime
@@ -3239,7 +3241,7 @@ impl IdleTestRuntime {
         .unwrap()
     }
 
-    fn run(
+    pub(crate) fn run(
         &self,
         (id, candidate, attempt): (Uuid, pp_store::IdleSleepCandidate, pp_vmm::IdleSleepAttempt),
     ) -> tokio::task::JoinHandle<()> {

@@ -48,7 +48,11 @@ struct Answer {
 
 impl Client {
     async fn new() -> Self {
-        let fixture = IdleTestRuntime::new(None, false).await;
+        Self::with_backups(None).await
+    }
+
+    async fn with_backups(policy: Option<crate::backup::Policy>) -> Self {
+        let fixture = IdleTestRuntime::new(policy, false).await;
         let (_, key, jwk) = new_key();
         let binding = wire::BindingRequest {
             grant_id: "grant-1".into(),
@@ -167,6 +171,69 @@ impl Client {
     ) {
         IdleSleepFixture::hold_next(&self.fixture.control.wake_gate, self.target.sandbox_id)
     }
+}
+
+/// The wake order that a control plane sends for the owner.
+async fn order_wake(host: HostedState, target: wire::Target) -> Answer {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/hosted/v1/sandboxes/wake")
+        .header(header::AUTHORIZATION, "Bearer lifecycle")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"target":target,"allow_memory_loss":true}).to_string(),
+        ))
+        .unwrap();
+    let response = management_router(host).oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, 4096).await.unwrap();
+    Answer {
+        status: parts.status,
+        headers: parts.headers,
+        body: serde_json::from_slice(&body).unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_order_waits_for_the_backup_after_an_automatic_sleep() {
+    let client = Client::with_backups(Some(crate::backup::Policy {
+        retention_days: std::num::NonZeroU16::new(7),
+        hosted: true,
+        ..Default::default()
+    }))
+    .await;
+    let id = client.target.sandbox_id;
+    let control = &client.fixture.control;
+    for ends_in_time in [true, false] {
+        let (started, release) = control.hold_backup();
+        let sleep = client.fixture.run(client.fixture.claim().await);
+        tokio::time::timeout(Duration::from_secs(2), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.parked.lock().unwrap().contains_key(&id));
+        let order = tokio::spawn(order_wake(client.host.clone(), client.target.clone()));
+        if ends_in_time {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let waited = !order.is_finished();
+            release.send(()).unwrap();
+            let answer = order.await.unwrap();
+            assert!(waited, "answered during the backup: {}", answer.body);
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+            assert_eq!(answer.body["memory_restored"], true);
+        } else {
+            let answer = order.await.unwrap();
+            assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(answer.body["code"], "lifecycle_busy");
+            assert!(answer.headers.contains_key(header::RETRY_AFTER));
+            assert!(control.parked.lock().unwrap().contains_key(&id));
+            release.send(()).unwrap();
+        }
+        sleep.await.unwrap();
+    }
+    let answer = order_wake(client.host.clone(), client.target.clone()).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert!(!control.parked.lock().unwrap().contains_key(&id));
 }
 
 fn check_wake(answer: &Answer, boot: u64, started_from_disk: bool, lost_before: bool) {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A hosted wake order no longer fails with `conflict` when it arrives during the short
+  backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
+  is still busy, it answers `lifecycle_busy` with `Retry-After`.
+
 ## v0.1.0-alpha.28
 
 The database schema stays at version 15. Sleep stays off unless you turned it on.
