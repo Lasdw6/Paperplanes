@@ -238,6 +238,20 @@ class DatacenterHostTest(unittest.TestCase):
             host remove-runtime; find /etc -name '.paperplanes-managed*'; echo done""")
         self.assertEqual(lines, ["done"])
 
+    def test_accounts_that_a_power_cut_removed_only_in_part_are_removed(self):
+        # `paperplanes` and its group are gone from the first file but not from the shadow file.
+        lines = self.run_case("""
+            echo nogroup:x:65534: >>/etc/group
+            printf '%s:!:20000::::::\n' root paperplanes paperplanes-owner >/etc/shadow
+            printf '%s:!::\n' root nogroup paperplanes paperplanes-node paperplanes-owner >/etc/gshadow
+            echo paperplanes-build:x:997:997::/:/usr/sbin/nologin >>/etc/passwd
+            printf 'paperplanes-build:!:20000::::::\n' >>/etc/shadow
+            printf 'paperplanes-build:x:997:\n' >>/etc/group; printf 'paperplanes-build:!::\n' >>/etc/gshadow
+            touch /etc/gshadow+; rm -f /run/mounted
+            host hand-back-disk >/dev/null; host hand-back-disk >/dev/null; cat /run/stderr
+            cut -d: -f1 /etc/passwd /etc/group /etc/shadow /etc/gshadow | xargs; ls /etc | grep -- + || echo none""")
+        self.assertEqual(lines, ["root root nogroup root paperplanes-owner root nogroup paperplanes-owner", "none"])
+
     def test_the_stock_scripts_refuse_a_data_center_host(self):
         lines = self.run_case("""
             for args in 'install.sh --release v9' 'install.sh --recover' 'uninstall.sh --approved --enrollment-revoked'; do
