@@ -40,7 +40,7 @@ fn with_held_archive(test: &str, check: impl FnOnce(&Firecracker, Uuid)) {
     });
 }
 
-fn seed_archive(archive: &Path, id: Uuid) {
+pub(in crate::firecracker) fn seed_archive(archive: &Path, id: Uuid) {
     fs::create_dir_all(archive).unwrap();
     write_json(
         &archive.join(MARKER),
