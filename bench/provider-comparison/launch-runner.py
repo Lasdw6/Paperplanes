@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Print a tagged RunInstances request. Does not call AWS."""
+
+import argparse
+import base64
+import json
+import re
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run")
+    parser.add_argument("subnet")
+    parser.add_argument("group")
+    parser.add_argument("key")
+    args = parser.parse_args()
+    if not re.fullmatch(r"ppbench-[a-z0-9-]{8,48}", args.run):
+        parser.error("run must be a unique ppbench identifier")
+    if not re.fullmatch(r"subnet-[0-9a-f]+", args.subnet):
+        parser.error("expected the new temporary VPC's client subnet ID")
+    if not re.fullmatch(r"sg-[0-9a-f]+", args.group):
+        parser.error("expected the new temporary client security group ID")
+    tags = [{"Key": "BenchmarkRun", "Value": args.run}, {"Key": "Name", "Value": args.run + "-client"}]
+    init = "#!/bin/sh\nset -eu\n/usr/sbin/shutdown -h +420\n"
+    request = {
+        "ImageId": "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
+        "InstanceType": "c7i.large",
+        "MinCount": 1,
+        "MaxCount": 1,
+        "ClientToken": args.run + "-client",
+        "KeyName": args.key,
+        "InstanceInitiatedShutdownBehavior": "terminate",
+        "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
+        "NetworkInterfaces": [{
+            "DeviceIndex": 0, "SubnetId": args.subnet, "Groups": [args.group],
+            "AssociatePublicIpAddress": False, "DeleteOnTermination": True,
+        }],
+        "BlockDeviceMappings": [{
+            "DeviceName": "/dev/sda1",
+            "Ebs": {"VolumeType": "gp3", "VolumeSize": 24, "Encrypted": True, "DeleteOnTermination": True},
+        }],
+        "TagSpecifications": [{"ResourceType": kind, "Tags": tags}
+                              for kind in ("instance", "volume", "network-interface")],
+        "UserData": base64.b64encode(init.encode()).decode(),
+    }
+    print(json.dumps(request, indent=2))
+
+
+if __name__ == "__main__":
+    main()
