@@ -564,6 +564,7 @@ impl Runtime {
                 account,
                 placement,
                 reuse_unchanged,
+                remember: self.read_store()?.elastic_state()?.is_some(),
             },
             deadline,
         )? {

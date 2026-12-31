@@ -49,4 +49,7 @@ for change in (
     {"sequence": 0},
 ):
     validate("Receipt", {**empty, **change}, expected=False)
+blocked = {"result": "not_empty", "blockers": [{"reason": "added_later", "count": 1}]}
+validate("Receipt", {**empty, **blocked})
+validate("Receipt", {**empty, "blockers": blocked["blockers"]}, expected=False)
 print("Hosted elastic contract validated.")

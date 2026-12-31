@@ -128,8 +128,9 @@ empty receipt and is permanent. The runtime never stops the machine itself.
 
 Turn the switch on after an upgrade has finished, not in the same step. It adds
 tables to the runtime database, and a rollback compares that database with the
-one from before the upgrade. Turning the switch off later leaves a closed server
-closed.
+one from before the upgrade. Turning the switch off later does not remove them. A
+closed server stays closed and the lease deadline still applies. Turn the switch
+on again to reopen the server.
 
 The [hosted elastic contract](../contracts/runtime-api/hosted-elastic-v1/README.md)
 has the requests, the reasons that block retirement and signed examples.

@@ -1,5 +1,5 @@
 //! Backup work that would be lost if this server went away now.
-use super::{BackupService, checks::Publication, fence};
+use super::{BackupService, accepted::DIRECTORY, checks::Publication, fence};
 use pp_api::{
     BackupStatus,
     elastic::{BlockReason, Blockers},
@@ -9,10 +9,9 @@ use std::io;
 impl BackupService {
     pub(crate) fn retirement_blockers(&self) -> io::Result<Blockers> {
         let mut blockers = Blockers::default();
+        let accepted = self.unsettled_accepted()?;
         let pending = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .jobs()
             .iter()
             .filter(|job| job.status == BackupStatus::Pending)
             .count();
@@ -29,7 +28,8 @@ impl BackupService {
         let interrupted = self.live_publications()?;
         blockers.add(
             BlockReason::BackupUnfinished,
-            u32::try_from(pending.max(usize::from(busy)) + interrupted).unwrap_or(u32::MAX),
+            u32::try_from(pending.max(accepted).max(usize::from(busy)) + interrupted)
+                .unwrap_or(u32::MAX),
         );
         blockers.add(
             BlockReason::Deleting,
@@ -52,12 +52,12 @@ impl BackupService {
         let mut live = 0;
         for entry in entries {
             let name = entry?.file_name();
-            // Completed checks are named by sandbox. Dotfiles are the unsaved
+            // Accepted backups are counted above. Completed checks are named by
+            // sandbox. Dotfiles are the unsaved
             // half of an atomic write. Neither describes an upload.
-            let Some(key) = name
-                .to_str()
-                .filter(|name| !name.starts_with('.') && name.parse::<uuid::Uuid>().is_err())
-            else {
+            let Some(key) = name.to_str().filter(|name| {
+                !name.starts_with('.') && *name != DIRECTORY && name.parse::<uuid::Uuid>().is_err()
+            }) else {
                 continue;
             };
             if let Some(record) = Publication::load(dir, key)?

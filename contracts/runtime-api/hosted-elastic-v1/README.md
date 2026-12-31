@@ -35,9 +35,9 @@ A server that has never had a sandbox starts in `verifying`. A server that alrea
 
 - **Close** refuses new sandboxes, restores and placements. Sandboxes already here keep working. They can wake, run, extend their lease and be deleted until retirement begins. Creates that were accepted earlier may finish. A server can be closed while its node is down.
 - **Open** is the only way back. `PUT /hosted/v1/drain` is separate and cannot reopen a closed server. Opening needs a working node on the same boot, no teardown fence, no upgrade hold and a lease deadline that has not passed. The first opening also needs the server to be empty, so sandboxes made by the checks must be deleted first.
-- **Retire** is permanent. It names the newest receipt by `nonce` and `sequence`. The runtime repeats the whole check and commits only if the server is still empty.
+- **Retire** is permanent. It names the newest receipt by `nonce` and `sequence`. The runtime repeats the whole check and commits only if the server is still empty. Before it commits, the node stops accepting work that could add or change sandbox data, such as a create, a backup or a wake, and answers from that state. If the node or the runtime stops before the commit, the server stays `closed`: ask for a new receipt and try again. The node accepts work again after `open` or after its own restart.
 
-Older clients see refusals they already know. Hosted creates are rejected as `draining`. Local creates get the existing 409 for a draining server. If the switch is turned off, or an older runtime opens the same database, the database itself still refuses new sandboxes and the older runtime reports a storage error.
+Older clients see refusals they already know. Hosted creates are rejected as `draining`. Local creates get the existing 409 for a draining server. Turning the switch off does not reopen a server. These routes disappear, but new sandboxes and leases past the deadline are refused as before. The database itself enforces both, so they also hold when an older runtime opens it. That runtime reports a storage error. To use the server again, turn the switch on and send `open`.
 
 ## Lease deadline
 
@@ -78,7 +78,7 @@ An empty receipt says that nothing is left on the server. It names no sandbox an
 
 ### What blocks
 
-`blockers` lists reasons with counts, in a fixed order. It never has sandbox IDs, names or paths. One sandbox can count under several reasons. New reasons may be added, and an unknown reason also means not empty.
+`blockers` lists reasons with counts, in a fixed order. It never has sandbox IDs, names or paths. One sandbox can count under several reasons. New reasons may be added. A reason you do not know also means not empty, so accept any text there and do not reject the receipt.
 
 | Reason | Found |
 | --- | --- |
@@ -93,11 +93,13 @@ An empty receipt says that nothing is left on the server. It names no sandbox an
 | `unpublished` | A sandbox that is ready but not yet returned to its caller. |
 | `local_disk` | A disk or snapshot kept on this server. |
 | `expired_disk` | The disk of a sandbox whose lease has ended. |
-| `backup_unfinished` | A backup that is running, or a retention marker that was not delivered. |
+| `backup_unfinished` | A backup that is running, one that a restart interrupted and that is not settled yet, or a retention marker that was not delivered. |
 | `lease_active` | A lease that has not ended, or a lease change in progress. |
 | `access_active` | An access grant that still works, or an open connection. |
-| `unclassified` | Anything the runtime does not recognise, and any sandbox on record that the node cannot find. |
+| `unclassified` | Anything the runtime does not recognise, any sandbox on record that the node cannot find, and other work in progress on the node, such as a wake. |
 | `inventory_unavailable` | The node did not answer, or does not support this check. |
+
+Every backup that was accepted while the switch is on ends before a server counts as empty, also when its sandbox is already deleted. It is `complete` in storage or reads as `failed`. After a restart, the node looks for an interrupted one in storage and gives it up only once storage confirms that it is missing. While storage cannot be reached it keeps blocking. A customer delete does not wait for a backup, and a failed one is not retried after the sandbox is gone. The disk of an expired sandbox stays until its required backup is complete.
 
 Warm pool machines that no sandbox has used, shared images and templates do not block.
 

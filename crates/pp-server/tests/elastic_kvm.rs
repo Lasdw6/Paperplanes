@@ -10,8 +10,8 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use pp_api::elastic::{self, Admission, BlockReason, ReceiptResult};
 use pp_server::{
-    DataTrust, ElasticSwitch, HostedDataCredentials, HostedManagementCredentials, HostedOptions,
-    NodeClient, RuntimeToken, hosted_routers_with_elastic, node_router_shared,
+    BackupService, DataTrust, ElasticSwitch, HostedDataCredentials, HostedManagementCredentials,
+    HostedOptions, NodeClient, RuntimeToken, hosted_routers_with_elastic, node_router_with_backup,
 };
 use pp_store::Store;
 use pp_vmm::firecracker::{DiskBudget, Firecracker, HostLimits};
@@ -26,9 +26,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -84,7 +85,10 @@ async fn node_process() {
     let vmm = Arc::new(vmm);
     let _reaper = vmm.start_exit_reaper().unwrap();
     vmm.prepare_warm_profiles(&profiles(&work)).unwrap();
-    let router = node_router_shared(vmm, RuntimeToken::new(NODE).unwrap());
+    // Only the tests that start a local S3 server set these variables.
+    let mib = 1024 * 1024;
+    let backup = BackupService::load(&work.join("state"), 1000 * mib, 1000 * mib).await;
+    let router = node_router_with_backup(vmm, RuntimeToken::new(NODE).unwrap(), backup);
     let socket = work.join("n.sock");
     let _ = fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -139,9 +143,108 @@ impl Key {
     }
 }
 
+/// Sends one request and returns the whole answer, or nothing if the
+/// connection ended first.
+async fn exchange(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: &[u8],
+) -> Option<(StatusCode, Vec<u8>)> {
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+         authorization: {bearer}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.ok()?;
+    stream.write_all(body).await.ok()?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.ok()?;
+    let end = answer.windows(4).position(|part| part == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&answer[..end]).to_lowercase();
+    let status = head.split(' ').nth(1)?.parse::<u16>().ok()?;
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))?;
+    let body = answer.split_off(end + 4);
+    (length.parse() == Ok(body.len())).then(|| (StatusCode::from_u16(status).unwrap(), body))
+}
+
+/// What happens to the next request that asks the node to stop taking work.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The node dies before it reads the request.
+    KillBefore,
+    /// The node stops taking work, and the runtime never hears of it.
+    LoseReply,
+    /// The node dies after its answer, and before the runtime commits.
+    KillAfter,
+}
+
+/// Passes requests from the runtime to the real node, and stops at the step
+/// between the node's answer and the runtime's commit.
+#[derive(Default)]
+struct Relay {
+    fault: Mutex<Option<Fault>>,
+    node: Mutex<u32>,
+}
+
+impl Relay {
+    fn kill(&self) {
+        let node = self.node.lock().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-9", &node])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn listen(self: &Arc<Self>, work: &Path) {
+        let listener = tokio::net::UnixListener::bind(work.join("relay.sock")).unwrap();
+        let (relay, socket) = (Arc::clone(self), work.join("n.sock"));
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let (relay, socket) = (Arc::clone(&relay), socket.clone());
+            async move {
+                let bearer = request.headers()["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let path = request.uri().path().to_owned();
+                let body = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+                let locks = serde_json::from_slice::<Value>(&body)
+                    .is_ok_and(|body| body["message"]["operation"] == "retirement_lock");
+                let fault = locks.then(|| relay.fault.lock().unwrap().take()).flatten();
+                if matches!(fault, Some(Fault::KillBefore)) {
+                    relay.kill();
+                }
+                let answer = match tokio::net::UnixStream::connect(&socket).await {
+                    Ok(stream) => exchange(stream, "POST", &path, &bearer, &body).await,
+                    Err(_) => None,
+                };
+                if matches!(fault, Some(Fault::KillAfter)) {
+                    relay.kill();
+                }
+                match (fault, answer) {
+                    (Some(Fault::LoseReply), answer) => {
+                        assert!(answer.is_some());
+                        (StatusCode::BAD_GATEWAY, Vec::new())
+                    }
+                    (_, answer) => answer.unwrap_or((StatusCode::BAD_GATEWAY, Vec::new())),
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+}
+
 struct Server {
     app: Router,
     node: Child,
+    /// The runtime reaches the node through this when a test sets it.
+    relay: Option<Arc<Relay>>,
     root: Key,
     signer: Key,
     session: Key,
@@ -267,6 +370,53 @@ impl Client {
         }
     }
 
+    async fn extend(&self, target: &Value, expires_at: &str) -> (StatusCode, Value) {
+        let (_, sandbox) = self
+            .call(
+                "POST",
+                "/hosted/v1/sandboxes/get",
+                json!({"target": target}),
+            )
+            .await;
+        self.call(
+            "PATCH",
+            "/hosted/v1/sandboxes",
+            json!({"target": target, "budget": budget(10_000),
+                "mutation_id": format!("extend-{}", Uuid::new_v4()),
+                "expected_revision": sandbox["revision"], "expires_at": expires_at}),
+        )
+        .await
+    }
+
+    async fn snapshot(
+        &self,
+        action: &str,
+        target: &Value,
+        id: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let mut query = json!({"account_id": "account", "host_id": "host",
+            "sandbox_id": target["sandbox_id"]});
+        if let Some(id) = id {
+            query["snapshot_id"] = id.clone();
+        }
+        self.call("POST", &format!("/hosted/v1/snapshots/{action}"), query)
+            .await
+    }
+
+    /// Starts a backup and returns its ID once the node has accepted it.
+    /// The node uploads one at a time and refuses others until it is done.
+    async fn capture(&self, target: &Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let (status, body) = self.snapshot("capture", target, None).await;
+            if status == StatusCode::OK {
+                return body["id"].clone();
+            }
+            assert!(Instant::now() < deadline, "capture: {status} {body}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn status(&self) -> elastic::Status {
         let (status, body) = self.call("GET", STATUS, json!({})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -304,6 +454,15 @@ impl Client {
         );
         receipt
     }
+}
+
+fn enrollment() -> Value {
+    json!({
+        "account_id": "account", "host_id": "host",
+        "data_origin": "https://host.example.test", "trust_root_id": "root",
+        "profiles": {"agent": {"revision": "rev-1",
+            "lease": {"default_seconds": 1800, "maximum_seconds": 86400}}}
+    })
 }
 
 fn budget(ms: u64) -> Value {
@@ -348,6 +507,7 @@ impl Server {
         let mut server = Self {
             app: Router::new(),
             node,
+            relay: None,
             root: Key::new(),
             signer: Key::new(),
             session: Key::new(),
@@ -414,6 +574,9 @@ impl Server {
 
     async fn start_node(&mut self) {
         self.node = Self::spawn_node(self.work.path());
+        if let Some(relay) = &self.relay {
+            *relay.node.lock().unwrap() = self.node.id();
+        }
         self.wait_for_node().await;
     }
 
@@ -431,9 +594,14 @@ impl Server {
             enabled: true,
             lease_deadline_ms: self.deadline_ms,
         };
+        let socket = if self.relay.is_some() {
+            "relay.sock"
+        } else {
+            "n.sock"
+        };
         self.app = tokio::task::spawn_blocking(move || {
             let store = open_store(&work.join("runtime.sqlite"));
-            let socket = work.join("n.sock");
+            let socket = work.join(socket);
             let uid = fs::metadata(&socket).unwrap().uid();
             hosted_routers_with_elastic(
                 store,
@@ -442,13 +610,7 @@ impl Server {
                 Some(NodeClient::new(socket, uid, NODE.into()).unwrap()),
                 SLOTS,
                 HostedOptions {
-                    enrollment: serde_json::from_value(json!({
-                        "account_id": "account", "host_id": "host",
-                        "data_origin": "https://host.example.test", "trust_root_id": "root",
-                        "profiles": {"agent": {"revision": "rev-1",
-                            "lease": {"default_seconds": 1800, "maximum_seconds": 86400}}}
-                    }))
-                    .unwrap(),
+                    enrollment: serde_json::from_value(enrollment()).unwrap(),
                     management: HostedManagementCredentials {
                         lifecycle: RuntimeToken::new("lifecycle").unwrap(),
                         customer_delete: RuntimeToken::new("delete").unwrap(),
@@ -576,6 +738,41 @@ impl Server {
         );
     }
 
+    /// Asks the node itself, so that no check in the runtime comes first.
+    async fn ask_node(&self, message: Value) -> Value {
+        let stream = tokio::net::UnixStream::connect(self.work.path().join("n.sock"))
+            .await
+            .unwrap();
+        let body = json!({"node_protocol_version": pp_api::NODE_PROTOCOL_VERSION,
+            "message": message});
+        let bearer = format!("Bearer {NODE}");
+        let (status, body) = exchange(
+            stream,
+            "POST",
+            "/node",
+            &bearer,
+            body.to_string().as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice::<Value>(&body).unwrap()["message"].clone()
+    }
+
+    async fn node_takes_work(&self) -> bool {
+        let wake = json!({"operation": "wake", "id": Uuid::new_v4(), "allow_memory_loss": false});
+        let answer = self.ask_node(wake).await.to_string();
+        !answer.contains("being retired")
+    }
+
+    /// The node's own list of backups that have not ended.
+    fn accepted_backups(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.work.path().join("state/backup-checks/accepted")).map_or_else(
+            |_| Vec::new(),
+            |entries| entries.map(|entry| entry.unwrap().path()).collect(),
+        )
+    }
+
     /// Everything on the volume that could belong to a sandbox, found without
     /// the code under test. A test without a warm pool expects none at the end.
     fn sandbox_files(&self) -> Vec<PathBuf> {
@@ -605,6 +802,7 @@ impl Server {
                 after.is_empty(),
                 "an empty receipt with files on disk: before {before:?}, after {after:?}"
             );
+            assert_eq!(self.accepted_backups(), Vec::<PathBuf>::new());
         }
         receipt
     }
@@ -697,14 +895,19 @@ async fn closing_races_with_creates_wakes_and_deletes() {
         assert_eq!(woken["memory_restored"], true, "{woken}");
         delete.await.unwrap();
         let mut accepted = 1;
+        let mut full = false;
         for create in creates {
             let outcome = create.await.unwrap();
-            match outcome["state"].as_str().unwrap() {
-                "ready" => accepted += 1,
-                "rejected" => assert_eq!(outcome["reason"], "draining"),
+            match (outcome["state"].as_str(), outcome["reason"].as_str()) {
+                (Some("ready"), _) => accepted += 1,
+                // Refused before anything was made. A slow disk can use up the budget.
+                (Some("rejected"), Some("draining" | "deadline_exceeded")) => {}
+                (Some("rejected"), Some("capacity")) => full = true,
                 _ => panic!("{outcome}"),
             }
         }
+        // A small test disk holds the first two sandboxes and one of the creates.
+        assert!(!full || accepted > 1);
         assert_eq!(server.listed().await.len(), accepted);
         assert_eq!(client.create(60).await["reason"], "draining");
 
@@ -896,17 +1099,7 @@ async fn kept_and_protected_sandboxes_block_and_no_lease_passes_the_deadline() {
     server.open().await;
     assert_eq!(client.create(1800).await["reason"], "invalid_lease");
     let short = client.ready_for(10).await;
-    let (_, sandbox) = client
-        .call("POST", "/hosted/v1/sandboxes/get", json!({"target": short}))
-        .await;
-    let (_, refused) = client
-        .call(
-            "PATCH",
-            "/hosted/v1/sandboxes",
-            json!({"target": short, "budget": budget(10_000), "mutation_id": "extend",
-                "expected_revision": sandbox["revision"], "expires_at": "2099-01-01T00:00:00Z"}),
-        )
-        .await;
+    let (_, refused) = client.extend(&short, "2099-01-01T00:00:00Z").await;
     assert_eq!(refused["reason"], "invalid_lease", "{refused}");
     server.close().await;
 
@@ -962,4 +1155,441 @@ async fn unused_pool_machines_do_not_block_and_unknown_files_do() {
         server.retire(&empty).await,
         elastic::Outcome::Applied { .. }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn a_node_or_reply_lost_before_the_commit_leaves_a_clean_retry() {
+    use elastic::{Outcome, Refusal};
+
+    let mut server = Server::start(false).await;
+    let relay = Arc::new(Relay::default());
+    *relay.node.lock().unwrap() = server.node.id();
+    relay.listen(server.work.path());
+    server.relay = Some(Arc::clone(&relay));
+    server.restart_runtime().await;
+    server.open().await;
+    let target = server.client().ready().await;
+    server.client().deleted(&target).await;
+    server.close().await;
+    let unavailable = |outcome: Outcome| {
+        let Outcome::Refused {
+            reason, blockers, ..
+        } = outcome
+        else {
+            panic!("retired without the node");
+        };
+        assert_eq!(reason, Refusal::NotEmpty);
+        assert!(
+            blockers
+                .iter()
+                .any(|item| item.reason == BlockReason::InventoryUnavailable),
+            "{blockers:?}"
+        );
+    };
+
+    let receipt = server.becomes_empty().await;
+    *relay.fault.lock().unwrap() = Some(Fault::KillBefore);
+    unavailable(server.retire(&receipt).await);
+    assert_eq!(
+        server.client().status().await.state.admission,
+        Admission::Closed
+    );
+    server.kill_node();
+    server.start_node().await;
+    server
+        .refuses_to_retire(&receipt, Refusal::ReceiptStale)
+        .await;
+    assert!(server.node_takes_work().await);
+
+    // The node keeps its lock, which must not outlive a new opening.
+    let receipt = server.becomes_empty().await;
+    *relay.fault.lock().unwrap() = Some(Fault::LoseReply);
+    unavailable(server.retire(&receipt).await);
+    assert!(!server.node_takes_work().await);
+    server.restart_runtime().await;
+    assert!(!server.node_takes_work().await);
+    server.open().await;
+    assert!(server.node_takes_work().await);
+    let target = server.client().ready().await;
+    server.client().asleep(&target).await;
+    assert_eq!(server.client().wake(&target).await.0, StatusCode::OK);
+    server.client().deleted(&target).await;
+    server.close().await;
+
+    let receipt = server.becomes_empty().await;
+    *relay.fault.lock().unwrap() = Some(Fault::KillAfter);
+    let outcome = server.retire(&receipt).await;
+    assert!(
+        matches!(&outcome, Outcome::Applied { state, .. }
+            if state.admission == Admission::Retiring),
+        "{outcome:?}"
+    );
+    server.kill_node();
+    let down = server.checked_receipt().await;
+    assert!(reasons(&down).contains(&BlockReason::InventoryUnavailable));
+    server.start_node().await;
+    let last = server.checked_receipt().await;
+    assert_eq!(last.admission, Admission::Retiring);
+    assert!(last.blockers.is_empty(), "{:?}", last.blockers);
+    assert!(!server.node_takes_work().await);
+    assert!(server.sandbox_files().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn sleepers_that_were_set_aside_or_slept_through_a_reboot_block() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let client = server.client();
+    let (rebooted, damaged, unreadable) =
+        tokio::join!(client.ready(), client.ready(), client.ready());
+    for target in [&rebooted, &damaged, &unreadable] {
+        client.asleep(target).await;
+    }
+    server.close().await;
+    server.kill_node();
+
+    let jail = |target: &Value| {
+        let found = server.sandbox_files().into_iter().find(|path| {
+            fs::read(path.join("sleep.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|journal| journal["id"] == target["sandbox_id"])
+        });
+        found.unwrap_or_else(|| panic!("no sleep journal for {target}"))
+    };
+    // The saved boot ID stands in for a reboot of the machine.
+    let directory = jail(&rebooted);
+    for (file, field) in [
+        ("sleep.json", "/compatibility/boot_id"),
+        ("retain.json", "/boot_deadline/boot_id"),
+    ] {
+        let path = directory.join(file);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        *record.pointer_mut(field).unwrap() = json!(Uuid::from_u128(1));
+        fs::write(&path, record.to_string()).unwrap();
+    }
+    fs::write(jail(&damaged).join("sleep.json"), "{").unwrap();
+    let directory = jail(&unreadable);
+    for file in ["sleep.json", "retain.json"] {
+        fs::write(directory.join(file), "{").unwrap();
+    }
+
+    server.start_node().await;
+    let set_aside = server
+        .sandbox_files()
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains(".quarantined-"))
+        .collect::<Vec<_>>();
+    assert_eq!(set_aside.len(), 1);
+    let receipt = server.checked_receipt().await;
+    eprintln!("after the restart: {:?}", receipt.blockers);
+    let count = |receipt: &elastic::Receipt, reason| {
+        receipt
+            .blockers
+            .iter()
+            .find(|item| item.reason == reason)
+            .map_or(0, |item| item.count)
+    };
+    assert_eq!(count(&receipt, BlockReason::Quarantined), 1);
+    assert_eq!(count(&receipt, BlockReason::Sleeping), 1);
+    assert!(count(&receipt, BlockReason::Stopped) + count(&receipt, BlockReason::LocalDisk) > 0);
+    drop(client);
+    server.restart_runtime().await;
+    assert!(reasons(&server.checked_receipt().await).contains(&BlockReason::Quarantined));
+
+    // Deleting the sandboxes does not clear what was set aside.
+    for target in [&rebooted, &damaged] {
+        server.client().deleted(target).await;
+    }
+    let _ = server.client().delete(&unreadable).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let receipt = server.checked_receipt().await;
+        assert_eq!(count(&receipt, BlockReason::Quarantined), 1);
+        if count(&receipt, BlockReason::Sleeping) == 0 {
+            server
+                .refuses_to_retire(&receipt, elastic::Refusal::ReceiptStale)
+                .await;
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", receipt.blockers);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(set_aside[0].exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires KVM, the warm pool fixture and a local S3-compatible server"]
+async fn backups_race_closing_checking_and_retiring() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let mut ended = Vec::new();
+    for round in 0..3_u64 {
+        let client = server.client();
+        assert!(server.node_takes_work().await);
+        let (first, second) = tokio::join!(client.ready(), client.ready());
+        // The first upload outlives its sandbox. The others start while the
+        // server closes and the inventories run.
+        ended.push((first.clone(), client.capture(&first).await));
+        let delete = tokio::spawn({
+            let (client, first) = (client.clone(), first.clone());
+            async move { client.deleted(&first).await }
+        });
+        let busy = tokio::spawn({
+            let (client, second) = (client.clone(), second.clone());
+            async move {
+                tokio::time::sleep(Duration::from_millis(150 * round)).await;
+                let mut accepted = Vec::new();
+                for _ in 0..3 {
+                    accepted.push((second.clone(), client.capture(&second).await));
+                }
+                client.deleted(&second).await;
+                accepted
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100 * round)).await;
+        server.close().await;
+
+        let deadline = Instant::now() + Duration::from_secs(900);
+        let (mut receipts, mut with_backup) = (0, 0);
+        loop {
+            let gone = delete.is_finished() && busy.is_finished();
+            let receipt = server.checked_receipt().await;
+            receipts += 1;
+            let found = reasons(&receipt);
+            with_backup += u32::from(found.contains(&BlockReason::BackupUnfinished));
+            if !receipt.blockers.is_empty() {
+                server
+                    .refuses_to_retire(&receipt, elastic::Refusal::ReceiptStale)
+                    .await;
+            } else {
+                assert!(gone, "empty before the last sandbox was deleted");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{:?}", receipt.blockers);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        delete.await.unwrap();
+        ended.extend(busy.await.unwrap());
+        eprintln!("round {round}: {receipts} receipts, {with_backup} with an unfinished backup");
+        assert!(with_backup > 0, "no upload was running during an inventory");
+        if round < 2 {
+            server.open().await;
+        }
+    }
+    let receipt = server.becomes_empty().await;
+    assert!(matches!(
+        server.retire(&receipt).await,
+        elastic::Outcome::Applied { .. }
+    ));
+    assert!(!server.node_takes_work().await);
+    // Nothing was forgotten: every accepted backup can be read from storage,
+    // also by a node that never saw the upload.
+    server.kill_node();
+    server.start_node().await;
+    for (target, id) in &ended {
+        let (status, snapshot) = server.client().snapshot("get", target, Some(id)).await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        assert_eq!(snapshot["status"], "complete", "{snapshot}");
+    }
+    assert!(server.checked_receipt().await.blockers.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires KVM, the warm pool fixture and a local S3-compatible server"]
+async fn a_backup_lost_with_the_node_blocks_until_it_is_given_up() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let client = server.client();
+    let target = client.ready().await;
+    let backup = client.capture(&target).await;
+    client.deleted(&target).await;
+    server.close().await;
+    let running = server.accepted_backups();
+    assert!(!running.is_empty(), "the upload ended before the node died");
+    server.kill_node();
+    server.start_node().await;
+
+    // Its sandbox is gone from the catalog and from the disk. Only the record
+    // says that a backup was promised.
+    let (status, unknown) = client.snapshot("get", &target, Some(&backup)).await;
+    eprintln!("before it is given up: {status} {unknown}");
+    let receipt = server.checked_receipt().await;
+    assert!(
+        reasons(&receipt).contains(&BlockReason::BackupUnfinished),
+        "{:?}",
+        receipt.blockers
+    );
+    drop(client);
+    server.restart_runtime().await;
+    let receipt = server.becomes_empty().await;
+    let (status, ended) = server
+        .client()
+        .snapshot("get", &target, Some(&backup))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ended}");
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert!(matches!(
+        server.retire(&receipt).await,
+        elastic::Outcome::Applied { .. }
+    ));
+}
+
+/// The released binary of an earlier version, on this server's database.
+struct OldRuntime(Child);
+
+impl Drop for OldRuntime {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl OldRuntime {
+    async fn start(server: &Server) -> (Self, Client) {
+        let directory = server.work.path().join("old");
+        fs::create_dir_all(directory.join("profiles")).unwrap();
+        let write = |name: &str, bytes: &[u8]| fs::write(directory.join(name), bytes).unwrap();
+        for name in ["standalone", "lifecycle", "delete", "signers", "operator"] {
+            let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+            let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            let token = json!([{"sha256": hash, "scope": "admin"}]).to_string();
+            write(name, token.as_bytes());
+        }
+        write("node", NODE.as_bytes());
+        write("session", &server.session.1);
+        let profiles = profiles(server.work.path());
+        write(
+            "profiles/agent.json",
+            &serde_json::to_vec(&profiles[0]).unwrap(),
+        );
+        let config = json!({
+            "management_bind": "127.0.0.1:18081", "data_bind": "127.0.0.1:18082",
+            "enrollment": enrollment(), "bootstrap_issuer": "https://paperplanes.sh",
+            "root_public_jwk": server.root.jwk(), "session_issuer": "https://host.example.test",
+            "session_kid": "local-session", "session_key_file": "session",
+            "lifecycle_token_file": "lifecycle", "customer_delete_token_file": "delete",
+            "trust_admin_token_file": "signers", "local_operator_token_file": "operator"
+        });
+        write("hosted.json", config.to_string().as_bytes());
+        let mut old = Self(
+            Command::new(required("PP_TEST_OLD_RUNTIME"))
+                .args(["server", "--bind", "127.0.0.1:18080", "--node-uid", "0"])
+                .args(["--max-sandboxes", &SLOTS.to_string()])
+                .arg("--database")
+                .arg(server.work.path().join("runtime.sqlite"))
+                .arg("--token-file")
+                .arg(directory.join("standalone"))
+                .arg("--hosted-config")
+                .arg(directory.join("hosted.json"))
+                .arg("--profiles-dir")
+                .arg(directory.join("profiles"))
+                .arg("--node-socket")
+                .arg(server.work.path().join("n.sock"))
+                .arg("--node-token-file")
+                .arg(directory.join("node"))
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while tokio::net::TcpStream::connect("127.0.0.1:18081")
+            .await
+            .is_err()
+        {
+            assert!(old.0.try_wait().unwrap().is_none(), "it did not start");
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let app = Router::new().fallback(|request: Request<Body>| async move {
+            let bearer = request.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let (method, path) = (request.method().to_string(), request.uri().to_string());
+            let body = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+            let stream = tokio::net::TcpStream::connect("127.0.0.1:18081")
+                .await
+                .unwrap();
+            exchange(stream, &method, &path, &bearer, &body)
+                .await
+                .unwrap()
+        });
+        (old, Client(app))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires KVM, the warm pool fixture and the binary of an earlier release"]
+async fn an_earlier_release_keeps_a_closed_server_closed_and_its_deadline() {
+    let mut server = Server::start(false).await;
+    let deadline_ms = pp_vmm::unix_millis().unwrap() + 3_600_000;
+    server.deadline_ms = Some(deadline_ms);
+    server.restart_runtime().await;
+    server.open().await;
+    let (kept, doomed) = {
+        let client = server.client();
+        tokio::join!(client.ready(), client.ready())
+    };
+    server.close().await;
+    let closed = server.client().status().await.state;
+    server.app = Router::new();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (old, client) = OldRuntime::start(&server).await;
+    // It does not know the feature, and the database refuses for it.
+    let (status, _) = client.call("GET", STATUS, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let created = client.create(1800).await;
+    eprintln!("a create on the earlier release: {created}");
+    assert_ne!(created["state"], "ready", "{created}");
+    // Sandboxes that are already here keep working.
+    client.asleep(&kept).await;
+    assert_eq!(client.wake(&kept).await.0, StatusCode::OK);
+    // Within the limit of the type, so only the database can refuse it.
+    let (status, late) = client.extend(&kept, &rfc3339(deadline_ms + 600_000)).await;
+    eprintln!("a late extension on the earlier release: {status} {late}");
+    assert_ne!(late["state"], "applied", "{late}");
+    let (_, sandbox) = client
+        .call("POST", "/hosted/v1/sandboxes/get", json!({"target": kept}))
+        .await;
+    let expires = sandbox["lease"]["expires_at"].as_str().unwrap();
+    assert!(*expires < *rfc3339(deadline_ms), "{sandbox}");
+    let (status, extended) = client.extend(&kept, &rfc3339(deadline_ms - 600_000)).await;
+    eprintln!("an extension in time on the earlier release: {status} {extended}");
+    assert_eq!(status, StatusCode::OK, "{extended}");
+    client.deleted(&doomed).await;
+    drop((old, client));
+
+    server.restart_runtime().await;
+    assert_eq!(server.client().status().await.state, closed);
+    assert_eq!(server.listed().await, vec![kept.clone()]);
+    assert!(reasons(&server.checked_receipt().await).contains(&BlockReason::Awake));
+    assert_eq!(server.client().create(60).await["reason"], "draining");
+    server.client().deleted(&kept).await;
+    let receipt = server.becomes_empty().await;
+    assert!(matches!(
+        server.retire(&receipt).await,
+        elastic::Outcome::Applied { .. }
+    ));
+
+    // Retirement holds as well.
+    server.app = Router::new();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_old, client) = OldRuntime::start(&server).await;
+    assert_ne!(client.create(1800).await["state"], "ready");
+}
+
+fn rfc3339(ms: u64) -> String {
+    let output = Command::new("date")
+        .args([
+            "-u",
+            "-d",
+            &format!("@{}", ms / 1000),
+            "+%Y-%m-%dT%H:%M:%SZ",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }

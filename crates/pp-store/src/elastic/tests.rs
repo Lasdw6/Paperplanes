@@ -156,7 +156,11 @@ impl Server {
             operation_id: &operation,
             fingerprint: b"open",
         };
-        Self::result(self.store.open_elastic(order, epoch, &census).unwrap())
+        Self::result(
+            self.store
+                .open_elastic(order, epoch, &census, || true)
+                .unwrap(),
+        )
     }
 
     fn close(&mut self) -> Result<State, (Refusal, Vec<BlockReason>)> {
@@ -190,6 +194,17 @@ impl Server {
         sequence: u64,
         node: &[(BlockReason, u32)],
     ) -> Result<State, (Refusal, Vec<BlockReason>)> {
+        let locked = self.census(node);
+        self.retire_with(sequence, node, || Some(locked))
+    }
+
+    /// `lock` is what the node answers when it is asked to stop taking work.
+    fn retire_with(
+        &mut self,
+        sequence: u64,
+        node: &[(BlockReason, u32)],
+        lock: impl FnOnce() -> Option<ElasticCensus>,
+    ) -> Result<State, (Refusal, Vec<BlockReason>)> {
         let (operation, epoch, census) = (self.operation(), self.state().epoch, self.census(node));
         let receipt = ReceiptRef {
             nonce: NONCE.into(),
@@ -201,7 +216,7 @@ impl Server {
         };
         Self::result(
             self.store
-                .retire_elastic(order, epoch, &receipt, &census)
+                .retire_elastic(order, epoch, &receipt, &census, lock)
                 .unwrap(),
         )
     }
@@ -892,4 +907,146 @@ fn a_receipt_is_useless_after_a_restart_a_new_epoch_or_its_expiry() {
         .unwrap()
         .unwrap();
     assert_eq!(server.retire(receipt.sequence, &[]), stale);
+}
+
+#[test]
+fn the_node_has_the_last_word_before_retirement_commits() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::opened(&directory.path().join("state.sqlite3"));
+    server.close().unwrap();
+    let closed = server.state();
+    let sequence = server.receipt(&[]).sequence;
+
+    // Work that started after the first inventory.
+    let busy = server.census(&[(BlockReason::BackupUnfinished, 1)]);
+    assert_eq!(
+        server.retire_with(sequence, &[], || Some(busy)),
+        Err((Refusal::NotEmpty, vec![BlockReason::BackupUnfinished]))
+    );
+    // A node that stopped answering, or that no longer knows the lock.
+    let mut silent = server.census(&[(BlockReason::InventoryUnavailable, 1)]);
+    silent.witness.node_instance = None;
+    assert_eq!(
+        server.retire_with(sequence, &[], || Some(silent)),
+        Err((Refusal::NotEmpty, vec![BlockReason::InventoryUnavailable]))
+    );
+    assert_eq!(
+        server.retire_with(sequence, &[], || None),
+        Err((Refusal::NotReady, vec![]))
+    );
+    // Another node process answered.
+    let mut restarted = server.census(&[]);
+    restarted.witness.node_instance = Some(Uuid::new_v4());
+    assert_eq!(
+        server.retire_with(sequence, &[], || Some(restarted)),
+        Err((Refusal::ReceiptStale, vec![]))
+    );
+    // The runtime dies while the node holds its lock.
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server.retire_with(sequence, &[], || panic!("killed"))
+    }));
+    assert!(died.is_err());
+    assert_eq!(server.state(), closed);
+
+    // A node that is in use is never asked to stop.
+    let asked = std::cell::Cell::new(false);
+    let refused = server.retire_with(sequence, &[(BlockReason::Awake, 1)], || {
+        asked.set(true);
+        None
+    });
+    assert_eq!(refused, Err((Refusal::NotEmpty, vec![BlockReason::Awake])));
+    assert!(!asked.get());
+    assert_eq!(
+        server.retire(sequence, &[]).unwrap().admission,
+        Admission::Retiring
+    );
+}
+
+#[test]
+fn a_server_stays_closed_when_the_node_keeps_its_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::opened(&directory.path().join("state.sqlite3"));
+    server.close().unwrap();
+    let closed = server.state();
+    let census = server.census(&[]);
+    let order = ElasticOrder {
+        operation_id: "open-locked",
+        fingerprint: b"open",
+    };
+    let outcome = server
+        .store
+        .open_elastic(order, closed.epoch, &census, || false)
+        .unwrap();
+    assert_eq!(Server::result(outcome), Err((Refusal::NotReady, vec![])));
+    assert_eq!(server.state(), closed);
+}
+
+#[test]
+fn an_existing_lease_cannot_be_moved_past_the_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut server = Server::opened(&directory.path().join("state.sqlite3"));
+    let (id, granted) = (server.ready(), server.ready());
+    let deadline = server.now() + 2 * HOUR;
+    let set = |server: &mut Server, deadline| {
+        server
+            .store
+            .enable_elastic("account", "host", Some(deadline))
+            .unwrap();
+    };
+    set(&mut server, deadline);
+    let save = |server: &mut Server, id: Uuid, name: &str, expires_at_ms, lease: bool| {
+        let resource = id.to_string();
+        let mutation = HostedMutation {
+            account_id: "account",
+            host_id: "host",
+            purpose: "patch",
+            resource: &resource,
+            id: name,
+            fingerprint: b"patch",
+        };
+        let outcome = serde_json::json!({});
+        let record = record(id, expires_at_ms);
+        if lease {
+            server
+                .store
+                .finish_hosted_lease(id, mutation, &outcome, Some(&record))
+        } else {
+            server
+                .store
+                .save_hosted_patch(mutation, &outcome, Some(&record))
+        }
+        .map_err(|error| error.to_string())
+    };
+    let stage = |server: &Server, id: Uuid, expires_at_ms| {
+        server.store.stage_hosted_lease(&HostedLeaseChange {
+            sandbox: record(id, 1).sandbox,
+            expires_at_ms,
+            mutation_id: "extend".into(),
+            fingerprint: [0; 32],
+        })
+    };
+    for lease in [true, false] {
+        let late = save(
+            &mut server,
+            id,
+            &format!("late-{lease}"),
+            deadline + 1,
+            lease,
+        );
+        assert!(late.unwrap_err().contains("elastic_lease_deadline"));
+    }
+    save(&mut server, id, "in time", deadline, true).unwrap();
+
+    // The node may already run on a lease granted before the deadline moved,
+    // so that one still has to be recorded. Nothing later is.
+    stage(&server, granted, deadline).unwrap();
+    set(&mut server, deadline - HOUR);
+    let later = save(&mut server, granted, "later", deadline + 1, true);
+    assert!(later.unwrap_err().contains("elastic_lease_deadline"));
+    save(&mut server, granted, "granted", deadline, true).unwrap();
+    // Neither is a later deadline needed to change or shorten such a record.
+    save(&mut server, granted, "same end", deadline, false).unwrap();
+    save(&mut server, granted, "shorter", deadline - 1, false).unwrap();
+    let longer = save(&mut server, granted, "longer", deadline, false);
+    assert!(longer.unwrap_err().contains("elastic_lease_deadline"));
 }

@@ -13,6 +13,9 @@ const NONCE: &str = "nonce-from-the-caller-1";
 struct Node {
     census: Mutex<Option<Blockers>>,
     instance: Mutex<Uuid>,
+    /// Work that starts after the first inventory of a retire order.
+    late: Mutex<Blockers>,
+    unlocks: std::sync::atomic::AtomicU32,
 }
 
 struct Server {
@@ -56,15 +59,26 @@ async fn node_reply(node: Arc<Node>, request: Value) -> Json<Value> {
         },
         "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
         "cancel_idle_sleep" | "delete" | "delete_placement" => NodeReply::Ok,
-        "retirement_census" => match node.census.lock().unwrap().clone() {
-            Some(blockers) => NodeReply::RetirementCensus {
-                boot_id: crate::machine_boot_id().unwrap(),
-                instance: *node.instance.lock().unwrap(),
-                backups: false,
-                blockers,
-            },
-            None => NodeReply::Error("unknown operation".into()),
-        },
+        "retirement_unlock" => {
+            node.unlocks.fetch_add(1, Ordering::SeqCst);
+            NodeReply::Ok
+        }
+        operation @ ("retirement_census" | "retirement_lock") => {
+            match node.census.lock().unwrap().clone() {
+                Some(mut blockers) => {
+                    if operation == "retirement_lock" {
+                        blockers.merge(&node.late.lock().unwrap());
+                    }
+                    NodeReply::RetirementCensus {
+                        boot_id: crate::machine_boot_id().unwrap(),
+                        instance: *node.instance.lock().unwrap(),
+                        backups: false,
+                        blockers,
+                    }
+                }
+                None => NodeReply::Error("unknown operation".into()),
+            }
+        }
         _ => NodeReply::Error("fixture has no reply for operation".into()),
     };
     Json(json!({"node_protocol_version": pp_api::NODE_PROTOCOL_VERSION, "message": reply}))
@@ -76,6 +90,8 @@ impl Server {
         let node = Arc::new(Node {
             census: Mutex::new(Some(Blockers::default())),
             instance: Mutex::new(Uuid::new_v4()),
+            late: Mutex::default(),
+            unlocks: Default::default(),
         });
         let socket = tokio::net::UnixListener::bind(directory.path().join("node")).unwrap();
         let listener = tokio::spawn({
@@ -594,7 +610,24 @@ async fn a_server_opens_closes_empties_and_retires() {
         "receipt_stale"
     );
 
+    // Work that starts between the inventory and the commit is not missed.
     let receipt = server.receipt(3).await;
+    server
+        .node
+        .late
+        .lock()
+        .unwrap()
+        .add(BlockReason::BackupUnfinished, 1);
+    let late = server.retire("retire-1", &receipt).await;
+    assert_eq!(refusal(&late), "not_empty");
+    assert_eq!(
+        late["blockers"],
+        json!([{"reason": "backup_unfinished", "count": 1}])
+    );
+    assert_eq!(server.status().await.state.epoch, 3);
+    *server.node.late.lock().unwrap() = Blockers::default();
+    assert_eq!(server.node.unlocks.load(Ordering::SeqCst), 1);
+
     let retired = server.retire("retire-1", &receipt).await;
     assert_eq!(retired["state"]["admission"], "retiring");
     assert_eq!(server.retire("retire-1", &receipt).await, retired);

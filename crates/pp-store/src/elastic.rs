@@ -399,11 +399,14 @@ impl Store {
     }
 
     /// The first opening also needs everything the checks created to be gone.
+    /// `unlock` lets the node take work again. It runs last, so a refused order
+    /// leaves the node as it was.
     pub fn open_elastic(
         &mut self,
         order: ElasticOrder<'_>,
         epoch: u64,
         census: &ElasticCensus,
+        unlock: impl FnOnce() -> bool,
     ) -> Result<Outcome, StoreError> {
         self.change_elastic(order, |tx, row| {
             if row.epoch != epoch {
@@ -434,6 +437,9 @@ impl Store {
                     return Ok(Err((Refusal::NotEmpty, blockers)));
                 }
             }
+            if !unlock() {
+                return Ok(refuse(Refusal::NotReady));
+            }
             row.admission = Admission::Open;
             row.epoch += 1;
             row.opened = true;
@@ -444,12 +450,18 @@ impl Store {
 
     /// Permanent. Needs the newest receipt of this epoch and repeats its check
     /// in the same transaction that commits the change.
+    ///
+    /// `census` was taken earlier and only avoids locking a node that is in
+    /// use. `lock` takes the one that counts: when it finds nothing, the node
+    /// has stopped accepting work. This transaction keeps every other writer
+    /// out, so the catalog and the node are both still empty when it commits.
     pub fn retire_elastic(
         &mut self,
         order: ElasticOrder<'_>,
         epoch: u64,
         receipt: &ReceiptRef,
         census: &ElasticCensus,
+        lock: impl FnOnce() -> Option<ElasticCensus>,
     ) -> Result<Outcome, StoreError> {
         self.change_elastic(order, |tx, row| {
             if row.epoch != epoch {
@@ -476,6 +488,16 @@ impl Store {
             let blockers = catalog_blockers(tx, census, now_ms)?;
             if !blockers.is_empty() {
                 return Ok(Err((Refusal::NotEmpty, blockers)));
+            }
+            let Some(locked) = lock() else {
+                return Ok(refuse(Refusal::NotReady));
+            };
+            let blockers = catalog_blockers(tx, &locked, clock(tx)?)?;
+            if !blockers.is_empty() {
+                return Ok(Err((Refusal::NotEmpty, blockers)));
+            }
+            if locked.witness != census.witness {
+                return Ok(refuse(Refusal::ReceiptStale));
             }
             row.admission = Admission::Retiring;
             Ok(Ok(()))

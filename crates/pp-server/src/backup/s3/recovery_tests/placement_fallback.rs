@@ -871,6 +871,7 @@ async fn capture(h: &Host, source: &Manifest, at: u64) -> crate::backup::Reply {
         report_busy: false,
         distinguish_capture_busy: false,
         reuse_unchanged: false,
+        remember: false,
     };
     tokio::task::spawn_blocking(move || service.call(vmm.as_ref(), request))
         .await

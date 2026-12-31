@@ -30,6 +30,7 @@ use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
+mod retirement;
 mod transport;
 mod type_internet;
 
@@ -64,6 +65,12 @@ pub(crate) enum NodeRequest {
     PlacementBoot,
     Inventory,
     RetirementCensus,
+    /// The same inventory, and refuse new work from then on if it is empty.
+    /// Not after `expires_at_us`, when the server may have been opened again.
+    RetirementLock {
+        expires_at_us: u64,
+    },
+    RetirementUnlock,
     Diagnostics,
     VerifyTypeApproval {
         approval: serde_json::Value,
@@ -739,41 +746,13 @@ struct NodeState {
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
+    retirement: Arc<retirement::RetirementGate>,
     capacity_probe: Arc<Semaphore>,
     /// New for every node process.
     instance: Uuid,
 }
 
 impl NodeState {
-    fn retirement_census(&self) -> Result<NodeReply, VmmError> {
-        use pp_api::elastic::BlockReason;
-
-        let boot_id = self
-            .vmm
-            .placement_boot_id()
-            .ok_or_else(|| driver_error("machine boot ID is unavailable"))?;
-        // Creates are counted before the disks they might still write.
-        let creating = self.creates.lock().map_err(driver_error)?.active.len();
-        let mut blockers = self
-            .backup
-            .as_ref()
-            .map(|backup| backup.retirement_blockers())
-            .transpose()
-            .map_err(driver_error)?
-            .unwrap_or_default();
-        blockers.add(
-            BlockReason::UnfinishedCreate,
-            u32::try_from(creating).unwrap_or(u32::MAX),
-        );
-        blockers.merge(&self.vmm.retirement_census()?);
-        Ok(NodeReply::RetirementCensus {
-            boot_id,
-            instance: self.instance,
-            backups: self.backup.is_some(),
-            blockers,
-        })
-    }
-
     fn schedule_placement_prune(&self, id: Uuid, after: u64) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -832,6 +811,7 @@ pub fn node_router_with_backup(
         creates: Arc::new(Mutex::new(CreateClaims::default())),
         auth,
         backup,
+        retirement: Arc::default(),
         capacity_probe: Arc::new(Semaphore::new(1)),
         instance: Uuid::new_v4(),
     };
@@ -969,6 +949,12 @@ async fn handle_node(
             return Ok(Json(Envelope::new(reply_for(reply))));
         }
     };
+    let work = match state.retirement.begin(&request) {
+        Ok(work) => work,
+        Err(retirement::Locked) => {
+            return Ok(Json(Envelope::new(retirement::refused(&request))));
+        }
+    };
     if let NodeRequest::Delete { id } | NodeRequest::DeletePlacement { id, .. } = request {
         let generation = match request {
             NodeRequest::DeletePlacement { generation, .. } => Some(generation),
@@ -990,6 +976,7 @@ async fn handle_node(
         };
         // The cleanup continues even if the API loses its connection while joining.
         let reply = tokio::spawn(async move {
+            let _work = work;
             if let Some(mut pending) = pending {
                 let _ = pending.wait_for(|finished| *finished).await;
             }
@@ -1110,6 +1097,7 @@ async fn handle_node(
         _ => None,
     };
     let reply = tokio::task::spawn_blocking(move || {
+        let _work = work;
         // The worker owns the permit even if the API drops the request.
         let _capacity_probe = capacity_probe;
         let _placement = placement;
@@ -1169,7 +1157,11 @@ async fn handle_node(
                     })
                 }
             }
-            NodeRequest::RetirementCensus => reply_for(state.retirement_census()),
+            NodeRequest::RetirementCensus => reply_for(state.retirement_census(None)),
+            NodeRequest::RetirementLock { expires_at_us } => {
+                reply_for(state.retirement_census(Some(expires_at_us)))
+            }
+            NodeRequest::RetirementUnlock => state.retirement_unlock(),
             NodeRequest::SupersedePlacement { id, generation } => reply_for(
                 vmm.retire_placement_through(id, generation)
                     .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
@@ -1456,7 +1448,9 @@ pub(crate) fn apply(
         }
         NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
-        NodeRequest::RetirementCensus => {
+        NodeRequest::RetirementCensus
+        | NodeRequest::RetirementLock { .. }
+        | NodeRequest::RetirementUnlock => {
             return Err(driver_error("storage inventory needs a node process"));
         }
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),

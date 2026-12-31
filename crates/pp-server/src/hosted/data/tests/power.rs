@@ -86,6 +86,7 @@ impl Client {
             lifecycle: RuntimeToken::new("lifecycle").unwrap(),
             customer_delete: RuntimeToken::new("delete").unwrap(),
             placements: false,
+            elastic: None,
         };
         let app = data_router(DataState {
             host: host.clone(),

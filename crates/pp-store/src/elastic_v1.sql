@@ -40,6 +40,20 @@ BEGIN
     SELECT RAISE(ABORT, 'elastic_lease_deadline');
 END;
 
+-- A later end has to be one that was granted above, before or after the
+-- deadline moved. Other changes to an existing record always pass.
+CREATE TRIGGER elastic_limit_update BEFORE UPDATE OF expires_at_ms ON hosted_sandboxes
+WHEN NEW.expires_at_ms > OLD.expires_at_ms
+    AND EXISTS (SELECT 1 FROM elastic_admission WHERE NEW.expires_at_ms > lease_deadline_ms)
+    AND NOT EXISTS (
+        SELECT 1 FROM hosted_lease_changes c
+        WHERE c.runtime_account_id = NEW.runtime_account_id AND c.sandbox_id = NEW.sandbox_id
+            AND json_extract(c.change, '$.expires_at_ms') >= NEW.expires_at_ms
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'elastic_lease_deadline');
+END;
+
 CREATE TRIGGER elastic_limit_extension BEFORE INSERT ON hosted_lease_changes
 WHEN EXISTS (
     SELECT 1 FROM elastic_admission

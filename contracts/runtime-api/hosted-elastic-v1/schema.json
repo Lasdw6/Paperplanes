@@ -382,25 +382,9 @@
       "additionalProperties": false
     },
     "BlockReason": {
-      "enum": [
-        "admission_open",
-        "awake",
-        "sleeping",
-        "stopped",
-        "protected",
-        "quarantined",
-        "unfinished_create",
-        "unfinished_move",
-        "deleting",
-        "unpublished",
-        "local_disk",
-        "expired_disk",
-        "backup_unfinished",
-        "lease_active",
-        "access_active",
-        "unclassified",
-        "inventory_unavailable"
-      ]
+      "description": "README.md lists the current reasons. A later runtime can add more, and an unknown one also means not empty.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
     },
     "Blockers": {
       "type": "array",

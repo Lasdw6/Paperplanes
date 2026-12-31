@@ -1,5 +1,6 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
+mod accepted;
 mod census;
 mod checks;
 mod extents;
@@ -237,6 +238,9 @@ pub(crate) enum Request {
         placement: Option<CapturePlacement>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reuse_unchanged: bool,
+        /// Remember this backup across a restart until it has ended.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remember: bool,
     },
     StandaloneChecked {
         sandbox_id: Uuid,
@@ -425,6 +429,7 @@ struct Recovery {
 struct CaptureOptions {
     sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
+    remember: bool,
 }
 
 #[derive(Default)]
@@ -670,6 +675,10 @@ impl BackupService {
         store.test_backup().await
     }
 
+    fn jobs(&self) -> std::sync::MutexGuard<'_, VecDeque<StateSnapshot>> {
+        self.jobs.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     fn bases(&self) -> std::sync::MutexGuard<'_, Bases> {
         self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -846,6 +855,7 @@ impl BackupService {
                 account,
                 placement,
                 reuse_unchanged,
+                remember,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
                     self.capture(
@@ -857,6 +867,7 @@ impl BackupService {
                         CaptureOptions {
                             sandbox_type,
                             reuse_unchanged,
+                            remember,
                         },
                     )
                 });
@@ -986,10 +997,10 @@ impl BackupService {
             uploaded_bytes: None,
             error: None,
         };
-        self.jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push_front(summary.clone());
+        if options.remember {
+            self.record_accepted(&summary, account.is_some())?;
+        }
+        self.jobs().push_front(summary.clone());
         // Publication uses the staged file. A delete can now remove the original disk.
         drop(reading);
         let service = Arc::clone(self);
@@ -1041,6 +1052,10 @@ impl BackupService {
                     job.id != id
                         && (job.source.id != source_id || job.status == BackupStatus::Pending)
                 });
+            }
+            drop(jobs);
+            if options.remember {
+                service.forget_accepted(id);
             }
         });
         Ok(Reply::Snapshot(summary))

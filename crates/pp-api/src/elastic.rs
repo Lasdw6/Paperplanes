@@ -209,6 +209,9 @@ pub enum BlockReason {
     AccessActive,
     Unclassified,
     InventoryUnavailable,
+    /// A reason from a newer runtime. It still means that something is left.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Counted reasons, in a fixed order. One sandbox can appear under several.
@@ -221,6 +224,13 @@ impl Blockers {
         if count != 0 {
             let total = self.0.entry(reason).or_default();
             *total = total.saturating_add(count);
+        }
+    }
+
+    /// Takes back one count.
+    pub fn remove(&mut self, reason: BlockReason) {
+        if let Some(count) = self.0.get_mut(&reason) {
+            *count = count.saturating_sub(1);
         }
     }
 
@@ -285,6 +295,17 @@ mod tests {
                 schema => panic!("{name}: no type for {schema}"),
             }
         }
+    }
+
+    #[test]
+    fn a_reason_from_a_newer_runtime_still_blocks() {
+        let blocker: Blocker =
+            serde_json::from_str(r#"{"reason":"not_invented_yet","count":3}"#).unwrap();
+        assert_eq!(blocker.reason, BlockReason::Unknown);
+        let blockers: Blockers =
+            serde_json::from_str(r#"{"not_invented_yet":3,"awake":1}"#).unwrap();
+        assert!(!blockers.is_empty());
+        assert_eq!(blockers.count(BlockReason::Unknown), 3);
     }
 
     #[test]
