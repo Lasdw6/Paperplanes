@@ -4114,6 +4114,39 @@ async fn repeated_sleep_requests_join_and_a_sandbox_in_use_stays_awake() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_of_a_busy_sandbox_says_when_to_try_again() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    let delete = || {
+        let app = crate::v0_router(fixture.state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        let request = Request::delete(format!("/v0/sandboxes/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    fixture.control.delete_busy.store(true, Ordering::Release);
+    for _ in 0..2 {
+        let response = delete().await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "conflict");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("try the delete again"), "{message}");
+    }
+    fixture.control.delete_busy.store(false, Ordering::Release);
+    assert_eq!(delete().await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(delete().await.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_delete_cancels_explicit_sleep_before_final_backup() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {

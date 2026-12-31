@@ -8,6 +8,10 @@
   `extra_server`: its address, network interface and a launch template for each server
   type. It does not start the server. It is off by default, and existing servers
   keep their user data.
+- A delete that is refused because the sandbox is falling asleep, waking up or being
+  backed up says so, asks to try again and sends `Retry-After`. The status stays 409.
+- After a node restart, a delete of a sandbox whose save was given up waits up to 22
+  seconds for its stopped VM, as it does otherwise. Before, it was refused at once.
 - A hosted wake order no longer fails with `conflict` when it arrives during the short
   backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
   is still busy, it answers `lifecycle_busy` with `Retry-After`.

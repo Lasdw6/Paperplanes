@@ -565,7 +565,16 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Sandbox is protected
+          description: Sandbox is protected, or it is falling asleep, waking up or being backed up
+          headers:
+            Retry-After:
+              schema:
+                type:
+                - integer
+                - 'null'
+                format: int32
+                minimum: 0
+              description: Retry delay in seconds, only when a later try can work
           content:
             application/json:
               schema:

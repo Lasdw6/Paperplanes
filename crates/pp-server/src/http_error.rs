@@ -161,6 +161,14 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::LifecycleBusy,
                 "the server is busy with a backup; try again shortly",
             ),
+            RuntimeError::DeleteBusy => Self {
+                retry_after: Some(RETRY_AFTER),
+                ..Self::new(
+                    StatusCode::CONFLICT,
+                    ErrorCode::Conflict,
+                    "the sandbox is falling asleep, waking up or being backed up; try the delete again shortly",
+                )
+            },
             RuntimeError::NodeOutdated => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,
@@ -293,7 +301,7 @@ impl IntoResponse for HttpError {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
         }
-        if retry {
+        if retry || retry_after.is_some() {
             set_retry_after(&mut response, retry_after);
         }
         response
