@@ -113,6 +113,22 @@ outstanding capture can release its disk without another backup. If the owning
 node confirms the disk is missing before a required capture can complete, the
 runtime records the loss of the final state and releases the retained disk quota.
 
+## Moving to another address
+
+A hosted runtime remembers its public origin and refuses to start with another
+one, because the addresses of existing sandboxes would stop working. An empty
+host can move. Stop the server, write the new hosted configuration next to the
+one in use, and run:
+
+```sh
+sudo -u paperplanes paperplanes move-origin /var/lib/paperplanes/server/runtime.sqlite3 \
+  --hosted-config /etc/paperplanes/hosted-next.json --from https://old.example
+```
+
+Then replace the configuration and start the server. The command changes nothing
+if the server is running, if any sandbox is left (also a stopped one), or if
+`--from` is not the origin in use. It can be repeated, and undone by moving back.
+
 ## Drained upgrades
 
 The optional host operations executor upgrades an enrolled runtime after it

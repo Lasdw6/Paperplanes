@@ -91,6 +91,16 @@ impl HostedMutation<'_> {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum OriginMove {
+    /// The new origin is pinned, now or since an earlier try.
+    Done,
+    /// Sandboxes, or creates that did not finish.
+    NotEmpty(i64),
+    /// Another host, or another origin than the expected one.
+    OtherEnrollment,
+}
+
 impl Store {
     pub fn has_hosted_enrollment(&self) -> Result<bool, StoreError> {
         Ok(self.db.query_row(
@@ -117,6 +127,54 @@ impl Store {
             params![account, host, origin],
             |row| row.get(0),
         )?)
+    }
+
+    /// Replace the public origin of an empty host. The server must be stopped, which holding this
+    /// store proves. Nothing changes unless the old origin is exactly the pinned one. Asking
+    /// again after a lost answer succeeds.
+    pub fn move_hosted_origin(
+        &mut self,
+        account: &str,
+        host: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<OriginMove, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pinned: Option<String> = tx
+            .query_row(
+                "SELECT origin FROM hosted_enrollment WHERE account_id = ?1 AND host_id = ?2",
+                params![account, host],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match pinned {
+            Some(origin) if origin == to => return Ok(OriginMove::Done),
+            Some(origin) if origin == from => {}
+            _ => return Ok(OriginMove::OtherEnrollment),
+        }
+        // A stopped or protected sandbox counts. Its address would stop working.
+        let left: i64 = tx.query_row(
+            "SELECT (SELECT count(*) FROM sandboxes WHERE deleted = 0 AND (dead = 0 OR EXISTS (
+                        SELECT 1 FROM json_each(sandboxes.labels) WHERE key = 'ppr.ignore')))
+                  + (SELECT count(*) FROM hosted_sandboxes
+                     WHERE json_extract(summary, '$.state') <> 'deleted')
+                  + (SELECT count(*) FROM hosted_attempts
+                     WHERE json_extract(outcome, '$.state') = 'pending')",
+            [],
+            |row| row.get(0),
+        )?;
+        if left > 0 {
+            return Ok(OriginMove::NotEmpty(left));
+        }
+        tx.execute(
+            "UPDATE hosted_enrollment SET origin = ?4
+             WHERE account_id = ?1 AND host_id = ?2 AND origin = ?3",
+            params![account, host, from, to],
+        )?;
+        tx.commit()?;
+        Ok(OriginMove::Done)
     }
 
     pub fn hosted_attempt(&self, attempt: &Attempt) -> Result<CreateOutcome, StoreError> {
@@ -1289,6 +1347,83 @@ fn hosted_type_count(
 #[cfg(test)]
 mod generation_tests {
     use super::*;
+
+    const OLD: &str = "https://old.example";
+    const NEW: &str = "https://new.example";
+
+    #[test]
+    fn an_origin_moves_only_from_the_expected_one_and_survives_a_repeat() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("runtime.sqlite3");
+        let mut store = Store::open(&path, "local").unwrap();
+        let moves = |store: &mut Store, host: &str, from: &str, to: &str| {
+            store.move_hosted_origin("account", host, from, to).unwrap()
+        };
+        assert_eq!(
+            moves(&mut store, "host", OLD, NEW),
+            OriginMove::OtherEnrollment
+        );
+        assert!(store.pin_hosted_enrollment("account", "host", OLD).unwrap());
+        assert_eq!(
+            moves(&mut store, "host", "https://third.example", NEW),
+            OriginMove::OtherEnrollment
+        );
+        assert_eq!(
+            moves(&mut store, "other", OLD, NEW),
+            OriginMove::OtherEnrollment
+        );
+        assert!(store.pin_hosted_enrollment("account", "host", OLD).unwrap());
+        // A running server holds the lock, so nobody can change it underneath.
+        assert!(matches!(
+            Store::open(&path, "local"),
+            Err(StoreError::Locked(_))
+        ));
+        for _ in 0..2 {
+            assert_eq!(moves(&mut store, "host", OLD, NEW), OriginMove::Done);
+        }
+        drop(store);
+        let mut store = Store::open(&path, "local").unwrap();
+        assert!(!store.pin_hosted_enrollment("account", "host", OLD).unwrap());
+        assert!(store.pin_hosted_enrollment("account", "host", NEW).unwrap());
+        // And back, when a switch has to be undone.
+        assert_eq!(moves(&mut store, "host", NEW, OLD), OriginMove::Done);
+        assert!(store.pin_hosted_enrollment("account", "host", OLD).unwrap());
+    }
+
+    #[test]
+    fn an_origin_stays_while_anything_is_left_on_the_host() {
+        let mut store = Store::in_memory("local").unwrap();
+        store.pin_hosted_enrollment("account", "host", OLD).unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO nodes VALUES ('local', 'node', '1');
+                 INSERT INTO templates VALUES ('local', 'agent', 'image', 'kernel');
+                 INSERT INTO profiles VALUES ('local', 'agent', 'agent', '{}');",
+            )
+            .unwrap();
+        let id = Uuid::new_v4();
+        store
+            .db
+            .execute(
+                "INSERT INTO sandboxes (account_id, id, profile_id, template_id, node_id, state,
+                                        labels, created_at_ms, ready)
+                 VALUES ('local', ?1, 'agent', 'agent', 'node', 'running', '{}', 1, 1)",
+                [id],
+            )
+            .unwrap();
+        let mut left = |change: &str| {
+            store.db.execute_batch(change).unwrap();
+            store
+                .move_hosted_origin("account", "host", OLD, NEW)
+                .unwrap()
+        };
+        assert_eq!(left(""), OriginMove::NotEmpty(1));
+        // A protected one counts even when it is dead.
+        let protect = "UPDATE sandboxes SET dead = 1, labels = '{\"ppr.ignore\":\"1\"}'";
+        assert_eq!(left(protect), OriginMove::NotEmpty(1));
+        assert_eq!(left("UPDATE sandboxes SET deleted = 1"), OriginMove::Done);
+    }
 
     #[test]
     fn migrates_v9_hosted_records_with_their_generation_and_an_unknown_boot() {

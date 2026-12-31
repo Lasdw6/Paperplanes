@@ -3,6 +3,7 @@ use pp_server::{
     DataTrust, HostedDataCredentials, HostedEnrollment, HostedManagementCredentials, HostedOptions,
     hosted_routers, serve_api,
 };
+use pp_store::OriginMove;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
@@ -21,6 +22,28 @@ struct Config {
     customer_delete_token_file: PathBuf,
     trust_admin_token_file: PathBuf,
     local_operator_token_file: PathBuf,
+}
+
+/// Give an empty, stopped host the public origin in `config_file`, which is not in use yet.
+pub(crate) fn move_origin(
+    store: &mut Store,
+    config_file: &Path,
+    from: &str,
+) -> Result<(), Box<dyn Error>> {
+    let config: Config = serde_json::from_slice(&fs::read(config_file)?)?;
+    let enrollment = config.enrollment;
+    enrollment.validate()?;
+    let refused = match store.move_hosted_origin(
+        &enrollment.account_id,
+        &enrollment.host_id,
+        from,
+        &enrollment.data_origin,
+    )? {
+        OriginMove::Done => return Ok(()),
+        OriginMove::NotEmpty(count) => format!("{count} sandboxes are still on this host"),
+        OriginMove::OtherEnrollment => "the runtime uses another host or origin".to_owned(),
+    };
+    Err(io::Error::other(refused).into())
 }
 
 pub(crate) async fn serve(
@@ -83,4 +106,46 @@ pub(crate) async fn serve(
         serve_api(data, routers.data, stopping(wait)),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_origin_moves_to_the_one_in_the_new_configuration() {
+        let file = std::env::temp_dir().join(format!("pp-move-origin-{}.json", std::process::id()));
+        let mut store = Store::in_memory("local").unwrap();
+        let (old, new) = ("https://old.example", "https://new.example");
+        store.pin_hosted_enrollment("account", "host", old).unwrap();
+        let mut moves = |origin: &str, from: &str| {
+            let config = serde_json::json!({
+                "management_bind": "127.0.0.1:1", "data_bind": "127.0.0.1:2",
+                "enrollment": {
+                    "account_id": "account", "host_id": "host", "data_origin": origin,
+                    "trust_root_id": "root",
+                    "profiles": {"agent": {
+                        "revision": "r1", "lease": {"default_seconds": 60, "maximum_seconds": 120},
+                    }},
+                },
+                "bootstrap_issuer": "issuer",
+                "root_public_jwk": {"kty": "EC", "crv": "P-256", "x": "x", "y": "y"},
+                "session_issuer": "issuer", "session_kid": "kid", "session_key_file": "a",
+                "lifecycle_token_file": "b", "customer_delete_token_file": "c",
+                "trust_admin_token_file": "d", "local_operator_token_file": "e",
+            });
+            fs::write(&file, config.to_string()).unwrap();
+            let moved = move_origin(&mut store, &file, from);
+            fs::remove_file(&file).unwrap();
+            moved.map_err(|error| error.to_string())
+        };
+        assert!(moves("http://new.example", old).is_err());
+        assert_eq!(
+            moves(new, "https://third.example").unwrap_err(),
+            "the runtime uses another host or origin"
+        );
+        moves(new, old).unwrap();
+        moves(new, old).unwrap();
+        assert!(store.pin_hosted_enrollment("account", "host", new).unwrap());
+    }
 }
