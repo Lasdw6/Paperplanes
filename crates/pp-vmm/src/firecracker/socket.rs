@@ -253,6 +253,25 @@ pub(super) enum GuestTiming<'a> {
     CloneInit(Uuid, &'a mut bool),
 }
 
+/// How many more start requests to stall before their first byte, by guest socket.
+#[cfg(test)]
+pub(super) static START_REQUEST_STALLS: std::sync::Mutex<Vec<(PathBuf, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn stall_start_request(socket: &Path) {
+    let stall = START_REQUEST_STALLS
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|(path, left)| path == socket && *left > 0)
+        .map(|(_, left)| *left -= 1);
+    if stall.is_some() {
+        // One attempt has 250 ms.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 pub fn guest<T: serde::de::DeserializeOwned>(
     socket: &Path,
     uid: u32,
@@ -283,6 +302,8 @@ pub fn guest<T: serde::de::DeserializeOwned>(
             Some(GuestTiming::CloneInit(id, request_started)) => {
                 CreatePhase::record(*id, "clone_vsock_connect", started.elapsed());
                 **request_started = true;
+                #[cfg(test)]
+                stall_start_request(socket);
             }
             None => {}
         }

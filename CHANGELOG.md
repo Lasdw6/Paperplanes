@@ -102,6 +102,9 @@
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
+- A sandbox prepared in advance is no longer thrown away when a busy server stalls
+  just before it sends the start request. The request is sent again. Before, the
+  create started another sandbox and took longer.
 - New sandboxes no longer see AMX, the matrix instructions of recent Intel
   processors. With Firecracker 1.14.1, a program that first used AMX in a sandbox
   that was prepared ahead, woken or restored could silently get wrong results.

@@ -7,6 +7,7 @@ mod on_wake;
 mod placement;
 mod reboot;
 mod resleep;
+mod start_request;
 
 use super::*;
 use crate::firecracker::{
