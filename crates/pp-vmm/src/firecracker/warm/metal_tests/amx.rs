@@ -82,7 +82,18 @@ fn first_amx_use_never_loses_data() {
     assert!(wrong.is_empty(), "AMX is visible or lost data: {wrong:?}");
 }
 
-/// A node from before AMX was hidden is killed with prepared machines in its pool.
+/// The usual limit of two leaves no room for a prepared sandbox next to the others.
+fn node_with_room(fixture: &Fixture) -> (Arc<Firecracker>, Profile, MachineConfig) {
+    let mut vmm = fixture.open_with_density(3);
+    Arc::get_mut(&mut vmm).unwrap().set_sleep_options(true, 1);
+    let (mut profile, config) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 3_u32.try_into().unwrap();
+    let config = profile_machine_config(&profile, config.image);
+    (vmm, profile, config)
+}
+
+/// A node from before AMX was hidden is killed with prepared machines in its pool,
+/// a sandbox that runs and a sandbox that sleeps with its memory.
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn an_update_replaces_prepared_machines_that_show_amx() {
@@ -93,15 +104,20 @@ fn an_update_replaces_prepared_machines_that_show_amx() {
     let fixture = Fixture::from_env();
     let ready = fixture.directory.join("amx-pool-ready.json");
     if env::var_os(SHOW).is_some() {
-        let vmm = fixture.open();
-        let (profile, config) = profile_and_config(&vmm);
+        let (vmm, profile, config) = node_with_room(&fixture);
+        let sleeper = Uuid::new_v4();
+        vmm.create(sleeper, &config).unwrap();
+        vmm.start(sleeper).unwrap();
+        compile(&vmm, sleeper);
+        exec(&vmm, sleeper, "echo kept >/dev/shm/before-update");
+        sleep_when_ready(&vmm, sleeper, sleep_policy());
         vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
             .unwrap();
         let slot = vmm.warm.slot(&profile.id).unwrap();
         let customer = start(&vmm, &profile, &config);
         wait_for(|| slot.cache.lock().unwrap().pool.len() == 1);
         let idle = slot.cache.lock().unwrap().pool.clone();
-        super::super::write_json(&ready, &(customer, idle)).unwrap();
+        super::super::write_json(&ready, &(customer, sleeper, idle)).unwrap();
         loop {
             thread::park();
         }
@@ -122,7 +138,8 @@ fn an_update_replaces_prepared_machines_that_show_amx() {
         assert!(Instant::now() < deadline, "the older node was not ready");
         thread::sleep(Duration::from_millis(100));
     }
-    let (customer, idle): (Uuid, Vec<Uuid>) = super::super::read_json(&ready).unwrap();
+    let (customer, sleeper, idle): (Uuid, Uuid, Vec<Uuid>) =
+        super::super::read_json(&ready).unwrap();
     before.kill();
     for id in &idle {
         let record = fixture.jails().join(id.to_string()).join(IDLE_CLONE_RECORD);
@@ -131,8 +148,7 @@ fn an_update_replaces_prepared_machines_that_show_amx() {
         super::super::write_json(&record, &json).unwrap();
     }
 
-    let vmm = fixture.open();
-    let (profile, config) = profile_and_config(&vmm);
+    let (vmm, profile, config) = node_with_room(&fixture);
     hash_image_first(&vmm, &config);
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
         .unwrap();
@@ -144,6 +160,18 @@ fn an_update_replaces_prepared_machines_that_show_amx() {
         "the update, in an older sandbox"
     )));
     vmm.delete(customer).unwrap();
+    // Saved memory still wakes. A start from disk hides AMX from then on.
+    assert!(vmm.wake(sleeper, false).unwrap());
+    exec(&vmm, sleeper, "grep -qx kept /dev/shm/before-update");
+    let woken = probe(&vmm, sleeper, "the update and a wake, in an older sandbox");
+    assert!(!is_hidden(&woken));
+    vmm.set_keep_memory(sleeper, false).unwrap();
+    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    assert!(!vmm.wake(sleeper, false).unwrap());
+    exec(&vmm, sleeper, "test ! -e /dev/shm/before-update");
+    let from_disk = probe(&vmm, sleeper, "a start from disk, in an older sandbox");
+    assert!(is_hidden(&from_disk) && from_disk.lost == 0);
+    vmm.delete(sleeper).unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
     wait_for(|| {
         !slot.preparing.load(Ordering::Acquire) && !slot.cache.lock().unwrap().pool.is_empty()
