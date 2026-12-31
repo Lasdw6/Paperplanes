@@ -66,6 +66,9 @@
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
+- A sandbox prepared in advance is no longer thrown away when a busy server stalls
+  just before it sends the start request. The request is sent again. Before, the
+  create started another sandbox and took longer.
 
 ## v0.1.0-alpha.27
 
