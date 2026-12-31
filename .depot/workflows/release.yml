@@ -43,8 +43,9 @@ jobs:
           PYTHONPATH=install python3 install/generate_upgrade_compat.py dist dist/vmlinux dist/guest-protocol \
             --firecracker-version "$fc_version"
           python3 install/build_host_upgrade.py dist
+          bash install/build-datacenter-source.sh HEAD dist
           (cd dist; sha256sum paperplanes pp-guest vmlinux rootfs.ext4.zst guest-protocol upgrade-compat.json \
-            paperplanes-host-upgrade-linux-x86_64.tar.gz > SHA256SUMS)
+            paperplanes-host-upgrade-linux-x86_64.tar.gz paperplanes-datacenter-source.tar.gz > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Stage GitHub release
         env:
