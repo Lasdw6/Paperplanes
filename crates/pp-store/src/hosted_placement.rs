@@ -361,7 +361,8 @@ impl Store {
         target: &Target,
         successor: &Target,
     ) -> Result<(), StoreError> {
-        if self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute(
             "UPDATE hosted_placement_orders SET retirement_confirmed=1
               WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
                 AND account_id=?4 AND host_id=?5 AND successor_host_id=?6 AND disposition='superseded'",
@@ -372,6 +373,16 @@ impl Store {
         )? != 1 {
             return Err(StoreError::PlacementConflict);
         }
+        // A restore that never answered cannot run here any more, so it must not
+        // take a place on the server. Its disk stays, and counts, until the delete.
+        tx.execute(
+            "UPDATE sandboxes SET dead=1
+              WHERE account_id=?1 AND id=?2 AND ready=0 AND deleted=0
+                AND NOT EXISTS (SELECT 1 FROM hosted_placement_orders
+                  WHERE runtime_account_id=?1 AND sandbox_id=?2 AND disposition='placed')",
+            params![self.account_id, target.sandbox_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -565,6 +576,126 @@ mod tests {
             grant: None,
             expires_at_ms: 1_798_416_300_000,
             boot_id: Some(boot_id),
+        }
+    }
+
+    #[test]
+    fn a_superseded_restore_frees_its_place_but_not_its_disk() {
+        // The order that supersedes it names its generation, or a later one that
+        // this server never saw.
+        for through in [2, 3] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("placements.sqlite3");
+            let mut store = Store::open(&path, "local").unwrap();
+            store
+                .pin_hosted_enrollment("account", "host", "https://host.example")
+                .unwrap();
+            store
+                .register_catalog(
+                    &pp_profile::built_in_profiles().unwrap(),
+                    &pp_api::Node {
+                        id: "node".into(),
+                        state: pp_api::NodeState::Ready,
+                        protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+                    },
+                )
+                .unwrap();
+            let new_target = || Target {
+                account_id: "account".into(),
+                host_id: "host".into(),
+                sandbox_id: Uuid::new_v4(),
+                generation: 2,
+            };
+            let admit = |store: &mut Store, target: &Target, max_disk_mib| {
+                store.admit_hosted_placement(
+                    &placement_attempt(target, &target.sandbox_id.to_string()),
+                    b"restore",
+                    &reservation(target.sandbox_id),
+                    HostedLimits {
+                        max_disk_mib,
+                        ..limits()
+                    },
+                    None,
+                    PlacementAdmission {
+                        target,
+                        retained_predecessor: None,
+                        revision_floor: 10,
+                        started_from: Origin::RetainedDisk,
+                        profile_id: "agent",
+                        profile_revision: "rev-1",
+                    },
+                    || Ok(None),
+                )
+            };
+            let refused = |result: Result<HostedAdmission, StoreError>| {
+                matches!(
+                    result,
+                    Ok(HostedAdmission::Outcome(CreateOutcome::Rejected {
+                        reason: pp_api::hosted::RejectionReason::Capacity,
+                        ..
+                    }))
+                )
+            };
+            let usage = |store: &Store| {
+                let usage = store
+                    .hosted_capacity_usage("account", "host", "node", "agent")
+                    .unwrap();
+                (usage.active, usage.profile_active, usage.disk_mib)
+            };
+
+            let pending = new_target();
+            assert!(matches!(
+                admit(&mut store, &pending, 1).unwrap(),
+                HostedAdmission::Launch
+            ));
+            assert!(refused(admit(&mut store, &new_target(), 2)));
+
+            let named = Target {
+                generation: through,
+                ..pending.clone()
+            };
+            let successor = Target {
+                host_id: "elsewhere".into(),
+                generation: through + 1,
+                ..pending.clone()
+            };
+            let earlier = (named != pending).then_some(&pending);
+            store
+                .supersede_placement(&named, &successor, earlier)
+                .unwrap();
+            // Until the node confirms the stop, it may still run.
+            assert_eq!(usage(&store), (1, 1, 1));
+            assert!(refused(admit(&mut store, &new_target(), 2)));
+            for _ in 0..2 {
+                store
+                    .confirm_placement_retirement(&named, &successor)
+                    .unwrap();
+                assert_eq!(usage(&store), (0, 0, 1));
+            }
+            drop(store);
+
+            let mut store = Store::open(&path, "local").unwrap();
+            assert_eq!(usage(&store), (0, 0, 1));
+            // The delete still finds it and removes its disk.
+            assert_eq!(
+                store.pending_placement(pending.sandbox_id).unwrap(),
+                Some(pending.clone())
+            );
+            assert!(refused(admit(&mut store, &new_target(), 1)));
+            assert!(matches!(
+                admit(&mut store, &new_target(), 2).unwrap(),
+                HostedAdmission::Launch
+            ));
+            store.delete_placement(&pending).unwrap();
+            store
+                .fail_hosted(
+                    pending.sandbox_id,
+                    "deleted_during_placement",
+                    "2026-12-31T00:00:00Z".into(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(usage(&store), (1, 1, 1));
         }
     }
 
