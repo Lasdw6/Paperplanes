@@ -17,9 +17,9 @@ in that order on each server. Small is 1 vCPU / 1 GiB. Standard is 2 vCPU /
 4 GiB. Both use the same released x86-64 Agent root filesystem and kernel,
 4 GiB disk budget, the same tools, no guest internet and no preloaded
 workload. Cold means a cold VM boot with the image already installed.
-Warm configuration starts with a ready template but can fall back to
-a cold boot. The released node's create phase journal identifies
-actual warm restores, cold boots and fallbacks by sandbox ID.
+Warm configuration requests a snapshot-based start. An unavailable
+template can fall back to a cold boot. The released node's create phase
+journal identifies actual warm restores, cold boots and fallbacks by sandbox ID.
 Collect it once per row, outside timing. The harness publishes only
 the matched sample numbers and observed modes. Missing attribution
 makes a row incomplete. Keep the warm-pool inventory and confirmed
@@ -230,9 +230,10 @@ invocation. For each cell, the fixture registers all six profile IDs
 and boots the selected one. It runs the same workloads and evidence
 checks, with three serial and one wake trial and the full 100-request
 burst, on a disposable two-slot KVM runtime. The standard warm rehearsal
-prepares the 4 GiB warm template without keeping a pool of preallocated
-guests. An optional `BENCH_IMAGE_FINGERPRINTS` value can come from a
-completed fixture with the same release image digest. Both density profiles
+attempts to prepare the 4 GiB warm template without keeping a pool of
+preallocated guests and records the observed startup mode. An optional
+`BENCH_IMAGE_FINGERPRINTS` value can come from a completed fixture with
+the same release image digest. Both density profiles
 run through the first observed boundary. Save fixture logs privately
 and publish no rehearsal timings.
 
