@@ -76,9 +76,7 @@
 - Sandboxes run on Firecracker 1.19.0. AMX is available again on Intel processors
   that have it, and keeps its data after a prepared start, a wake and a restore.
   Guest clocks no longer jump or run backwards after a wake.
-- An upgrade to this release changes Firecracker, so it needs a drained server. Memory
-  and snapshots saved by an older release cannot be loaded. A sandbox that still sleeps
-  keeps its disk, and starts from it once you accept the loss of its memory.
+- Install fresh; servers with Firecracker 1.14.1 are not upgraded.
 
 ## v0.1.0-alpha.28
 

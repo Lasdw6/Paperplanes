@@ -579,10 +579,9 @@ directory, check for duplicates with
 `jq -r .id "$profiles_dir"/*.json | sort | uniq -d`. Remove or rename
 any duplicate it prints.
 
-A release with another Firecracker version cannot take over running sandboxes, saved
-memory or snapshots. The live path refuses it. Use the drained path, and keep the old
-release's files until you have checked the new one. To go back, drain again and install
-the old release the same way.
+A release with another Firecracker version is not an upgrade. Install it on a fresh
+server. It cannot take over running sandboxes, saved memory or snapshots. The live path
+and the host upgrade from Pilot refuse it before they change anything.
 
 Install `v0.1.0-alpha.28` fresh; sandboxes from earlier alphas are not carried over.
 

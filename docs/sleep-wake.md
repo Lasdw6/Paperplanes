@@ -144,8 +144,9 @@ other sleeps, and sleeps you ask for, work as before.
 - It works only with the released Firecracker 1.19.0 for x86-64, which the node checks
   by its content. It does not cover sandboxes with more than 3 GiB, unless they started
   from a warm template or woke from sleep.
-- The saved files have the usual format. Turn the setting off and restart the node to
-  stop using it. Sandboxes that are asleep stay asleep.
+- The saved files have the usual format, so sandboxes that are asleep can wake without
+  this setting. Turn it off and restart the node to go back. A runtime with another
+  Firecracker version cannot load their memory.
 
 ### Many sandboxes at once
 
