@@ -106,6 +106,31 @@ close_profiles() {
     for path in /etc/paperplanes/profiles/*.json; do managed_ownership release "$path"; done
 }
 
+# Customer sandboxes, stopped ones included. The runtime API lists only its own, so this
+# reads the same records as the uninstaller, which refuses to run while any are left.
+count_sandboxes() {
+    python3 - /var/lib/paperplanes/server/runtime.sqlite3 <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.exists():
+    print(0)
+    sys.exit()
+with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=10) as db:
+    count = db.execute("""
+        SELECT count(*) FROM sandboxes WHERE deleted=0 AND
+          (dead=0 OR EXISTS (SELECT 1 FROM json_each(sandboxes.labels) WHERE key='ppr.ignore'))
+    """).fetchone()[0]
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_sandboxes'").fetchone():
+        count += db.execute("""
+            SELECT count(*) FROM hosted_sandboxes WHERE json_extract(summary, '$.state') <> 'deleted'
+        """).fetchone()[0]
+print(count)
+PY
+}
+
 retire_probe() {
     managed_ownership release /etc/paperplanes/datacenter-probe.conf
     systemctl reload paperplanes-datacenter-proxy.service
@@ -185,6 +210,7 @@ case "${1:-}" in
     start) start_runtime ;;
     close-profiles) close_profiles ;;
     retire-probe) retire_probe ;;
+    sandboxes) count_sandboxes ;;
     remove-runtime) remove_runtime ;;
     hand-back-disk) hand_back_disk ;;
     *) exit 2 ;;
