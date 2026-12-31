@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { observedStarts, instrumentBurst } from './evidence.mjs';
+import { sameBoot } from './run.mjs';
 import { percentiles, summarize } from './summary.mjs';
 
 const ledger = {
@@ -67,4 +69,30 @@ test('attributes shared costs to measured useful and usable hours', t => {
 test('rejects an incomplete cost ledger', t => {
   const partial = { ...ledger, usd: { sandboxHost: 1 } };
   assert.throws(() => report(t, [], partial), /every USD category/);
+});
+
+test('classifies runtime phases and prefers proof of a cold fallback', () => {
+  const pooled = '11111111-1111-1111-1111-111111111111';
+  const disk = '22222222-2222-2222-2222-222222222222';
+  const miss = '33333333-3333-3333-3333-333333333333';
+  const lines = [
+    'INFO pp_create: phase="warm_pool_adopt" sandbox=' + pooled,
+    'INFO pp_create: sandbox=' + disk + ' phase="warm_pool_adopt"',
+    'INFO pp_create: sandbox=' + disk + ' phase="warm_cold_fallback"',
+    'INFO pp_create: sandbox=' + miss + ' phase="warm_pool_miss"',
+  ].join('\n');
+  assert.deepEqual([...observedStarts(lines)], [[pooled, 'warm'], [disk, 'cold']]);
+});
+
+test('records local no-op completions and CPU for a burst', async () => {
+  const burst = await instrumentBurst(100, () => new Promise(resolve => setImmediate(resolve)));
+  assert.equal(burst.client.noOpCount, 100);
+  assert.ok(burst.client.noOpLatencyMs.p99 >= 0);
+  assert.ok(burst.client.userMs >= 0);
+});
+
+test('requires identical numeric boot and placement generations for a resume', () => {
+  assert.equal(sameBoot({ generation: 0, boot: 1 }, { generation: 0, boot: 1 }), true);
+  assert.equal(sameBoot({ generation: 0, boot: 1 }, { generation: 0, boot: 2 }), false);
+  assert.equal(sameBoot({}, {}), false);
 });

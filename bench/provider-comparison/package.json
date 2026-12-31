@@ -3,8 +3,5 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.19.0" },
-  "scripts": { "test": "node --test", "dry": "node run.mjs --dry" },
-  "dependencies": {
-    "@paperplanes/sdk": "0.3.1"
-  }
+  "scripts": { "test": "node --test", "dry": "node run.mjs --dry" }
 }

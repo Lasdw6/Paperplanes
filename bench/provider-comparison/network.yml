@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Isolated Paperplanes benchmark network, Session Manager and expiry
+Parameters:
+  Run:
+    Type: String
+    AllowedPattern: 'ppbench-[a-z0-9-]{8,35}'
+  Zone:
+    Type: AWS::EC2::AvailabilityZone::Name
+  Deadline:
+    Type: Number
+    Description: Fixed shared UTC expiry in Unix seconds
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.93.0.0/24
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Network
+      CidrBlock: 10.93.0.0/26
+      AvailabilityZone: !Ref Zone
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Internet:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  AttachInternet:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Network
+      InternetGatewayId: !Ref Internet
+  Table:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Network
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Route:
+    Type: AWS::EC2::Route
+    DependsOn: AttachInternet
+    Properties:
+      RouteTableId: !Ref Table
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Internet
+  Association:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref Subnet
+      RouteTableId: !Ref Table
+  ClientGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Benchmark client outbound TLS with no inbound access
+      VpcId: !Ref Network
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  ClientRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  ClientProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref ClientRole]
+  WatchdogRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${Run}-expiry
+      ScheduleExpression: rate(5 minutes)
+      Targets:
+        - {Id: Expiry, Arn: !GetAtt Watchdog.Arn}
+  WatchdogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: private-expiry
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: 'ec2:DescribeInstances', Resource: '*'}
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/BenchmarkRun: !Ref Run
+              - Effect: Allow
+                Action: logs:DeleteLogGroup
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/paperplanes/${Run}-small/spot:*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/paperplanes/${Run}-large/spot:*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/paperplanes/${Run}-metal/spot:*
+              - Effect: Allow
+                Action: events:DisableRule
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${Run}-expiry
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+  Watchdog:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt WatchdogRole.Arn
+      Timeout: 40
+      Environment:
+        Variables:
+          RUN: !Ref Run
+          DEADLINE: !Ref Deadline
+      Tags: [{Key: BenchmarkRun, Value: !Ref Run}]
+      Code:
+        ZipFile: |
+          import datetime
+          import os
+          import time
+
+          import boto3
+
+          def handler(event, context):
+              run = os.environ["RUN"]
+              deadline = int(os.environ["DEADLINE"])
+              now = time.time()
+              ec2 = boto3.client("ec2")
+              selected = [
+                  {"Name": "tag:BenchmarkRun", "Values": [run]},
+                  {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped", "shutting-down"]},
+              ]
+              instances = [
+                  instance
+                  for page in ec2.get_paginator("describe_instances").paginate(Filters=selected)
+                  for reservation in page["Reservations"]
+                  for instance in reservation["Instances"]
+              ]
+              for instance in instances:
+                  tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+                  if tags.get("BenchmarkRun") != run or instance["State"]["Name"] == "shutting-down":
+                      continue
+                  expiry = deadline
+                  if tags.get("PaperplanesTestExpiresAt"):
+                      host_expiry = datetime.datetime.fromisoformat(tags["PaperplanesTestExpiresAt"]).timestamp()
+                      expiry = min(expiry, host_expiry)
+                  if now >= expiry:
+                      ec2.terminate_instances(InstanceIds=[instance["InstanceId"]])
+
+              # Retry until the EC2 instances and their delete-on-termination volumes are gone.
+              # Expiry cleanup addresses only log groups this stack's role names explicitly.
+              if now >= deadline and not instances:
+                  logs = boto3.client("logs")
+                  for suffix in ("small", "large", "metal"):
+                      try:
+                          logs.delete_log_group(logGroupName=f"/paperplanes/{run}-{suffix}/spot")
+                      except logs.exceptions.ResourceNotFoundException:
+                          pass
+                  boto3.client("events").disable_rule(Name=f"{run}-expiry")
+              return {"pendingInstances": len(instances)}
+  InvokeWatchdog:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Watchdog
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WatchdogRule.Arn
+Outputs:
+  BenchmarkVpc: {Value: !Ref Network}
+  BenchmarkSubnet: {Value: !Ref Subnet}
+  BenchmarkClientGroup: {Value: !Ref ClientGroup}
+  BenchmarkClientProfile: {Value: !Ref ClientProfile}
+  BenchmarkWatchdog: {Value: !Ref Watchdog}

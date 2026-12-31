@@ -6,8 +6,11 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 
 import { summarize } from './summary.mjs';
+import { paperplanes, releaseClient } from './paperplanes.mjs';
+import { collectStarts, instrumentBurst } from './evidence.mjs';
 
 const planned = { serial: 100, burst: 100, sleep: 5 };
+const serialWorkloadCount = 12;
 const bytes = randomBytes(1024 * 1024);
 const sha = data => createHash('sha256').update(data).digest('hex');
 const script = readFileSync(new URL('./guest.cjs', import.meta.url));
@@ -33,16 +36,16 @@ export function liveConfig(args, density = false) {
   if (platform() !== 'linux') throw new Error('Use the dedicated Linux benchmark runner');
   const region = env('BENCH_REGION', /^us-(east|west)-[12]$/);
   const zone = env('BENCH_ZONE', new RegExp('^' + region + '[a-z]$'));
-  if (process.env.BENCH_LIVE_APPROVED !== '1') throw new Error('Set BENCH_LIVE_APPROVED only after go and onboarding clearance');
+  const rehearsal = process.env.BENCH_REHEARSAL === '1';
+  if (!rehearsal && process.env.BENCH_LIVE_APPROVED !== '1') throw new Error('Set BENCH_LIVE_APPROVED only after go and onboarding clearance');
   const instance = env('BENCH_RUNNER_TYPE', /^[cmr][0-9][a-z]*\.(large|xlarge|[0-9]+xlarge)$/);
   const host = env('BENCH_HOST_TYPE', /^(c8i\.(2|8)xlarge|c7i\.metal-24xl)$/);
   const imageFingerprints = env('BENCH_IMAGE_FINGERPRINTS', /^([a-f0-9]{64}:){3}[a-f0-9]{64}$/).split(':');
   return {
-    provider, size, startMode, run, output, region, zone, host, instance, imageFingerprints,
+    provider, size, startMode, run, output, region, zone, host, instance, imageFingerprints, rehearsal,
     vcpus: size === 'small' ? 1 : 2,
     memoryMiB: density ? 2048 : size === 'small' ? 1024 : 4096,
-    sleepObserver: env('BENCH_SLEEP_OBSERVER'),
-    leaseSeconds: 600,
+    createLog: env('BENCH_CREATE_LOG'),
   };
 }
 
@@ -55,6 +58,13 @@ export function failure(error) {
     code: allowed.test(error.code ?? '') ? error.code : null,
     status: Number.isInteger(status) ? status : null,
     exitCode: Number.isInteger(error.exitCode) ? error.exitCode : null,
+    ...(error.code === 'capacity_exceeded' && Number.isInteger(error.capacity?.limit) &&
+      Number.isInteger(error.capacity?.current) ? {
+        capacity: {
+          scope: ['host', 'node', 'server', 'profile'].includes(error.capacity.scope) ? error.capacity.scope : null,
+          limit: error.capacity.limit, current: error.capacity.current,
+        },
+      } : {}),
   };
 }
 
@@ -114,27 +124,33 @@ async function workload(box, record, directory, main) {
   });
 }
 
-async function memoryWake(adapter, box, record, directory, main) {
+export function sameBoot(before, after) {
+  return Number.isSafeInteger(before.boot) && before.boot === after.boot &&
+    Number.isSafeInteger(before.generation) && before.generation === after.generation;
+}
+
+async function memoryWake(box, record, directory, main) {
   const socket = directory + '/memory.sock';
-  const before = await adapter.counters();
   const state = await step(record, 'memorySetup', async () => {
     const value = JSON.parse(await command(box, ['node', main, 'memory-start', socket]));
     if (!/^[a-f0-9]{64}$/.test(value.nonce) || value.sequence !== 1) reject('memory_setup_failed');
     return value;
   });
+  const before = await box.power();
+  if (before.state !== 'awake') reject('sandbox_not_awake_before_sleep');
   const asleep = await step(record, 'sleep', async () => {
     const start = performance.now();
     while (performance.now() - start < sleepBudgetMs) {
-      const current = await adapter.counters();
-      if (current.epoch !== before.epoch || current.wakes !== before.wakes ||
-          current.sleeps < before.sleeps || current.sleeps > before.sleeps + 1) {
-        reject('ambiguous_sleep_evidence');
-      }
-      if (current.sleeps === before.sleeps + 1) return current;
+      const current = await box.power();
+      if (!sameBoot(before, current)) reject('boot_changed_before_sleep');
+      if (current.state === 'asleep' && current.snapshotBytes > 0) return current;
       await wait(1000);
     }
     reject('sleep_not_observed');
   });
+  if (!Number.isFinite(asleep.pauseMs) || asleep.pauseMs < 0) reject('sleep_capture_duration_missing');
+  record.metrics.sleepCapture = { ok: true, ms: asleep.pauseMs };
+  record.metrics.sleepIdleAndPolling = { ok: true, ms: Math.max(0, record.metrics.sleep.ms - asleep.pauseMs) };
   const nonceHash = await step(record, 'wake', async () => {
     const next = JSON.parse(await command(box, ['node', main, 'memory-read', socket], 25_000, AbortSignal.timeout(40_000)));
     if (next.nonce !== state.nonce || next.sequence !== state.sequence + 1) reject('memory_lost');
@@ -142,10 +158,8 @@ async function memoryWake(adapter, box, record, directory, main) {
   });
   let after;
   try {
-    after = await adapter.counters();
-    if (after.epoch !== before.epoch || after.sleeps !== asleep.sleeps || after.wakes !== before.wakes + 1) {
-      reject('ambiguous_wake_evidence');
-    }
+    after = await box.power();
+    if (after.state !== 'awake' || !sameBoot(before, after)) reject('ambiguous_wake_evidence');
   } catch (error) {
     record.metrics.wake.ok = false;
     record.metrics.wake.error = failure(error);
@@ -154,7 +168,7 @@ async function memoryWake(adapter, box, record, directory, main) {
   record.sleepProof = { before, asleep, after, memorySha256: nonceHash, nextSequence: 2 };
 }
 
-async function sample(adapter, config, group, index, live, write) {
+async function sample(adapter, config, group, index, live, ids, write) {
   const record = {
     kind: 'sample', group, index, startedAt: new Date().toISOString(),
     ok: false, usefulMs: 0, usableSandboxMs: 0, metrics: {},
@@ -166,20 +180,20 @@ async function sample(adapter, config, group, index, live, write) {
     const deadline = AbortSignal.timeout(createBudgetMs);
     box = await step(record, 'create', () => adapter.create(group + '-' + index, deadline));
     live.set(box.id, { group, index });
+    ids.set(box.id, { group, index });
     const version = await step(record, 'firstCommand', async () => {
       const version = await command(box, ['node', '-v'], firstCommandMs, deadline);
       if (!nodeVersion.test(version)) reject('unexpected_first_output');
       return version;
     });
-    if (box.region !== config.region) reject('guest_region_mismatch');
     ready = performance.now();
     record.ttiMs = ready - start;
     record.nodeVersion = version;
-    if (group !== 'burst') {
+    if (group === 'sleep' || (group === 'serial' && index <= serialWorkloadCount)) {
       const directory = '/var/tmp/ppbench';
       const main = await setupGuest(box, record, config, directory);
       if (group === 'serial') await workload(box, record, directory, main);
-      if (group === 'sleep') await memoryWake(adapter, box, record, directory, main);
+      if (group === 'sleep') await memoryWake(box, record, directory, main);
     }
     record.ok = true;
     record.usefulMs = ['firstCommand', 'upload', 'download', 'cpu', 'disk'].reduce(
@@ -240,58 +254,71 @@ export async function waitForEmpty(adapter) {
 async function main() {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--dry') {
-    console.log(JSON.stringify({ planned, sdk: '@paperplanes/sdk@0.3.1', payloadBytes: bytes.length, guestSha256: sha(script) }));
+    console.log(JSON.stringify({ planned, client: releaseClient, payloadBytes: bytes.length, guestSha256: sha(script) }));
     return;
   }
   const config = liveConfig(args);
-  const { paperplanes } = await import('./paperplanes.mjs');
-  const adapter = paperplanes(config);
+  const adapter = await paperplanes(config);
+  const schedule = config.rehearsal ? { serial: 3, burst: 100, sleep: 1 } : planned;
   const out = resolve(config.output);
   mkdirSync(out, { mode: 0o700 });
   const raw = resolve(out, 'raw.jsonl');
   writeFileSync(raw, '', { flag: 'wx', mode: 0o600 });
   const write = row => appendFileSync(raw, JSON.stringify(row) + '\n');
   const live = new Map();
+  const ids = new Map();
+  const startedAt = new Date().toISOString();
   let interrupted = false;
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { interrupted = true; });
   try {
     write({
       kind: 'config', provider: config.provider, size: config.size, startMode: config.startMode,
+      deployment: 'Public Terraform module, standalone runtime', client: releaseClient,
       run: config.run, profile: adapter.profile, host: config.host, instance: config.instance,
       region: config.region, zone: config.zone, vcpus: config.vcpus, memoryMiB: config.memoryMiB,
-      planned, imageFingerprints: config.imageFingerprints, guestSha256: sha(script), payloadSha256: sha(bytes),
+      planned: schedule, serialWorkloadCount: Math.min(schedule.serial, serialWorkloadCount), imageFingerprints: config.imageFingerprints, guestSha256: sha(script), payloadSha256: sha(bytes),
       runner: { node: process.version, linux: release(), cpus: cpus().length, cpuModel: cpus()[0]?.model },
-      startedAt: new Date().toISOString(),
+      startedAt, rehearsal: config.rehearsal,
     });
     if ((await adapter.list()).length) reject('test_account_not_empty');
-    await adapter.counters();
-    for (let index = 1; index <= planned.serial && !interrupted; index++) {
-      await sample(adapter, config, 'serial', index, live, write);
+    const health = await adapter.health();
+    write({ kind: 'preflight-health', ...health });
+    if (health.sleep !== 'ready' || (config.startMode === 'warm' && health.warm !== 'ready') ||
+        (config.startMode === 'cold' && health.warm !== null)) reject('runtime_health_preflight_failed');
+    for (let index = 1; index <= schedule.serial && !interrupted; index++) {
+      await sample(adapter, config, 'serial', index, live, ids, write);
       // No later serial request can overlap an unresolved live sandbox.
       if (live.size > 0) reject('serial_cleanup_pending');
       await waitForEmpty(adapter);
     }
     if (!interrupted) {
-      const burstStart = performance.now();
-      await Promise.all(Array.from({ length: planned.burst }, (_, index) =>
-        sample(adapter, config, 'burst', index + 1, live, write)));
-      write({ kind: 'burst', wallMs: performance.now() - burstStart });
+      const burst = await instrumentBurst(schedule.burst, () =>
+        Promise.all(Array.from({ length: schedule.burst }, (_, index) =>
+          sample(adapter, config, 'burst', index + 1, live, ids, write))));
+      write({ kind: 'burst', ...burst });
       for (const id of live.keys()) await destroy(adapter, id, live, write);
     }
     if (!interrupted && !(await sweep(adapter, config, live, write))) reject('pre_sleep_cleanup_pending');
-    for (let index = 1; index <= planned.sleep && !interrupted; index++) {
+    for (let index = 1; index <= schedule.sleep && !interrupted; index++) {
       if ((await adapter.list()).length) reject('sleep_host_not_empty');
-      await sample(adapter, config, 'sleep', index, live, write);
+      await sample(adapter, config, 'sleep', index, live, ids, write);
     }
   } catch (error) {
     write({ kind: 'run-error', error: failure(error) });
     console.error('Run stopped. See raw.jsonl for the recorded error.');
   } finally {
     const clean = await sweep(adapter, config, live, write);
+    try {
+      if (await collectStarts(config.createLog, startedAt, ids, write)) {
+        write({ kind: 'run-error', error: { code: 'incomplete_startup_evidence' } });
+      }
+    } catch (error) {
+      write({ kind: 'run-error', error: { ...failure(error), code: 'startup_evidence_collection_failed' } });
+    }
     await adapter.close();
     const result = summarize(raw);
     writeFileSync(resolve(out, 'summary.json'), JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
-    if (interrupted || !clean || !result.completed || result.failures || result.cleanupFailures) process.exitCode = 1;
+    if (interrupted || !clean || !result.completed || result.unexpectedFailures || result.cleanupFailures) process.exitCode = 1;
   }
 }
 

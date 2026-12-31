@@ -11,7 +11,7 @@ def main():
     parser.add_argument("agent_profile", type=Path, help="The installed agent.json on the test host")
     parser.add_argument("output", type=Path, help="An empty staging directory")
     parser.add_argument("--pool-size", type=int, required=True, choices=(1, 2),
-                        help="Read the guided agent profile's effective pool size")
+                        help="Use the installed Agent profile's warm pool size")
     args = parser.parse_args()
     if args.output.exists() and any(args.output.iterdir()):
         parser.error("the staging directory must be empty")
@@ -24,7 +24,7 @@ def main():
         for start in variants:
             profile = {
                 **source,
-                "id": "agent",
+                "id": f"ppbench-{size}-{start}",
                 "resources": {**source["resources"], "vcpu": vcpu, "memory_mb": memory},
                 "start": ({"mode": "cold"} if start == "cold" else
                           {**source["start"], "mode": "warm", "pool_size": args.pool_size}),

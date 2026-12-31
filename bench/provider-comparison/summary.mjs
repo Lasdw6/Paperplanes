@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 
 const operations = [
   'create', 'firstCommand', 'inspect', 'upload', 'download', 'cpu', 'disk',
-  'diskWrite', 'diskRead', 'memorySetup', 'sleep', 'wake',
+  'diskWrite', 'diskRead', 'memorySetup', 'sleep', 'sleepCapture', 'sleepIdleAndPolling', 'wake',
 ];
 const costCategories = [
   'sandboxHost', 'client', 'storage', 'network', 'controlPlane', 'setup',
@@ -45,9 +45,18 @@ export function summarize(raw, ledger) {
   const config = events.find(row => row.kind === 'config');
   if (!config) throw new Error('Benchmark configuration is missing');
   const samples = events.filter(row => row.kind === 'sample');
+  const starts = new Map(events.filter(row => row.kind === 'observed-start')
+    .map(row => [row.group + '-' + row.index, row.observed]));
+  const unexpectedFailures = samples.filter(row => !row.ok &&
+    !(row.group === 'burst' && ['capacity_exceeded', 'create_queue_full', 'create_queue_timeout']
+      .includes(row.metrics.create?.error?.code))).length;
   const groups = Object.fromEntries(Object.entries(config.planned).map(([group, planned]) => {
     const rows = samples.filter(sample => sample.group === group);
-    const tti = stats(rows, sample => ({ ok: sample.ttiMs !== undefined, ms: sample.ttiMs }));
+    const ttiMetric = sample => ({ ok: sample.ttiMs !== undefined, ms: sample.ttiMs });
+    const tti = stats(rows, ttiMetric);
+    const byObservedStart = Object.fromEntries(['warm', 'cold', 'unknown'].map(mode => [
+      mode, stats(rows.filter(row => starts.get(row.group + '-' + row.index) === mode), ttiMetric),
+    ]));
     const metrics = Object.fromEntries(operations.map(operation => [operation, stats(rows, sample => {
       if (operation === 'diskRead' && sample.disk) return { ok: true, ms: sample.disk.readMs };
       if (operation === 'diskWrite' && sample.disk) return { ok: true, ms: sample.disk.writeMs };
@@ -56,7 +65,7 @@ export function summarize(raw, ledger) {
     return [group, {
       planned, completed: rows.length, missing: planned - rows.length,
       passed: rows.filter(row => row.ok).length, failures: rows.filter(row => !row.ok).length,
-      tti, metrics,
+      tti, byObservedStart, metrics,
     }];
   }));
   const usefulHours = samples.reduce((sum, row) => sum + row.usefulMs, 0) / 3_600_000;
@@ -69,9 +78,10 @@ export function summarize(raw, ledger) {
     units: 'milliseconds',
     completed: Object.values(groups).every(group => group.missing === 0) &&
       !events.some(row => row.kind === 'run-error'),
-    failures: samples.filter(row => !row.ok).length,
+    failures: samples.filter(row => !row.ok).length, unexpectedFailures,
     groups,
     burstWallMs: events.find(row => row.kind === 'burst')?.wallMs ?? null,
+    burstClient: events.find(row => row.kind === 'burst')?.client ?? null,
     cleanupFailures: events.filter(row => row.kind === 'delete' && !row.ok).length,
     sandboxCleanupVerified: lastCleanup?.remaining === 0 && lastCleanup.tracked === 0,
     usefulHours, usableSandboxHours, cost: money(ledger, usableSandboxHours, usefulHours),

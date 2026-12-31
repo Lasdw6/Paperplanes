@@ -67,8 +67,12 @@ function readMemory(socketPath) {
   });
 }
 
+function monotonicMs() {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
 async function dutyCycle() {
-  const startedAt = Date.now();
+  const startedAt = monotonicMs();
   const start = performance.now();
   const baseline = process.cpuUsage();
   let value = 1234;
@@ -86,7 +90,7 @@ async function dutyCycle() {
     await new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - performance.now())));
   }
   const cpu = process.cpuUsage(baseline);
-  return { startedAt, finishedAt: Date.now(), wallMs: performance.now() - start, cpuMs: (cpu.user + cpu.system) / 1000, value };
+  return { startedAt, finishedAt: monotonicMs(), wallMs: performance.now() - start, cpuMs: (cpu.user + cpu.system) / 1000, value };
 }
 async function main() {
   switch (operation) {
@@ -109,6 +113,8 @@ async function main() {
       })));
     case 'cpu-worker':
       return loadCpu();
+    case 'clock':
+      return monotonicMs();
     case 'duty-cycle':
       return dutyCycle();
     case 'disk':

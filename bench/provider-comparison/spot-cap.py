@@ -2,8 +2,11 @@
 """Pin a Spot maximum in a scratch copy of the manual deployment module."""
 
 import argparse
+import base64
 from decimal import Decimal, InvalidOperation
+import gzip
 import json
+import re
 from pathlib import Path
 
 
@@ -31,11 +34,25 @@ def instances(module):
         yield from instances(child)
 
 
-def verify(plan, kind, ceiling):
+def verify(plan, kind, ceiling, *, expected_subnet=None, expected_run=None, expected_client_group=None):
     candidates = list(instances(plan["planned_values"]["root_module"]))
     if len(candidates) != 1:
         raise SystemExit("Expected one runtime instance in the manual plan")
     values = candidates[0]["values"]
+    if expected_client_group is not None:
+        rules = [item["change"]["after"] for item in plan["resource_changes"]
+                 if item["type"] == "aws_vpc_security_group_ingress_rule"]
+        ssh_rules = [rule for rule in rules if rule.get("from_port") == 22]
+        if (len(ssh_rules) != 1 or ssh_rules[0].get("to_port") != 22 or
+                ssh_rules[0].get("referenced_security_group_id") != expected_client_group or
+                ssh_rules[0].get("cidr_ipv4") or ssh_rules[0].get("cidr_ipv6")):
+            raise SystemExit("Evidence SSH must be reachable only from the benchmark client security group")
+    if expected_subnet is not None and values.get("subnet_id") != expected_subnet:
+        raise SystemExit("Planned runtime is outside the benchmark subnet")
+    if expected_run is not None and values.get("tags", {}).get("BenchmarkRun") != expected_run:
+        raise SystemExit("Planned runtime has no matching benchmark tag")
+    if values.get("associate_public_ip_address") is not True:
+        raise SystemExit("Expected an ephemeral public IP for control-plane egress")
     market = values["instance_market_options"]
     if values["instance_type"] != kind or len(market) != 1 or market[0]["market_type"] != "spot":
         raise SystemExit("Planned instance type or market did not match")
@@ -44,7 +61,15 @@ def verify(plan, kind, ceiling):
             options["instance_interruption_behavior"] != "terminate" or
             decimal_price(options.get("max_price")) != ceiling):
         raise SystemExit("One-time Spot with termination and exact ceiling required")
-    print(f"Verified {kind} with explicit Spot maximum USD {ceiling}/hour")
+    if values.get("instance_initiated_shutdown_behavior") != "terminate":
+        raise SystemExit("Runtime shutdown must terminate the instance")
+    try:
+        cloud_init = gzip.decompress(base64.b64decode(values["user_data_base64"], validate=True))
+    except (KeyError, TypeError, ValueError, OSError):
+        raise SystemExit("Plan has no readable cloud-init deadline") from None
+    if b"/usr/sbin/shutdown" not in cloud_init or b"+120" not in cloud_init:
+        raise SystemExit("Plan does not include the local two-hour shutdown")
+    return values
 
 
 def main():
@@ -54,19 +79,47 @@ def main():
     parser.add_argument("ceiling", type=decimal_price)
     parser.add_argument("path", type=Path,
                         help="compute.tf in the scratch deployment, or terraform show -json output")
+    parser.add_argument("--client-group", help="Owned client security group from the network receipt")
     args = parser.parse_args()
     if args.ceiling > LIMITS[args.kind]:
         parser.error("price exceeds the runbook's per-host ceiling")
     if args.action == "verify":
         verify(json.loads(args.path.read_text()), args.kind, args.ceiling)
+        print(f"Verified {args.kind} with USD {args.ceiling}/hour Spot maximum and boot-time shutdown")
         return
+    if not re.fullmatch(r"sg-[0-9a-f]+", args.client_group or ""):
+        parser.error("staging requires the client security group from the network receipt")
     marker = '        spot_instance_type             = "one-time"\n'
     original = args.path.read_text()
-    if original.count(marker) != 1 or "max_price" in original:
-        raise SystemExit("Expected one uncapped published Spot block")
+    bootstrap = '    runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]'
+    instance = "  user_data_base64 = local.cloud_init"
+    address = "  associate_public_ip_address = false"
+    if (any(original.count(line) != 1 for line in (marker, bootstrap, instance, address)) or
+            "max_price" in original or "instance_initiated_shutdown_behavior" in original):
+        raise SystemExit("Expected the released uncapped Spot and bootstrap configuration")
     addition = f'        max_price                      = "{args.ceiling:f}"\n'
-    args.path.write_text(original.replace(marker, marker + addition))
-
+    deadline = '    runcmd = [["/usr/sbin/shutdown", "-h", "+120"], ["/usr/local/sbin/paperplanes-bootstrap"]]'
+    shutdown = '  instance_initiated_shutdown_behavior = "terminate"\n'
+    args.path.write_text(original.replace(marker, marker + addition)
+                         .replace(bootstrap, deadline).replace(instance, shutdown + instance)
+                         .replace(address, "  associate_public_ip_address = true"))
+    network = args.path.with_name("network.tf")
+    source = network.read_text()
+    tag = "{ PaperplanesDeployment = local.name }"
+    if source.count(tag) != 1:
+        raise SystemExit("Expected the released network tags")
+    source = source.replace(tag, "{ PaperplanesDeployment = local.name, BenchmarkRun = var.deployment.owner }")
+    evidence_ssh = f"""
+resource "aws_vpc_security_group_ingress_rule" "benchmark_evidence" {{
+  security_group_id            = aws_security_group.host.id
+  referenced_security_group_id = "{args.client_group}"
+  ip_protocol                  = "tcp"
+  from_port                    = 22
+  to_port                      = 22
+  tags                         = local.tags
+}}
+"""
+    network.write_text(source + evidence_ssh)
 
 if __name__ == "__main__":
     main()

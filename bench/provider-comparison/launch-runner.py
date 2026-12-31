@@ -7,33 +7,21 @@ import json
 import re
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run")
-    parser.add_argument("subnet")
-    parser.add_argument("group")
-    parser.add_argument("key")
-    args = parser.parse_args()
-    if not re.fullmatch(r"ppbench-[a-z0-9-]{8,48}", args.run):
-        parser.error("run must be a unique ppbench identifier")
-    if not re.fullmatch(r"subnet-[0-9a-f]+", args.subnet):
-        parser.error("expected the new temporary VPC's client subnet ID")
-    if not re.fullmatch(r"sg-[0-9a-f]+", args.group):
-        parser.error("expected the new temporary client security group ID")
-    tags = [{"Key": "BenchmarkRun", "Value": args.run}, {"Key": "Name", "Value": args.run + "-client"}]
+def launch_request(run, subnet, group, session_profile):
+    tags = [{"Key": "BenchmarkRun", "Value": run}, {"Key": "Name", "Value": run + "-client"}]
     init = "#!/bin/sh\nset -eu\n/usr/sbin/shutdown -h +420\n"
-    request = {
+    return {
         "ImageId": "resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
         "InstanceType": "c7i.large",
         "MinCount": 1,
         "MaxCount": 1,
-        "ClientToken": args.run + "-client",
-        "KeyName": args.key,
+        "ClientToken": run + "-client",
+        "IamInstanceProfile": {"Name": session_profile},
         "InstanceInitiatedShutdownBehavior": "terminate",
         "MetadataOptions": {"HttpTokens": "required", "HttpEndpoint": "enabled", "HttpPutResponseHopLimit": 1},
         "NetworkInterfaces": [{
-            "DeviceIndex": 0, "SubnetId": args.subnet, "Groups": [args.group],
-            "AssociatePublicIpAddress": False, "DeleteOnTermination": True,
+            "DeviceIndex": 0, "SubnetId": subnet, "Groups": [group],
+            "AssociatePublicIpAddress": True, "DeleteOnTermination": True,
         }],
         "BlockDeviceMappings": [{
             "DeviceName": "/dev/sda1",
@@ -43,6 +31,22 @@ def main():
                               for kind in ("instance", "volume", "network-interface")],
         "UserData": base64.b64encode(init.encode()).decode(),
     }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run")
+    parser.add_argument("subnet")
+    parser.add_argument("group")
+    parser.add_argument("session_profile")
+    args = parser.parse_args()
+    if not re.fullmatch(r"ppbench-[a-z0-9-]{8,48}", args.run):
+        parser.error("run must be a unique ppbench identifier")
+    if not re.fullmatch(r"subnet-[0-9a-f]+", args.subnet):
+        parser.error("expected the new temporary VPC's client subnet ID")
+    if not re.fullmatch(r"sg-[0-9a-f]+", args.group):
+        parser.error("expected the new temporary client security group ID")
+    request = launch_request(args.run, args.subnet, args.group, args.session_profile)
     print(json.dumps(request, indent=2))
 
 

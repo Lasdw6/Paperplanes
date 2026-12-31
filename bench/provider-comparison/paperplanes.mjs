@@ -1,12 +1,11 @@
-import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { promisify } from 'node:util';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-import { PaperplanesClient } from '@paperplanes/sdk';
-
-const exec = promisify(execFile);
-const operations = ['exec', 'files:read', 'files:write'];
-const request = () => ({ signal: AbortSignal.timeout(30_000) });
+export const releaseClient = 'Paperplanes v0.1.0-alpha.27 clients/node';
+const clientDigest = '9b0bd69f9669ea2d5ecc56d691f5011f3c53d4e6652f9602cb554a1dd2be3442';
+const sandboxId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 function required(name) {
   const value = process.env[name];
@@ -14,71 +13,104 @@ function required(name) {
   return value;
 }
 
-export function paperplanes(config) {
-  const origin = required('PAPERPLANES_RUNTIME_ORIGIN');
-  const baseUrl = required('PAPERPLANES_BASE_URL');
-  if (new URL(baseUrl).hostname === 'api.paperplanes.sh') {
-    throw new Error('Use the isolated benchmark control API');
+export async function loadReleaseClient(directory) {
+  const file = resolve(directory, 'index.js');
+  const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+  if (digest !== clientDigest) throw new Error('Expected the released alpha.27 Node client');
+  return import(pathToFileURL(file).href);
+}
+
+export async function paperplanes(config) {
+  const origin = new URL(required('PAPERPLANES_RUNTIME_ORIGIN'));
+  const transportAllowed = config.rehearsal
+    ? origin.protocol === 'http:' && origin.hostname === '127.0.0.1'
+    : origin.protocol === 'https:';
+  if (!transportAllowed || origin.username || origin.password || origin.pathname !== '/' ||
+      origin.search || origin.hash || ['paperplanes.sh', 'api.paperplanes.sh', 'console.paperplanes.sh'].includes(origin.hostname)) {
+    throw new Error('Use the disposable Terraform host’s private HTTPS origin');
   }
-  const caPath = process.env.PAPERPLANES_RUNTIME_CA_FILE;
-  const settings = {
-    baseUrl,
-    runtimeOrigins: { [origin]: caPath ? { ca: readFileSync(caPath) } : {} },
-    timeoutMs: 120_000,
-  };
+  const operate = required('PAPERPLANES_OPERATE_TOKEN');
+  const admin = required('PAPERPLANES_ADMIN_TOKEN');
   const profile = required('BENCH_PROFILE');
-  const control = new PaperplanesClient({ ...settings, apiKey: required('PAPERPLANES_API_KEY') });
-  const deletionKey = process.env.PAPERPLANES_DELETE_KEY;
-  const cleanup = deletionKey ? new PaperplanesClient({ ...settings, apiKey: deletionKey }) : control;
+  const { PaperplanesHttpClient } = await loadReleaseClient(required('BENCH_RUNTIME_CLIENT'));
+  const client = new PaperplanesHttpClient(origin);
+  const sandboxes = '/v0/sandboxes';
 
-  async function list() {
-    const sandboxes = [];
-    let cursor;
-    do {
-      const page = await cleanup.listSandboxes({ limit: 100, cursor }, request());
-      sandboxes.push(...page.items);
-      cursor = page.next_cursor ?? undefined;
-    } while (cursor);
-    return sandboxes.filter(sandbox => ['running', 'stopped'].includes(sandbox.state));
+  async function request(method, path, options = {}) {
+    const { body, type, idempotencyKey, signal = AbortSignal.timeout(30_000) } = options;
+    const response = await client.request(path, {
+      method, body, signal,
+      headers: {
+        Authorization: 'Bearer ' + (method === 'DELETE' ? admin : operate),
+        ...(type ? { 'Content-Type': type } : {}),
+        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+      },
+    });
+    if (response.ok) return response;
+    if (method === 'DELETE' && response.status === 404) {
+      await response.body?.cancel();
+      return response;
+    }
+    const error = await response.json().catch(() => null);
+    throw Object.assign(new Error('Standalone runtime request failed'), {
+      status: response.status,
+      code: error?.error?.code,
+      capacity: error?.error?.details,
+    });
   }
 
-  async function counters() {
-    // Read-only host telemetry. Timed operations use the published SDK.
-    const { stdout } = await exec(config.sleepObserver, [], { timeout: 8_000, maxBuffer: 64 * 1024 });
-    const result = JSON.parse(stdout);
-    if (result.status !== 'ready' ||
-        !Number.isSafeInteger(result.sleeps) || !Number.isSafeInteger(result.wakes) ||
-        !/^[a-f0-9]{32}$/.test(result.epoch ?? '')) {
-      throw Object.assign(new Error('Sleep observer is unavailable'), { code: 'observer_unavailable' });
-    }
-    return { ...result, refusals: result.refusals ?? {} };
+  async function json(method, path, payload, options) {
+    const requestOptions = payload === undefined ? options : {
+      ...options, body: JSON.stringify(payload), type: 'application/json',
+    };
+    return (await request(method, path, requestOptions)).json();
   }
 
   return {
     profile,
     async create(sample, signal) {
-      const { sandbox, runtime } = await control.createSandbox({
+      const sandbox = await json('POST', sandboxes, {
         profile_id: profile,
-        timeout_seconds: config.leaseSeconds,
-        placement: { region: config.region, zone: config.zone },
-        metadata: { ppbench: config.run, sample },
-        access: { operations },
-      }, { signal });
+        labels: { ppbench: config.run, sample },
+      }, { signal, idempotencyKey: config.run + '-' + sample });
+      if (!sandboxId.test(sandbox.id)) throw new Error('Runtime returned an invalid sandbox ID');
+      const path = sandboxes + '/' + sandbox.id;
+      const file = guestPath => path + '/files?' + new URLSearchParams({ path: guestPath });
       return {
         id: sandbox.id,
-        region: sandbox.region,
-        run: (argv, timeoutMs, signal = request().signal) =>
-          runtime.exec({ argv, timeout_ms: timeoutMs }, { signal }),
-        write: (path, bytes) => runtime.uploadFile(path, bytes, request()),
-        read: path => runtime.downloadFile(path, request()),
+        run: (argv, timeoutMs, signal) =>
+          json('POST', path + '/exec', { argv, timeout_ms: timeoutMs }, { signal }),
+        async write(guestPath, bytes) {
+          const response = await request('PUT', file(guestPath), { body: bytes, type: 'application/octet-stream' });
+          await response.body?.cancel();
+        },
+        async read(guestPath) {
+          return Buffer.from(await (await request('GET', file(guestPath))).arrayBuffer());
+        },
+        async power() {
+          const power = await json('GET', path + '/power');
+          return { state: power.power, boot: power.boot, generation: power.generation, snapshotBytes: power.snapshot_bytes, pauseMs: power.pause_ms };
+        },
       };
     },
-    list,
-    destroy: id => cleanup.deleteSandbox(id, request()),
-    counters,
-    async close() {
-      await control.close();
-      if (cleanup !== control) await cleanup.close();
+    async list() {
+      const { items } = await json('GET', sandboxes);
+      return items.filter(box => box.state === 'running' || box.state === 'paused')
+        .map(box => ({ id: box.id, metadata: box.labels }));
     },
+    async destroy(id) {
+      if (!sandboxId.test(id)) throw new Error('Refusing to delete an invalid sandbox ID');
+      const response = await request('DELETE', sandboxes + '/' + id);
+      await response.body?.cancel();
+    },
+    async health() {
+      const { recovery } = await json('GET', '/v0/healthz');
+      return {
+        sleep: recovery.idle_sleep?.status ?? null,
+        warm: recovery.warm_pools?.[profile]?.status ?? null,
+        reconciliation: recovery.reconciliation?.status ?? null,
+      };
+    },
+    close: () => client.close(),
   };
 }
