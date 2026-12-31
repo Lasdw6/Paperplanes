@@ -29,8 +29,8 @@ use std::{
 use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 
-#[cfg(target_os = "linux")]
 mod retirement;
+#[cfg(target_os = "linux")]
 mod transport;
 mod type_internet;
 
