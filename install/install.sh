@@ -662,8 +662,8 @@ else
     durable_remove "$data/release"
 fi
 if [[ -n "$managed_staging" ]]; then
-    # shellcheck source=deploy/terraform/aws/host/enroll.sh
-    source "$source_dir/deploy/terraform/aws/host/enroll.sh"
+    # shellcheck source=install/hosted-config.sh
+    source "$source_dir/install/hosted-config.sh"
     # shellcheck source=install/datacenter-hosted.sh
     source "$source_dir/install/datacenter-hosted.sh"
     stage_managed_hosted "$managed_staging"
