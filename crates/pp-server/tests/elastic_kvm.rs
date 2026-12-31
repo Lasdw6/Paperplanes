@@ -33,7 +33,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const NODE: &str = "kvm-elastic-node";
-const SLOTS: NonZeroU32 = NonZeroU32::new(6).unwrap();
+const SLOTS: NonZeroU32 = NonZeroU32::new(10).unwrap();
 const STATUS: &str = "/hosted/v1/elastic";
 
 fn required(name: &str) -> PathBuf {
@@ -47,6 +47,7 @@ async fn node_process() {
     let Some(work) = env::var_os("PP_ELASTIC_NODE_WORK").map(PathBuf::from) else {
         return;
     };
+    tracing_subscriber::fmt().with_ansi(false).init();
     let directory = required("PP_WARM_POOL_TEST_DIR");
     let binary = required("PP_WARM_POOL_TEST_FIRECRACKER");
     let volume = directory.join("s");
@@ -92,6 +93,18 @@ async fn node_process() {
 
 fn profiles(work: &Path) -> Vec<pp_profile::Profile> {
     serde_json::from_slice(&fs::read(work.join("profiles.json")).unwrap()).unwrap()
+}
+
+/// The previous runtime's background work can hold the lock for a moment.
+fn open_store(path: &Path) -> Store {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match Store::open(path, "local") {
+            Ok(store) => return store,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => panic!("{error}"),
+        }
+    }
 }
 
 struct Key(EcdsaKeyPair, Vec<u8>);
@@ -178,7 +191,7 @@ impl Client {
         )
     }
 
-    async fn create(&self, metadata: Value, seconds: u32) -> Value {
+    async fn create(&self, seconds: u32) -> Value {
         let operation = Uuid::new_v4();
         self.call(
             "POST",
@@ -186,18 +199,18 @@ impl Client {
             json!({"attempt": {"account_id": "account", "host_id": "host",
                     "attempt_key": operation, "operation_id": operation},
                 "budget": budget(60_000), "profile_id": "agent", "profile_revision": "rev-1",
-                "metadata": metadata, "timeout_seconds": seconds}),
+                "metadata": {}, "timeout_seconds": seconds}),
         )
         .await
         .1
     }
 
     async fn ready(&self) -> Value {
-        self.ready_with(json!({}), 1800).await
+        self.ready_for(1800).await
     }
 
-    async fn ready_with(&self, metadata: Value, seconds: u32) -> Value {
-        let created = self.create(metadata, seconds).await;
+    async fn ready_for(&self, seconds: u32) -> Value {
+        let created = self.create(seconds).await;
         assert_eq!(created["state"], "ready", "{created}");
         created["sandbox"]["target"].clone()
     }
@@ -317,6 +330,7 @@ impl Server {
             .find(|profile| profile.id == "agent")
             .unwrap();
         agent.resources.memory_mb = 256_u32.try_into().unwrap();
+        agent.admission.max_per_node = SLOTS;
         agent.start = if warm {
             pp_profile::StartMode::Warm {
                 pool_size: Some(1),
@@ -418,16 +432,7 @@ impl Server {
             lease_deadline_ms: self.deadline_ms,
         };
         self.app = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let store = loop {
-                match Store::open(&work.join("runtime.sqlite"), "local") {
-                    Ok(store) => break store,
-                    Err(_) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+            let store = open_store(&work.join("runtime.sqlite"));
             let socket = work.join("n.sock");
             let uid = fs::metadata(&socket).unwrap().uid();
             hosted_routers_with_elastic(
@@ -461,6 +466,47 @@ impl Server {
         })
         .await
         .unwrap();
+    }
+
+    /// Only an operator can protect a sandbox, so this edits the record while
+    /// the runtime is stopped. The runtime hides protected records, so removing
+    /// the label starts from the record returned here.
+    async fn set_protected(
+        &mut self,
+        target: &Value,
+        saved: Option<pp_store::HostedRecord>,
+    ) -> pp_store::HostedRecord {
+        self.app = Router::new();
+        let path = self.work.path().join("runtime.sqlite");
+        let target: pp_api::hosted::Target = serde_json::from_value(target.clone()).unwrap();
+        let record = tokio::task::spawn_blocking(move || {
+            let mut store = open_store(&path);
+            let protect = saved.is_none();
+            let mut record =
+                saved.unwrap_or_else(|| store.hosted_record(&target).unwrap().unwrap());
+            let metadata = &mut record.sandbox.metadata;
+            if protect {
+                metadata.insert("ppr.ignore".into(), "true".into());
+            } else {
+                metadata.remove("ppr.ignore");
+            }
+            let mutation = pp_store::HostedMutation {
+                account_id: "account",
+                host_id: "host",
+                purpose: "test",
+                resource: &target.sandbox_id.to_string(),
+                id: if protect { "protect" } else { "release" },
+                fingerprint: b"test",
+            };
+            store
+                .save_hosted_patch(mutation, &json!({}), Some(&record))
+                .unwrap();
+            record
+        })
+        .await
+        .unwrap();
+        self.restart_runtime().await;
+        record
     }
 
     fn client(&self) -> Client {
@@ -613,10 +659,7 @@ async fn closing_races_with_creates_wakes_and_deletes() {
     let mut server = Server::start(false).await;
     let status = server.client().status().await;
     assert_eq!(status.state.admission, Admission::Verifying);
-    assert_eq!(
-        server.client().create(json!({}), 60).await["reason"],
-        "draining"
-    );
+    assert_eq!(server.client().create(60).await["reason"], "draining");
     server.open().await;
 
     for round in 0..3_u64 {
@@ -628,7 +671,7 @@ async fn closing_races_with_creates_wakes_and_deletes() {
                 let client = client.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(index * 40 * round)).await;
-                    client.create(json!({}), 1800).await
+                    client.create(1800).await
                 })
             })
             .collect();
@@ -663,7 +706,7 @@ async fn closing_races_with_creates_wakes_and_deletes() {
             }
         }
         assert_eq!(server.listed().await.len(), accepted);
-        assert_eq!(client.create(json!({}), 60).await["reason"], "draining");
+        assert_eq!(client.create(60).await["reason"], "draining");
 
         // Existing sandboxes can still sleep and wake while the server is closed.
         client.asleep(&sleeper).await;
@@ -702,10 +745,7 @@ async fn closing_races_with_creates_wakes_and_deletes() {
         ),
         "{outcome:?}"
     );
-    assert_eq!(
-        server.client().create(json!({}), 60).await["reason"],
-        "draining"
-    );
+    assert_eq!(server.client().create(60).await["reason"], "draining");
     assert!(server.checked_receipt().await.blockers.is_empty());
 }
 
@@ -729,7 +769,7 @@ async fn killing_the_node_at_any_step_never_hides_a_sandbox() {
                 let (client, target) = (client.clone(), target.clone());
                 async move {
                     match step {
-                        "create" => client.create(json!({}), 1800).await,
+                        "create" => client.create(1800).await,
                         "sleep" => client.sleep(&target).await.1,
                         "wake" => client.wake(&target).await.1,
                         _ => client.delete(&target).await.1,
@@ -743,6 +783,7 @@ async fn killing_the_node_at_any_step_never_hides_a_sandbox() {
             assert_eq!(down.node_instance, None);
             assert!(reasons(&down).contains(&BlockReason::InventoryUnavailable));
             let answer = running.await.unwrap();
+            drop(client);
 
             server.start_node().await;
             let had_files = !server.sandbox_files().is_empty();
@@ -819,8 +860,11 @@ async fn kept_and_protected_sandboxes_block_and_no_lease_passes_the_deadline() {
             elastic::DiskAtLeaseEnd::Kept
         }
     );
-    let expiring = client.ready_with(json!({}), 5).await;
-    let protected = client.ready_with(json!({"ppr.ignore": "true"}), 1800).await;
+    let expiring = client.ready_for(5).await;
+    let protected = client.ready().await;
+    drop(client);
+    let record = server.set_protected(&protected, None).await;
+    let client = server.client();
     server.close().await;
 
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -850,11 +894,8 @@ async fn kept_and_protected_sandboxes_block_and_no_lease_passes_the_deadline() {
     let client = server.client();
     assert_eq!(client.status().await.state.epoch, status.state.epoch);
     server.open().await;
-    assert_eq!(
-        client.create(json!({}), 1800).await["reason"],
-        "invalid_lease"
-    );
-    let short = client.ready_with(json!({}), 10).await;
+    assert_eq!(client.create(1800).await["reason"], "invalid_lease");
+    let short = client.ready_for(10).await;
     let (_, sandbox) = client
         .call("POST", "/hosted/v1/sandboxes/get", json!({"target": short}))
         .await;
@@ -869,22 +910,9 @@ async fn kept_and_protected_sandboxes_block_and_no_lease_passes_the_deadline() {
     assert_eq!(refused["reason"], "invalid_lease", "{refused}");
     server.close().await;
 
-    let (_, sandbox) = client
-        .call(
-            "POST",
-            "/hosted/v1/sandboxes/get",
-            json!({"target": protected}),
-        )
-        .await;
-    let (status, body) = client
-        .call(
-            "PATCH",
-            "/hosted/v1/sandboxes",
-            json!({"target": protected, "budget": budget(10_000), "mutation_id": "release",
-                "expected_revision": sandbox["revision"], "metadata": {}}),
-        )
-        .await;
-    assert_eq!(body["state"], "applied", "{status} {body}");
+    drop(client);
+    server.set_protected(&protected, Some(record)).await;
+    let client = server.client();
     for target in [&short, &protected, &expiring] {
         client.deleted(target).await;
     }

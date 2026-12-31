@@ -17,10 +17,10 @@ fn instance(state: &DataState) -> Result<Uuid, HostedFailure> {
     state.host.elastic.ok_or_else(HostedFailure::hidden)
 }
 
-fn boot(runtime: &Runtime) -> Result<Uuid, RuntimeError> {
-    runtime
-        .placement_boot_id()
-        .ok_or(RuntimeError::Backup(pp_api::BackupError::Busy))
+/// Read here and not from the node, which runs on the same machine, so a server
+/// can still be closed while its node is down.
+fn boot() -> Result<Uuid, RuntimeError> {
+    crate::machine_boot_id().ok_or(RuntimeError::Conflict("machine boot ID is unavailable"))
 }
 
 fn authorize<T: DeserializeOwned>(
@@ -59,7 +59,7 @@ fn authorize<T: DeserializeOwned>(
     {
         return Err(denied());
     }
-    if boot(runtime)? != claims.boot_id {
+    if boot()? != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
     }
     Ok((claims.order, claims.boot_id))
@@ -214,7 +214,7 @@ async fn status(
             Ok(elastic::Status {
                 account_id: state.host.enrollment.account_id.clone(),
                 host_id: state.host.enrollment.host_id.clone(),
-                boot_id: boot(runtime)?,
+                boot_id: boot()?,
                 runtime_instance,
                 state: runtime.elastic_state()?,
                 disk_at_lease_end: runtime.disk_at_lease_end(deadline),
@@ -253,7 +253,7 @@ async fn inventory(
         .app
         .clone()
         .mutate(move |runtime| {
-            if boot(runtime)? != request.boot_id {
+            if boot()? != request.boot_id {
                 return Err(VmmError::BootConfirmationRequired.into());
             }
             let iat = now_ms()? / 1000;

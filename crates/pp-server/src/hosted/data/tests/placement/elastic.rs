@@ -9,7 +9,7 @@ const RETIRE: &str = "/hosted/v1/elastic/retire";
 const INVENTORY: &str = "/hosted/v1/elastic/inventory";
 const NONCE: &str = "nonce-from-the-caller-1";
 
-/// What the node says about its own storage. `None` is a node too old to ask.
+/// What the node says about its own storage. `None` is a node that cannot answer.
 struct Node {
     census: Mutex<Option<Blockers>>,
     instance: Mutex<Uuid>,
@@ -34,7 +34,13 @@ impl Drop for Server {
 async fn node_reply(node: Arc<Node>, request: Value) -> Json<Value> {
     let reply = match request["message"]["operation"].as_str().unwrap() {
         "describe" => NodeReply::Capabilities(pp_vmm::FakeVmm::default().capabilities()),
-        "placement_boot" => NodeReply::PlacementBoot(crate::machine_boot_id()),
+        "placement_boot" => NodeReply::PlacementBoot(
+            node.census
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|_| crate::machine_boot_id()),
+        ),
         "inventory" => NodeReply::Inventory {
             machines: Vec::new(),
             sleeping: Default::default(),

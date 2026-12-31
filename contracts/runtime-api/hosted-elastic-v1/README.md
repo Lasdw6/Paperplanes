@@ -33,7 +33,7 @@ A server that has never had a sandbox starts in `verifying`. A server that alrea
 
 `epoch` starts at 1 and goes up each time the server opens or closes. `open` and `close` name the epoch they expect. The state is saved before the answer is sent and survives restarts.
 
-- **Close** refuses new sandboxes, restores and placements. Sandboxes already here keep working. They can wake, run, extend their lease and be deleted until retirement begins. Creates that were accepted earlier may finish.
+- **Close** refuses new sandboxes, restores and placements. Sandboxes already here keep working. They can wake, run, extend their lease and be deleted until retirement begins. Creates that were accepted earlier may finish. A server can be closed while its node is down.
 - **Open** is the only way back. `PUT /hosted/v1/drain` is separate and cannot reopen a closed server. Opening needs a working node on the same boot, no teardown fence, no upgrade hold and a lease deadline that has not passed. The first opening also needs the server to be empty, so sandboxes made by the checks must be deleted first.
 - **Retire** is permanent. It names the newest receipt by `nonce` and `sequence`. The runtime repeats the whole check and commits only if the server is still empty.
 

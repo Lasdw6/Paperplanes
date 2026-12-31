@@ -693,9 +693,9 @@ async fn features(
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
-        if state.elastic.is_some() {
-            capabilities.push(pp_api::elastic::CAPABILITY);
-        }
+    }
+    if state.elastic.is_some() {
+        capabilities.push(pp_api::elastic::CAPABILITY);
     }
     Ok(Json(Features {
         capabilities,
