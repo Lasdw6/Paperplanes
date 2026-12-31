@@ -605,11 +605,18 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
                 // The host also fsyncs the writable drive once the vCPUs stop.
                 unsafe { libc::sync() };
             }
+            let background_processes = background_processes().ok();
+            let network_may_be_active = tcp_may_be_active().ok();
+            let samples = activity_samples();
             Ok(Reply::SleepActivity {
-                background_processes: background_processes().ok(),
-                network_may_be_active: tcp_may_be_active().ok(),
+                background_processes,
+                network_may_be_active,
                 vmgenid: vmgenid_available(Path::new("/sys/bus")),
-                cpu_busy_percent: cpu_busy_percent().ok(),
+                cpu_busy_percent: samples
+                    .as_ref()
+                    .ok()
+                    .and_then(|samples| activity_percent(samples.first()?, samples.last()?).ok()),
+                usage: samples.ok().and_then(|samples| activity_usage(&samples)),
             })
         }
         Request::Wake { unix_ns, seed } => reseed(seed)
@@ -715,8 +722,10 @@ fn background_processes() -> io::Result<usize> {
 }
 
 struct ActivitySample {
+    at: Instant,
     cpu: [u64; 8],
     disk: (u64, u64),
+    disk_waiting: bool,
     runnable: bool,
 }
 
@@ -729,21 +738,69 @@ impl ActivitySample {
             .find_map(|line| line.strip_prefix("procs_running "))
             .and_then(|count| count.trim().parse::<u64>().ok())
             .ok_or(io::ErrorKind::InvalidData)?;
-        let disk = disk_bytes(&fs::read_to_string("/proc/diskstats")?)
-            .ok_or(io::ErrorKind::InvalidData)?;
+        let disks = fs::read_to_string("/proc/diskstats")?;
         Ok(Self {
+            at: Instant::now(),
             cpu,
-            disk,
+            disk: disk_bytes(&disks).ok_or(io::ErrorKind::InvalidData)?,
+            disk_waiting: disk_waiting(&disks),
             runnable: runnable > 1,
         })
     }
 }
 
-fn cpu_busy_percent() -> io::Result<u8> {
-    let before = ActivitySample::read()?;
-    std::thread::sleep(std::time::Duration::from_millis(750));
-    let after = ActivitySample::read()?;
-    activity_percent(&before, &after)
+const ACTIVITY_PARTS: u8 = 5;
+const ACTIVITY_PART: Duration = Duration::from_millis(150);
+// The unit of /proc/stat is fixed at 100 per second on all supported guests.
+const CPU_TICK_MS: u64 = 10;
+
+fn activity_samples() -> io::Result<Vec<ActivitySample>> {
+    let mut samples = vec![ActivitySample::read()?];
+    for _ in 0..ACTIVITY_PARTS {
+        std::thread::sleep(ACTIVITY_PART);
+        samples.push(ActivitySample::read()?);
+    }
+    Ok(samples)
+}
+
+fn activity_usage(samples: &[ActivitySample]) -> Option<pp_guest::ActivityUsage> {
+    let (before, after) = (samples.first()?, samples.last()?);
+    let mut ticks = after.cpu;
+    for (tick, previous) in ticks.iter_mut().zip(before.cpu) {
+        *tick = tick.checked_sub(previous)?;
+    }
+    let [user, nice, system, idle, iowait, irq, softirq, steal] = ticks;
+    // Waiting for a disk is not CPU time. The disk numbers cover it.
+    let busy = user + nice + system + irq + softirq;
+    let available = busy + iowait + idle;
+    if available < 5 || available <= steal / 19 {
+        return None;
+    }
+    // Each running-task count excludes this reader. An idle guest can see
+    // stolen time too, so it counts only when work was waiting.
+    let waited = before.runnable || after.runnable;
+    let read = after.disk.0.checked_sub(before.disk.0)?;
+    let written = after.disk.1.checked_sub(before.disk.1)?;
+    let parts = samples.windows(2);
+    Some(pp_guest::ActivityUsage {
+        sample_ms: after
+            .at
+            .checked_duration_since(before.at)?
+            .as_millis()
+            .try_into()
+            .ok()?,
+        cpu_ms: ((busy + if waited { steal } else { 0 }) * CPU_TICK_MS)
+            .try_into()
+            .ok()?,
+        always_runnable: samples.iter().all(|sample| sample.runnable),
+        disk_kib: (read + written).div_ceil(1024).try_into().ok()?,
+        parts: parts.len().try_into().ok()?,
+        disk_parts: parts
+            .filter(|part| part[0].disk != part[1].disk || part[1].disk_waiting)
+            .count()
+            .try_into()
+            .ok()?,
+    })
 }
 
 fn activity_percent(before: &ActivitySample, after: &ActivitySample) -> io::Result<u8> {
@@ -796,6 +853,8 @@ fn cpu_ticks(line: &str) -> io::Result<[u64; 8]> {
 fn cpu_sample_distinguishes_runnable_work_from_idle_steal() {
     let disk = (512, 1024);
     let before = ActivitySample {
+        at: Instant::now(),
+        disk_waiting: false,
         cpu: [0; 8],
         disk,
         runnable: false,
@@ -806,11 +865,15 @@ fn cpu_sample_distinguishes_runnable_work_from_idle_steal() {
         let available = 100 + share;
         let steal = 400 - available;
         let spinning = ActivitySample {
+            at: Instant::now(),
+            disk_waiting: false,
             cpu: [share, 0, 0, 100, 0, 0, 0, steal],
             disk,
             runnable: true,
         };
         let idle = ActivitySample {
+            at: Instant::now(),
+            disk_waiting: false,
             cpu: [0, 0, 0, available, 0, 0, 0, steal],
             disk,
             runnable: false,
@@ -827,6 +890,8 @@ fn cpu_sample_distinguishes_runnable_work_from_idle_steal() {
     }
     // Without steal accounting, only work waiting in both samples counts.
     let mut waiting = ActivitySample {
+        at: Instant::now(),
+        disk_waiting: false,
         cpu: [1, 0, 0, 299, 0, 0, 0, 0],
         disk,
         runnable: true,
@@ -834,6 +899,8 @@ fn cpu_sample_distinguishes_runnable_work_from_idle_steal() {
     assert_eq!(activity_percent(&before, &waiting).unwrap(), 1);
     waiting.cpu = [2, 0, 0, 598, 0, 0, 0, 0];
     let earlier = ActivitySample {
+        at: Instant::now(),
+        disk_waiting: false,
         cpu: [1, 0, 0, 299, 0, 0, 0, 0],
         disk,
         runnable: true,
@@ -841,10 +908,117 @@ fn cpu_sample_distinguishes_runnable_work_from_idle_steal() {
     assert_eq!(activity_percent(&earlier, &waiting).unwrap(), 6);
 }
 
+#[cfg(test)]
+fn usage_of(readings: &[(&str, (u64, u64), bool, bool)]) -> Option<pp_guest::ActivityUsage> {
+    let start = Instant::now();
+    let samples: Vec<_> = readings
+        .iter()
+        .enumerate()
+        .map(
+            |(index, &(cpu, disk, disk_waiting, runnable))| ActivitySample {
+                at: start + ACTIVITY_PART * index as u32,
+                cpu: cpu_ticks(cpu).unwrap(),
+                disk,
+                disk_waiting,
+                runnable,
+            },
+        )
+        .collect();
+    activity_usage(&samples)
+}
+
+#[test]
+fn activity_usage_reports_raw_cpu_time_and_disk_use() {
+    let zero = ("cpu 0 0 0 0 0 0 0 0", (0, 0), false, false);
+    // One journal commit in the third part of an otherwise idle sample.
+    let usage = usage_of(&[
+        zero,
+        ("cpu 0 0 0 30 0 0 0 0", (0, 0), false, false),
+        ("cpu 1 0 0 59 0 0 0 0", (0, 0), false, false),
+        ("cpu 1 0 1 87 1 0 0 0", (0, 110_592), false, false),
+        ("cpu 1 0 1 117 1 0 0 0", (0, 110_592), false, false),
+        ("cpu 1 0 1 147 1 0 0 0", (0, 110_592), false, false),
+    ])
+    .unwrap();
+    assert_eq!(
+        usage,
+        pp_guest::ActivityUsage {
+            sample_ms: 750,
+            cpu_ms: 20,
+            always_runnable: false,
+            disk_kib: 108,
+            parts: 5,
+            disk_parts: 1,
+        }
+    );
+    // A request that finishes nothing still counts for each part.
+    let usage = usage_of(&[
+        zero,
+        ("cpu 0 0 0 30 0 0 0 0", (4096, 0), true, false),
+        ("cpu 0 0 0 60 0 0 0 0", (4096, 0), true, false),
+        ("cpu 0 0 0 90 0 0 0 0", (4096, 0), false, false),
+    ])
+    .unwrap();
+    assert_eq!((usage.disk_kib, usage.disk_parts, usage.parts), (4, 2, 3));
+}
+
+#[test]
+fn activity_usage_counts_stolen_time_only_for_waiting_work() {
+    let end = "cpu 5 0 0 10 0 0 0 60";
+    for (first, last, cpu_ms, always) in [
+        (false, false, 50, false),
+        (true, false, 650, false),
+        (true, true, 650, true),
+    ] {
+        let usage = usage_of(&[
+            ("cpu 0 0 0 0 0 0 0 0", (0, 0), false, first),
+            (end, (0, 0), false, last),
+        ])
+        .unwrap();
+        assert_eq!((usage.cpu_ms, usage.always_runnable), (cpu_ms, always));
+    }
+    // A pause between two readings is not work that always waits.
+    let reading = |cpu, runnable| (cpu, (0, 0), false, runnable);
+    let usage = usage_of(&[
+        reading("cpu 0 0 0 0 0 0 0 0", true),
+        reading("cpu 1 0 0 70 0 0 0 0", false),
+        reading("cpu 2 0 0 140 0 0 0 0", true),
+    ]);
+    assert!(!usage.unwrap().always_runnable);
+}
+
+#[test]
+fn activity_usage_is_absent_when_the_sample_says_nothing() {
+    let reading = |cpu, disk| (cpu, disk, false, false);
+    for (before, after) in [
+        (
+            reading("cpu 0 0 0 0 0 0 0 0", (0, 0)),
+            reading("cpu 0 0 0 4 0 0 0 0", (0, 0)),
+        ),
+        (
+            reading("cpu 0 0 0 0 0 0 0 0", (0, 0)),
+            reading("cpu 0 0 0 6 0 0 0 120", (0, 0)),
+        ),
+        (
+            reading("cpu 9 0 0 0 0 0 0 0", (0, 0)),
+            reading("cpu 0 0 0 90 0 0 0 0", (0, 0)),
+        ),
+        (
+            reading("cpu 0 0 0 0 0 0 0 0", (0, 512)),
+            reading("cpu 0 0 0 90 0 0 0 0", (0, 0)),
+        ),
+    ] {
+        assert_eq!(usage_of(&[before, after]), None);
+    }
+    assert_eq!(usage_of(&[]), None);
+}
+
 #[test]
 fn cpu_sample_refuses_each_inconclusive_sample_and_disk_io() {
     let disk = (512, 1024);
     let before = ActivitySample {
+        at: Instant::now(),
+        disk_waiting: false,
         cpu: [0; 8],
         disk,
         runnable: false,
@@ -860,6 +1034,8 @@ fn cpu_sample_refuses_each_inconclusive_sample_and_disk_io() {
         ("cpu 0 0 0 75 0 0 0 0", (1024, 1024), 100),
     ] {
         let after = ActivitySample {
+            at: Instant::now(),
+            disk_waiting: false,
             cpu: cpu_ticks(line).unwrap(),
             disk: after_disk,
             runnable: false,
@@ -876,6 +1052,8 @@ fn cpu_sample_refuses_each_inconclusive_sample_and_disk_io() {
     );
     assert!(cpu_ticks("cpu 5 1 3 100").is_err());
     let later = ActivitySample {
+        at: Instant::now(),
+        disk_waiting: false,
         cpu: [1; 8],
         disk,
         runnable: false,
@@ -1841,6 +2019,28 @@ fn disk_bytes(stats: &str) -> Option<(u64, u64)> {
         }
     }
     found.then_some((read.checked_mul(512)?, write.checked_mul(512)?))
+}
+
+// A slow disk can finish nothing for a while. Requests in progress show that.
+fn disk_waiting(stats: &str) -> bool {
+    stats.lines().any(|line| {
+        let mut columns = line.split_whitespace().skip(2);
+        matches!(columns.next(), Some("vda" | "vdb"))
+            && columns.nth(8).is_some_and(|requests| requests != "0")
+    })
+}
+
+#[test]
+fn disk_requests_in_progress_count_for_the_guest_drives_only() {
+    for (line, waiting) in [
+        ("254 0 vda 1 2 3 4 5 6 7 8 0 10 11", false),
+        ("254 0 vda 1 2 3 4 5 6 7 8 2 10 11", true),
+        ("254 16 vdb 1 2 3 4 5 6 7 8 1 10 11", true),
+        ("7 0 loop0 1 2 3 4 5 6 7 8 1 10 11", false),
+        ("254 0 vda 1 2", false),
+    ] {
+        assert_eq!(disk_waiting(line), waiting, "{line}");
+    }
 }
 
 #[test]

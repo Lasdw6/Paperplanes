@@ -119,6 +119,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
             cpu_model: String::new(),
         },
         sleep_enabled: false,
+        sleep_cpu_percent: SLEEP_CPU_PERCENT,
         sleep_writer: Arc::default(),
         idle_sleep_epoch: Mutex::new(0),
         wake_slots: AtomicUsize::new(0),

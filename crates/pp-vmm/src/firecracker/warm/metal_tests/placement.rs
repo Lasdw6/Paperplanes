@@ -224,7 +224,7 @@ fn placement_retires_through_sleep_transitions() {
         setup_sleep_guest(&vmm, id);
         vmm.install_hosted_lease(id, 180, 240).unwrap();
         if state == pp_api::power::SleepState::Waking {
-            vmm.sleep(id, sleep_policy()).unwrap();
+            sleep_when_ready(&vmm, id, sleep_policy());
         }
         thread::scope(|scope| {
             let transition = scope.spawn(|| {

@@ -31,7 +31,33 @@ Console or manager is unavailable.
 A running command or file operation keeps the sandbox awake. The guest also
 checks CPU use, disk activity, background processes and TCP connections.
 The CPU check excludes stolen host time. A guest stays awake when it has too
-little CPU time to measure, or when its activity report is missing or stale. Enable `allow_background` or `allow_connections`
+little CPU time to measure, or when its activity report is missing or stale.
+
+The guest measures for 0.75 seconds. It counts as busy if one of these is true:
+
+- It used more CPU time than `PP_NODE_SLEEP_CPU_PERCENT` allows, in percent of
+  **one** CPU, however many vCPUs it has. The default is 20, which lets a sandbox
+  with an idle browser sleep. Lower it if slow jobs in your sandboxes must keep
+  them awake, or raise it up to 100.
+- A task was running or waiting for a CPU the whole time.
+- It read or wrote more than 1 MiB, or used a disk in more than half of the
+  sample. A single journal commit or delayed write does not count.
+
+Images built before this check report less. For them, any use of a disk counts as
+busy, and the CPU limit applies to their rounded share of all vCPUs. They sleep
+less reliably in the first seconds after a start. Rebuild or update the image to
+get the finer check. Newer images work on older hosts too, with the older check.
+
+A sleep request asks a busy guest again for about five seconds. If the guest is
+still busy it returns the conflict, and the caller can try again. Between two
+tries, requests reach the guest, and a running command ends the sleep request.
+Automatic sleep tries a busy guest again after 2, 4, 8, 16 and 32 seconds and then
+waits for a new idle period. A request to the sandbox always starts a new one.
+
+A job that works less than the limit, or in short bursts, can be put to sleep. It
+keeps its memory and continues after the next wake.
+
+Enable `allow_background` or `allow_connections`
 only if that work can stop while the sandbox sleeps. Guest timers and
 future UDP traffic are outside the activity report. A TCP connection may
 need to reconnect after wake.

@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const CONCURRENT_ATTEMPTS: usize = 4;
+// Attempts 2, 4, 8, 16 and 32 seconds after a busy guest was refused.
+const BUSY_RETRIES: u32 = 5;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_CAPTURE_BACKOFF: Duration = Duration::from_secs(3600);
 pub(super) const WAIT_FOR_IDLE_SLEEP: Duration = Duration::from_secs(30);
@@ -65,6 +67,7 @@ struct Entry {
     cancelled: bool,
     retry_at: Instant,
     failures: u32,
+    busy: u32,
     capture_failures: u32,
     parked: bool,
     check_power: bool,
@@ -81,6 +84,7 @@ impl Entry {
             cancelled: false,
             retry_at: now,
             failures: 0,
+            busy: 0,
             capture_failures: 0,
             parked: false,
             check_power: true,
@@ -92,6 +96,7 @@ impl Entry {
         self.last_activity = now;
         self.retry_at = now;
         self.failures = 0;
+        self.busy = 0;
         self.capture_failures = 0;
     }
 
@@ -109,11 +114,21 @@ impl Entry {
             IdleSleepRefusal::ActivityUnknown
                 | IdleSleepRefusal::Background
                 | IdleSleepRefusal::Connections
-                | IdleSleepRefusal::CpuBusy
         ) {
             self.last_activity = now;
         }
         match reason {
+            // Often over in a moment. If not, the guest is working: give it a
+            // new idle period, or a slow job would soon be caught in a gap.
+            IdleSleepRefusal::CpuBusy if self.busy == BUSY_RETRIES => {
+                self.last_activity = now;
+                self.retry_at = now;
+                self.busy = 0;
+            }
+            IdleSleepRefusal::CpuBusy => {
+                self.busy += 1;
+                self.retry_at = now + Duration::from_secs(1 << self.busy) + jitter;
+            }
             IdleSleepRefusal::Request => {}
             IdleSleepRefusal::Failed | IdleSleepRefusal::CaptureFailed => {
                 self.capture_failures = self.capture_failures.saturating_add(1);
@@ -740,7 +755,6 @@ mod tests {
             IdleSleepRefusal::ActivityUnknown,
             IdleSleepRefusal::Background,
             IdleSleepRefusal::Connections,
-            IdleSleepRefusal::CpuBusy,
         ] {
             let mut entry = Entry::new(start, false);
             let sampled = start + IDLE;
@@ -752,6 +766,32 @@ mod tests {
             ));
             assert!(entry.due(sampled + IDLE, IDLE, Duration::ZERO));
         }
+    }
+
+    #[test]
+    fn idle_busy_guest_is_tried_again_soon_before_a_new_idle_period() {
+        let start = Instant::now();
+        let mut entry = Entry::new(start, false);
+        let mut now = start + IDLE;
+        for round in 0..2 {
+            for seconds in [2, 4, 8, 16, 32] {
+                assert!(entry.due(now, IDLE, Duration::ZERO), "{round} {seconds}");
+                entry.refused(now, IdleSleepRefusal::CpuBusy, Duration::ZERO);
+                let next = now + Duration::from_secs(seconds);
+                assert!(!entry.due(next - Duration::from_millis(1), IDLE, Duration::ZERO));
+                now = next;
+            }
+            entry.refused(now, IdleSleepRefusal::CpuBusy, Duration::ZERO);
+            now += IDLE;
+            assert!(!entry.due(now - Duration::from_millis(1), IDLE, Duration::ZERO));
+        }
+
+        // A request restarts the whole period and the count.
+        entry.refused(now, IdleSleepRefusal::CpuBusy, Duration::ZERO);
+        entry.activity(now);
+        assert_eq!(entry.busy, 0);
+        assert!(!entry.due(now + IDLE - Duration::from_millis(1), IDLE, Duration::ZERO));
+        assert!(entry.due(now + IDLE, IDLE, Duration::ZERO));
     }
 
     #[test]

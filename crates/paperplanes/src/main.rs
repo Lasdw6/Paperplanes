@@ -212,6 +212,9 @@ enum Command {
         /// Enable explicit sleep for profiles that set a sleep policy.
         #[arg(long, env = "PP_NODE_SLEEP_ENABLED", default_value_t = false)]
         sleep_enabled: bool,
+        /// Most CPU time a guest may use and still sleep, in percent of one CPU.
+        #[arg(long, env = "PP_NODE_SLEEP_CPU_PERCENT", default_value_t = pp_vmm::firecracker::SLEEP_CPU_PERCENT, value_parser = clap::value_parser!(u8).range(1..=100))]
+        sleep_cpu_percent: u8,
         /// Number of sleeping sandboxes for which new creates leave room.
         #[arg(long, env = "PP_NODE_WAKE_RESERVE_SLOTS", default_value_t = 1)]
         wake_reserve_slots: u32,
@@ -455,6 +458,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             disk_max_weight_vcpus,
             network_setup_concurrency,
             sleep_enabled,
+            sleep_cpu_percent,
             wake_reserve_slots,
             network_pool_size,
             jailer,
@@ -509,6 +513,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 None => pp_profile::built_in_profiles()?,
             };
             vmm.set_sleep_options(sleep_enabled, wake_reserve_slots);
+            vmm.set_sleep_cpu_percent(sleep_cpu_percent);
             vmm.prepare_network_pool(&profiles, network_pool_size)?;
             let vmm = std::sync::Arc::new(vmm);
             let reaper = vmm.start_exit_reaper()?;

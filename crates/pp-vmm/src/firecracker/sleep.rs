@@ -1,6 +1,7 @@
 //! Durable single-use checkpoints for VMs that keep their writable drive and identity.
 use super::*;
 use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState};
+use pp_guest::ActivityUsage;
 use std::{io::Read, num::NonZeroU32};
 
 mod changed;
@@ -21,6 +22,14 @@ const VERIFYING: u8 = 4;
 const STATE_BUDGET_MIB: u64 = 16;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_PROBE_FRESHNESS: Duration = Duration::from_secs(1);
+// An explicit sleep asks a busy guest again for this long.
+const BUSY_GUEST_WAIT: Duration = Duration::from_secs(5);
+const BUSY_GUEST_PAUSE: Duration = Duration::from_millis(500);
+/// Most CPU time a guest may use and still sleep, in percent of one CPU.
+pub const SLEEP_CPU_PERCENT: u8 = 20;
+// Disk use of a guest that is only tidying up: one journal commit or the
+// delayed write of a few files. Both happen at once, not all the time.
+const IDLE_DISK_KIB: u32 = 1024;
 const IDLE_ABORT_LIMIT: Duration = Duration::from_secs(20);
 const IDLE_RESUME_ALLOWANCE: Duration = Duration::from_secs(4);
 const INITIAL_SAVE_MIB_PER_SEC: u64 = 125;
@@ -1626,7 +1635,11 @@ impl Machine {
 
     // The only sender of SleepActivity. A VM reaches Wake only after this
     // succeeds, so a guest that does not advertise sleep receives neither.
-    fn sleep_probe(&self, sync_disks: bool, timeout: Duration) -> io::Result<SandboxActivity> {
+    fn sleep_probe(
+        &self,
+        sync_disks: bool,
+        timeout: Duration,
+    ) -> io::Result<(SandboxActivity, Option<ActivityUsage>)> {
         let deadline = Instant::now() + timeout;
         let health: pp_guest::HealthReply =
             retry_sleep_check(timeout.min(Duration::from_secs(5)), |remaining| {
@@ -1662,14 +1675,18 @@ impl Machine {
                 network_may_be_active,
                 vmgenid,
                 cpu_busy_percent,
-            } => Ok(SandboxActivity {
-                guest_operations: 0,
-                background_processes,
-                network_may_be_active,
-                vmgenid,
-                cpu_busy_percent,
-                changing_state: false,
-            }),
+                usage,
+            } => Ok((
+                SandboxActivity {
+                    guest_operations: 0,
+                    background_processes,
+                    network_may_be_active,
+                    vmgenid,
+                    cpu_busy_percent,
+                    changing_state: false,
+                },
+                usage,
+            )),
             _ => Err(io::Error::other("guest sleep activity is unavailable")),
         }
     }
@@ -2003,8 +2020,14 @@ fn seal_snapshot(path: &Path, created: &File, uid: u32) -> io::Result<u64> {
 }
 
 #[cfg(test)]
+const TEST_LIMIT: GuestLimit = GuestLimit {
+    vcpus: 2,
+    cpu_percent: SLEEP_CPU_PERCENT,
+};
+
+#[cfg(test)]
 fn idle_for_sleep(activity: &SandboxActivity, policy: pp_profile::SleepPolicy) -> bool {
-    policy.enabled && activity_refusal(activity, policy).is_none()
+    policy.enabled && activity_refusal(activity, None, policy, TEST_LIMIT).is_none()
 }
 
 fn idle_attempt_cancelled(attempt: u64, epoch: u64, cancelled: u64) -> bool {
@@ -2016,9 +2039,57 @@ fn idle_report_is_fresh(sampled: Instant, now: Instant) -> bool {
         .is_some_and(|age| age <= IDLE_PROBE_FRESHNESS)
 }
 
+#[derive(Clone, Copy)]
+struct GuestLimit {
+    vcpus: u16,
+    cpu_percent: u8,
+}
+
+impl GuestLimit {
+    fn exceeded(self, busy_percent: u8, usage: Option<ActivityUsage>) -> bool {
+        let limit = u64::from(self.cpu_percent);
+        if let Some(usage) = usage {
+            return usage.always_runnable
+                || usage.sample_ms == 0
+                || u64::from(usage.cpu_ms) * 100 > limit * u64::from(usage.sample_ms)
+                || usage.disk_kib > IDLE_DISK_KIB
+                || u16::from(usage.disk_parts) * 2 > u16::from(usage.parts);
+        }
+        // An older guest reports a share of all its vCPUs, rounded up: 100 if it
+        // used a disk at all, and 6 also for work that never gets a CPU. Large
+        // guests keep the 5% they were always allowed.
+        busy_percent == 100
+            || busy_percent == 6
+            || (busy_percent > 5 && u64::from(busy_percent) * u64::from(self.vcpus) > limit)
+    }
+}
+
+// Asks a guest that is only busy for now again. Nothing is held between two
+// attempts, so requests reach the guest, and a wake or delete ends the sleep.
+fn retry_busy_guest(
+    wait: Duration,
+    pause: Duration,
+    mut attempt: impl FnMut() -> Result<(), VmmError>,
+) -> Result<(), VmmError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy)) => {
+                if Instant::now() + pause >= deadline {
+                    return Err(VmmError::SleepBusy);
+                }
+                thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn activity_refusal(
     activity: &SandboxActivity,
+    usage: Option<ActivityUsage>,
     policy: pp_profile::SleepPolicy,
+    limit: GuestLimit,
 ) -> Option<IdleSleepRefusal> {
     use IdleSleepRefusal::*;
     match (
@@ -2028,7 +2099,7 @@ fn activity_refusal(
     ) {
         _ if activity.guest_operations != 0 || activity.changing_state => Some(Busy),
         (None, _, _) | (_, None, _) | (_, _, None) => Some(ActivityUnknown),
-        (Some(cpu), _, _) if cpu > 5 => Some(CpuBusy),
+        (Some(cpu), _, _) if limit.exceeded(cpu, usage) => Some(CpuBusy),
         (_, Some(count), _) if count > 0 && !policy.allow_background => Some(Background),
         (_, _, Some(true)) if !policy.allow_connections => Some(Connections),
         _ => None,
@@ -2428,6 +2499,10 @@ impl Firecracker {
         self.wake_reserve_slots = reserve_slots.min(self.limits.max_sandboxes.get());
     }
 
+    pub fn set_sleep_cpu_percent(&mut self, percent: u8) {
+        self.sleep_cpu_percent = percent;
+    }
+
     fn sleep_compatibility(
         &self,
         vm: &Machine,
@@ -2505,7 +2580,7 @@ impl Firecracker {
         let changing_state = lifecycle.is_err() || vm.sleep_state().is_some();
         let mut result = if count == 0 && !changing_state {
             match vm.sleep_probe(false, PROBE_TIMEOUT) {
-                Ok(activity) => activity,
+                Ok((activity, _)) => activity,
                 Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                     return Err(VmmError::SleepUnavailable);
                 }
@@ -2588,13 +2663,25 @@ impl Firecracker {
         }
     }
 
+    pub(super) fn sleep_now(
+        &self,
+        id: Uuid,
+        policy: pp_profile::SleepPolicy,
+    ) -> Result<(), VmmError> {
+        // A wake or delete that arrives between two attempts must end the sleep.
+        let started = crate::create_clock_us();
+        retry_busy_guest(BUSY_GUEST_WAIT, BUSY_GUEST_PAUSE, || {
+            self.park(id, policy, None, started)
+        })
+    }
+
     pub(super) fn park(
         &self,
         id: Uuid,
         policy: pp_profile::SleepPolicy,
         automatic: Option<crate::IdleSleepAttempt>,
+        started: u64,
     ) -> Result<(), VmmError> {
-        let started = crate::create_clock_us();
         let vm = self.machine(id)?;
         self.check_sleep_enabled(&vm)?;
         self.check_sleep_upgrade(id)?;
@@ -2876,17 +2963,25 @@ impl Firecracker {
                 }
             })
         };
+        let limit = GuestLimit {
+            vcpus: vm.record.config.resources.vcpu.get(),
+            cpu_percent: self.sleep_cpu_percent,
+        };
         let check_activity = |sync_disks, timeout| {
-            let activity = probe(sync_disks, timeout)?;
-            if let Some(reason) = activity_refusal(&activity, policy) {
+            let (activity, usage) = probe(sync_disks, timeout)?;
+            if let Some(reason) = activity_refusal(&activity, usage, policy, limit) {
                 tracing::debug!(name: "sleep_refused", sandbox = %id, ?reason, sync_disks,
-                    cpu_busy_percent = ?activity.cpu_busy_percent, background_processes = ?activity.background_processes,
+                    cpu_busy_percent = ?activity.cpu_busy_percent, ?usage, background_processes = ?activity.background_processes,
                     connections = ?activity.network_may_be_active, "sleep refused");
-                return Err(if automatic.is_some() {
-                    VmmError::IdleSleepRefused(reason)
-                } else {
-                    VmmError::SleepBusy
-                });
+                // An explicit sleep tries again after `CpuBusy` and reports
+                // `SleepBusy` in the end.
+                return Err(
+                    if automatic.is_some() || reason == IdleSleepRefusal::CpuBusy {
+                        VmmError::IdleSleepRefused(reason)
+                    } else {
+                        VmmError::SleepBusy
+                    },
+                );
             }
             Ok(())
         };
@@ -4522,7 +4617,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                activity_refusal(&report, policy),
+                activity_refusal(&report, None, policy, TEST_LIMIT),
                 Some(IdleSleepRefusal::Busy)
             );
         }
@@ -4531,9 +4626,163 @@ mod tests {
             ..idle_report()
         };
         assert_eq!(
-            activity_refusal(&cpu, policy),
+            activity_refusal(&cpu, None, policy, TEST_LIMIT),
             Some(IdleSleepRefusal::CpuBusy)
         );
+    }
+
+    const IDLE_USAGE: ActivityUsage = ActivityUsage {
+        sample_ms: 750,
+        cpu_ms: 10,
+        always_runnable: false,
+        disk_kib: 0,
+        parts: 5,
+        disk_parts: 0,
+    };
+
+    #[test]
+    fn small_background_work_does_not_keep_a_guest_awake() {
+        // The guest still says 100 for older hosts.
+        for usage in [
+            IDLE_USAGE,
+            // A journal commit, and the delayed write measured on AWS.
+            ActivityUsage {
+                disk_kib: 108,
+                disk_parts: 1,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                disk_kib: 488,
+                disk_parts: 2,
+                ..IDLE_USAGE
+            },
+            // Idle Chromium: 8% of two vCPUs.
+            ActivityUsage {
+                cpu_ms: 120,
+                ..IDLE_USAGE
+            },
+        ] {
+            for vcpus in [1, 2, 64] {
+                let limit = GuestLimit {
+                    vcpus,
+                    ..TEST_LIMIT
+                };
+                assert!(!limit.exceeded(100, Some(usage)), "{usage:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_work_keeps_a_guest_awake() {
+        for usage in [
+            // More than a fifth of one CPU, however many vCPUs there are.
+            ActivityUsage {
+                cpu_ms: 160,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                always_runnable: true,
+                ..IDLE_USAGE
+            },
+            // Much data in one go, and little data all the time.
+            ActivityUsage {
+                disk_kib: IDLE_DISK_KIB + 1,
+                disk_parts: 1,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                disk_kib: 12,
+                disk_parts: 3,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                sample_ms: 0,
+                ..IDLE_USAGE
+            },
+        ] {
+            for vcpus in [1, 2, 64] {
+                let limit = GuestLimit {
+                    vcpus,
+                    ..TEST_LIMIT
+                };
+                assert!(limit.exceeded(0, Some(usage)), "{usage:?}");
+            }
+        }
+        let strict = GuestLimit {
+            cpu_percent: 5,
+            ..TEST_LIMIT
+        };
+        assert!(strict.exceeded(
+            0,
+            Some(ActivityUsage {
+                cpu_ms: 40,
+                ..IDLE_USAGE
+            })
+        ));
+    }
+
+    #[test]
+    fn older_guests_are_judged_by_their_share_of_all_vcpus() {
+        for (vcpus, percent, busy) in [
+            (2, 5, false),
+            (2, 7, false),
+            (2, 10, false),
+            (2, 11, true),
+            (1, 20, false),
+            (1, 21, true),
+            // One busy thread in a large guest.
+            (8, 13, true),
+            (16, 7, true),
+            // Never stricter than the fixed 5% before.
+            (64, 5, false),
+            // Work that never got a CPU, and any use of a disk.
+            (1, 6, true),
+            (1, 100, true),
+        ] {
+            let limit = GuestLimit {
+                vcpus,
+                ..TEST_LIMIT
+            };
+            assert_eq!(limit.exceeded(percent, None), busy, "{vcpus} {percent}");
+        }
+        let off = GuestLimit {
+            vcpus: 1,
+            cpu_percent: 100,
+        };
+        assert!(off.exceeded(100, None));
+    }
+
+    #[test]
+    fn explicit_sleep_asks_a_busy_guest_again_but_not_forever() {
+        let busy = || Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy));
+        let wait = Duration::from_millis(300);
+        let pause = Duration::from_millis(20);
+        let mut calls = 0;
+        retry_busy_guest(wait, pause, || {
+            calls += 1;
+            if calls < 3 { busy() } else { Ok(()) }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+
+        let started = Instant::now();
+        let mut calls = 0;
+        let result = retry_busy_guest(wait, pause, || {
+            calls += 1;
+            busy()
+        });
+        assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+        assert!(calls > 1);
+        assert!(started.elapsed() < wait);
+
+        // Every other result ends it at once.
+        let mut calls = 0;
+        let result = retry_busy_guest(wait, pause, || {
+            calls += 1;
+            Err(VmmError::SleepBusy)
+        });
+        assert!(matches!(result, Err(VmmError::SleepBusy)));
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -4548,11 +4797,11 @@ mod tests {
         };
         let policy = idle_policy();
         assert_eq!(
-            activity_refusal(&background, policy),
+            activity_refusal(&background, None, policy, TEST_LIMIT),
             Some(IdleSleepRefusal::Background)
         );
         assert_eq!(
-            activity_refusal(&connections, policy),
+            activity_refusal(&connections, None, policy, TEST_LIMIT),
             Some(IdleSleepRefusal::Connections)
         );
         let allow_background = pp_profile::SleepPolicy {
@@ -4563,14 +4812,20 @@ mod tests {
             allow_connections: true,
             ..policy
         };
-        assert_eq!(activity_refusal(&background, allow_background), None);
-        assert_eq!(activity_refusal(&connections, allow_connections), None);
         assert_eq!(
-            activity_refusal(&background, allow_connections),
+            activity_refusal(&background, None, allow_background, TEST_LIMIT),
+            None
+        );
+        assert_eq!(
+            activity_refusal(&connections, None, allow_connections, TEST_LIMIT),
+            None
+        );
+        assert_eq!(
+            activity_refusal(&background, None, allow_connections, TEST_LIMIT),
             Some(IdleSleepRefusal::Background)
         );
         assert_eq!(
-            activity_refusal(&connections, allow_background),
+            activity_refusal(&connections, None, allow_background, TEST_LIMIT),
             Some(IdleSleepRefusal::Connections)
         );
     }
@@ -4597,7 +4852,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                activity_refusal(&report, policy),
+                activity_refusal(&report, None, policy, TEST_LIMIT),
                 Some(IdleSleepRefusal::ActivityUnknown)
             );
         }

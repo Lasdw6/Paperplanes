@@ -107,8 +107,10 @@ impl Drop for CrashChild {
     }
 }
 
+// A debug build needs more than 30 seconds to hash the published 4 GiB image
+// before it can prepare the first template.
 fn wait_for(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(90);
     while !condition() {
         assert!(Instant::now() < deadline, "test condition timed out");
         thread::sleep(Duration::from_millis(20));
@@ -2201,9 +2203,26 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
     use crate::firecracker::sleep::{
         FAIL_IDLE_DIGEST, PAUSE_COMMIT_TEST, PAUSE_SAVE_TEST, STALE_IDLE_REPORT, SaveTestGate,
     };
-    STALE_IDLE_REPORT.with(|value| value.set(true));
-    let stale = vmm.idle_sleep(id, sleep_policy(), attempt());
-    STALE_IDLE_REPORT.with(|value| value.set(false));
+    // The first seconds after a boot can look busy.
+    let quiet = |mut sleep: Box<dyn FnMut() -> Result<(), VmmError> + '_>| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match sleep() {
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
+                    if Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                result => return result,
+            }
+        }
+    };
+    let stale = quiet(Box::new(|| {
+        STALE_IDLE_REPORT.with(|value| value.set(true));
+        let stale = vmm.idle_sleep(id, sleep_policy(), attempt());
+        STALE_IDLE_REPORT.with(|value| value.set(false));
+        stale
+    }));
     assert!(matches!(
         stale,
         Err(VmmError::IdleSleepRefused(
@@ -2214,7 +2233,8 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
     for before_commit in [false, true] {
         let (entered, capture_paused) = std::sync::mpsc::channel();
         let (release, proceed) = std::sync::mpsc::channel();
-        let attempt = attempt();
+        // Every try is a new attempt, so the test cancels the one at the gate.
+        let running = std::sync::atomic::AtomicU64::new(0);
         thread::scope(|scope| {
             let capture = scope.spawn(|| {
                 let gate = SaveTestGate {
@@ -2227,14 +2247,19 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
                     FAIL_IDLE_DIGEST.with(|value| value.set(true));
                     PAUSE_SAVE_TEST.with(|slot| *slot.borrow_mut() = Some(gate));
                 }
-                vmm.idle_sleep(id, sleep_policy(), attempt)
+                quiet(Box::new(|| {
+                    let attempt = attempt();
+                    running.store(attempt.number, Ordering::Release);
+                    vmm.idle_sleep(id, sleep_policy(), attempt)
+                }))
             });
-            if let Err(error) = capture_paused.recv_timeout(Duration::from_secs(20)) {
+            if let Err(error) = capture_paused.recv_timeout(Duration::from_secs(70)) {
                 drop(release);
                 let result = capture.join().unwrap();
                 panic!("sleep did not reach the pause gate: {error}; result: {result:?}");
             }
-            vmm.cancel_idle_sleep(id, attempt.number).unwrap();
+            vmm.cancel_idle_sleep(id, running.load(Ordering::Acquire))
+                .unwrap();
             release.send(()).unwrap();
             assert!(matches!(
                 capture.join().unwrap(),
@@ -2255,9 +2280,9 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
                     release: proceed,
                 })
             });
-            vmm.idle_sleep(id, sleep_policy(), attempt())
+            quiet(Box::new(|| vmm.idle_sleep(id, sleep_policy(), attempt())))
         });
-        if let Err(error) = saving.recv_timeout(Duration::from_secs(20)) {
+        if let Err(error) = saving.recv_timeout(Duration::from_secs(70)) {
             drop(release);
             let result = capture.join().unwrap();
             panic!("sleep did not reach the save gate: {error}; result: {result:?}");
@@ -3469,6 +3494,12 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
             None,
             "while :; do dd if=/dev/zero of=/root/activity bs=1M count=32 oflag=direct; done",
         ),
+        // Little data and little CPU time, but all the time.
+        (
+            4,
+            None,
+            "while :; do dd if=/dev/zero of=/root/activity bs=4k count=1 conv=fsync; sleep .05; done",
+        ),
     ] {
         let id = Uuid::new_v4();
         let (_, mut config) = profile_and_config(&node);
@@ -3510,6 +3541,50 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
         samples.iter().filter(|&&busy| busy <= 5).count() >= 4,
         "{samples:?}"
     );
+    node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and a fixture with the current pp-guest"]
+fn small_disk_writes_do_not_keep_a_guest_awake() {
+    use pp_api::power::{IdleSleepRefusal, SleepState};
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    let (_, config) = profile_and_config(&node);
+    node.create(id, &config).unwrap();
+    node.start(id).unwrap();
+    // One small journal commit a second. An older guest reports 100 for most of
+    // these samples, so it would hardly ever sleep.
+    exec(
+        &node,
+        id,
+        "(while :; do echo . >/root/tick; sync /root/tick; sleep 1; done) >/dev/null 2>&1 &",
+    );
+    thread::sleep(Duration::from_secs(8));
+    let samples: Vec<_> = (0..6)
+        .map(|_| node.sandbox_activity(id).unwrap().cpu_busy_percent.unwrap())
+        .collect();
+    assert!(samples.contains(&100), "nothing was written: {samples:?}");
+    for _ in 0..3 {
+        let mut refused = 0;
+        loop {
+            let attempt = crate::IdleSleepAttempt {
+                number: crate::create_clock_us(),
+                lease_cutoff_ms: None,
+            };
+            match node.idle_sleep(id, sleep_policy(), attempt) {
+                Ok(()) => break,
+                // The image is written back now and then, which can be more.
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy)) if refused < 2 => {
+                    refused += 1;
+                }
+                Err(error) => panic!("{error:?} after {refused} refusals"),
+            }
+        }
+        assert_eq!(node.power(id).unwrap().power, SleepState::Asleep);
+        assert!(node.wake(id, false).unwrap());
+    }
     node.delete(id).unwrap();
 }
 
