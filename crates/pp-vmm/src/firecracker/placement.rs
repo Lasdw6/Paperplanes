@@ -54,6 +54,30 @@ impl Firecracker {
         }
     }
 
+    /// The owner confirmed that a sleeper from an earlier boot still belongs here.
+    pub(super) fn move_placement_to_this_boot(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<(), VmmError> {
+        let path = self.placement_path(id);
+        match read_json::<Launch>(&path) {
+            Ok(saved) if saved.boot_id == self.boot_id => Ok(()),
+            Ok(mut saved)
+                if !saved.fenced
+                    && saved.generation == generation
+                    && saved.ready_at_ms.is_some() =>
+            {
+                saved.boot_id = self.boot_id;
+                write_json(&path, &saved).map_err(driver_error)
+            }
+            Ok(_) => Err(VmmError::NotFound(id)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && generation == 1 => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(VmmError::NotFound(id)),
+            Err(error) => Err(driver_error(error)),
+        }
+    }
+
     pub(super) fn fence_placement_launch(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
         if crate::retained_cutover_held() {
             return Err(VmmError::SleepBusy);

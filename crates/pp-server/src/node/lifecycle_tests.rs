@@ -56,6 +56,7 @@ pub(crate) struct IdleSleepFixture {
     completed_probe: Mutex<Option<Uuid>>,
     indexed_probe: Mutex<Option<pp_api::StateSnapshot>>,
     backup_lookup_unavailable: AtomicBool,
+    before_kept_sleepers: AtomicBool,
     unconfirmed_backup: AtomicBool,
     capture_error: AtomicBool,
     probe_unknown: AtomicBool,
@@ -489,6 +490,11 @@ impl Vmm for TestVmm {
         self.idle_sleep.is_some()
     }
 
+    fn keep_sleeping_placement(&self, id: Uuid, _generation: u64) -> Result<bool, VmmError> {
+        let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
+        Ok(fixture.parked.lock().unwrap().contains_key(&id))
+    }
+
     fn power_inventory(&self) -> Result<pp_vmm::PowerInventory, VmmError> {
         let mut awake = self.inventory()?;
         let sleeping = self
@@ -885,6 +891,12 @@ async fn idle_fixture_node(
                 FixtureSleepSupport::Legacy => StatusCode::BAD_REQUEST.into_response(),
                 _ => reply(NodeReply::SleepSupported(false)),
             };
+        }
+        // A node from before this request existed cannot parse it.
+        Ok(NodeRequest::KeepSleepingPlacement { .. })
+            if control.before_kept_sleepers.load(Ordering::Acquire) =>
+        {
+            return StatusCode::BAD_REQUEST.into_response();
         }
         Ok(NodeRequest::BeginIdleSleep) if control.fail_begin.swap(false, Ordering::AcqRel) => {
             return reply(NodeReply::Error(
@@ -2528,7 +2540,7 @@ async fn reconciliation_overlaps_deletes_and_preserves_capacity_until_cleanup() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_data_wake_allows_disk_fallback_and_reports_boot() {
+async fn a_data_wake_without_a_hosted_record_never_starts_from_disk() {
     let artifacts = tempfile::tempdir().unwrap();
     let mut fixture = TestVmm::new(artifacts.path().to_owned());
     let accepted = Arc::new(AtomicBool::new(false));
@@ -2542,15 +2554,12 @@ async fn hosted_data_wake_allows_disk_fallback_and_reports_boot() {
             NonZeroU32::MIN,
         )
         .unwrap();
-        assert_eq!(
-            runtime.wake_for_request(Uuid::new_v4(), 1).unwrap(),
-            crate::runtime::RequestWoke {
-                boot: 2,
-                cold_boot: true,
-                memory_restored: false,
-            }
-        );
-        assert!(accepted.load(Ordering::Acquire));
+        // Without a hosted record, nobody agreed to lose the memory.
+        assert!(matches!(
+            runtime.wake_for_request(Uuid::new_v4(), 1),
+            Err(RuntimeError::Driver(VmmError::WakeMemoryLossRequired))
+        ));
+        assert!(!accepted.load(Ordering::Acquire));
     })
     .await
     .unwrap();
@@ -3074,7 +3083,7 @@ impl IdleTestRuntime {
         }
     }
 
-    async fn create(&self) -> Uuid {
+    pub(crate) async fn create(&self) -> Uuid {
         let runtime = Arc::clone(&self.state.runtime);
         let profile_id = self.profile_id.clone();
         spawn_blocking(move || {
@@ -3957,6 +3966,233 @@ async fn idle_delete_cancels_explicit_sleep_before_final_backup() {
             (id, "delete")
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    for asleep in [true, false] {
+        let target = create_idle_hosted_attempt(&fixture, format!("reboot-asleep-{asleep}")).await;
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let retired = Arc::clone(&fixture.control);
+        spawn_blocking(move || {
+            let id = target.sandbox_id;
+            let boot = crate::machine_boot_id().unwrap();
+            if asleep {
+                runtime.sleep(id, true).unwrap();
+            }
+            runtime
+                .store()
+                .unwrap()
+                .confirm_placement(&target, Uuid::new_v4())
+                .unwrap();
+            assert!(matches!(
+                runtime.wake_hosted(&target, true),
+                Err(RuntimeError::Driver(VmmError::BootConfirmationRequired))
+            ));
+            *retired.operations.lock().unwrap() = Some(Vec::new());
+            let confirmed = runtime.confirm_placement(&target, boot);
+            let operations = retired.operations.lock().unwrap().take().unwrap();
+            let record = runtime
+                .read_store()
+                .unwrap()
+                .hosted_record(&target)
+                .unwrap()
+                .unwrap();
+            if asleep {
+                confirmed.unwrap();
+                assert_eq!(operations, ["keep_sleeping_placement"]);
+                assert_eq!(record.sandbox.state, hosted::SandboxState::Running);
+                assert_eq!(record.boot_id, Some(boot));
+                runtime.confirm_placement(&target, boot).unwrap();
+                runtime.wake_hosted(&target, true).unwrap();
+            } else {
+                // This driver cannot retire a placement, so nothing is confirmed.
+                confirmed.unwrap_err();
+                assert_eq!(
+                    operations,
+                    ["keep_sleeping_placement", "supersede_placement"]
+                );
+                assert_ne!(record.boot_id, Some(boot));
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_node_blocks_the_confirmation_instead_of_losing_a_sleeper() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let id = target.sandbox_id;
+        let boot = crate::machine_boot_id().unwrap();
+        let earlier = Uuid::new_v4();
+        runtime.sleep(id, true).unwrap();
+        runtime
+            .store()
+            .unwrap()
+            .confirm_placement(&target, earlier)
+            .unwrap();
+        control.before_kept_sleepers.store(true, Ordering::Release);
+        *control.operations.lock().unwrap() = Some(Vec::new());
+        for _ in 0..2 {
+            let error = runtime.confirm_placement(&target, boot).unwrap_err();
+            assert!(matches!(error, RuntimeError::NodeOutdated));
+            let response =
+                axum::response::IntoResponse::into_response(crate::HttpError::from(error));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key("retry-after"));
+        }
+        // Nothing asked the node to stop it, and nothing was confirmed.
+        assert_eq!(
+            control.operations.lock().unwrap().take().unwrap(),
+            ["keep_sleeping_placement", "keep_sleeping_placement"]
+        );
+        let record = |runtime: &Runtime| {
+            let store = runtime.read_store().unwrap();
+            store.hosted_record(&target).unwrap().unwrap()
+        };
+        assert_eq!(record(&runtime).boot_id, Some(earlier));
+        assert_eq!(
+            record(&runtime).sandbox.state,
+            hosted::SandboxState::Running
+        );
+        assert!(control.parked.lock().unwrap().contains_key(&id));
+
+        // The node restarts on the new release, and the same request works.
+        control.before_kept_sleepers.store(false, Ordering::Release);
+        runtime.confirm_placement(&target, boot).unwrap();
+        assert_eq!(record(&runtime).boot_id, Some(boot));
+        assert_eq!(
+            runtime.power(id).unwrap().power,
+            pp_api::power::SleepState::Asleep
+        );
+        runtime.wake_hosted(&target, true).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_sandbox_starts_from_disk_only_with_consent() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let id = fixture.create().await;
+    let send = |method: &'static str, suffix: &'static str, body: &'static str| {
+        let app = crate::v0_router(fixture.state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/v0/sandboxes/{id}{suffix}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header(
+                "content-type",
+                if method == "PUT" {
+                    "application/octet-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(Body::from(body))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    assert_eq!(send("POST", "/sleep", "").await.0, StatusCode::OK);
+    // What a reboot leaves behind: a sleeper whose memory cannot be used.
+    fixture.control.lost_memory.lock().unwrap().insert(id);
+    for (method, suffix, body) in [
+        ("POST", "/wake", "{}"),
+        ("POST", "/wake", r#"{"allow_memory_loss":false}"#),
+        ("POST", "/exec", r#"{"argv":["true"]}"#),
+        ("GET", "/files?path=/test", ""),
+        ("PUT", "/files?path=/test", "text"),
+    ] {
+        let (status, body) = send(method, suffix, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {suffix}: {body}");
+        assert!(body.contains("allow_memory_loss"), "{body}");
+    }
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let power = move || {
+        let runtime = Arc::clone(&runtime);
+        spawn_blocking(move || runtime.standalone_power(id).unwrap())
+    };
+    let asleep = power().await.unwrap();
+    assert_eq!(
+        (asleep.power, asleep.boot),
+        (pp_api::power::SleepState::Asleep, 1)
+    );
+
+    let (status, woke) = send("POST", "/wake", r#"{"allow_memory_loss":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "{woke}");
+    let woke: serde_json::Value = serde_json::from_str(&woke).unwrap();
+    assert_eq!(
+        (&woke["memory_restored"], &woke["boot"]),
+        (&false.into(), &2.into())
+    );
+    assert_eq!(send("GET", "/files?path=/test", "").await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_sleeper_frees_its_slot_and_is_counted_once() {
+    let fixture = IdleTestRuntime::with_profile_limit(
+        None,
+        false,
+        FixtureSleepSupport::Enabled,
+        Some(NonZeroU32::MIN),
+    )
+    .await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let kept = target.clone();
+    spawn_blocking(move || {
+        runtime.sleep(kept.sandbox_id, true).unwrap();
+        let store = runtime.store().unwrap();
+        store.confirm_placement(&kept, Uuid::new_v4()).unwrap();
+        drop(store);
+        let counts = || {
+            let power = runtime.power_capacity().unwrap();
+            (power.active, power.asleep)
+        };
+        assert_eq!(counts(), (0, 1));
+        let boot = crate::machine_boot_id().unwrap();
+        runtime.confirm_placement(&kept, boot).unwrap();
+        runtime.confirm_placement(&kept, boot).unwrap();
+        assert_eq!(counts(), (0, 1));
+    })
+    .await
+    .unwrap();
+    // The type allows one running sandbox. The sleeper does not use that place.
+    let next = create_idle_hosted_attempt(&fixture, "next".into()).await;
+    assert_ne!(next.sandbox_id, target.sandbox_id);
+    assert!(matches!(
+        try_create_idle_hosted(&fixture, "over".into()).await,
+        hosted::CreateOutcome::Rejected {
+            reason: hosted::RejectionReason::Capacity,
+            ..
+        }
+    ));
+    let runtime = Arc::clone(&fixture.state.runtime);
+    spawn_blocking(move || {
+        let power = runtime.power_capacity().unwrap();
+        assert_eq!((power.active, power.asleep), (1, 1));
+        runtime.wake_hosted(&target, true).unwrap();
+        let power = runtime.power_capacity().unwrap();
+        assert_eq!((power.active, power.asleep), (2, 0));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

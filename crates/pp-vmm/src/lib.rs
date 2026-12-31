@@ -613,6 +613,13 @@ pub trait Vmm: Send + Sync {
         Ok(true)
     }
 
+    /// Keep a hosted sandbox that slept through a host reboot. Its saved memory
+    /// is dropped and the next wake starts from disk. `false` means nothing
+    /// sleeps here that could be kept.
+    fn keep_sleeping_placement(&self, _id: Uuid, _generation: u64) -> Result<bool, VmmError> {
+        Ok(false)
+    }
+
     fn supersede_placement(&self, _id: Uuid) -> Result<(), VmmError> {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }

@@ -159,9 +159,11 @@ for that boot. A request waiting for wake can hold for up to 30 seconds,
 with at most eight holds per sandbox and 64 per host. While sleep is
 enabled, upload bodies are limited separately: 64 per host, and for each sandbox
 the running plus waiting operations its guest accepts. After a host
-reboot, a hosted sandbox stays asleep pending placement confirmation. A
-standalone sandbox starts from disk once its owner sends
-`"allow_memory_loss":true`. If the saved memory cannot be read for 20
+reboot, saved memory is not used. A hosted sandbox stays asleep and keeps its ID.
+Requests get a retryable 503 with reason `waiting_for_boot_confirmation` until
+the placement is confirmed. After that the next request starts it from disk. A
+standalone sandbox never starts from disk by itself. Commands, file requests and
+wakes return 409 until its owner sends `"allow_memory_loss":true`. If the saved memory cannot be read for 20
 seconds, wake treats it as lost. A check that starts more than five minutes after
 the last error counts as a separate outage. Lease renewals continue while wake verifies
 the image. While asleep, the sandbox consumes disk capacity
@@ -201,7 +203,7 @@ The table covers a standalone node restart. Other events behave as follows:
 | Hosted node restart | The VM stops. Wake loads the checkpoint again | The VM stops. The memory is lost and wake starts from disk |
 | Firecracker exits | Wake loads the checkpoint again | The memory is lost. Wake starts from disk under the memory-loss rules |
 | Guest never acknowledges wake | Not applicable | Once three tries have failed, a wake that allows memory loss stops the VM and the next one starts from disk. Without that consent the VM stays and wake asks for it |
-| Host reboot | Hosted sandboxes wait for placement confirmation. Standalone sandboxes start from disk with consent | Same |
+| Host reboot | Hosted sandboxes wait for placement confirmation, stay asleep, and then start from disk. Standalone sandboxes start from disk with consent | Same |
 | Upgrade hold | New wakes wait for the upgrade to finish | The upgrade waits for the wake to finish |
 | Lease renewal | The wake continues with the new lease | Same |
 

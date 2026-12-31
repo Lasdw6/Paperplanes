@@ -9,6 +9,12 @@
 - A sandbox can run a command after every wake. Set `on_wake` when you create it or
   in its profile. The command knows whether the sandbox kept its memory or started
   from disk, and its result shows in the sandbox's power status.
+- A hosted sandbox that was asleep during a host reboot stays asleep when its
+  placement is confirmed. Its next request starts it from disk and says so.
+  Before, it was stopped and needed a new placement.
+- After a host reboot, waking a standalone sandbox without
+  `"allow_memory_loss":true` now asks for that consent. Before, the error spoke of a
+  placement confirmation.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.

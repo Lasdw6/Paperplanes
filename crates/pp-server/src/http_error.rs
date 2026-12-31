@@ -142,6 +142,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::LifecycleBusy,
                 "not enough room to wake the sandbox",
             ),
+            RuntimeError::NodeOutdated => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                "the sandbox node runs an older release; finish the upgrade and retry",
+            ),
             RuntimeError::Driver(VmmError::SleepUnavailable) => Self::new(
                 StatusCode::NOT_IMPLEMENTED,
                 ErrorCode::NotImplemented,
@@ -170,7 +175,7 @@ impl From<RuntimeError> for HttpError {
             RuntimeError::Driver(VmmError::WakeMemoryLossRequired) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,
-                "wake requires permission to cold boot",
+                "the saved memory cannot be used; to start from disk, wake with \"allow_memory_loss\": true",
             ),
             RuntimeError::Driver(VmmError::ColdWakeExhausted) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,

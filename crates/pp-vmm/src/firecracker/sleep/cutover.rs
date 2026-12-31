@@ -320,7 +320,8 @@ impl CheckpointCheck {
         {
             return Err(io::Error::other("checkpoint and lease marker disagree"));
         }
-        if !rebooted {
+        let disk_only = journal.disk_only();
+        if !rebooted && !disk_only {
             let cpu_model = if self.rollback {
                 host_cpu_model()
             } else {
@@ -367,9 +368,9 @@ impl CheckpointCheck {
             (path.join("retain.json"), true),
             (disk, true),
         ];
-        if rebooted {
-            // The old image cannot resume. Keep its journal and boot ID for
-            // placement confirmation. Verify the writable disk and its owner.
+        if rebooted || disk_only {
+            // The old image cannot resume, or there is none. Keep the journal and
+            // its boot ID. Verify the writable disk and its owner.
             let files = directory_paths
                 .iter()
                 .map(|(file, private)| file_evidence(file, *private))
