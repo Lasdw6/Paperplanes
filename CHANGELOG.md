@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.28
+
+The database schema stays at version 15. Sleep stays off unless you turned it on.
+Install this version fresh; sandboxes from earlier alphas are not carried over.
+
 - Clients with `exec` access can put a sandbox to sleep and wake it on its data
   address, with `POST /data/v1/sandboxes/{id}/sleep` and `/wake`. Repeating either
   is safe. The SDKs have `sleep()` and `wake()`, and the CLI has `ppr sleep` and
@@ -16,9 +21,7 @@
   control plane has to confirm each reboot, as before.
 - A hosted sandbox that was awake during a host reboot is no longer archived. Like one
   that was asleep, it starts from disk at its next request and says so, also when
-  the placement is confirmed. Sandboxes that were awake when a server rebooted on an
-  earlier release stay stopped: requests get a 404, and their disks stay until
-  they are deleted.
+  the placement is confirmed.
 - `GET /hosted/v1/features?placement=1` tells the control plane whether this server
   waits for a confirmation after a reboot.
 - A hosted sandbox whose VM ends because the server shuts down is no longer taken for
@@ -27,8 +30,7 @@
 - A hosted create that failed only answers with reasons from the published contract.
   Since alpha.27 one that ran out of time answered `deadline_exceeded`, which released
   Pilots refuse, so customers saw `result_unavailable`. It now answers
-  `readiness_failed`, also for creates that alpha.27 saved. The log keeps the exact
-  reason.
+  `readiness_failed`. The log keeps the exact reason.
 - After a start, a server reads its whole sandbox image before it can start one. Until
   then it reports no free places, and a hosted create gets a retryable 503 and leaves
   no failed attempt behind. Before, it was accepted and then ran out of time. If the
@@ -62,6 +64,20 @@
   minutes, for how long, whether they keep their memory, and which command runs
   after a wake. Without saved memory, any size can sleep and each wake starts from
   disk. This needs the new type spec `sandbox-type-spec/v2`.
+- Sandboxes with much memory can sleep automatically on a slow disk, if you set
+  `PP_NODE_SLEEP_COPY_MEMORY=true`. Before, automatic sleep was refused if saving the
+  memory could keep a request waiting for more than 20 seconds. With the setting, the
+  node copies the memory in small steps, and a request stops the copy.
+- A sandbox that cannot sleep automatically on its server says so, with a reason and a
+  message in `cannot_sleep` of its power status. The server then tries once an hour, or
+  when the sandbox was used. Before, it kept trying.
+- Saving a warm template of a large sandbox type gets time that fits its memory size and
+  the disk's write limit, up to five minutes. If it still fails, health says why the type
+  starts cold.
+- The AWS module can tell a server the throughput and IOPS of its sandbox volume, with
+  `sandbox_disk_limits`. A fifth of the writes is then kept for running sandboxes.
+  Without it, the server counts with 500 MiB/s.
+- Two calls that wake the same standalone sandbox at once both succeed.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.
@@ -102,19 +118,18 @@
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
-- A sandbox prepared in advance is no longer thrown away when a busy server stalls
-  just before it sends the start request. The request is sent again. Before, the
-  create started another sandbox and took longer.
 - New sandboxes no longer see AMX, the matrix instructions of recent Intel
   processors. With Firecracker 1.14.1, a program that first used AMX in a sandbox
   that was prepared ahead, woken or restored could silently get wrong results.
   Programs that ask for AMX now hear that it is not available and use other
   instructions, so results are correct. AMX stays hidden until Firecracker is
   upgraded. On virtual servers with AMX, starts and some memory-heavy work are
-  slightly slower. Prepared sandboxes are rebuilt after the update. Sandboxes made
-  before it still see AMX, also after a wake, until they start from disk. Recreate
-  them if they run AI or heavy maths software.
-  Going back to alpha.27 brings the fault back.
+  slightly slower.
+- A sandbox prepared in advance is no longer thrown away when a busy server stalls
+  just before it sends the start request. The request is sent again. Before, the
+  create started another sandbox and took longer, or failed when that ran out of time.
+- Setup on your own server, which is not offered yet, leaves the HTTPS proxy to Pilot
+  when the server has a Paperplanes address.
 
 ## v0.1.0-alpha.27
 

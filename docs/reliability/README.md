@@ -1,5 +1,11 @@
 # Release reliability checklist
 
+Before the tag, run the AWS module's plan test. GitHub Actions are off, so nothing runs it for you:
+
+~~~sh
+python3 -B deploy/terraform/aws/tests/plan.py
+~~~
+
 1. Tag the exact runtime or Pilot candidate. The Depot release workflow builds the assets from the tag and stages them in a GitHub draft. Download the draft assets with `gh release download VERSION` and compare `SHA256SUMS` with the checksums in the build log. Keep the tag and draft assets fixed while collecting evidence.
 2. Install those assets on an empty, dedicated KVM host. For the runtime, check out the candidate tag and use the [runtime installer](../install.md) with the locally verified assets. Install Pilot using its release archive, and enroll it as a dedicated test host through the [Pilot install guide](https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/install.md). Record the exact versions and hashes of both installed binaries.
 3. Complete the [reboot preflight](#reboot-preflight), then calibrate density and run the soak from the same [in-region EC2 runner](../../bench/reliability/README.md#in-region-release-runner). The runner is separate from the fixture and reaches its API over a private connection with TCP RTT p95 at most 5 ms. Use at least 24 hours and size the calibrated workload and duration to exceed 100 steady sandbox-hours. Cover the full fault matrix and hold automatic package changes on both machines for the soak window. Use the six-hour plan below for a first validation run.
