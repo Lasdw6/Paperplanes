@@ -203,13 +203,83 @@ the guest stays awake with its memory, the sleep returns a retryable `SleepBusy`
 error, and the node logs an error. That VM then uses full captures until the runtime
 restarts. A Firecracker process that exits during the check does not count.
 
+A sandbox is paused for at most 120 seconds. If nothing that it could save fits in
+that time, a sleep request returns HTTP 501 and names the amount of memory. An
+automatic sleep is counted as `unavailable`. For a guest with up to 3 GiB, only the
+memory it touched counts, or what a repeat sleep has to write. A larger guest always
+writes all its memory first, also what it never used, and the zeroes are removed
+later. So its size and the disk's write limit decide, with the default read limit of
+500 MiB/s:
+
+| Write limit | Largest guest above 3 GiB that can sleep |
+|---|---|
+| 125 MiB/s | about 10.7 GiB |
+| 250 MiB/s | about 17.8 GiB |
+| 500 MiB/s | about 26.8 GiB |
+| 1,000 MiB/s | about 35.6 GiB |
+
+A lower `peak_mib_per_sec` of the sandbox counts instead of the volume's limit.
+
 Before pausing, the runtime estimates both captures from the disk's bandwidth and
 operations per second. It uses the shorter one that fits the lease and the pause
 limit. Without a configured limit on operations, it assumes 24 per second for
 each MiB/s of bandwidth, as on a default gp3 volume. The estimate only decides
 which capture starts. A save on a slower disk can use all the time that the lease
 and the 120 second pause limit leave. After a repeat sleep runs out of time, that
-VM uses full captures until a sleep succeeds or 15 minutes pass.
+VM uses full captures until a sleep succeeds or 15 minutes pass. A save that ran
+out of time also lowers the expected speed, to what it wrote in that time or less.
+
+Until a save has been measured, the runtime assumes 125 MiB/s. That can make it
+refuse every automatic sleep of a large guest. If you configured a higher limit for
+the volume, with `PP_NODE_DISK_WRITE_MIB_PER_SEC` or
+`PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC`, it then measures the disk for about half a
+second: it writes small amounts with pauses between them to a temporary 64 MiB file,
+at most once an hour. No guest is paused for this. The next attempt expects the
+measured speed, but never more than the configured limit or than the slowest of the
+last eight large saves. A sandbox with a lower limit of its own, from
+`PP_NODE_DISK_PEAK_MIB_PER_SEC` or its profile's `peak_mib_per_sec`, is expected to
+save no faster than that, and its saves do not count for other sandboxes.
+
+Such a short measurement cannot find the limits of a cloud volume, which allow
+bursts. Without a configured limit the runtime therefore keeps the assumed speed
+until large saves show another one. Set `PP_NODE_DISK_WRITE_IOPS` too if the volume
+does more than 3,000 operations per second. See [Disk I/O](install.md#disk-io).
+
+Firecracker cannot stop a save, so it finishes one even if the node process is
+killed meanwhile. After a restart, a standalone sandbox shows as `sleeping` until
+then, for up to three minutes. Its current internet limits are set before it goes on
+running with its memory. If the disk is full, it waits for space during that time.
+If its VM process died too, or the wait runs out, the sandbox shows as `failed`. It
+keeps its disk, and can be started from it or deleted.
+Requests to it get the retryable `SleepBusy` error, except that it can be deleted.
+On a slow disk a delete can return a conflict first, while the stopped sandbox
+finishes its writes; asking again then works. Neither the restart nor other
+sandboxes wait. A hosted sandbox stops at a node restart, as before.
+
+If the node cannot read a sandbox's records at startup because of an I/O error, it
+does not start, and it does not stop the sandbox or remove its disk. The error in
+the log of `paperplanes-node` names the folder. **Until the node starts, all sandboxes
+on the server are without network**, because it takes the network links it manages
+down when it cannot check who owns them. systemd tries again every two seconds, so a
+passing error needs no action. Damaged records do not stop the node: the folder is
+set aside with its disk.
+
+If the error stays, run `journalctl -u paperplanes-node` and `dmesg` to see whether
+the disk is failing. To start the node without that sandbox:
+
+1. Stop the services:
+   `systemctl stop paperplanes-server paperplanes-node.socket paperplanes-node`.
+2. Stop the sandbox's VM, if it still runs. `ID` is the name of the folder:
+   `echo 1 > /sys/fs/cgroup/paperplanes-vms/ID/cgroup.kill`.
+   Its memory is lost, its disk is not.
+3. Move the folder out of `jails/firecracker`, to another place on the same volume. Its
+   disk is `root/rootfs-upper.ext4`. Copy that file if you need the data: once the
+   services run, the API counts the sandbox as gone.
+4. Start the services:
+   `systemctl start paperplanes-node.socket paperplanes-node paperplanes-server`.
+
+If the file system itself is damaged, stop every VM and unmount the volume before
+you repair it.
 
 These guests use a full capture:
 

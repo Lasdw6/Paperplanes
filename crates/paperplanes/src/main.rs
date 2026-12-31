@@ -174,13 +174,9 @@ enum Command {
         memory_oversubscription: u8,
         #[arg(long, default_value = "1024")]
         disk_reserve_mib: u64,
-        /// Sustained MiB/s available on the sandbox volume.
-        #[arg(
-            long,
-            env = "PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC",
-            default_value = "500"
-        )]
-        disk_bandwidth_mib_per_sec: NonZeroU32,
+        /// Sustained MiB/s available on the sandbox volume. Defaults to 500.
+        #[arg(long, env = "PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC")]
+        disk_bandwidth_mib_per_sec: Option<NonZeroU32>,
         /// Optional physical read ceiling for all sandboxes on the volume.
         #[arg(long, env = "PP_NODE_DISK_READ_MIB_PER_SEC")]
         disk_read_mib_per_sec: Option<NonZeroU32>,
@@ -492,9 +488,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     memory_reserve_mib,
                     disk_reserve_mib,
                     disk_budget: pp_vmm::firecracker::DiskBudget {
-                        bandwidth_mib_per_sec: disk_bandwidth_mib_per_sec,
+                        bandwidth_mib_per_sec: disk_bandwidth_mib_per_sec
+                            .unwrap_or(const { NonZeroU32::new(500).unwrap() }),
                         read_mib_per_sec: disk_read_mib_per_sec,
-                        write_mib_per_sec: disk_write_mib_per_sec,
+                        // Automatic sleep relies on a limit only if it was set.
+                        write_mib_per_sec: disk_write_mib_per_sec.or(disk_bandwidth_mib_per_sec),
                         read_iops: disk_read_iops,
                         write_iops: disk_write_iops,
                         burst_credit_mib: disk_burst_credit_mib,

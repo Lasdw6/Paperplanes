@@ -176,7 +176,7 @@ pub struct Firecracker {
     fd_capacity: usize,
     metadata: SnapshotMetadata,
     sleep_enabled: bool,
-    sleep_writer: Mutex<sleep::SaveRates>,
+    sleep_writer: Arc<Mutex<sleep::SaveRates>>,
     idle_sleep_epoch: Mutex<u64>,
     wake_slots: AtomicUsize,
     wake_reserve_slots: u32,
@@ -233,6 +233,8 @@ struct Machine {
     sleep_phase: std::sync::atomic::AtomicU8,
     sleep_demand: std::sync::atomic::AtomicU8,
     wake_ready: AtomicBool,
+    // A save from before the node restarted still keeps the guest paused.
+    finishing_save: AtomicBool,
     idle_sleep_cancelled: Mutex<u64>,
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
@@ -387,7 +389,7 @@ fn verify_startup_sandboxes_with_workers(
                     if validate_machine_record(&jail, id, &record).is_err() {
                         continue;
                     }
-                    if sleep::has_marker(&jail).unwrap_or(true) {
+                    if sleep::parked_at_startup(&jail).unwrap_or(true) {
                         continue;
                     }
                     let device = record.network.identity().host_dev;
@@ -570,7 +572,7 @@ impl Firecracker {
         let boot_record = state.join("node-boot.json");
         let recovery_started = Instant::now();
         let network_pool = NetworkPool::new(Arc::clone(&host_network), MAX_SLOTS, UID_BASE);
-        let sleepers =
+        let mut sleepers =
             fence_inventory_error(sleep::recover(&instances, &cgroups, boot_id), || {
                 host_network.fence_inventory_links()
             })?;
@@ -584,7 +586,19 @@ impl Firecracker {
                 };
                 let rebooted = previous_boot.is_some_and(|previous| previous != boot_id);
                 let cohort = handoff.as_ref().map(|handoff| handoff.survivors.as_slice());
+                #[cfg(test)]
+                if let Some(hook) = sleep::AFTER_RECOVER.with(std::cell::RefCell::take) {
+                    hook();
+                }
                 let inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                let known = sleepers
+                    .iter()
+                    .map(|(record, _)| record.id)
+                    .chain(inventory.0.iter().map(|(_, record, _)| record.id))
+                    .collect();
+                sleepers.extend(sleep::recover_departed(
+                    &instances, &cgroups, boot_id, &known,
+                )?);
                 Ok((handoff, previous_boot, rebooted, inventory))
             })(),
             || host_network.fence_inventory_links(),
@@ -662,7 +676,7 @@ impl Firecracker {
                 cpu_model,
             },
             sleep_enabled: false,
-            sleep_writer: Mutex::new(sleep::SaveRates::default()),
+            sleep_writer: Arc::default(),
             idle_sleep_epoch: Mutex::new(0),
             wake_slots: AtomicUsize::new(0),
             wake_reserve_slots: 1,
@@ -703,8 +717,11 @@ impl Firecracker {
             let clone_pending = internal || record.clone_initialized == Some(false);
             let warm_profile = record.warm_profile.clone();
             let recovering_wake = sleep::reattaches_wake(&directory).map_err(driver_error)?;
+            let saving = sleep::save_interrupted(&directory).map_err(driver_error)?;
             let backup_resume_failed = AtomicBool::new(false);
+            // Firecracker may still be saving, so its state says nothing yet.
             let paused = !recovering_wake
+                && !saving
                 && backup::recover_capture_pause(
                     id,
                     &directory,
@@ -725,6 +742,7 @@ impl Firecracker {
                 sleep_phase: std::sync::atomic::AtomicU8::new(0),
                 sleep_demand: std::sync::atomic::AtomicU8::new(0),
                 wake_ready: AtomicBool::new(false),
+                finishing_save: AtomicBool::new(false),
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
@@ -777,7 +795,14 @@ impl Firecracker {
             )
             .map_err(driver_error)?;
             arc.reserved_disk_mib.store(disk_mib, Ordering::Release);
-            arc.sleep_image_mib.store(image_mib, Ordering::Release);
+            arc.sleep_image_mib.store(
+                if saving {
+                    image_mib.max(sleep::full_image_mib(&arc.record.config.resources))
+                } else {
+                    image_mib
+                },
+                Ordering::Release,
+            );
             self.grant_disk_credits(requested, true)
                 .map_err(driver_error)?;
             self.volume_io
@@ -987,6 +1012,7 @@ impl Firecracker {
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
             wake_ready: AtomicBool::new(false),
+            finishing_save: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
@@ -1730,25 +1756,8 @@ impl Vmm for Firecracker {
     fn resume(&self, id: Uuid) -> Result<(), VmmError> {
         let machine = self.machine(id)?;
         let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
-        machine
-            .api("PATCH", "/vm", json!({"state":"Resumed"}))
-            .map_err(driver_error)?;
-        let check = CreateCheck::default();
-        if let Err(error) = machine
-            .wait_guest(None, check)
-            .and_then(|()| machine.sync_clock(check))
-        {
-            if let Err(rollback) = machine.api("PATCH", "/vm", json!({"state":"Paused"})) {
-                return Err(VmmError::Driver(format!(
-                    "{error}; pause rollback failed: {rollback}"
-                )));
-            }
-            return Err(driver_error(error));
-        }
-        machine.reattached_paused.store(false, Ordering::Release);
-        backup::clear_capture_pause(&machine.directory).map_err(driver_error)?;
-        machine.backup_resume_failed.store(false, Ordering::Release);
-        Ok(())
+        machine.require_unparked().map_err(driver_error)?;
+        machine.resume_locked()
     }
 
     fn sleep(&self, id: Uuid, policy: pp_profile::SleepPolicy) -> Result<(), VmmError> {
@@ -1797,7 +1806,7 @@ impl Vmm for Firecracker {
             || Ok(()),
         )?;
         if deleting {
-            self.stop_wake_for_delete(&vm)?;
+            self.stop_transition_for_delete(&vm)?;
         }
         if let Some(state) = vm.sleep_state() {
             let readable = sleep::sleep_journal_readable(&vm.directory);
@@ -2924,6 +2933,7 @@ impl Machine {
         Ok(cloned)
     }
 
+    #[cfg(test)]
     fn api(
         &self,
         method: &str,
@@ -2973,6 +2983,30 @@ impl Machine {
             check,
             timeout,
         )
+    }
+
+    // The caller holds the lifecycle lock. A VM whose interrupted save is being
+    // finished still counts as sleeping here, but its journal must allow this.
+    fn resume_locked(&self) -> Result<(), VmmError> {
+        let check = CreateCheck::default();
+        sleep::require_awake_jail(&self.directory).map_err(driver_error)?;
+        self.raw_api("PATCH", "/vm", json!({"state":"Resumed"}), check)
+            .map_err(driver_error)?;
+        if let Err(error) = self
+            .wait_guest(None, check)
+            .and_then(|()| self.sync_clock(check))
+        {
+            if let Err(rollback) = self.raw_api("PATCH", "/vm", json!({"state":"Paused"}), check) {
+                return Err(VmmError::Driver(format!(
+                    "{error}; pause rollback failed: {rollback}"
+                )));
+            }
+            return Err(driver_error(error));
+        }
+        self.reattached_paused.store(false, Ordering::Release);
+        backup::clear_capture_pause(&self.directory).map_err(driver_error)?;
+        self.backup_resume_failed.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn state(&self, check: CreateCheck<'_>, timeout: Duration) -> io::Result<String> {
@@ -3901,7 +3935,7 @@ fn cleanup_snapshot_staging(snapshots: &Path) -> io::Result<()> {
             tracing::warn!(%error, "could not clean up stale backup staging file");
         }
         if entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
-            && !entry.path().join("snapshot.json").exists()
+            && !entry.path().join("snapshot.json").try_exists()?
         {
             fs::remove_dir_all(entry.path())?;
         }
@@ -3937,8 +3971,26 @@ fn validate_machine_record(dir: &Path, id: Uuid, record: &MachineRecord) -> io::
 }
 
 fn probe_survivor(record: &MachineRecord, cgroups: &Path) -> io::Result<FirecrackerPeer> {
+    probe_peer(record, cgroups, Duration::from_secs(2), false)
+}
+
+// The process proves its identity even while a save keeps it from answering.
+fn probe_saving_survivor(record: &MachineRecord, cgroups: &Path) -> io::Result<FirecrackerPeer> {
+    // A guest loses its memory if this fails, so a passing problem gets time.
+    retry(Duration::from_secs(1), Duration::from_millis(100), |_| {
+        sleep::injected_probe_failure()?;
+        probe_peer(record, cgroups, sleep::SAVING_PROBE, true)
+    })
+}
+
+fn probe_peer(
+    record: &MachineRecord,
+    cgroups: &Path,
+    timeout: Duration,
+    may_be_busy: bool,
+) -> io::Result<FirecrackerPeer> {
     let socket = record.root.join("api.sock");
-    let peer = probe_firecracker_peer(&socket, record.uid, Duration::from_secs(2))?;
+    let peer = probe_firecracker_peer(&socket, record.uid, timeout, may_be_busy)?;
     let procs = fs::read_to_string(cgroups.join(record.id.to_string()).join("cgroup.procs"))?;
     let pids = procs
         .lines()
@@ -4192,6 +4244,11 @@ fn recover_networks(
                 repair,
                 !waking.contains(&record.id),
                 || {
+                    // A Firecracker that saves cannot answer. This limit is
+                    // set when the save has ended, before the guest runs.
+                    if sleep::save_interrupted(&instances.join(record.id.to_string()))? {
+                        return Ok(());
+                    }
                     api(
                         &record.root.join("api.sock"),
                         record.uid,
@@ -4294,7 +4351,7 @@ fn startup_inventory(
     for physical in ids {
         let jail = instances.join(physical.to_string());
         let populated = survivor_populated(cgroups, physical)?;
-        if sleep::has_marker(&jail)? && !(populated && sleep::reattaches_wake(&jail)?) {
+        if sleep::keeps_jail(&jail)? && !(populated && sleep::returns_at_startup(&jail)?) {
             if expected.contains_key(&physical) || populated {
                 return Err(io::Error::other(format!(
                     "parked VM {physical} conflicts with live inventory"
@@ -4343,10 +4400,17 @@ fn startup_inventory(
             departed.push(physical);
             continue;
         }
-        let peer = match probe_survivor(&record, cgroups) {
+        let probed = if sleep::save_interrupted(&jail)? {
+            probe_saving_survivor(&record, cgroups)
+        } else {
+            probe_survivor(&record, cgroups)
+        };
+        let peer = match probed {
             Ok(peer) => peer,
             Err(_) if !survivor_populated(cgroups, physical)? => {
-                departed.push(physical);
+                if !sleep::keeps_jail(&jail)? {
+                    departed.push(physical);
+                }
                 continue;
             }
             Err(error) => {
@@ -4494,6 +4558,22 @@ fn driver_error(error: io::Error) -> VmmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_keeps_a_snapshot_that_it_cannot_check() {
+        let snapshots = tempfile::tempdir().unwrap();
+        let [kept, unfinished] =
+            [(); 2].map(|()| snapshots.path().join(Uuid::new_v4().to_string()));
+        fs::create_dir(&kept).unwrap();
+        // A lookup that fails says nothing about whether the file is there.
+        std::os::unix::fs::symlink("snapshot.json", kept.join("snapshot.json")).unwrap();
+        assert!(cleanup_snapshot_staging(snapshots.path()).is_err());
+        assert!(kept.exists());
+        fs::remove_dir_all(&kept).unwrap();
+        fs::create_dir(&unfinished).unwrap();
+        cleanup_snapshot_staging(snapshots.path()).unwrap();
+        assert!(!unfinished.exists());
+    }
 
     #[test]
     fn missing_profile_image_mapping_distinguishes_other_asset_errors() {
@@ -4796,6 +4876,7 @@ mod tests {
             sleep_phase: std::sync::atomic::AtomicU8::new(0),
             sleep_demand: std::sync::atomic::AtomicU8::new(0),
             wake_ready: AtomicBool::new(false),
+            finishing_save: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),

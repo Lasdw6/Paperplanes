@@ -147,6 +147,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::NotImplemented,
                 "sleep is unavailable for this sandbox",
             ),
+            RuntimeError::Driver(error @ VmmError::SleepTooSlow { .. }) => Self::new(
+                StatusCode::NOT_IMPLEMENTED,
+                ErrorCode::NotImplemented,
+                error.to_string(),
+            ),
             RuntimeError::Driver(VmmError::SleepBusy) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,

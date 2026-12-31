@@ -115,13 +115,8 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
-fn warm_create_cold_boots_while_template_preparation_is_blocked() {
-    let fixture = Fixture::from_env();
-    let vmm = fixture.open();
-    let (profile, config) = profile_and_config(&vmm);
-    // Keep hashing time out of the deadline used to detect a template wait.
+// Keeps the time to hash the image out of the time a test waits for a template.
+fn hash_image_first(vmm: &Firecracker, config: &MachineConfig) {
     let configured = vmm.configure_warm_root(config.clone()).unwrap();
     vmm.verified_bases
         .open(
@@ -130,6 +125,15 @@ fn warm_create_cold_boots_while_template_preparation_is_blocked() {
             CreateCheck::default(),
         )
         .unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn warm_create_cold_boots_while_template_preparation_is_blocked() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let (profile, config) = profile_and_config(&vmm);
+    hash_image_first(&vmm, &config);
     let slot = vmm.warm.slot(&profile.id).unwrap();
     let held = slot.cache.lock().unwrap();
     vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
@@ -418,6 +422,7 @@ fn a_charged_template_yields_the_last_memory_slot() {
     let charge = memory_mib(&config.resources);
     assert!(host.host_memory().unwrap().total >= charge * 3 - 1);
     host.memory_ceiling_mib = Some(charge * 3 - 1);
+    hash_image_first(&vmm, &config);
     let existing = Uuid::new_v4();
     vmm.create(existing, &config).unwrap();
     vmm.start(existing).unwrap();
@@ -3617,4 +3622,87 @@ fn sleep_wake_unconfirmed_guest_has_a_bounded_retry() {
         }
         node.delete(id).unwrap();
     }
+}
+
+// The build holds the only free room and would outlast the wake.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(8);
+    let host = Arc::get_mut(&mut vmm).unwrap();
+    host.set_sleep_options(true, 0);
+    host.logical_cpus = 2;
+    let (mut profile, initial) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 8.try_into().unwrap();
+    let StartMode::Warm { warmup, pool_size } = &mut profile.start else {
+        unreachable!()
+    };
+    *warmup = vec![vec!["/bin/true".into()]];
+    *pool_size = serde_json::from_value(json!(1)).unwrap();
+    let mut plain = profile_machine_config(&profile, initial.image);
+    plain.placement = None;
+    let sleeper = Uuid::new_v4();
+    setup_sleep_guest(&vmm, sleeper);
+    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    let live = Uuid::new_v4();
+    vmm.create(live, &plain).unwrap();
+
+    hash_image_first(&vmm, &plain);
+
+    // First the wake finds the template's guest still booting. A guest that is
+    // frozen would keep the build waiting for 15 seconds.
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    let template = || vmm.warm.background.lock().unwrap().machine;
+    let mut booting = None;
+    wait_for(|| {
+        booting = template().filter(|id| {
+            let cgroup = cgroup_root().join(id.to_string());
+            fs::read_to_string(cgroup.join("cgroup.procs")).is_ok_and(|pids| !pids.is_empty())
+                && fs::write(cgroup.join("cgroup.freeze"), "1").is_ok()
+        });
+        booting.is_some()
+    });
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(template(), booting);
+    assert!(vmm.wake(sleeper, false).unwrap());
+    let failures = || vmm.warm_pool_health()[&profile.id].consecutive_failures;
+    // The next try finds the room still in use, which is no failure either.
+    thread::sleep(Duration::from_secs(7));
+    assert_eq!(failures(), 0);
+    // If it stays in use, pool health shows that the template is missing.
+    wait_for(|| failures() > 0);
+
+    // Then it finds the build after the boot.
+    let (building, ready) = std::sync::mpsc::channel();
+    let node = Arc::downgrade(&vmm);
+    *vmm.warm.before_template_capture.lock().unwrap() = Some(Box::new(move || {
+        building.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline
+            && node
+                .upgrade()
+                .is_some_and(|node| !node.warm.template_cancelled.load(Ordering::Acquire))
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    ready.recv_timeout(Duration::from_secs(30)).unwrap();
+    let before = failures();
+    assert!(vmm.wake(sleeper, false).unwrap());
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(failures(), before);
+
+    // The template is built once there is room again.
+    vmm.delete(live).unwrap();
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while slot.preparing.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    vmm.shutdown_warm_pool().unwrap();
+    vmm.delete(sleeper).unwrap();
 }

@@ -2,6 +2,8 @@
 Description=Paperplanes sandbox node
 After=systemd-sysctl.service paperplanes-node.socket systemd-tmpfiles-setup.service
 Requires=paperplanes-node.socket
+# Keep trying. Until the node starts, sandboxes can be without network.
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify

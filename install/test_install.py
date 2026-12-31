@@ -447,6 +447,11 @@ durable_install 0751 "$2" "$3"
             self.assertEqual(destination.read_text(), "complete")
             self.assertEqual(list(Path(folder).iterdir()), [destination])
 
+    def test_node_never_stops_trying_to_start(self):
+        unit = Path(__file__).with_name("paperplanes-node.service").read_text()
+        self.assertIn("\nStartLimitIntervalSec=0\n", unit.split("[Service]")[0])
+        self.assertIn("\nRestart=on-failure\n", unit)
+
     def test_storage_dropins_are_written_on_install_and_upgrade(self):
         source = Path(__file__).with_name("install.sh").resolve()
         with tempfile.TemporaryDirectory() as folder:

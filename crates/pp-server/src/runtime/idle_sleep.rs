@@ -528,7 +528,9 @@ impl Runtime {
         })();
         let refusal = result.as_ref().err().map(|error| match error {
             RuntimeError::Driver(VmmError::IdleSleepRefused(reason)) => *reason,
-            RuntimeError::Driver(VmmError::SleepUnavailable) => IdleSleepRefusal::Unavailable,
+            RuntimeError::Driver(VmmError::SleepUnavailable | VmmError::SleepTooSlow { .. }) => {
+                IdleSleepRefusal::Unavailable
+            }
             RuntimeError::Conflict(_)
             | RuntimeError::SandboxDead
             | RuntimeError::NotFound(_)

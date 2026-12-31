@@ -7,6 +7,7 @@ use crate::firecracker::sleep::{
     image_bytes_for_test, image_pieces_for_test, keep_sleep_base_for_test,
     write_format_one_for_test,
 };
+use crate::firecracker::sleep::{BEFORE_ENDING_SAVES, BEFORE_PAUSE_TEST};
 use pp_api::power::{IdleSleepRefusal, SleepState};
 use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKey};
 
@@ -535,7 +536,10 @@ fn resleep_with_swap_saves_all_memory() {
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn automatic_resleep_of_a_two_gib_guest_fits_its_time_limit() {
     let fixture = Fixture::from_env();
-    let node = sleep_enabled_fixture(&fixture);
+    let mut node = sleep_enabled_fixture(&fixture);
+    // Only a configured limit lets the node trust its own measurement.
+    let limits = &mut Arc::get_mut(&mut node).unwrap().limits;
+    limits.disk_budget.write_mib_per_sec = NonZeroU32::new(500);
     let (id, vm) = boot(&node, 2048);
     start_work(&node, id, 640);
     assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
@@ -571,6 +575,16 @@ fn automatic_resleep_of_a_two_gib_guest_fits_its_time_limit() {
         "{refused:?}"
     );
     exec(&node, id, MARKER);
+
+    // That refusal rested on an assumed speed. The node then measures the disk,
+    // while the guest runs, and the next attempt fits.
+    wait_for(|| node.sleep_writer.lock().unwrap().is_measured());
+    assert!(node.sleep_writer.lock().unwrap().rate(2064, Instant::now()) > 125);
+    exec(&node, id, MARKER);
+    automatic(&node, id).unwrap();
+    assert_eq!(LAST_CAPTURE.with(|value| value.take()), Some(Capture::Full));
+    assert!(node.wake(id, false).unwrap());
+    step(&node, id, 2);
     node.delete(id).unwrap();
 }
 
@@ -1042,19 +1056,24 @@ fn a_repeat_sleep_that_runs_out_of_time_is_followed_by_a_full_one() {
 // Holds the test and the guest to the operations of a default gp3 volume, and to
 // this many bytes each way.
 fn limit_disk(fixture: &Fixture, id: Uuid, mib_per_sec: u64) {
+    limit_vm_disk(fixture, id, mib_per_sec);
     let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&fixture.sandbox).unwrap());
+    limit_device(device, Path::new("/sys/fs/cgroup/driver"), mib_per_sec);
+}
+
+fn limit_vm_disk(fixture: &Fixture, id: Uuid, mib_per_sec: u64) {
+    let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&fixture.sandbox).unwrap());
+    limit_device(device, &cgroup_root().join(id.to_string()), mib_per_sec);
+}
+
+fn limit_device(device: u64, cgroup: &Path, mib_per_sec: u64) {
     let bytes = mib_per_sec * MIB;
     let limit = format!(
         "{}:{} rbps={bytes} wbps={bytes} riops=3000 wiops=3000",
         libc::major(device),
         libc::minor(device)
     );
-    for cgroup in [
-        cgroup_root().join(id.to_string()),
-        PathBuf::from("/sys/fs/cgroup/driver"),
-    ] {
-        fs::write(cgroup.join("io.max"), &limit).unwrap();
-    }
+    fs::write(cgroup.join("io.max"), &limit).unwrap();
 }
 
 // Puts `mib` of data in guest memory. Each signal changes one page in `share`. In
@@ -1188,6 +1207,622 @@ fn a_disk_slower_than_its_setting_can_still_finish_a_save() {
     exec_after_wake(&node, id);
     drop(vm);
     node.delete(id).unwrap();
+}
+
+// A save that runs out of time shows how slow the disk really was.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_save_that_runs_out_of_time_lowers_the_speed_to_what_it_wrote() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let (id, _) = boot(&node, 512);
+    start_work(&node, id, 256);
+    limit_disk(&fixture, id, 6);
+    let refused = automatic_within(&node, id, Some(Duration::from_secs(45)));
+    limit_disk(&fixture, id, 1000);
+    assert!(
+        matches!(
+            refused,
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CaptureFailed))
+        ),
+        "{refused:?}"
+    );
+    let rate = node.sleep_writer.lock().unwrap().rate(300, Instant::now());
+    assert!((1..=12).contains(&rate), "{rate}");
+    exec(&node, id, MARKER);
+    step(&node, id, 1);
+    node.delete(id).unwrap();
+}
+
+// Boots the listed sandboxes. The node process then dies while the last one, with
+// 1 GiB of memory and open internet access, is saving all of it at 25 MiB/s.
+fn die_in_a_save(fixture: &Fixture, ids: &str) -> ! {
+    let ids: Vec<Uuid> = ids.split(',').map(|id| id.parse().unwrap()).collect();
+    let node = sleep_enabled_fixture(fixture);
+    let (_, mut config) = profile_and_config(&node);
+    for id in &ids {
+        node.create(*id, &config).unwrap();
+        node.start(*id).unwrap();
+        exec(
+            &node,
+            *id,
+            "echo present >/dev/shm/marker; echo kept >/var/tmp/kept; sync",
+        );
+        config.resources.memory_mb = NonZeroU32::new(1024).unwrap();
+        config.egress.mode = pp_profile::EgressMode::Internet;
+        config.egress.allowlist.clear();
+    }
+    let vm = node.machine(ids[1]).unwrap();
+    assert_eq!(sleep_and_wake(&node, ids[1]), Some(Capture::Fresh));
+    exec(&node, ids[1], "echo again >/dev/shm/second");
+    vm.forget_sleep_base();
+    // As if an older runtime had set another limit.
+    vm.update_internet_rate_limit(100, CreateCheck::default())
+        .unwrap();
+    assert_ne!(internet_limit(&vm), expected_internet_limit(&node));
+    limit_vm_disk(fixture, ids[1], 25);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(|| {
+                fs::metadata(vm.root().join("sleep-memory"))
+                    .is_ok_and(|image| image.blocks() * 512 > 32 * MIB)
+            });
+            std::process::exit(72);
+        });
+        while let Err(error) = node.sleep(ids[1], sleep_policy()) {
+            assert!(matches!(error, VmmError::SleepBusy), "{error}");
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+    panic!("the node was not stopped");
+}
+
+fn internet_limit(vm: &Machine) -> serde_json::Value {
+    let config = vm
+        .raw_api("GET", "/vm/config", json!(null), CreateCheck::default())
+        .unwrap();
+    config["network-interfaces"][0]["tx_rate_limiter"]["bandwidth"]["size"].clone()
+}
+
+fn expected_internet_limit(node: &Firecracker) -> serde_json::Value {
+    crate::firecracker::internet_rate_limit(node.logical_cpus)["tx_rate_limiter"]["bandwidth"]["size"]
+        .clone()
+}
+
+fn restart_in_a_save(case: &str, fixture: &Fixture) -> [Uuid; 2] {
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    let status = Command::new(env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            &format!("firecracker::warm::metal_tests::resleep::{case}"),
+            "--nocapture",
+        ])
+        .env("PP_SLEEP_TEST_ID", format!("{},{}", ids[0], ids[1]))
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(72));
+    assert!(fixture.jails().join(ids[1].to_string()).exists());
+    ids
+}
+
+// Firecracker goes on with a save after the node process is killed.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_that_is_still_saving_when_the_node_restarts_keeps_its_memory() {
+    const CASE: &str = "a_guest_that_is_still_saving_when_the_node_restarts_keeps_its_memory";
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    for ending in ["finished", "deleted", "delete failed"] {
+        let [other, id] = restart_in_a_save(CASE, &fixture);
+        let start = Instant::now();
+        let node = sleep_enabled_fixture(&fixture);
+        let opened = start.elapsed();
+        // The save needs about 40 seconds. Startup neither waits nor fails.
+        assert!(opened < Duration::from_secs(12), "{opened:?}");
+        let vm = node.machine(id).unwrap();
+        assert!(vm.finishing_save.load(Ordering::Acquire));
+        assert!(vm.root().join("sleep-memory").exists());
+        assert!(vm.sleep_image_mib.load(Ordering::Acquire) >= 1024);
+        assert_eq!(node.power(id).unwrap().power, SleepState::Sleeping);
+        let _reaper = node.start_exit_reaper().unwrap();
+        exec(&node, other, MARKER);
+        assert!(matches!(node.wake(id, false), Err(VmmError::SleepBusy)));
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(node.power(id).unwrap().power, SleepState::Sleeping);
+        if ending == "delete failed" {
+            // As a delete leaves it whose Firecracker did not exit in time. The
+            // reaper then stops the VM without another request.
+            vm.removing.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !vm.releases_compute() {
+                assert!(Instant::now() < deadline, "{:?}", node.power(id));
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!vm.alive().unwrap());
+            node.delete(id).unwrap();
+        } else if ending == "deleted" {
+            // On a disk this slow, a killed Firecracker first has to finish its
+            // writes, so the owner may have to ask again. Meanwhile the VM is
+            // left to the reaper.
+            if let Err(error) = node.delete(id) {
+                assert!(error.to_string().contains("did not exit"), "{error}");
+                wait_for(|| !vm.finishing_save.load(Ordering::Acquire));
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while let Err(error) = node.delete(id) {
+                    assert!(Instant::now() < deadline, "{error}");
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        } else {
+            limit_vm_disk(&fixture, id, 1000);
+            let deadline = Instant::now() + Duration::from_secs(90);
+            // It gets its current internet limit before it runs again.
+            while !vm
+                .state(CreateCheck::default(), Duration::from_millis(100))
+                .is_ok_and(|state| state == "Running")
+            {
+                assert!(Instant::now() < deadline, "{:?}", node.power(id));
+            }
+            assert_eq!(internet_limit(&vm), expected_internet_limit(&node));
+            wait_for(|| node.power(id).unwrap().power == SleepState::Awake);
+            assert!(!vm.root().join("sleep-memory").exists());
+            let check = || {
+                exec(&node, id, "grep -qx again /dev/shm/second");
+                exec(&node, id, MARKER);
+            };
+            check();
+            assert_eq!(sleep_and_wake(&node, id), Some(Capture::Full));
+            check();
+            node.delete(id).unwrap();
+        }
+        drop(vm);
+        assert!(matches!(node.power(id), Err(VmmError::NotFound(_))));
+        exec(&node, other, MARKER);
+        node.delete(other).unwrap();
+        assert_eq!(node.snapshot_disk_mib.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_save_that_ends_while_the_node_starts_leaves_a_running_guest() {
+    const CASE: &str = "a_save_that_ends_while_the_node_starts_leaves_a_running_guest";
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    let [other, id] = restart_in_a_save(CASE, &fixture);
+    let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&fixture.sandbox).unwrap());
+    BEFORE_ENDING_SAVES.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |node: &Firecracker| {
+            // Startup already found this guest too busy to answer.
+            let vm = node.machine(id).unwrap();
+            let state = || vm.state(CreateCheck::default(), Duration::from_millis(200));
+            assert!(state().is_err());
+            limit_device(device, &cgroup_root().join(id.to_string()), 1000);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while state().is_err() {
+                assert!(Instant::now() < deadline);
+            }
+            assert_eq!(state().unwrap(), "Paused");
+        }));
+    });
+    let node = sleep_enabled_fixture(&fixture);
+    let vm = node.machine(id).unwrap();
+    assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
+    assert_eq!(
+        vm.state(CreateCheck::default(), Duration::from_secs(1))
+            .unwrap(),
+        "Running"
+    );
+    assert_eq!(internet_limit(&vm), expected_internet_limit(&node));
+    assert!(!vm.root().join("sleep-memory").exists());
+    exec(&node, id, "grep -qx again /dev/shm/second");
+    exec(&node, id, MARKER);
+    drop(vm);
+    node.delete(id).unwrap();
+    node.delete(other).unwrap();
+}
+
+// The volume does 125 MiB/s, and nobody told the node, which assumes 500.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_disk_with_an_unknown_limit_never_looks_fast() {
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let (id, vm) = boot(&node, 2048);
+    start_work(&node, id, 640);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    vm.forget_sleep_base();
+    *node.sleep_writer.lock().unwrap() = SaveRates::default();
+    limit_disk(&fixture, id, 125);
+    for _ in 0..2 {
+        let refused = automatic(&node, id);
+        assert!(
+            matches!(
+                refused,
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+            ),
+            "{refused:?}"
+        );
+        thread::sleep(Duration::from_secs(3));
+        let rate = node.sleep_writer.lock().unwrap().rate(2064, Instant::now());
+        assert_eq!(rate, 125);
+    }
+    exec(&node, id, MARKER);
+    drop(vm);
+    node.delete(id).unwrap();
+}
+
+fn end_save(fixture: &Fixture, id: Uuid) {
+    limit_vm_disk(fixture, id, 1000);
+    let jail = fixture.jails().join(id.to_string());
+    let record: crate::firecracker::MachineRecord = read_json(&jail.join("vm.json")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !crate::firecracker::probe_survivor(&record, &cgroup_root())
+        .is_ok_and(|peer| peer.state == "Paused")
+    {
+        assert!(Instant::now() < deadline);
+    }
+}
+
+// The next node process dies after it freed the space of the unfinished image,
+// before it wrote anything.
+fn die_after_freeing(case: &str, fixture: &Fixture, id: Uuid) {
+    let status = Command::new(env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            &format!("firecracker::warm::metal_tests::resleep::{case}"),
+            "--nocapture",
+        ])
+        .env("PP_SLEEP_TEST_FAULT", "recovery_freed")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(72));
+    let jail = fixture.jails().join(id.to_string());
+    assert!(!jail.join("root/sleep-memory").exists());
+    let journal: serde_json::Value = read_json(&jail.join("sleep.json")).unwrap();
+    assert_eq!(journal["phase"], "capturing");
+}
+
+fn kill_guest(id: Uuid) {
+    let cgroup = cgroup_root().join(id.to_string());
+    fs::write(cgroup.join("cgroup.kill"), "1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fs::read_to_string(cgroup.join("cgroup.events"))
+        .unwrap()
+        .contains("populated 1")
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Only a delete or an expiry may remove a sandbox's disk.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_that_died_in_a_save_keeps_its_disk_when_nothing_can_be_written() {
+    const CASE: &str = "a_guest_that_died_in_a_save_keeps_its_disk_when_nothing_can_be_written";
+    use crate::firecracker::sleep::{AFTER_RECOVER, FAIL_RECOVERY_WRITE};
+    let fixture = Fixture::from_env();
+    if env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+        sleep_enabled_fixture(&fixture);
+        panic!("the node was not stopped");
+    }
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    for situation in ["write error", "full disk", "dies while the node starts"] {
+        let [other, id] = restart_in_a_save(CASE, &fixture);
+        let jail = fixture.jails().join(id.to_string());
+        end_save(&fixture, id);
+        let mut fillers = Vec::new();
+        match situation {
+            "write error" => {
+                kill_guest(id);
+                FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
+            }
+            "full disk" => {
+                die_after_freeing(CASE, &fixture, id);
+                kill_guest(id);
+                fillers = fill_disk(&fixture.sandbox);
+            }
+            _ => AFTER_RECOVER.set(Some(Box::new(move || kill_guest(id)))),
+        }
+        let node = sleep_enabled_fixture(&fixture);
+        FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
+        assert!(jail.exists(), "{situation}");
+        // The API deletes a sandbox that this list does not have.
+        let listed = node.power_inventory().unwrap();
+        assert_eq!(
+            listed.sleeping.get(&id),
+            Some(&SleepState::Failed),
+            "{situation}"
+        );
+        exec(&node, other, MARKER);
+        for path in fillers {
+            let _ = fs::remove_file(path);
+        }
+        // Its memory is gone, its disk is not.
+        assert!(!node.wake(id, true).unwrap(), "{situation}");
+        exec(
+            &node,
+            id,
+            "grep -qx kept /var/tmp/kept && ! test -e /dev/shm/marker",
+        );
+        node.delete(id).unwrap();
+        node.delete(other).unwrap();
+        assert!(!jail.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_save_given_up_on_a_full_disk_can_be_deleted() {
+    const CASE: &str = "a_save_given_up_on_a_full_disk_can_be_deleted";
+    use crate::firecracker::sleep::FAIL_RECOVERY_WRITE;
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    let [other, id] = restart_in_a_save(CASE, &fixture);
+    let node = sleep_enabled_fixture(&fixture);
+    let vm = node.machine(id).unwrap();
+    limit_vm_disk(&fixture, id, 1000);
+    // The last try, three minutes after the start.
+    let state = Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
+    assert!(node.end_interrupted_save(id, &vm, state, true).unwrap());
+    assert_eq!(node.power(id).unwrap().power, SleepState::Failed);
+    node.wait_idle_sleep(id, crate::create_clock_us(), true)
+        .unwrap();
+    FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
+    drop(vm);
+    node.delete(id).unwrap();
+    assert!(!fixture.jails().join(id.to_string()).exists());
+    exec(&node, other, MARKER);
+    node.delete(other).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn automatic_sleep_counts_with_the_limit_of_the_sandbox() {
+    let fixture = Fixture::from_env();
+    for (peak, sleeps) in [(300, true), (40, false)] {
+        let mut node = sleep_enabled_fixture(&fixture);
+        let budget = &mut Arc::get_mut(&mut node).unwrap().limits.disk_budget;
+        budget.write_mib_per_sec = NonZeroU32::new(500);
+        budget.peak_mib_per_sec = NonZeroU32::new(peak);
+        // Written at 125 MiB/s, all of this guest fits in the time limit.
+        let (id, vm) = boot(&node, 1024);
+        start_work(&node, id, 640);
+        assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+        // Its own limit says nothing about the volume.
+        assert_eq!(node.sleep_writer.lock().unwrap().largest_save_mib(), 0);
+        vm.forget_sleep_base();
+        let result = automatic(&node, id);
+        if sleeps {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow))
+                ),
+                "{result:?}"
+            );
+            assert!(!node.sleep_writer.lock().unwrap().is_measured());
+        }
+        drop(vm);
+        node.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_large_guest_sleeps_if_what_must_be_saved_fits() {
+    let fixture = Fixture::from_env();
+    let mut node = sleep_enabled_fixture(&fixture);
+    let budget = &mut Arc::get_mut(&mut node).unwrap().limits.disk_budget;
+    // All 2 GiB would take 138 seconds.
+    budget.write_mib_per_sec = NonZeroU32::new(15);
+    budget.write_iops = Some(3000);
+    let (id, vm) = boot(&node, 2048);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::OnBase));
+    vm.forget_sleep_base();
+    let refused = node.sleep(id, sleep_policy());
+    assert!(
+        matches!(refused, Err(VmmError::SleepTooSlow { mib: 2064 })),
+        "{refused:?}"
+    );
+    assert_clean_after_refusal(&node, id, &vm);
+    exec(&node, id, MARKER);
+    drop(vm);
+    node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_that_grows_before_its_pause_is_not_saved_too_late() {
+    let fixture = Fixture::from_env();
+    for repeat in [false, true] {
+        let mut node = sleep_enabled_fixture(&fixture);
+        let budget = &mut Arc::get_mut(&mut node).unwrap().limits.disk_budget;
+        // All 2 GiB would take 172 seconds.
+        budget.write_mib_per_sec = NonZeroU32::new(12);
+        budget.write_iops = Some(3000);
+        let (id, vm) = boot(&node, 2048);
+        if repeat {
+            assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
+        }
+        let (result, capture) = sleep_with(&node, id, &BEFORE_PAUSE_TEST, || {
+            // The plan is made, so ordinary requests are refused by now.
+            let grow =
+                "mount -o remount,size=90% /dev/shm; head -c 1100M /dev/zero >/dev/shm/grown";
+            let request = Request::exec(pp_api::ExecRequest {
+                argv: vec!["/bin/sh".into(), "-ec".into(), grow.into()],
+                timeout_ms: Some(15_000),
+            });
+            let reply = vm.guest(request, Duration::from_secs(18), None).unwrap();
+            assert!(
+                matches!(&reply, Reply::Exec(reply) if reply.result.exit_code == 0),
+                "{reply:?}"
+            );
+        });
+        assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+        // It stopped before the save.
+        assert_eq!(capture, None);
+        assert_clean_after_refusal(&node, id, &vm);
+        assert_eq!(
+            vm.state(CreateCheck::default(), Duration::from_secs(1))
+                .unwrap(),
+            "Running"
+        );
+        exec(&node, id, MARKER);
+        drop(vm);
+        node.delete(id).unwrap();
+    }
+}
+
+// Leaves no room for even one small file.
+fn fill_disk(directory: &Path) -> Vec<PathBuf> {
+    let mut files = vec![directory.join(format!("filler-{}", Uuid::new_v4()))];
+    let file = fs::File::create(&files[0]).unwrap();
+    let mut at = 0;
+    for step in [1 << 30, 64 << 20, 1 << 20, 4096] {
+        while unsafe { libc::fallocate(file.as_raw_fd(), 0, at, step) } == 0 {
+            at += step;
+        }
+    }
+    loop {
+        let path = directory.join(format!("filler-{}", Uuid::new_v4()));
+        let result = fs::write(&path, [1; 4096]);
+        files.push(path);
+        if result.is_err() {
+            return files;
+        }
+        assert!(files.len() < 4096);
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_full_disk_does_not_stop_the_start_after_an_interrupted_save() {
+    const CASE: &str = "a_full_disk_does_not_stop_the_start_after_an_interrupted_save";
+    let fixture = Fixture::from_env();
+    if env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
+        sleep_enabled_fixture(&fixture);
+        panic!("the node was not stopped");
+    }
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    // The save has ended, or it goes on. Or its space is already taken again, and
+    // the sandbox waits for some, unless its owner deletes it.
+    for situation in ["ended", "nothing to free", "saving", "deleted"] {
+        let [other, id] = restart_in_a_save(CASE, &fixture);
+        let jail = fixture.jails().join(id.to_string());
+        let cgroup = cgroup_root().join(id.to_string());
+        let image = jail.join("root/sleep-memory");
+        assert!(image.exists());
+        if situation == "saving" {
+            fs::write(cgroup.join("cgroup.freeze"), "1").unwrap();
+        } else {
+            end_save(&fixture, id);
+        }
+        if matches!(situation, "nothing to free" | "deleted") {
+            die_after_freeing(CASE, &fixture, id);
+        }
+        let fillers = fill_disk(&fixture.sandbox);
+        let node = sleep_enabled_fixture(&fixture);
+        let reaper = node.start_exit_reaper().unwrap();
+        exec(&node, other, MARKER);
+        if situation != "ended" {
+            thread::sleep(Duration::from_secs(2));
+            assert_eq!(
+                node.power(id).unwrap().power,
+                SleepState::Sleeping,
+                "{situation}"
+            );
+        }
+        if situation == "deleted" {
+            // As the API does it. This cannot write a journal either.
+            let fault = &crate::firecracker::sleep::FAIL_RECOVERY_WRITE;
+            fault.with(|fail| fail.set(true));
+            node.wait_idle_sleep(id, crate::create_clock_us(), true)
+                .unwrap();
+            fault.with(|fail| fail.set(false));
+            node.delete(id).unwrap();
+        }
+        for path in fillers {
+            // The last one did not fit.
+            let _ = fs::remove_file(path);
+        }
+        if situation == "deleted" {
+            assert!(!jail.exists());
+            node.delete(other).unwrap();
+            drop(reaper);
+            continue;
+        }
+        if situation == "saving" {
+            limit_vm_disk(&fixture, id, 1000);
+            fs::write(cgroup.join("cgroup.freeze"), "0").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while node.power(id).unwrap().power == SleepState::Sleeping {
+            assert!(Instant::now() < deadline, "{situation}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            node.power(id).unwrap().power,
+            SleepState::Awake,
+            "{situation}"
+        );
+        assert!(!image.exists());
+        let vm = node.machine(id).unwrap();
+        assert_eq!(internet_limit(&vm), expected_internet_limit(&node));
+        exec(&node, id, "grep -qx again /dev/shm/second");
+        exec(&node, id, MARKER);
+        drop(vm);
+        node.delete(id).unwrap();
+        node.delete(other).unwrap();
+        drop(reaper);
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_probe_that_fails_once_does_not_cost_a_guest_its_memory() {
+    const CASE: &str = "a_probe_that_fails_once_does_not_cost_a_guest_its_memory";
+    use crate::firecracker::sleep::FAIL_SAVE_PROBES;
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    let [other, id] = restart_in_a_save(CASE, &fixture);
+    FAIL_SAVE_PROBES.store(2, Ordering::Release);
+    let node = sleep_enabled_fixture(&fixture);
+    assert_eq!(FAIL_SAVE_PROBES.load(Ordering::Acquire), 0);
+    assert_eq!(node.power(id).unwrap().power, SleepState::Sleeping);
+    FAIL_SAVE_PROBES.store(2, Ordering::Release);
+    let _reaper = node.start_exit_reaper().unwrap();
+    wait_for(|| FAIL_SAVE_PROBES.load(Ordering::Acquire) == 0);
+    limit_vm_disk(&fixture, id, 1000);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while node.power(id).unwrap().power == SleepState::Sleeping {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
+    exec(&node, id, "grep -qx again /dev/shm/second");
+    exec(&node, id, MARKER);
+    node.delete(id).unwrap();
+    node.delete(other).unwrap();
 }
 
 fn exec_after_wake(node: &Firecracker, id: Uuid) {

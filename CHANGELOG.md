@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Automatic sleep of a large sandbox is no longer refused forever with
+  `abort_too_slow` on a fast disk whose write limit is configured. The runtime
+  measures the disk for about half a second after such a refusal, at most once an
+  hour and without pausing a guest. Without `PP_NODE_DISK_WRITE_MIB_PER_SEC` or
+  `PP_NODE_DISK_BANDWIDTH_MIB_PER_SEC` it stays with 125 MiB/s until large saves
+  show another speed.
+- A sleep that ran out of time no longer leaves too high a speed estimate for the
+  next ones.
+- A sandbox that was still saving its memory when the node process was killed
+  keeps that memory when the node restarts at once. It shows as `sleeping` until
+  the save ends, and can be deleted meanwhile. Neither the restart nor other
+  sandboxes wait for it, also when the disk is full. If its VM process died as
+  well, it keeps its disk, even if the node cannot record that yet.
+- An I/O error on a sandbox's sleep journal at startup no longer stops a running
+  sandbox. The node does not start until the file can be read, and names it. Until
+  then, all sandboxes on the server are without network. systemd now keeps trying
+  without a limit. `docs/sleep-wake.md` explains how to repair the folder.
+- A running sandbox is no longer stopped when only the start or the end of an attempt
+  to sleep could not be recorded.
+- A sandbox that cannot sleep because saving its memory would pause it for more
+  than 120 seconds says so. A sandbox with up to 3 GiB of memory is no longer
+  refused for memory it never touched, or that a repeat sleep need not save. Above
+  3 GiB, all memory still counts: at 125 MiB/s about 10.7 GiB can sleep.
+- A sandbox with a lower disk limit of its own no longer lowers the save speed that
+  the node expects for the others.
+- A failed file lookup at startup no longer counts as a missing file when the node
+  decides whether to archive a hosted disk or remove an unfinished snapshot.
+- A wake that needs room held by a warm template under construction stops that
+  build, instead of returning HTTP 503 after two seconds. The build is tried
+  again later.
+
 ## v0.1.0-alpha.27
 
 - Spare sandboxes kept ready for fast starts give way to real creates and wakes.

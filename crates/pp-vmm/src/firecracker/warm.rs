@@ -143,6 +143,8 @@ pub struct WarmStarts {
     demand: AtomicUsize,
     worker: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
+    // Stops the template being built, for a wake or for shutdown.
+    template_cancelled: AtomicBool,
     #[cfg(test)]
     before_template_capture: TestHook,
     #[cfg(test)]
@@ -399,6 +401,23 @@ impl Drop for Adoption<'_> {
     }
 }
 
+impl Firecracker {
+    // Ends a template build in any of its steps. The worker removes the VM. A
+    // template never becomes a sandbox, unlike a spare.
+    fn stop_template(&self, id: Uuid) -> Result<(), VmmError> {
+        let Ok(vm) = self.machine(id) else {
+            return Ok(());
+        };
+        if vm.internal.load(Ordering::Acquire)
+            && vm.warm_profile.is_none()
+            && let Some(process) = vm.process.lock().map_err(lock_error)?.as_ref()
+        {
+            super::leases::signal_exit(&process.pidfd).map_err(driver_error)?;
+        }
+        Ok(())
+    }
+}
+
 impl Machine {
     pub(super) fn evictable(&self, id: Uuid) -> bool {
         (self.recovered_internal || self.idle_warm.load(Ordering::Acquire))
@@ -607,6 +626,7 @@ impl WarmStarts {
             demand: AtomicUsize::new(0),
             worker: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            template_cancelled: AtomicBool::new(false),
             #[cfg(test)]
             before_template_capture: TestHook::default(),
             #[cfg(test)]
@@ -639,6 +659,8 @@ impl WarmStarts {
             return Ok(None);
         }
         background.machine = Some(id);
+        self.template_cancelled
+            .store(self.stopping.load(Ordering::Acquire), Ordering::Release);
         Ok(Some(BackgroundWork(self)))
     }
 
@@ -712,7 +734,20 @@ impl WarmStarts {
                 Recovery::Full => return Err(error),
                 Recovery::Wait(id) => {
                     let timeout = match request {
-                        CapacityRequest::Wake(_) => WAKE_BACKGROUND_WAIT,
+                        CapacityRequest::Wake(_) => {
+                            // Wakes have few slots, so none waits for a
+                            // template. The build starts again later.
+                            let background = self.background.lock().map_err(lock_error)?;
+                            let current = background.machine == Some(id);
+                            if current {
+                                self.template_cancelled.store(true, Ordering::Release);
+                            }
+                            drop(background);
+                            if current {
+                                vmm.stop_template(id)?;
+                            }
+                            WAKE_BACKGROUND_WAIT
+                        }
                         _ => BACKGROUND_WAIT,
                     };
                     let deadline = *wait_limit.get_or_insert_with(|| {
@@ -919,10 +954,11 @@ impl WarmStarts {
                     target,
                 },
                 Instant::now(),
+                false,
             ));
         }
         self.recover_pools(vmm, &pools)?;
-        pools.sort_by_key(|(_, pool, _)| std::cmp::Reverse(pool.target));
+        pools.sort_by_key(|(_, pool, ..)| std::cmp::Reverse(pool.target));
         if !pools.is_empty() {
             let vmm = Arc::downgrade(vmm);
             *worker = Some(thread::Builder::new()
@@ -939,7 +975,7 @@ impl WarmStarts {
                     }
                     // Build templates before filling the pools. Once a
                     // profile has a template, refill only uses free capacity.
-                    for (profile, pool, retry_at) in &mut pools {
+                    for (profile, pool, retry_at, gave_way) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
                         }
@@ -962,9 +998,26 @@ impl WarmStarts {
                             let prefetch = matches!(&profile.start, StartMode::Warm { warmup, .. } if prefetch_node(warmup));
                             match vmm.warm.prepare_template(&vmm, id, profile, prefetch) {
                                 Ok(_) => {
+                                    *gave_way = false;
                                     vmm.warm.record_health(&pool.id, Ok(()));
                                     pool.slot.preparing.store(false, Ordering::Release);
                                     tracing::info!(profile = %pool.id, target = pool.target, "warm template prepared");
+                                }
+                                Err(error)
+                                    if vmm.warm.template_cancelled.load(Ordering::Acquire)
+                                        && !vmm.warm.stopping.load(Ordering::Acquire) =>
+                                {
+                                    tracing::info!(profile = %pool.id, %error, "a wake took the room of a warm template");
+                                    *gave_way = true;
+                                    *retry_at = Instant::now() + PREPARE_RETRY;
+                                    continue;
+                                }
+                                // The guest that woke still uses that room. From the
+                                // next try on, pool health shows that it is missing.
+                                Err(VmmError::HostCapacity { .. }) if *gave_way => {
+                                    *gave_way = false;
+                                    *retry_at = Instant::now() + PREPARE_RETRY;
+                                    continue;
                                 }
                                 Err(error) => {
                                     vmm.warm.record_health(&pool.id, Err(RecoveryErrorClass::WarmTemplate));
@@ -977,7 +1030,7 @@ impl WarmStarts {
                         }
                     }
                     let mut filled = false;
-                    for (_, pool, _) in &pools {
+                    for (_, pool, ..) in &pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) || !vmm.refill_allowed() {
                             break;
                         }
@@ -998,11 +1051,11 @@ impl WarmStarts {
     fn recover_pools(
         &self,
         vmm: &Firecracker,
-        profiles: &[(Profile, PoolProfile, Instant)],
+        profiles: &[(Profile, PoolProfile, Instant, bool)],
     ) -> Result<(), VmmError> {
         let machines = vmm.machines()?.clone();
         let mut retained = HashSet::new();
-        for (profile, pool, _) in profiles {
+        for (profile, pool, ..) in profiles {
             let candidates: Vec<_> = machines
                 .iter()
                 .filter(|(_, vm)| {
@@ -1139,6 +1192,9 @@ impl WarmStarts {
 
     pub(super) fn stop_refill(&self) {
         self.stopping.store(true, Ordering::Release);
+        if let Ok(_background) = self.background.lock() {
+            self.template_cancelled.store(true, Ordering::Release);
+        }
         if let Ok(worker) = self.worker.lock()
             && let Some(worker) = worker.as_ref()
         {
@@ -1181,7 +1237,7 @@ impl WarmStarts {
             profile,
             vmm.prepare_image(&profile.guest)?,
         ))?;
-        let check = CreateCheck::cancellable(&self.stopping);
+        let check = CreateCheck::cancellable(&self.template_cancelled);
         let slot = self.slot(&profile.id)?;
         if let Some(recovered) = slot.recovered.get() {
             #[cfg(test)]
@@ -2058,6 +2114,7 @@ mod tests {
             sleep_phase: 0.into(),
             sleep_demand: 0.into(),
             wake_ready: AtomicBool::new(false),
+            finishing_save: AtomicBool::new(false),
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),

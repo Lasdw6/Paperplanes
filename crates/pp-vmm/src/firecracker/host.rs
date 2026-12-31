@@ -42,6 +42,16 @@ pub struct DiskBudget {
 }
 
 impl DiskBudget {
+    // What one sandbox may read or write per second, also while it is saved.
+    pub(super) fn sandbox_peak(&self, resources: &Resources) -> Option<NonZeroU32> {
+        resources
+            .disk_io
+            .and_then(|io| io.peak_mib_per_sec)
+            .into_iter()
+            .chain(self.peak_mib_per_sec)
+            .min()
+    }
+
     pub(super) fn rate_limit(
         &self,
         resources: &Resources,
@@ -523,12 +533,7 @@ impl VolumeIo {
     }
 
     pub fn set_peak(&self, id: Uuid, resources: &Resources, budget: &DiskBudget) -> io::Result<()> {
-        let profile_peak = resources.disk_io.and_then(|io| io.peak_mib_per_sec);
-        if let Some(peak) = profile_peak
-            .into_iter()
-            .chain(budget.peak_mib_per_sec)
-            .min()
-        {
+        if let Some(peak) = budget.sandbox_peak(resources) {
             self.set_bandwidth(&cgroup_root().join(id.to_string()), Some(peak))?;
         }
         Ok(())
