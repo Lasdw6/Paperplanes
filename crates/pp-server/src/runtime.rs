@@ -1133,13 +1133,17 @@ impl Runtime {
         if sandbox.state != SandboxState::Running {
             return Err(RuntimeError::Conflict("sandbox must be running"));
         }
-        let (policy, on_wake) = {
+        let (policy, on_wake, keep_memory) = {
             let store = self.read_store()?;
             let policy = store
                 .sandbox_sleep_policy(sandbox.id)?
                 .filter(|policy| policy.enabled)
                 .ok_or(VmmError::SleepUnavailable)?;
-            (policy, store.sandbox_on_wake(sandbox.id)?)
+            (
+                policy,
+                store.sandbox_on_wake(sandbox.id)?,
+                store.sandbox_keeps_memory(sandbox.id)?,
+            )
         };
         // Waiting for an automatic sleep below cancels a save that already runs.
         // A repeated request must not do that to the first one.
@@ -1150,6 +1154,7 @@ impl Runtime {
             id,
             policy,
             on_wake,
+            keep_memory,
         })?;
         if !matches!(Self::check_host_capacity(reply)?, NodeReply::Ok) {
             return Err(VmmError::Driver("unexpected sleep response".into()).into());

@@ -2543,3 +2543,191 @@ async fn public_hosted_and_standalone_summary_never_report_internal_catalog_ids(
     let profiles = to_bytes(profiles.into_body(), 65536).await.unwrap();
     assert!(!std::str::from_utf8(&profiles).unwrap().contains("tv-"));
 }
+
+fn sleepy_type(sleep: Value, on_wake: Value) -> Value {
+    let mut body = local_type_put(type_fixtures()["runtime_put"].clone());
+    body["spec"]["schema"] = json!("sandbox-type-spec/v2");
+    body["spec"]["sleep"] = sleep;
+    body["spec"]["on_wake"] = on_wake;
+    type_rehash(&mut body);
+    body
+}
+
+fn sleep_settings() -> Value {
+    json!({"mode":"fixed","idle_seconds":600,"keep_memory":false,"max_sleep_seconds":7200,
+        "allow_background":true,"allow_connections":false})
+}
+
+#[tokio::test]
+async fn the_second_type_spec_checks_its_sleep_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir.path().join("runtime.sqlite"), 2).await;
+    let command = json!({"argv":["/bin/refresh"],"timeout_ms":1000,"wait_ms":0});
+    let never = || json!({"mode":"never"});
+    let with = |key: &str, value: Value| {
+        let mut sleep = sleep_settings();
+        sleep[key] = value;
+        sleep
+    };
+    let mut invalid = vec![
+        sleepy_type(never(), command.clone()),
+        sleepy_type(json!({"mode":"automatic"}), Value::Null),
+        sleepy_type(Value::Null, Value::Null),
+        sleepy_type(with("idle_seconds", json!(59)), Value::Null),
+        sleepy_type(with("max_sleep_seconds", json!(86_401)), Value::Null),
+        sleepy_type(with("keep_memory", Value::Null), Value::Null),
+        sleepy_type(with("extra", json!(1)), Value::Null),
+        sleepy_type(
+            sleep_settings(),
+            json!({"argv":[],"timeout_ms":1000,"wait_ms":0}),
+        ),
+        // Every field is sent, so a default cannot change what was approved.
+        sleepy_type(sleep_settings(), json!({"argv":["/bin/refresh"]})),
+    ];
+    let mut missing = sleepy_type(never(), Value::Null);
+    missing["spec"].as_object_mut().unwrap().remove("on_wake");
+    type_rehash(&mut missing);
+    invalid.push(missing);
+    let mut first = sleepy_type(never(), Value::Null);
+    first["spec"]["schema"] = json!("sandbox-type-spec/v1");
+    type_rehash(&mut first);
+    invalid.push(first);
+    for body in invalid {
+        let spec = body["spec"].clone();
+        assert_eq!(
+            put_type(&app, body).await.1["code"],
+            "type_invalid",
+            "{spec}"
+        );
+    }
+    // Sleep is off on this server. A wrong revision would be `type_invalid`.
+    let examples: Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/sandbox-types/v2/sandbox-type-spec.fixtures.json"
+    ))
+    .unwrap();
+    for name in ["keeps_memory", "starts_from_disk"] {
+        let mut body = local_type_put(type_fixtures()["runtime_put"].clone());
+        body["spec"] = examples[name]["spec"].clone();
+        body["revision"] = examples[name]["revision"].clone();
+        let refusal = put_type(&app, body).await;
+        assert_eq!(refusal.1["code"], "type_sleep_unavailable", "{name}");
+    }
+    let sleepy = sleepy_type(sleep_settings(), command);
+    let refusal = put_type(&app, sleepy).await;
+    assert_eq!(refusal.1["code"], "type_sleep_unavailable");
+    let reply = put_type(&app, sleepy_type(never(), Value::Null)).await;
+    assert_eq!(reply.1["result"], "applied");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_type_decides_how_its_sandboxes_sleep() {
+    use axum::{Json, routing::post};
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("runtime.sqlite");
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let sleeps = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let node = {
+        let sleeps = sleeps.clone();
+        Router::new().route("/node", post(move |Json(frame): Json<Value>| {
+            let sleeps = sleeps.clone();
+            async move {
+                let input = &frame["message"];
+                let result = match input["operation"].as_str().unwrap() {
+                    "begin_idle_sleep" | "sleep_supported" => json!({"result":"sleep_supported","value":true}),
+                    "cancel_idle_sleep" => json!({"result":"ok"}),
+                    "check_type_profile" => json!({"result":"type_profile_check","value":null}),
+                    "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
+                    "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],"sleeping":{},
+                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true,"retention_days":null}, pp_api::BackupHealth::default()]}}),
+                    "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
+                    "sleep" => {
+                        sleeps.lock().unwrap().push(input.clone());
+                        json!({"result":"ok"})
+                    }
+                    "power" => json!({"result":"power","value":pp_api::power::SandboxPower {
+                        generation: 1, boot: 1, power: pp_api::power::SleepState::Asleep, wake_reason: None,
+                        snapshot_bytes: 0, pause_ms: 1, parked_at_ms: Some(2), waiting_for_boot_confirmation: false,
+                        on_wake: None,
+                    }}),
+                    "hosted_lease_status" => json!({"result":"lease_status","value":"Live"}),
+                    _ => panic!("unexpected node request {frame}"),
+                };
+                Json(json!({"node_protocol_version":pp_api::NODE_PROTOCOL_VERSION,"message":result}))
+            }
+        }))
+    };
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let app = open_stop_capture_fixture(&path, uid, open_store(&db).await, false)
+        .await
+        .unwrap();
+    // A profile's policy does not reach the sandboxes of a type that never sleeps.
+    let policy = json!({"account_id":"acme","host_id":"host-1","profile_id":"agent",
+        "policy":{"enabled":true,"idle_seconds":60,"max_sleep_seconds":3600}});
+    let reply = request(&app, "PUT", "/hosted/v1/sleep-policy", MANAGEMENT, policy).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let command = json!({"argv":["/bin/refresh"],"timeout_ms":1000,"wait_ms":0});
+    let mut index = 0;
+    for (sleep, on_wake, version) in [
+        (sleep_settings(), command.clone(), 1),
+        (json!({"mode":"never"}), Value::Null, 2),
+    ] {
+        // The size of the installed profile, so that only sleep differs from it.
+        let mut body = sleepy_type(sleep.clone(), on_wake);
+        let base = &pp_profile::built_in_profiles().unwrap()[0].resources;
+        body["spec"]["resources"] = json!({"disk_mb":base.disk_mb,"memory_mb":base.memory_mb,
+            "shm_mb":base.shm_mb,"vcpu":base.vcpu});
+        body["version"] = json!(version);
+        type_rehash(&mut body);
+        let reply = request(&app, "PUT", "/hosted/v1/types", MANAGEMENT, &body).await;
+        let status = reply.status();
+        let bytes = to_bytes(reply.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        index += 1;
+        let mut create = unique_create(index, 60);
+        create.profile_id = body["type_id"].as_str().unwrap().into();
+        create.profile_revision = body["revision"].as_str().unwrap().into();
+        let ready = ready(posted(&app, CREATE_PATH, MANAGEMENT, create).await);
+        let reply = request(
+            &app,
+            "POST",
+            "/hosted/v1/sandboxes/sleep",
+            MANAGEMENT,
+            json!({"target":ready.target}),
+        )
+        .await;
+        if sleep["mode"] == "never" {
+            assert_ne!(reply.status(), StatusCode::OK);
+            assert_eq!(sleeps.lock().unwrap().len(), 1);
+            continue;
+        }
+        let status = reply.status();
+        let bytes = to_bytes(reply.into_body(), 65536).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let sent = sleeps.lock().unwrap()[0].clone();
+        assert_eq!(sent["keep_memory"], false);
+        assert_eq!(sent["on_wake"], command);
+        assert_eq!(
+            sent["policy"],
+            json!({"enabled":true,"idle_seconds":600,"max_sleep_seconds":7200,
+                "allow_background":true,"allow_connections":false})
+        );
+    }
+    drop(app);
+    server.abort();
+}

@@ -483,6 +483,14 @@ pub trait Vmm: Send + Sync {
     fn set_on_wake(&self, _id: Uuid, _command: Option<pp_profile::OnWake>) -> Result<(), VmmError> {
         Ok(())
     }
+    /// Sets whether the next sleep saves the memory, or keeps only the disk.
+    fn set_keep_memory(&self, _id: Uuid, keep: bool) -> Result<(), VmmError> {
+        if keep {
+            Ok(())
+        } else {
+            Err(VmmError::SleepUnavailable)
+        }
+    }
     fn begin_idle_sleep(&self) -> bool {
         false
     }

@@ -22,6 +22,10 @@
 - Automatic sleep waits while any sandbox is waiting to wake, not only while one is
   waking. It also leaves disk space for one more sandbox of the same size, so
   saved memory cannot use up the space that new sandboxes need.
+- A sandbox type can decide how its sandboxes sleep: never, or after how many idle
+  minutes, for how long, whether they keep their memory, and which command runs
+  after a wake. Without saved memory, any size can sleep and each wake starts from
+  disk. This needs the new type spec `sandbox-type-spec/v2`.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.

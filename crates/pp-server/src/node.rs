@@ -51,6 +51,10 @@ impl<T> Envelope<T> {
     }
 }
 
+fn keeps_memory() -> bool {
+    true
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(crate) enum NodeRequest {
@@ -131,6 +135,8 @@ pub(crate) enum NodeRequest {
         attempt: pp_vmm::IdleSleepAttempt,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_wake: Option<pp_profile::OnWake>,
+        #[serde(default = "keeps_memory", skip_serializing_if = "Clone::clone")]
+        keep_memory: bool,
     },
     CancelIdleSleep {
         id: Uuid,
@@ -145,6 +151,8 @@ pub(crate) enum NodeRequest {
         policy: pp_profile::SleepPolicy,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_wake: Option<pp_profile::OnWake>,
+        #[serde(default = "keeps_memory", skip_serializing_if = "Clone::clone")]
+        keep_memory: bool,
     },
     Wake {
         id: Uuid,
@@ -1474,8 +1482,10 @@ pub(crate) fn apply(
             id,
             policy,
             on_wake,
+            keep_memory,
         } => {
             vmm.set_on_wake(id, on_wake)?;
+            vmm.set_keep_memory(id, keep_memory)?;
             vmm.sleep(id, policy)?;
         }
         NodeRequest::BeginIdleSleep => {
@@ -1486,8 +1496,10 @@ pub(crate) fn apply(
             policy,
             attempt,
             on_wake,
+            keep_memory,
         } => {
             vmm.set_on_wake(id, on_wake)?;
+            vmm.set_keep_memory(id, keep_memory)?;
             vmm.idle_sleep(id, policy, attempt)?;
         }
         NodeRequest::CancelIdleSleep {

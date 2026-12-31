@@ -371,10 +371,6 @@ impl Store {
                     sandbox_type.revision
                 ],
             )?;
-            tx.execute(
-                "DELETE FROM sandbox_sleep_policies WHERE account_id = ?1 AND sandbox_id = ?2",
-                params![self.account_id, reservation.sandbox.id],
-            )?;
         }
         tx.commit()?;
         Ok(if launch {

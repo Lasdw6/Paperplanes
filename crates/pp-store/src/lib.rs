@@ -20,7 +20,7 @@ pub use teardown_fence::{
 use pp_api::{
     CapacityDetails, CapacityScope, Node, NodeState, ProfileInfo, Sandbox, SandboxState, Template,
 };
-use pp_profile::{OnWake, Profile};
+use pp_profile::{OnWake, Profile, SleepPolicy};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior, params, types::Type,
 };
@@ -140,6 +140,16 @@ pub struct PreparedReservation {
     labels: String,
     timestamp: i64,
     on_wake: Option<OnWake>,
+    type_sleep: Option<TypeSleep>,
+}
+
+/// How the sandboxes of one type sleep and wake.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypeSleep {
+    /// `None` never sleeps.
+    pub policy: Option<SleepPolicy>,
+    pub keep_memory: bool,
+    pub on_wake: Option<OnWake>,
 }
 
 impl PreparedReservation {
@@ -149,7 +159,14 @@ impl PreparedReservation {
             labels: serde_json::to_string(&sandbox.labels)?,
             timestamp: i64::try_from(sandbox.created_at_ms).map_err(|_| StoreError::Timestamp)?,
             on_wake: None,
+            type_sleep: None,
         })
+    }
+
+    /// Replaces everything that the profile says about sleep.
+    pub fn with_type_sleep(mut self, sleep: Option<TypeSleep>) -> Self {
+        self.type_sleep = sleep;
+        self
     }
 
     /// Replaces the profile's `on_wake` command for this sandbox.
@@ -482,6 +499,10 @@ impl Store {
         Ok(policy
             .map(|value| serde_json::from_str(&value))
             .transpose()?)
+    }
+
+    pub fn sandbox_keeps_memory(&self, id: Uuid) -> Result<bool, StoreError> {
+        wake_commands::keeps_memory(&self.db, &self.account_id, id)
     }
 
     pub fn sandbox_on_wake(&self, id: Uuid) -> Result<Option<OnWake>, StoreError> {
@@ -1075,13 +1096,17 @@ fn reserve<'a>(
         request.timestamp,
         key,
     ])?;
-    db.prepare_cached(
-        "INSERT INTO sandbox_sleep_policies (account_id, sandbox_id, policy)
-         SELECT account_id, ?2, policy FROM profile_sleep_policies
-         WHERE account_id = ?1 AND profile_id = ?3",
-    )?
-    .execute(params![account_id, sandbox.id, sandbox.profile_id])?;
-    wake_commands::assign(db, account_id, sandbox, request.on_wake.as_ref())?;
+    if let Some(sleep) = &request.type_sleep {
+        wake_commands::assign_type(db, account_id, sandbox.id, sleep)?;
+    } else {
+        db.prepare_cached(
+            "INSERT INTO sandbox_sleep_policies (account_id, sandbox_id, policy)
+             SELECT account_id, ?2, policy FROM profile_sleep_policies
+             WHERE account_id = ?1 AND profile_id = ?3",
+        )?
+        .execute(params![account_id, sandbox.id, sandbox.profile_id])?;
+        wake_commands::assign(db, account_id, sandbox, request.on_wake.as_ref())?;
+    }
     *total += 1;
     *on_node += 1;
     Ok(Reservation::New)

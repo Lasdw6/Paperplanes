@@ -1,9 +1,10 @@
-//! The `on_wake` command of each profile and sandbox.
+//! The `on_wake` command of each profile and sandbox, and the sandboxes that sleep
+//! without their memory.
 //!
-//! The tables appear with the first command. An upgrade that is rolled back can
+//! The tables appear with their first row. An upgrade that is rolled back can
 //! then keep its database, because a runtime without them sees the same schema.
 
-use super::StoreError;
+use super::{StoreError, TypeSleep};
 use pp_api::Sandbox;
 use pp_profile::OnWake;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -25,13 +26,82 @@ const TABLES: &str = "
         FOREIGN KEY (account_id, sandbox_id) REFERENCES sandboxes(account_id, id) ON DELETE CASCADE
     ) STRICT;";
 
-fn installed(db: &Connection) -> Result<bool, StoreError> {
+const DISK_SLEEPERS: &str = "
+    CREATE TABLE IF NOT EXISTS sandbox_disk_sleepers (
+        account_id TEXT NOT NULL,
+        sandbox_id BLOB NOT NULL,
+        PRIMARY KEY (account_id, sandbox_id),
+        FOREIGN KEY (account_id, sandbox_id) REFERENCES sandboxes(account_id, id) ON DELETE CASCADE
+    ) STRICT;";
+
+fn exists(db: &Connection, table: &str) -> Result<bool, StoreError> {
     Ok(db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE type = 'table' AND name = 'sandbox_wake_commands')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
         )?
-        .query_row([], |row| row.get(0))?)
+        .query_row([table], |row| row.get(0))?)
+}
+
+fn installed(db: &Connection) -> Result<bool, StoreError> {
+    exists(db, "sandbox_wake_commands")
+}
+
+/// Gives a new sandbox the settings of its type instead of its profile's.
+pub(super) fn assign_type(
+    db: &Connection,
+    account_id: &str,
+    id: Uuid,
+    sleep: &TypeSleep,
+) -> Result<(), StoreError> {
+    if let Some(policy) = sleep.policy {
+        db.execute(
+            "INSERT INTO sandbox_sleep_policies (account_id, sandbox_id, policy) VALUES (?1, ?2, ?3)",
+            params![account_id, id, serde_json::to_string(&policy)?],
+        )?;
+        if !sleep.keep_memory {
+            db.execute_batch(DISK_SLEEPERS)?;
+            db.execute(
+                "INSERT INTO sandbox_disk_sleepers (account_id, sandbox_id) VALUES (?1, ?2)",
+                params![account_id, id],
+            )?;
+        }
+    }
+    if let Some(command) = &sleep.on_wake {
+        insert_command(db, account_id, id, command, false)?;
+    }
+    Ok(())
+}
+
+pub(super) fn keeps_memory(
+    db: &Connection,
+    account_id: &str,
+    id: Uuid,
+) -> Result<bool, StoreError> {
+    if !exists(db, "sandbox_disk_sleepers")? {
+        return Ok(true);
+    }
+    Ok(db
+        .prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM sandbox_disk_sleepers
+             WHERE account_id = ?1 AND sandbox_id = ?2)",
+        )?
+        .query_row(params![account_id, id], |row| row.get(0))?)
+}
+
+fn insert_command(
+    db: &Connection,
+    account_id: &str,
+    id: Uuid,
+    command: &OnWake,
+    from_create: bool,
+) -> Result<(), StoreError> {
+    db.execute_batch(TABLES)?;
+    db.execute(
+        "INSERT INTO sandbox_wake_commands (account_id, sandbox_id, command, from_create)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![account_id, id, serde_json::to_string(command)?, from_create],
+    )?;
+    Ok(())
 }
 
 pub(super) fn set_profile(
@@ -65,12 +135,7 @@ pub(super) fn assign(
     command: Option<&OnWake>,
 ) -> Result<(), StoreError> {
     if let Some(command) = command {
-        db.execute_batch(TABLES)?;
-        db.execute(
-            "INSERT INTO sandbox_wake_commands (account_id, sandbox_id, command, from_create)
-             VALUES (?1, ?2, ?3, 1)",
-            params![account_id, sandbox.id, serde_json::to_string(command)?],
-        )?;
+        insert_command(db, account_id, sandbox.id, command, true)?;
     } else if installed(db)? {
         db.execute(
             "INSERT INTO sandbox_wake_commands (account_id, sandbox_id, command, from_create)
@@ -109,6 +174,7 @@ mod tests {
     use super::*;
     use crate::{ExistingReservation, PreparedReservation, Reservation, Store};
     use pp_api::{Node, NodeState, SandboxState};
+    use pp_profile::SleepPolicy;
 
     fn command(program: &str) -> OnWake {
         OnWake {
@@ -217,5 +283,58 @@ mod tests {
                 Reservation::Existing(ExistingReservation::KeyConflict)
             ));
         }
+    }
+
+    #[test]
+    fn a_type_replaces_what_the_profile_says_about_sleep() {
+        let policy = |idle: u32| SleepPolicy {
+            enabled: true,
+            idle_seconds: idle.try_into().unwrap(),
+            allow_background: false,
+            allow_connections: false,
+            max_sleep_seconds: 600.try_into().unwrap(),
+        };
+        let mut profile = agent(Some(command("/bin/profile")));
+        profile.sleep = Some(policy(60));
+        let mut store = Store::in_memory("types").unwrap();
+        store.register_catalog(&[profile], &node()).unwrap();
+        let mut create = |sleep: Option<TypeSleep>| {
+            let sandbox = sandbox();
+            let request = PreparedReservation::new(&sandbox)
+                .unwrap()
+                .with_type_sleep(sleep);
+            store.reserve_sandbox(&request, None, 10, 10).unwrap();
+            let id = sandbox.id;
+            (
+                store.sandbox_sleep_policy(id).unwrap(),
+                store.sandbox_keeps_memory(id).unwrap(),
+                store.sandbox_on_wake(id).unwrap(),
+                exists(&store.db, "sandbox_disk_sleepers").unwrap(),
+            )
+        };
+        assert_eq!(
+            create(None),
+            (Some(policy(60)), true, Some(command("/bin/profile")), false)
+        );
+        assert_eq!(
+            create(Some(TypeSleep::default())),
+            (None, true, None, false)
+        );
+        let mut sleep = TypeSleep {
+            policy: Some(policy(300)),
+            keep_memory: true,
+            on_wake: None,
+        };
+        assert_eq!(
+            create(Some(sleep.clone())),
+            (Some(policy(300)), true, None, false)
+        );
+        sleep.keep_memory = false;
+        sleep.on_wake = Some(command("/bin/type"));
+        assert_eq!(
+            create(Some(sleep)),
+            (Some(policy(300)), false, Some(command("/bin/type")), true)
+        );
+        assert!(create(None).1);
     }
 }

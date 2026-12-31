@@ -584,6 +584,7 @@ async fn features(
     if supported {
         capabilities.insert(1, "sandbox_sleep_wake");
         capabilities.push("sandbox_on_wake");
+        capabilities.push("sandbox_type_sleep");
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
