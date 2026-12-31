@@ -287,6 +287,25 @@ def check_receipt(deployment, files):
     document = json.loads(output.getvalue())
     assert document["ids"]["aws_ebs_volume"] == ["vol-root", "vol-sandbox"]
 
+    # The extra server is not in Terraform's state. It holds the interface while it exists.
+    slot = {"mode": "managed", "type": "aws_network_interface", "instances": [{"attributes": {
+        "arn": f"arn:aws:ec2:{region}:{account}:network-interface/eni-extra", "id": "eni-extra",
+        "tags": {commands.TAG: name}}}]}
+    for attachment in ({"Status": "attached"}, None):
+        described = {"NetworkInterfaces": [{"NetworkInterfaceId": "eni-extra", "Attachment": attachment}]}
+        with patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+             patch.object(commands, "deployed_state",
+                          return_value={**deployed, "resources": [*deployed["resources"], slot]}), \
+             patch.object(commands, "aws", return_value=described), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                commands.receipt(SimpleNamespace(manifest=manifest))
+            except ValueError as error:
+                assert attachment and "extra server is still running" in str(error)
+            else:
+                assert attachment is None
+                assert json.loads(output.getvalue())["ids"]["aws_network_interface"] == ["eni-extra", "eni-fixture"]
+
     def fake_aws(_, service, operation, *args):
         if service == "sts":
             return {"Account": account}

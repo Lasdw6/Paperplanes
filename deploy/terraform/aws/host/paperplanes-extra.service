@@ -1,0 +1,7 @@
+[Unit]
+Description=End this extra server when its time is over and it is empty
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/paperplanes-extra finish
+TimeoutStartSec=90

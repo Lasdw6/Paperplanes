@@ -127,6 +127,36 @@ that the supplied zone is public and its apex matches the runtime hostname.
 Terraform manages the ACM validation record and runtime alias in that zone.
 The controller stack manages the zone's lifetime.
 
+## Extra server for peaks
+
+`extra_server` prepares a place for one more On-Demand server. It is off when you leave it out.
+Each type has its own sandbox count and disk:
+
+~~~json
+"extra_server": {
+  "types": {
+    "c8i.2xlarge": { "max_sandboxes": 7, "sandbox_volume_gib": 89 }
+  }
+}
+~~~
+
+Terraform creates one network interface, one launch template for each type, and an address:
+`extra.` in front of the main hostname. In public mode it also adds a certificate and a load
+balancer rule. It never starts the server, and none of these parts has a base charge. The `handoff`
+output lists them under `extra_server`. AWS lets one server at a time use the interface, so there is
+never a second extra server.
+
+The launch has to set two tags in UTC, such as `2026-12-31T21:00:00Z`: `PaperplanesLeaseDeadline`,
+the latest end of any sandbox lease, and `PaperplanesStopAt`. The server does not start its runtime
+without them. After the stop time it checks every minute and powers off once the runtime reports no
+sandboxes, or if it was never enrolled. AWS then deletes the server and its disks. A server that still
+has sandboxes stays on and keeps costing money. Its log says why.
+
+It works with C8i, M8i and R8i types and needs contract v1. In public mode the certificate has to come
+from this module.
+
+`deployment.py receipt` refuses while an extra server exists, so end it before a teardown.
+
 ## Teardown
 
 Drain the deployment, preserve any approved retained data, and capture a

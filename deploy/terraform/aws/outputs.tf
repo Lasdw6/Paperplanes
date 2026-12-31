@@ -11,7 +11,7 @@ output "host" {
 
 output "handoff" {
   description = "Version 1 infrastructure identifiers for a Pilot enrollment and readiness probe."
-  value = var.deployment.contract_version == null ? null : {
+  value = var.deployment.contract_version == null ? null : merge({
     schema_version = 1
     account_id     = var.deployment.account_id
     installation   = local.name
@@ -55,7 +55,27 @@ output "handoff" {
       profile_revision = var.deployment.profile_revision
       build_digest     = var.deployment.build_digest
     }
-  }
+    }, local.extra ? {
+    extra_server = {
+      hostname     = local.extra_hostname
+      data_origin  = "https://${local.extra_hostname}"
+      subnet_id    = local.host_subnet
+      zone_id      = local.create_vpc ? aws_subnet.host[0].availability_zone_id : data.aws_subnet.existing_host[0].availability_zone_id
+      interface_id = aws_network_interface.extra[0].id
+      private_ip   = aws_network_interface.extra[0].private_ip
+      ami_id       = var.deployment.ami_id
+      profile_arn  = aws_iam_instance_profile.host.arn
+      types = { for type, server in local.extra_servers : type => {
+        max_sandboxes      = server.max_sandboxes
+        sandbox_volume_gib = server.sandbox_volume_gib
+        template_id        = aws_launch_template.extra[type].id
+        template_version   = tostring(aws_launch_template.extra[type].latest_version)
+        template_sha256 = sha256(jsonencode({
+          ami = var.deployment.ami_id, type = type, server = server, user_data = local.cloud_init[type]
+        }))
+      } }
+    }
+  } : {})
 
-  depends_on = [aws_lb_listener_rule.data, aws_lb_listener_rule.block_sandbox_egress, aws_route53_record.public, aws_route53_record.private]
+  depends_on = [aws_lb_listener_rule.data, aws_lb_listener_rule.block_sandbox_egress, aws_route53_record.public, aws_route53_record.private, aws_lb_listener_rule.extra, aws_route53_record.extra_public, aws_route53_record.extra_private]
 }
