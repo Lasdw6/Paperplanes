@@ -5,6 +5,9 @@ export type Metadata = Record<string, string>;
 export interface CreateSandbox {
   /** Selects an installed profile, which supplies the sandbox's vCPU count. */
   profile_id: string;
+  /** A case-sensitive name unique within the account and workload. Unassigned sandboxes share a separate namespace. */
+  name?: string;
+  ifExists?: 'return';
   vcpu?: never;
   vcpu_count?: never;
   resources?: never;

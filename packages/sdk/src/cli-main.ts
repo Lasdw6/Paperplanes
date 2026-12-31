@@ -28,7 +28,7 @@ const help = `ppr [--json] <command>
   version
   pin <origin> [--ca FILE] [--replace]
   profiles [--limit N] [--cursor CURSOR]
-  create --profile ID [--lease DURATION] [--region REGION] [--zone ZONE] [--label KEY=VALUE]...
+  create --profile ID [--name NAME [--if-exists return]] [--lease DURATION] [--region REGION] [--zone ZONE] [--label KEY=VALUE]...
   list | ls [--limit N] [--cursor CURSOR]
   get | info <id>
   extend <id> <duration>
@@ -307,7 +307,7 @@ function createRequest({ profile, lease, region, zone, label = [] }: CreateFlags
 async function create(
   request: CreateSandbox,
   { auth = session(), forRun = false, save = true } = {},
-): Promise<{ version: SandboxVersion; connection: ConnectedSandbox }> {
+): Promise<{ version: SandboxVersion; connection?: ConnectedSandbox }> {
   if (!Object.keys(pins()).length) throw new CliError('Pin your enrolled HTTPS runtime first with ppr pin <origin>');
   let control = openClient(auth);
   const key = await DpopKey.generate({ extractable: save });
@@ -358,7 +358,12 @@ async function create(
     }
   }
 
-  const runtime = created.runtime!;
+  const version = { sandbox: created.sandbox, etag: created.etag };
+  const runtime = created.runtime;
+  if (!runtime) {
+    await control.close();
+    return { version };
+  }
   if (save) {
     const { id, origin, grantId, generation } = runtime.getBinding();
     try {
@@ -370,7 +375,7 @@ async function create(
     }
   }
   return {
-    version: { sandbox: created.sandbox, etag: created.etag },
+    version,
     connection: new ConnectedSandbox(runtime.id, runtime, control),
   };
 }
@@ -489,6 +494,7 @@ async function run(values: CreateFlags & { cwd?: string; env?: string[]; timeout
     const created = await create(request, { auth, forRun: true, save: Boolean(values.keep) });
     sandboxId = created.version.sandbox.id;
     signal.throwIfAborted();
+    if (!created.connection) throw new CliError('The new sandbox has no runtime connection');
     result = await created.connection.run(guest[0], guest.slice(1), options);
   } catch (error) {
     failure = error;
@@ -615,8 +621,16 @@ async function main(): Promise<number> {
       break;
     }
     case 'create': {
-      const { values } = parse(createFlags);
-      output((await create(createRequest(values))).version);
+      const { values } = parse({ ...createFlags, name: { type: 'string' }, 'if-exists': { type: 'string' } });
+      const behavior = values['if-exists'];
+      if (behavior !== undefined && (behavior !== 'return' || !values.name)) {
+        throw new CliError('--if-exists return requires --name NAME');
+      }
+      if (values.name !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(values.name)) {
+        throw new CliError('Invalid sandbox name');
+      }
+      const created = await create({ ...createRequest(values), name: values.name, ifExists: behavior });
+      output(created.version);
       break;
     }
     case 'rm': {

@@ -2,7 +2,7 @@ export const CONTROL_ERROR_CODES = [
   'invalid_request', 'invalid_cursor', 'invalid_api_key', 'scope_required', 'policy_denied',
   'not_found', 'idempotency_conflict', 'invalid_state', 'sandbox_gone', 'revision_mismatch', 'operation_cancelled',
   'rate_limited', 'internal_error', 'service_unavailable', 'deadline_exceeded',
-  'invalid_dpop_proof', 'use_dpop_nonce', 'create_no_effect', 'capacity_exhausted',
+  'invalid_dpop_proof', 'use_dpop_nonce', 'create_no_effect', 'capacity_exhausted', 'sandbox_name_in_use',
   'no_eligible_host', 'host_unreachable', 'account_quota_exceeded',
 ] as const;
 
@@ -30,6 +30,7 @@ const messages: Record<ControlErrorCode | DataErrorCode | 'unexpected_response',
   idempotency_conflict: 'The idempotency key belongs to a different create request',
   invalid_state: 'The sandbox state does not allow this operation',
   operation_cancelled: 'The capacity wait was cancelled',
+  sandbox_name_in_use: 'This sandbox name is already in use',
   sandbox_gone: 'The sandbox no longer accepts this operation',
   revision_mismatch: 'The sandbox revision changed. Read the current ETag',
   rate_limited: 'Paperplanes rate limited the request',
