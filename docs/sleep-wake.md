@@ -84,6 +84,23 @@ uses the wake path. Standalone data
 requests can restore memory automatically. Starting a standalone sandbox
 from disk still requires an explicit wake with consent.
 
+### Many sandboxes at once
+
+- Two sandboxes can wake at the same time. The others get a slot in the order in
+  which they first asked. A request to a hosted sandbox's data address waits for
+  its turn. The wake endpoints return a conflict instead. Ask again: the place is
+  kept for five seconds, and a caller that pauses for more than half a second lets
+  others go first.
+- The node saves one sandbox at a time. Requested sleeps are saved in order and
+  before automatic ones. A sleep that is still waiting after 30 seconds
+  returns an error saying that other sandboxes are being saved.
+- An automatic sleep does not start while a wake runs or waits. Once it has
+  stopped its guest, it finishes, unless that same sandbox gets a request.
+- An automatic sleep starts only if the disk can take the saved memory and, after
+  that, one more sandbox of the same size. Otherwise it is refused with
+  `disk_space`. A requested sleep needs room for its own memory only.
+- The node never puts an awake sandbox to sleep to make room for another one.
+
 `GET /v0/healthz` reports process-local counters under `recovery.idle_sleep`
 for automatic sleeps, wakes observed by the scheduler and refusals by reason.
 Health also shows whether the support check is starting, ready, or disabled.

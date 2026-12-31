@@ -1,4 +1,5 @@
 mod admission;
+mod crowd;
 mod on_wake;
 mod placement;
 mod reboot;
@@ -2302,10 +2303,10 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
             panic!("sleep did not reach the save gate: {error}; result: {result:?}");
         }
         // Another sandbox starts waking after this capture has paused.
-        vmm.wake_slots.store(1, Ordering::Release);
+        vmm.wake_queue.lock().unwrap().active = 1;
         release.send(()).unwrap();
         let result = capture.join().unwrap();
-        vmm.wake_slots.store(0, Ordering::Release);
+        vmm.wake_queue.lock().unwrap().active = 0;
         result.unwrap();
     });
     assert_eq!(vmm.power(id).unwrap().power, SleepState::Asleep);

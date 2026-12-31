@@ -15,6 +15,13 @@
 - After a host reboot, waking a standalone sandbox without
   `"allow_memory_loss":true` now asks for that consent. Before, the error spoke of a
   placement confirmation.
+- When many sandboxes wake at once, they get their turn in the order in which they
+  asked. Before, one could wait while later ones went first.
+- Requested sleeps are saved in order and go before automatic ones. A sleep that ran
+  out of time behind others says so, and no longer that the sandbox is in use.
+- Automatic sleep waits while any sandbox is waiting to wake, not only while one is
+  waking. It also leaves disk space for one more sandbox of the same size, so
+  saved memory cannot use up the space that new sandboxes need.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.
