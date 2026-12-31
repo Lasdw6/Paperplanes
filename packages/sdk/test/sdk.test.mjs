@@ -142,6 +142,43 @@ test('capacity opt-in preserves a legacy API 503 when the API ignores the wait q
   ]);
 });
 
+test('returns an existing named sandbox without replacing its runtime binding', async t => {
+  const control = await listen(t, async (req, res) => {
+    assert.equal(req.url, '/v1/sandboxes');
+    const body = await jsonBody(req);
+    assert.equal(body.name, 'daily');
+    assert.equal(body.if_exists, 'return');
+    assert.equal(body.ifExists, undefined);
+    checkSchema('CreateSandbox', body);
+    return json(res, 200, sandbox, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1',
+    apiKey: accountKey('named-test'), runtimeOrigins: { [sandbox.data_origin]: {} } });
+  t.after(() => client.close());
+  const result = await client.createSandbox({ profile_id: 'agent', name: 'daily', ifExists: 'return',
+    access: { operations: ['exec'] } });
+  assert.equal(result.sandbox.id, id);
+  assert.equal(result.reused, true);
+  assert.equal(result.runtime, undefined);
+});
+
+test('an API without named creates fails explicitly and receives no unnamed fallback', async t => {
+  const posts = [];
+  const control = await listen(t, async (req, res) => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/v1/sandboxes');
+    posts.push(await jsonBody(req));
+    return json(res, 400, {
+      error: { code: 'invalid_request', message: 'Invalid sandbox create request', request_id: fixture.revisionMismatch.error.request_id },
+    });
+  });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1',
+    apiKey: accountKey('legacy-names') });
+  t.after(() => client.close());
+  await assert.rejects(client.createSandbox({ profile_id: 'agent', name: 'daily', ifExists: 'return' }), { code: 'invalid_request' });
+  assert.deepEqual(posts, [{ profile_id: 'agent', name: 'daily', if_exists: 'return' }]);
+});
+
 test('create retains its body and key after a lost reply and polls before replaying', async t => {
   const seen = new Set();
   const create = [];

@@ -574,6 +574,17 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "An existing named sandbox. A data credential requires its original binding.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CreatedSandbox" }
+              }
+            },
+            "headers": {
+              "ETag": { "schema": { "type": "string" } }
+            }
+          },
           "201": {
             "description": "The sandbox and its data listener are ready.",
             "content": {
@@ -793,6 +804,8 @@
                             "code": {
                               "type": "string",
                               "enum": [
+                                "sandbox_name_in_use",
+                                "invalid_state",
                                 "idempotency_conflict",
                                 "create_no_effect"
                               ]
@@ -806,6 +819,8 @@
               }
             },
             "x-error-codes": [
+              "sandbox_name_in_use",
+              "invalid_state",
               "idempotency_conflict",
               "create_no_effect"
             ]
@@ -2939,6 +2954,15 @@
             "maxLength": 128,
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
           },
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "description": "A case-sensitive name unique within the account and workload while the sandbox is live. Unassigned sandboxes share a separate namespace."
+          },
+          "if_exists": {
+            "const": "return",
+            "description": "Return the existing sandbox when the name is already in use."
+          },
           "timeout_seconds": {
             "description": "Positive lease duration starting at readiness and bounded by the immutable local profile maximum. Omission uses the profile default.",
             "type": "integer",
@@ -2955,6 +2979,7 @@
             "$ref": "#/components/schemas/AccessRequest"
           }
         },
+        "dependentRequired": { "if_exists": ["name"] },
         "additionalProperties": false
       },
       "SandboxPatch": {
@@ -3457,6 +3482,7 @@
                   "idempotency_conflict",
                   "invalid_state",
                   "operation_cancelled",
+                  "sandbox_name_in_use",
                   "sandbox_gone",
                   "revision_mismatch",
                   "rate_limited",

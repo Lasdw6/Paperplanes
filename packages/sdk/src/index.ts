@@ -48,6 +48,8 @@ export interface CreateOptions extends RequestOptions {
 
 export interface CreatedSandbox extends SandboxVersion {
   runtime?: RuntimeSandbox;
+  /** The hosted API returned the existing named sandbox. */
+  reused?: true;
 }
 
 export type PatchResult =
@@ -89,7 +91,7 @@ const createPostRefusals = new Map<number, readonly string[]>([
   [401, ['invalid_api_key', 'invalid_dpop_proof', 'use_dpop_nonce']],
   [403, ['scope_required', 'policy_denied']],
   [404, ['not_found']],
-  [409, ['create_no_effect', 'idempotency_conflict']],
+  [409, ['create_no_effect', 'idempotency_conflict', 'sandbox_name_in_use', 'invalid_state']],
   [410, ['sandbox_gone']],
   [429, ['rate_limited', 'account_quota_exceeded']],
   [503, ['capacity_exhausted', 'no_eligible_host', 'host_unreachable']],
@@ -185,7 +187,9 @@ export class PaperplanesClient {
       this.#assertReplay(handle);
       this.#validateCreate(idempotencyKey, input);
       if (input.access && !key) throw this.#control.invalid('Create recovery requires the original DPoP key');
-      const body = JSON.stringify({ ...input, access: input.access && { ...input.access, key_thumbprint: key!.thumbprint } });
+      const { ifExists, ...fields } = input;
+      const body = JSON.stringify({ ...fields, if_exists: ifExists,
+        access: input.access && { ...input.access, key_thumbprint: key!.thumbprint } });
       const request: ControlRequest = {
         method: 'POST', body, headers: { 'Idempotency-Key': idempotencyKey }, key, signal,
         beforeSend: () => this.#assertReplay(handle),
@@ -212,8 +216,9 @@ export class PaperplanesClient {
         resourceId = (await poll(pending, retryAfterMs(response) ?? 1000)).resource_id;
         response = await this.#sendCreate(request, handle);
       }
+      const reused = input.ifExists === 'return' && response.status === 200;
       const { sandbox: value, etag } = await this.#version<Sandbox & { data?: DataCredential & { origin: string } }>(
-        response, 201, redactions,
+        response, reused ? 200 : 201, redactions,
       );
       const { data, ...sandbox } = value;
       if (!validSandboxId(sandbox.id) || (resourceId && resourceId !== sandbox.id)) {
@@ -222,8 +227,8 @@ export class PaperplanesClient {
       resourceId = sandbox.id;
       const runtime = key && data && input.access
         ? this.#connect(sandbox.id, data, key, input.access.operations, sandbox.data_origin) : undefined;
-      if (key && !runtime) throw this.#control.invalid('Create omitted the requested runtime credential');
-      return { sandbox, etag, ...(runtime ? { runtime } : {}) };
+      if (key && !runtime && !reused) throw this.#control.invalid('Create omitted the requested runtime credential');
+      return { sandbox, etag, ...(runtime ? { runtime } : {}), ...(reused ? { reused: true as const } : {}) };
     } catch (error) {
       const failure = error instanceof PaperplanesError ? error : new PaperplanesError(
         'transport_error', 'Paperplanes could not confirm the create outcome',
@@ -344,6 +349,12 @@ export class PaperplanesClient {
     if (!/^[!-~]{1,128}$/.test(idempotencyKey)) throw new TypeError('Invalid idempotency key');
     if ('vcpu' in input || 'vcpu_count' in input || 'resources' in input) {
       throw new TypeError('Select vCPUs with profile_id');
+    }
+    if (input.name !== undefined && (typeof input.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(input.name))) {
+      throw new TypeError('Invalid sandbox name');
+    }
+    if (input.ifExists !== undefined && (input.ifExists !== 'return' || input.name === undefined)) {
+      throw new TypeError('ifExists must be return and requires a sandbox name');
     }
     if (input.access && !this.#allowedOrigins.size) throw new TypeError('Pin a runtime origin before requesting data access');
   }

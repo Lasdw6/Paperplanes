@@ -362,3 +362,22 @@ A number sets a shorter wait in milliseconds. The SDK polls the same operation
 and reuses the same idempotency key. To cancel an operation that is still
 waiting, call `client.cancelCapacityWait(operationId)`. If you stop polling or
 exit the process, the wait remains available for recovery until its deadline.
+
+
+### Named sandboxes
+
+Use `client.createSandbox({ profile_id: 'agent', name: 'daily', ifExists: 'return' })`
+or `ppr create --profile agent --name daily --if-exists return`. Names are unique
+within an account and workload. Unassigned sandboxes share a separate namespace.
+Reusing a compatible name keeps the existing sandbox ID and lease. A different
+profile or incompatible placement returns `sandbox_name_in_use`. A sleeping sandbox stays asleep. An
+expired or deleted sandbox releases its name for a new create. An ongoing
+restore keeps the name. During deletion or cleanup the name stays reserved and
+the request returns `invalid_state`. A lost server
+keeps the name until the lease expires or deletion is confirmed. Use a fresh
+idempotency key when you want a new sandbox after expiry or deletion.
+
+The client reports `reused: true` for an existing sandbox. Its `runtime` is only
+available when the supplied key matches the original binding. `Sandbox.create`
+requires that binding to return a connected sandbox. The CLI keeps any original
+binding it previously saved.
