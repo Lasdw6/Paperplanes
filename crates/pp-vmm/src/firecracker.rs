@@ -1786,7 +1786,7 @@ impl Vmm for Firecracker {
         policy: pp_profile::SleepPolicy,
         attempt: crate::IdleSleepAttempt,
     ) -> Result<(), VmmError> {
-        self.park(id, policy, Some(attempt), crate::create_clock_us())
+        self.park(id, policy, Some(attempt), crate::create_clock_us(), None)
     }
 
     fn cancel_idle_sleep(&self, id: Uuid, attempt: u64) -> Result<(), VmmError> {

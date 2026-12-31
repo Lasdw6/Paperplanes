@@ -1,7 +1,7 @@
 //! Durable single-use checkpoints for VMs that keep their writable drive and identity.
 use super::*;
 use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState};
-use pp_guest::ActivityUsage;
+use pp_guest::{ACTIVITY_SAMPLE_MS, ActivityUsage};
 use std::{io::Read, num::NonZeroU32};
 
 mod changed;
@@ -25,6 +25,8 @@ const IDLE_PROBE_FRESHNESS: Duration = Duration::from_secs(1);
 // An explicit sleep asks a busy guest again for this long.
 const BUSY_GUEST_WAIT: Duration = Duration::from_secs(5);
 const BUSY_GUEST_PAUSE: Duration = Duration::from_millis(500);
+// The least time a further attempt gives the guest to answer.
+const BUSY_GUEST_PROBE: Duration = Duration::from_secs(1);
 /// Most CPU time a guest may use and still sleep, in percent of one CPU.
 pub const SLEEP_CPU_PERCENT: u8 = 20;
 // Disk use of a guest that is only tidying up: one journal commit or the
@@ -2045,12 +2047,18 @@ struct GuestLimit {
     cpu_percent: u8,
 }
 
+// Numbers that no real sample can have say nothing about the guest.
+fn plausible(usage: &ActivityUsage) -> bool {
+    ACTIVITY_SAMPLE_MS.contains(&usage.sample_ms)
+        && usage.parts > 0
+        && usage.disk_parts <= usage.parts
+}
+
 impl GuestLimit {
     fn exceeded(self, busy_percent: u8, usage: Option<ActivityUsage>) -> bool {
         let limit = u64::from(self.cpu_percent);
-        if let Some(usage) = usage {
+        if let Some(usage) = usage.filter(plausible) {
             return usage.always_runnable
-                || usage.sample_ms == 0
                 || u64::from(usage.cpu_ms) * 100 > limit * u64::from(usage.sample_ms)
                 || usage.disk_kib > IDLE_DISK_KIB
                 || u16::from(usage.disk_parts) * 2 > u16::from(usage.parts);
@@ -2066,22 +2074,37 @@ impl GuestLimit {
 
 // Asks a guest that is only busy for now again. Nothing is held between two
 // attempts, so requests reach the guest, and a wake or delete ends the sleep.
+// Further attempts get the end of the wait, so a guest that stops answering
+// cannot hold up a delete or shutdown for much longer.
 fn retry_busy_guest(
     wait: Duration,
     pause: Duration,
-    mut attempt: impl FnMut() -> Result<(), VmmError>,
+    least: Duration,
+    mut attempt: impl FnMut(Option<Instant>) -> Result<(), VmmError>,
 ) -> Result<(), VmmError> {
     let deadline = Instant::now() + wait;
+    let mut until = None;
     loop {
-        match attempt() {
+        match attempt(until) {
             Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy)) => {
-                if Instant::now() + pause >= deadline {
+                if Instant::now() + pause + least > deadline {
                     return Err(VmmError::SleepBusy);
                 }
                 thread::sleep(pause);
+                until = Some(deadline);
             }
             result => return result,
         }
+    }
+}
+
+fn probe_timeout(automatic: bool, until: Option<Instant>) -> Duration {
+    match until {
+        Some(until) => until
+            .saturating_duration_since(Instant::now())
+            .max(BUSY_GUEST_PROBE),
+        None if automatic => Duration::from_secs(5),
+        None => PROBE_TIMEOUT,
     }
 }
 
@@ -2670,9 +2693,12 @@ impl Firecracker {
     ) -> Result<(), VmmError> {
         // A wake or delete that arrives between two attempts must end the sleep.
         let started = crate::create_clock_us();
-        retry_busy_guest(BUSY_GUEST_WAIT, BUSY_GUEST_PAUSE, || {
-            self.park(id, policy, None, started)
-        })
+        retry_busy_guest(
+            BUSY_GUEST_WAIT,
+            BUSY_GUEST_PAUSE,
+            BUSY_GUEST_PROBE,
+            |until| self.park(id, policy, None, started, until),
+        )
     }
 
     pub(super) fn park(
@@ -2681,6 +2707,7 @@ impl Firecracker {
         policy: pp_profile::SleepPolicy,
         automatic: Option<crate::IdleSleepAttempt>,
         started: u64,
+        until: Option<Instant>,
     ) -> Result<(), VmmError> {
         let vm = self.machine(id)?;
         self.check_sleep_enabled(&vm)?;
@@ -2738,7 +2765,7 @@ impl Firecracker {
             return Err(VmmError::SleepBusy);
         }
         vm.set_sleep_state(Some(SleepState::Sleeping));
-        let result = self.park_quiesced(id, &vm, policy, automatic);
+        let result = self.park_quiesced(id, &vm, policy, automatic, until);
         let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
         vm.sleep_demand.store(0, Ordering::Release);
         if vm.sleep_state() == Some(SleepState::Sleeping)
@@ -2797,6 +2824,7 @@ impl Firecracker {
         vm: &Machine,
         policy: pp_profile::SleepPolicy,
         automatic: Option<crate::IdleSleepAttempt>,
+        until: Option<Instant>,
     ) -> Result<(), VmmError> {
         let budget = &self.limits.disk_budget;
         let bandwidth = budget.bandwidth_mib_per_sec.get();
@@ -2932,7 +2960,8 @@ impl Firecracker {
             self.check_disk(&*self.machines()?, image_mib)
                 .map_err(space_error)?;
         }
-        if retry_sleep_check(Duration::from_secs(3), |remaining| {
+        let timeout = || probe_timeout(automatic.is_some(), until);
+        if retry_sleep_check(timeout().min(Duration::from_secs(3)), |remaining| {
             vm.state(CreateCheck::default(), remaining)
                 .inspect_err(|error| {
                     tracing::warn!(sandbox = %id, phase = "preflight", method = "GET", path = "/",
@@ -2947,11 +2976,6 @@ impl Firecracker {
                 operation: "sleep",
             });
         }
-        let probe_timeout = if automatic.is_some() {
-            Duration::from_secs(5)
-        } else {
-            PROBE_TIMEOUT
-        };
         let probe = |sync, timeout| {
             vm.sleep_probe(sync, timeout).map_err(|error| {
                 if error.kind() == io::ErrorKind::Unsupported {
@@ -2985,10 +3009,10 @@ impl Firecracker {
             }
             Ok(())
         };
-        check_activity(false, probe_timeout)?;
+        check_activity(false, timeout())?;
         // Flush before taking the host-wide writer so a slow probe can be bypassed.
         self.check_idle_capture(vm, automatic, true)?;
-        check_activity(true, probe_timeout)?;
+        check_activity(true, timeout())?;
         let sampled = Instant::now();
         #[cfg(test)]
         let sampled = if STALE_IDLE_REPORT.with(std::cell::Cell::get) {
@@ -4695,10 +4719,6 @@ mod tests {
                 disk_parts: 3,
                 ..IDLE_USAGE
             },
-            ActivityUsage {
-                sample_ms: 0,
-                ..IDLE_USAGE
-            },
         ] {
             for vcpus in [1, 2, 64] {
                 let limit = GuestLimit {
@@ -4719,6 +4739,42 @@ mod tests {
                 ..IDLE_USAGE
             })
         ));
+    }
+
+    #[test]
+    fn an_impossible_sample_falls_back_to_the_older_reading() {
+        for usage in [
+            ActivityUsage {
+                sample_ms: 0,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                sample_ms: 749,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                sample_ms: 3001,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                parts: 0,
+                ..IDLE_USAGE
+            },
+            ActivityUsage {
+                disk_parts: 6,
+                ..IDLE_USAGE
+            },
+        ] {
+            assert!(TEST_LIMIT.exceeded(100, Some(usage)), "{usage:?}");
+            assert!(!TEST_LIMIT.exceeded(3, Some(usage)), "{usage:?}");
+        }
+        for sample_ms in [750, 3000] {
+            let usage = ActivityUsage {
+                sample_ms,
+                ..IDLE_USAGE
+            };
+            assert!(!TEST_LIMIT.exceeded(100, Some(usage)), "{usage:?}");
+        }
     }
 
     #[test]
@@ -4757,8 +4813,9 @@ mod tests {
         let busy = || Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy));
         let wait = Duration::from_millis(300);
         let pause = Duration::from_millis(20);
+        let least = Duration::from_millis(100);
         let mut calls = 0;
-        retry_busy_guest(wait, pause, || {
+        retry_busy_guest(wait, pause, least, |_| {
             calls += 1;
             if calls < 3 { busy() } else { Ok(()) }
         })
@@ -4767,22 +4824,48 @@ mod tests {
 
         let started = Instant::now();
         let mut calls = 0;
-        let result = retry_busy_guest(wait, pause, || {
+        let result = retry_busy_guest(wait, pause, least, |until| {
             calls += 1;
+            // Only the first attempt may use the whole probe timeout. Every
+            // other one ends with the wait and has time left when it starts.
+            assert_eq!(until.is_none(), calls == 1);
+            if let Some(until) = until {
+                assert!(until <= Instant::now() + wait);
+                assert!(until > Instant::now());
+            }
             busy()
         });
         assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
         assert!(calls > 1);
         assert!(started.elapsed() < wait);
 
+        // Too little time is left after the first attempt.
+        let mut calls = 0;
+        let result = retry_busy_guest(wait, pause, wait, |_| {
+            calls += 1;
+            busy()
+        });
+        assert!(matches!(result, Err(VmmError::SleepBusy)));
+        assert_eq!(calls, 1);
+
         // Every other result ends it at once.
         let mut calls = 0;
-        let result = retry_busy_guest(wait, pause, || {
+        let result = retry_busy_guest(wait, pause, least, |_| {
             calls += 1;
             Err(VmmError::SleepBusy)
         });
         assert!(matches!(result, Err(VmmError::SleepBusy)));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_further_attempt_waits_for_the_guest_only_as_long_as_is_left() {
+        assert_eq!(probe_timeout(false, None), PROBE_TIMEOUT);
+        assert_eq!(probe_timeout(true, None), Duration::from_secs(5));
+        let now = Instant::now();
+        let left = probe_timeout(false, Some(now + Duration::from_secs(3)));
+        assert!(left <= Duration::from_secs(3) && left > BUSY_GUEST_PROBE);
+        assert_eq!(probe_timeout(false, Some(now)), BUSY_GUEST_PROBE);
     }
 
     #[test]

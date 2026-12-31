@@ -109,6 +109,16 @@ impl Entry {
     }
 
     fn refused(&mut self, now: Instant, reason: IdleSleepRefusal, jitter: Duration) {
+        // Activity during the attempt already started a new idle period. A late
+        // answer about the time before it must not put a delay back.
+        if (self.cancelled || self.woke_during_attempt)
+            && !matches!(
+                reason,
+                IdleSleepRefusal::Failed | IdleSleepRefusal::CaptureFailed
+            )
+        {
+            return;
+        }
         if matches!(
             reason,
             IdleSleepRefusal::ActivityUnknown
@@ -792,6 +802,33 @@ mod tests {
         assert_eq!(entry.busy, 0);
         assert!(!entry.due(now + IDLE - Duration::from_millis(1), IDLE, Duration::ZERO));
         assert!(entry.due(now + IDLE, IDLE, Duration::ZERO));
+    }
+
+    #[test]
+    fn idle_late_refusal_does_not_delay_the_period_after_activity() {
+        let start = Instant::now();
+        for (cancelled, woke) in [(true, false), (false, true)] {
+            for reason in [
+                IdleSleepRefusal::CpuBusy,
+                IdleSleepRefusal::Busy,
+                IdleSleepRefusal::ActivityUnknown,
+            ] {
+                let mut entry = Entry::new(start, false);
+                entry.cancelled = cancelled;
+                entry.woke_during_attempt = woke;
+                entry.activity(start);
+                let late = start + IDLE - Duration::from_secs(1);
+                entry.refused(late, reason, Duration::ZERO);
+                assert!(entry.due(start + IDLE, IDLE, Duration::ZERO), "{reason:?}");
+                assert_eq!((entry.busy, entry.failures), (0, 0));
+            }
+            // A failed save still waits.
+            let mut entry = Entry::new(start, false);
+            entry.cancelled = cancelled;
+            entry.woke_during_attempt = woke;
+            entry.refused(start, IdleSleepRefusal::CaptureFailed, Duration::ZERO);
+            assert!(!entry.due(start + IDLE, IDLE, Duration::ZERO));
+        }
     }
 
     #[test]

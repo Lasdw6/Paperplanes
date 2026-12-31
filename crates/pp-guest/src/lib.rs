@@ -123,6 +123,10 @@ impl HealthReply {
     }
 }
 
+/// How long one activity sample can take: the guest's five waits of 150 ms, and
+/// more if it was short of CPU time.
+pub const ACTIVITY_SAMPLE_MS: std::ops::RangeInclusive<u32> = 750..=3000;
+
 /// What the guest did during one activity sample. The host decides what counts
 /// as busy.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

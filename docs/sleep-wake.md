@@ -45,8 +45,10 @@ The guest measures for 0.75 seconds. It counts as busy if one of these is true:
 
 Images built before this check report less. For them, any use of a disk counts as
 busy, and the CPU limit applies to their rounded share of all vCPUs. They sleep
-less reliably in the first seconds after a start. Rebuild or update the image to
-get the finer check. Newer images work on older hosts too, with the older check.
+less reliably in the first seconds after a start. CPU use they
+report as 5% or less never keeps them awake, whatever `PP_NODE_SLEEP_CPU_PERCENT`
+says. Rebuild or update the image to get the finer check. Newer images work on
+older hosts too, with the older check.
 
 A sleep request asks a busy guest again for about five seconds. If the guest is
 still busy it returns the conflict, and the caller can try again. Between two
