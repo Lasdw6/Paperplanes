@@ -1,18 +1,40 @@
 locals {
-  # The outer gzip compresses shell text directly and avoids nested base64.
-  cloud_init = base64gzip("#cloud-config\n${yamlencode({
+  fleet = var.deployment.contract_version == 2
+  fleet_settings = merge({
+    n01 = {
+      instance_type             = var.deployment.instance_type
+      virtualization            = var.deployment.virtualization
+      max_sandboxes             = var.deployment.max_sandboxes
+      sandbox_volume_gib        = var.deployment.sandbox_volume_gib
+      sandbox_volume_iops       = var.deployment.sandbox_volume_iops
+      sandbox_volume_throughput = var.deployment.sandbox_volume_throughput
+    }
+  }, var.deployment.additional_nodes)
+  active_fleet = {
+    for key, settings in local.fleet_settings : key => settings
+    if local.fleet && (var.deployment.fleet_active_nodes == null ? true : contains(var.deployment.fleet_active_nodes, key))
+  }
+  fleet_nodes = merge(
+    { n01 = { hostname = local.hostname, data_origin = local.data_origin,
+    max_sandboxes = var.deployment.max_sandboxes, sandbox_volume_gib = var.deployment.sandbox_volume_gib } },
+    { for key, node in var.deployment.additional_nodes : key => {
+      hostname      = "${key}.${local.hostname}", data_origin = "https://${key}.${local.hostname}",
+      max_sandboxes = node.max_sandboxes, sandbox_volume_gib = node.sandbox_volume_gib
+    } }
+  )
+  node_cloud_init = { for key, node in local.fleet_nodes : key => base64gzip("#cloud-config\n${yamlencode({
     write_files = concat([
       {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
         content = jsonencode({ for key, value in {
           endpoint_mode      = var.deployment.endpoint.mode
-          data_origin        = local.data_origin
-          hostname           = local.hostname
+          data_origin        = node.data_origin
+          hostname           = node.hostname
           region             = var.deployment.region
-          max_sandboxes      = var.deployment.max_sandboxes
+          max_sandboxes      = node.max_sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
-          sandbox_gib        = var.deployment.sandbox_volume_gib
+          sandbox_gib        = node.sandbox_volume_gib
           guest_egress       = local.internet ? "internet" : null
           runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot              = var.deployment.pilot
@@ -63,7 +85,15 @@ locals {
       }
     ] : []),
     runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]
-  })}")
+  })}") }
+  cloud_init = local.node_cloud_init["n01"]
+  node_tags = {
+    for key in keys(local.fleet_nodes) : key => merge(local.tags, var.deployment.contract_version == 2 ? {
+      PaperplanesNode = key
+      PaperplanesHost = uuidv5("url", "paperplanes:${var.deployment.fleet_identity}:${key}")
+    } : {})
+  }
+  primary_tags = local.node_tags["n01"]
 }
 
 resource "aws_key_pair" "operator" {
@@ -127,6 +157,7 @@ resource "aws_iam_instance_profile" "host" {
 }
 
 resource "aws_instance" "host" {
+  count                       = local.fleet ? 0 : 1
   ami                         = var.deployment.ami_id
   instance_type               = var.deployment.instance_type
   subnet_id                   = local.host_subnet
@@ -189,8 +220,8 @@ resource "aws_instance" "host" {
     delete_on_termination = true
   }
 
-  tags        = merge(local.tags, { Name = local.name })
-  volume_tags = local.tags
+  tags        = merge(local.primary_tags, { Name = local.name })
+  volume_tags = local.primary_tags
 
   timeouts {
     create = var.deployment.virtualization == "metal" ? "30m" : null
@@ -212,4 +243,9 @@ resource "aws_instance" "host" {
   # Boot in the private subnet while NAT and its route are being created.
   # Bootstrap retries the signed package index until HTTPS egress is available.
   depends_on = [aws_iam_role_policy.session, aws_vpc_security_group_egress_rule.host_https]
+}
+
+moved {
+  from = aws_instance.host
+  to   = aws_instance.host[0]
 }

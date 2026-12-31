@@ -44,3 +44,8 @@ output "handoff" {
   value       = module.host.handoff
   description = "Versioned infrastructure handoff for the customer-side runner."
 }
+
+output "fleet_handoff" {
+  value       = module.host.fleet_handoff
+  description = "Versioned runtime inventory for the shared deployment."
+}

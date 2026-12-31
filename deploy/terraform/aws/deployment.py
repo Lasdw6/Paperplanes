@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from fleet_contract import describe_drift, fleet_instances, fleet_nodes, fleet_reduction, fleet_retry
 from provisioning_policy import policies, workspace_key_prefix
 
 TAG = "PaperplanesDeployment"
@@ -78,11 +79,21 @@ def compile_manifest(args):
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=strict_object)
     schema = read_json(Path(__file__).with_name("deployment-v1.schema.json"))
+    deployment = manifest.get("deployment") if isinstance(manifest, dict) else None
+    version = deployment.get("contract_version") if isinstance(deployment, dict) else None
+    if version == 2:
+        # Keep the shared constraints in the v1 schema. The fleet validator
+        # checks the changed fields and every additional node independently.
+        fleet_nodes(deployment)
+        shared = {key: value for key, value in deployment.items() if key not in ("fleet_identity", "additional_nodes", "fleet_active_nodes")}
+        candidate = {**manifest, "deployment": {**shared, "contract_version": 1, "host_count": 1}}
+    else:
+        candidate = manifest
     try:
-        Draft202012Validator(schema, format_checker=FormatChecker()).validate(manifest)
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(candidate)
     except ValidationError as error:
         field = ".".join(map(str, error.absolute_path)) or "manifest"
-        raise ValueError(f"Invalid v1 manifest field {field} ({error.validator}).") from None
+        raise ValueError(f"Invalid deployment manifest field {field} ({error.validator}).") from None
     deployment = manifest["deployment"]
     state = deployment["state"]
     if state["key"] != f"installations/{deployment['name']}/terraform.tfstate":
@@ -146,11 +157,16 @@ def seed_state(args):
     deployment = read_json(args.manifest)["deployment"]
     state = backend_config(deployment["state"])
     account = backend_account(deployment)
-    # Terraform 1.14 treats a zero-length object as empty state. In a bucket
-    # with prefix-scoped ListBucket, an absent object can return AccessDenied.
+    # In a bucket with prefix-scoped ListBucket, an absent object can return
+    # AccessDenied. Give a fleet a pinned lineage before its first plan.
     with tempfile.TemporaryDirectory(prefix="paperplanes-state-seed-") as scratch:
         empty = Path(scratch) / "empty-state"
-        empty.touch()
+        if deployment.get("contract_version") == 2:
+            fleet_nodes(deployment)
+            empty.write_text(json.dumps({"version": 4, "terraform_version": "1.14.3", "serial": 0,
+                                         "lineage": deployment["fleet_identity"], "outputs": {}, "resources": []}), encoding="utf-8")
+        else:
+            empty.touch()
         command_line = [
             *aws_cli(state["region"]), "s3api", "put-object",
             "--bucket", state["bucket"], "--key", state["key"], "--body", str(empty),
@@ -265,7 +281,9 @@ def costs(plan):
         "endpoint": deployment["endpoint"]["mode"],
         "data_origin": f"https://{deployment['endpoint']['hostname']}",
         "currency": PRICES["currency"],
-        "rates_as_of": PRICES["as_of"],
+        "rates_as_of": (PRICES["guided_on_demand_as_of"] if deployment.get("pin_agent_capacity")
+                        and deployment["region"] == "us-east-2" and deployment.get("purchase") == "on-demand"
+                        else PRICES["as_of"]),
         "price_sources": PRICES["sources"],
         "hours_per_month": hours,
         "monthly_known_subtotal_usd": {mode: usd(price) for mode, price in total.items()},
@@ -290,23 +308,185 @@ def summary(args):
         raise ValueError("The saved plan changed during review.")
     report = {"plan_sha256": plan_hash, **costs(plan)}
     deployment = plan["variables"]["deployment"]["value"]
-    if deployment.get("contract_version") == 1:
-        report["contract_version"] = 1
-        report["deployment_sha256"] = hashlib.sha256(json.dumps(
-            deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        ).encode()).hexdigest()
+    if (version := deployment.get("contract_version")) in (1, 2):
+        report["contract_version"] = version
+        report["deployment_sha256"] = deployment_digest(deployment)
         report["delete_targets"] = [
             {"address": row["address"], "id": row["change"]["before"]["id"]}
             for row in plan.get("resource_changes", [])
             if row["mode"] == "managed" and "delete" in row["change"]["actions"]
         ]
+        if version == 2:
+            report["nodes"] = fleet_nodes(deployment)
+            report["observed_drift"] = describe_drift(plan)
     print(json.dumps(report, indent=2))
+
+
+def review_fleet_retry(args):
+    approved_digest = args.approved_sha256
+    retry_digest = args.retry_sha256
+    with tempfile.TemporaryDirectory(prefix="paperplanes-fleet-review-") as scratch:
+        plans = []
+        for name, source, expected in (("approved", args.approved, approved_digest), ("retry", args.retry, retry_digest)):
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"The {name} plan does not match its supplied SHA-256.")
+            path = Path(scratch) / f"{name}.tfplan"
+            path.write_bytes(data)
+            plans.append(json.loads(terraform("show", "-json", str(path))))
+        changes = fleet_retry(*plans, active_nodes=getattr(args, "active_node", None))
+    print(json.dumps({"schema_version": 1, "approved_plan_sha256": approved_digest,
+                      "retry_plan_sha256": retry_digest, "nodes": changes,
+                      "observed_drift": describe_drift(plans[1])}, indent=2))
+
+
+def review_fleet_reduction(args):
+    plan_hash = hashlib.sha256(args.plan.read_bytes()).hexdigest()
+    plan = json.loads(terraform("show", "-json", str(args.plan.absolute())))
+    if hashlib.sha256(args.plan.read_bytes()).hexdigest() != plan_hash:
+        raise ValueError("The saved fleet reduction changed during review.")
+    before = read_json(args.before)["deployment"]
+    print(json.dumps({"schema_version": 1, "plan_sha256": plan_hash,
+                      "deployment_sha256": deployment_digest(before), "observed_drift": describe_drift(plan),
+                      **fleet_reduction(before, plan)}, indent=2))
 
 
 def has_managed_resources(module):
     return any(resource["mode"] == "managed" for resource in module.get("resources", [])) or any(
         has_managed_resources(child) for child in module.get("child_modules", [])
     )
+
+
+def deployment_digest(deployment):
+    return hashlib.sha256(json.dumps(deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def fleet_approval(args):
+    manifest_path = getattr(args, "approval_manifest", None)
+    if not manifest_path:
+        raise ValueError("A fleet operation requires its exact approval manifest.")
+    exact = manifest_path.read_bytes()
+    if hashlib.sha256(exact).hexdigest() != args.approval_sha256:
+        raise ValueError("The fleet approval manifest does not match its SHA-256.")
+    return json.loads(exact, object_pairs_hook=strict_object)
+
+
+def apply_fleet_reduction(args):
+    approved = fleet_approval(args)
+    original = read_json(args.before)["deployment"]
+    data = args.plan.read_bytes()
+    resumed = args.dispatch is not None
+    if (approved.get("format") != "paperplanes.fleet.node-removal.v1" or approved.get("action") != "reduce"
+            or approved.get("deployment_sha256") != deployment_digest(original)
+            or (approved.get("aws_account_id"), approved.get("region"), approved.get("installation"))
+               != (original["account_id"], original["region"], original["name"])
+            or hashlib.sha256(data).hexdigest() != args.sha256
+            or type(approved.get("state_serial")) is not int
+            or (resumed and read_json(args.dispatch) != args.approval_sha256)
+            or (not resumed and (approved.get("plan_sha256") != args.sha256
+                or approved["expires_at_ms"] <= int(time.time() * 1000)))):
+        raise ValueError("The node removal does not match its passkey approval.")
+    with tempfile.TemporaryDirectory(prefix="paperplanes-node-removal-") as scratch:
+        saved = Path(scratch) / "approved.tfplan"
+        saved.write_bytes(data)
+        plan = json.loads(terraform("show", "-json", str(saved)))
+        reviewed = fleet_reduction(original, plan)
+        targets = {(row["address"], row["id"]) for row in approved["delete_targets"]}
+        remaining = {(row["address"], row["id"]) for row in reviewed["delete_targets"]}
+        if (reviewed["removed_nodes"] != [approved["node"]]
+                or len(targets) != len(approved["delete_targets"])
+                or (not resumed and targets != remaining)
+                or not remaining <= targets):
+            raise ValueError("The saved plan deletes resources outside the approved node.")
+        state = deployed_state()
+        if (current_backend() != backend_config(original["state"]) or state["lineage"] != approved["state_lineage"]
+                or state["serial"] < approved["state_serial"]
+                or (not resumed and state["serial"] != approved["state_serial"])):
+            raise ValueError("The backend or state version differs from the approved node removal.")
+        if aws(original["region"], "sts", "get-caller-identity")["Account"] != original["account_id"]:
+            raise ValueError("AWS credentials do not match the saved plan account.")
+        if remaining:
+            subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color", str(saved)],
+                           stdout=sys.stderr, check=True)
+        after = deployed_state()
+        if after["lineage"] != state["lineage"] or after["serial"] < state["serial"]:
+            raise ValueError("The node removal state lineage changed.")
+        reduced = plan["variables"]["deployment"]["value"]
+        fleet_instances(reduced, [values for kind, values in state_instances(after) if kind == "aws_instance"])
+        if any(values.get("id") in {value for _, value in targets}
+               for _, values in state_instances(after)):
+            raise ValueError("Terraform still tracks resources for the removed node.")
+        instance = next((value for address, value in targets if address == approved["node"]["address"]), None)
+        if instance:
+            live = aws(original["region"], "ec2", "describe-instances", "--filters", f"Name=instance-id,Values={instance}")
+            if live.get("NextToken") or any(row.get("State", {}).get("Name") != "terminated"
+                    for reservation in live["Reservations"] for row in reservation["Instances"]):
+                raise ValueError("EC2 still reports the removed node.")
+        volumes = aws(original["region"], "ec2", "describe-volumes", "--filters",
+                      f"Name=tag:PaperplanesHost,Values={approved['node']['host_id']}",
+                      f"Name=tag:PaperplanesDeployment,Values={original['name']}")
+        if volumes.get("NextToken") or volumes["Volumes"]:
+            raise ValueError("EC2 still reports disks owned by the removed node.")
+    print(json.dumps({"schema_version": 1, "removed_node": approved["node"]["node_id"],
+                      "state_lineage": after["lineage"], "state_serial": after["serial"]}))
+
+
+def fleet_approval_matches(approved, deployment, nodes):
+    return (approved.get("format") == "paperplanes.fleet.execution.v2" and approved.get("nodes") == nodes
+            and approved.get("deployment_sha256") == deployment_digest(deployment)
+            and (approved.get("aws_account_id"), approved.get("region"), approved.get("installation"))
+            == (deployment["account_id"], deployment["region"], deployment["name"]))
+
+
+def check_fleet_apply(args, plan, deployment, *, resume=False):
+    approved = fleet_approval(args)
+    nodes = fleet_nodes(deployment)
+    if (not fleet_approval_matches(approved, deployment, nodes) or approved.get("action") != "apply"
+            or approved.get("plan_sha256") != args.sha256 or approved.get("delete_targets") != []
+            or approved.get("receipt_sha256") is not None
+            or (approved.get("state_lineage"), approved.get("state_serial")) != (deployment["fleet_identity"], 0)
+            or type(approved.get("expires_at_ms")) is not int or not resume and approved["expires_at_ms"] <= int(time.time() * 1000)
+            or "fleet_active_nodes" in deployment):
+        raise ValueError("The fleet approval does not match the saved initial apply.")
+    planned = [row for row in plan["resource_changes"] if row["mode"] == "managed"
+               and row["change"]["actions"] != ["no-op"]]
+    by_address = {node["address"]: node for node in nodes}
+    launches = [row for row in planned if row["type"] == "aws_instance"]
+    if len(launches) != len(nodes) or {row["address"] for row in launches} != set(by_address) or any(
+            row["change"]["actions"] != ["create"]
+            or row["change"]["after"]["instance_type"] != by_address[row["address"]]["instance_type"] for row in launches):
+        raise ValueError("The approved plan must launch each pinned fleet node once.")
+    if approved.get("changes") != [{"address": row["address"], "action": row["change"]["actions"][0]} for row in planned]:
+        raise ValueError("The fleet approval's infrastructure changes differ from the saved plan.")
+    return approved
+
+
+def check_fleet_destroy(args, plan, deployment, receipt):
+    approved = fleet_approval(args)
+    nodes = fleet_nodes(deployment)
+    original_nodes = fleet_nodes({key: value for key, value in deployment.items() if key != "fleet_active_nodes"})
+    if (not fleet_approval_matches(approved, deployment, original_nodes) or approved.get("action") != "teardown"
+            or approved.get("receipt_sha256") != args.receipt_sha256 or receipt.get("schema_version") != 3
+            or (approved.get("state_lineage"), approved.get("state_serial")) != (receipt["lineage"], receipt["serial"])):
+        raise ValueError("The fleet removal approval does not match its original receipt.")
+    by_key = {node["node_id"]: node for node in nodes}
+    expected = {}
+    for key, runtime in receipt["nodes"].items():
+        node = by_key.get(key)
+        if not node or runtime["host_id"] != node["host_id"] or runtime["hostname"] != node["hostname"]:
+            raise ValueError("The cleanup receipt contains a node outside the approved fleet.")
+        expected[node["address"]] = runtime["instance_id"]
+    targets = {row["address"]: row["id"] for row in approved["delete_targets"]}
+    if len(targets) != len(approved["delete_targets"]) or any(targets.get(address) != instance for address, instance in expected.items()):
+        raise ValueError("The approval must identify every instance in the original fleet cleanup receipt.")
+    for row in plan["resource_changes"]:
+        if row["mode"] != "managed" or row["change"]["actions"] == ["no-op"]:
+            continue
+        address = row["address"]
+        instance = row["change"].get("before") or {}
+        if (row["change"]["actions"] != ["delete"] or not isinstance(instance.get("id"), str) or targets.get(address) != instance["id"]
+                or row["type"] == "aws_instance" and expected.get(address) != instance.get("id")):
+            raise ValueError("The residual destroy exceeds the original approved fleet inventory.")
 
 
 def apply_approved(args):
@@ -325,8 +505,15 @@ def apply_approved(args):
         plan_path.write_bytes(data)
         plan = json.loads(terraform("show", "-json", str(plan_path)))
         deployment = plan["variables"]["deployment"]["value"]
-        if deployment.get("contract_version") != 1 or plan.get("errored") or not plan.get("complete"):
-            raise ValueError("Expected a complete, successful contract v1 plan.")
+        version = deployment.get("contract_version")
+        if version not in (1, 2) or plan.get("errored") or not plan.get("complete"):
+            raise ValueError("Expected a complete, successful guided plan.")
+        fleet = None
+        if version == 2:
+            if before is None:
+                fleet = check_fleet_apply(args, plan, deployment)
+            else:
+                check_fleet_destroy(args, plan, deployment, before)
         expected_backend = backend_config(deployment["state"])
         if current_backend() != expected_backend:
             raise ValueError("The saved plan and initialized state backend differ.")
@@ -348,11 +535,16 @@ def apply_approved(args):
             if state["serial"] > before["serial"] and not state_instances(state):
                 verify_empty(args, before)
                 return
-            if state["serial"] != before["serial"]:
+            if state["serial"] < before["serial"] or (version == 1 and state["serial"] != before["serial"]):
                 raise ValueError("State changed since receipt capture. Reconcile before approving another delete.")
             # Terraform itself rejects stale plans under the backend lock.
         elif any("delete" in actions for actions in changes):
             raise ValueError("Any deletion or replacement requires the separate destructive approval path.")
+        if fleet is not None:
+            state = deployed_state()
+            lineage = state["lineage"] or None
+            if (lineage, state["serial"]) != (fleet.get("state_lineage"), fleet["state_serial"]):
+                raise ValueError("The runtime state changed after the fleet approval was prepared.")
         # Stdout is reserved for the bounded result.
         subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color",
                         str(plan_path)], stdout=sys.stderr, check=True)
@@ -360,6 +552,37 @@ def apply_approved(args):
         verify_empty(args, before)
     else:
         print(json.dumps({"schema_version": 1, "plan_sha256": args.sha256, "applied": True}))
+
+
+def apply_fleet_retry(args):
+    if read_json(args.dispatch) != args.approval_sha256:
+        raise ValueError("A retry requires the original dispatched fleet approval.")
+    with tempfile.TemporaryDirectory(prefix="paperplanes-approved-retry-") as scratch:
+        original_path, retry_path = (Path(scratch) / name for name in ("original.tfplan", "retry.tfplan"))
+        for path, source, expected in ((original_path, args.original, args.original_sha256),
+                                       (retry_path, args.plan, args.sha256)):
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError("The fleet retry plans do not match their supplied fingerprints.")
+            path.write_bytes(data)
+        original = json.loads(terraform("show", "-json", str(original_path)))
+        retry = json.loads(terraform("show", "-json", str(retry_path)))
+        deployment = original["variables"]["deployment"]["value"]
+        approval = check_fleet_apply(argparse.Namespace(**{**vars(args), "sha256": args.original_sha256}),
+                                     original, deployment, resume=True)
+        pending = fleet_retry(original, retry, active_nodes=getattr(args, "active_node", None))
+        if not pending or any(node["replaces"] is not None for node in pending):
+            raise ValueError("This retry requires missing instances. A tainted instance must be fenced and verified absent first.")
+        state = deployed_state()
+        if (current_backend() != backend_config(deployment["state"])
+                or state["lineage"] != approval["state_lineage"]
+                or state["serial"] < approval["state_serial"]):
+            raise ValueError("The runtime backend or state lineage no longer matches the original fleet approval.")
+        if aws(deployment["region"], "sts", "get-caller-identity")["Account"] != deployment["account_id"]:
+            raise ValueError("AWS credentials do not match the saved fleet account.")
+        subprocess.run(["terraform", "apply", "-input=false", "-lock-timeout=5m", "-no-color", str(retry_path)],
+                       stdout=sys.stderr, check=True)
+    print(json.dumps({"schema_version": 1, "plan_sha256": args.sha256, "applied": True, "nodes": pending}))
 
 
 
@@ -444,7 +667,8 @@ def receipt(args):
     resources = state_instances(state)
     hosts = [values for kind, values in resources if kind == "aws_instance"]
     region, account, name = (deployment[key] for key in ("region", "account_id", "name"))
-    guided = deployment.get("contract_version") == 1
+    version = deployment.get("contract_version")
+    guided = version in (1, 2)
     if guided:
         identity = aws(region, "sts", "get-caller-identity")
         if identity["Account"] != account:
@@ -453,14 +677,20 @@ def receipt(args):
         tagged = [values["tags"] for _, values in resources if "tags" in values]
         if not tagged or any(tags.get(TAG) != name or tags.get("ppr.owner") != deployment["owner"] for tags in tagged):
             raise ValueError("The Terraform state does not have this installation's ownership tags.")
-    if len(hosts) > 1 or (not hosts and not guided):
-        raise ValueError("Expected at most one host owned by this installation.")
-    host = next(iter(hosts), None)
-    if host:
-        arn = host["arn"].split(":", 5)
-        partition = arn[1]
-        if host["tags"][TAG] != name or arn[2:] != ["ec2", region, account, f"instance/{host['id']}"]:
-            raise ValueError("The deployed instance does not match the manifest.")
+    if version == 2:
+        nodes = fleet_instances(deployment, hosts)
+        tainted = fleet_instances(deployment, [instance["attributes"] for resource in state["resources"]
+            if resource["mode"] == "managed" and resource["type"] == "aws_instance"
+            for instance in resource["instances"] if instance.get("status") == "tainted"])
+    else:
+        if len(hosts) > 1 or (not hosts and not guided):
+            raise ValueError("Expected at most one host owned by this installation.")
+        host = next(iter(hosts), None)
+        if host:
+            arn = host["arn"].split(":", 5)
+            partition = arn[1]
+            if host["tags"][TAG] != name or arn[2:] != ["ec2", region, account, f"instance/{host['id']}"]:
+                raise ValueError("The deployed instance does not match the manifest.")
     records = [
         {key: values[key] for key in ("zone_id", "fqdn", "type")}
         for kind, values in resources if kind == "aws_route53_record"
@@ -469,11 +699,12 @@ def receipt(args):
     for kind, values in resources:
         if kind not in NON_OBJECT_RESOURCES:
             ids.setdefault(kind, []).append(values["key_pair_id"] if kind == "aws_key_pair" else values["id"])
-    if host:
+    if hosts:
         ids["aws_ebs_volume"] = [
-            block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
+            block["volume_id"] for instance in hosts
+            for key in ("root_block_device", "ebs_block_device") for block in instance[key]
         ]
-        ids["aws_network_interface"] = [host["primary_network_interface_id"]]
+        ids["aws_network_interface"] = [instance["primary_network_interface_id"] for instance in hosts]
     certificate = deployment["endpoint"].get("public_certificate_arn")
     if certificate:
         attached = {values["certificate_arn"] for kind, values in resources if kind == "aws_lb_listener"}
@@ -483,8 +714,9 @@ def receipt(args):
         if certificate not in certificates:
             certificates.append(certificate)
     print(json.dumps({
-        "schema_version": 2, "name": deployment["name"], "region": region,
-        "account_id": account, "partition": partition, "instance_id": host["id"] if host else None,
+        "schema_version": 3 if version == 2 else 2, "name": deployment["name"], "region": region,
+        "account_id": account, "partition": partition,
+        **({"nodes": nodes, "tainted_nodes": sorted(tainted)} if version == 2 else {"instance_id": host["id"] if host else None}),
         "backend": backend, "lineage": state["lineage"], "serial": state["serial"],
         "records": records, "ids": ids,
     }, indent=2))
@@ -509,7 +741,7 @@ def certificate_exists(region, arn):
 def verify_empty(args, before=None):
     if before is None:
         before = read_json(args.receipt)
-    if before.get("schema_version") != 2 or current_backend() != before["backend"]:
+    if before.get("schema_version") not in (2, 3) or current_backend() != before["backend"]:
         raise ValueError("The cleanup receipt does not match the current state backend.")
     state = deployed_state()
     if state["lineage"] != before["lineage"] or state["serial"] <= before["serial"]:
@@ -570,7 +802,9 @@ def verify_empty(args, before=None):
         rows = aws(region, "ec2", "describe-security-group-rules", "--filters", query)["SecurityGroupRules"]
         remaining.update(row["SecurityGroupRuleId"] for row in rows)
     spot_filters = [tag_filter]
-    if before["instance_id"]:
+    if before["schema_version"] == 3 and (instances := before["ids"].get("aws_instance")):
+        spot_filters.append(f"Name=instance-id,Values={','.join(instances)}")
+    elif before.get("instance_id"):
         spot_filters.append(f"Name=instance-id,Values={before['instance_id']}")
     for query in spot_filters:
         spot = aws(region, "ec2", "describe-spot-instance-requests", "--filters", query, "Name=state,Values=open,active")
@@ -640,7 +874,7 @@ def verify_empty(args, before=None):
 
 def verify_backend_removed(args):
     before = read_json(args.receipt)
-    if before.get("schema_version") != 2:
+    if before.get("schema_version") not in (2, 3):
         raise ValueError("Expected a teardown receipt with a recorded backend.")
     backend = before["backend"]
     region, bucket = (backend[key] for key in ("region", "bucket"))
@@ -669,7 +903,7 @@ def provisioning_policy(args):
     managed_resources = None
     if args.receipt:
         before = read_json(args.receipt)
-        if (before.get("schema_version") != 2 or
+        if (before.get("schema_version") != (3 if deployment.get("contract_version") == 2 else 2) or
                 any(before[key] != deployment[key] for key in ("name", "account_id", "region")) or
                 before["backend"] != backend_config(deployment["state"]) or
                 not isinstance(before.get("ids"), dict)):
@@ -707,10 +941,41 @@ def main():
             subparser.add_argument("--phase", choices=("provision", "teardown"),
                                    help="With a receipt, defaults to teardown. Use provision to refresh the apply policy.")
         subparser.set_defaults(handler=handler)
+    retry = subcommands.add_parser("review-fleet-retry")
+    retry.add_argument("approved", type=Path)
+    retry.add_argument("retry", type=Path)
+    retry.add_argument("--approved-sha256", required=True)
+    retry.add_argument("--retry-sha256", required=True)
+    retry.add_argument("--active-node", action="append", help="A surviving node from the verified fleet membership.")
+    retry.set_defaults(handler=review_fleet_retry)
+    reduction = subcommands.add_parser("review-fleet-reduction")
+    reduction.add_argument("before", type=Path)
+    reduction.add_argument("plan", type=Path)
+    reduction.set_defaults(handler=review_fleet_reduction)
+    remove_node = subcommands.add_parser("apply-fleet-reduction")
+    remove_node.add_argument("before", type=Path)
+    remove_node.add_argument("plan", type=Path)
+    remove_node.add_argument("--sha256", required=True)
+    remove_node.add_argument("--approval-manifest", type=Path, required=True)
+    remove_node.add_argument("--approval-sha256", required=True)
+    remove_node.add_argument("--dispatch", type=Path, help="The original dispatch receipt for a residual plan.")
+    remove_node.set_defaults(handler=apply_fleet_reduction)
+    retry_apply = subcommands.add_parser("apply-fleet-retry")
+    retry_apply.add_argument("original", type=Path)
+    retry_apply.add_argument("plan", type=Path)
+    retry_apply.add_argument("--original-sha256", required=True)
+    retry_apply.add_argument("--sha256", required=True)
+    retry_apply.add_argument("--active-node", action="append", help="A surviving node from the verified fleet membership.")
+    retry_apply.add_argument("--approval-manifest", type=Path, required=True)
+    retry_apply.add_argument("--approval-sha256", required=True)
+    retry_apply.add_argument("--dispatch", type=Path, required=True, help="The controller's durable original dispatch receipt.")
+    retry_apply.set_defaults(handler=apply_fleet_retry)
     for action in ("apply-approved", "destroy"):
         subparser = subcommands.add_parser(action)
         subparser.add_argument("plan", type=Path)
         subparser.add_argument("--sha256", required=True, help="SHA-256 from the approved saved plan summary.")
+        subparser.add_argument("--approval-manifest", type=Path, help="The exact approved manifest for contract v2.")
+        subparser.add_argument("--approval-sha256", help="SHA-256 of the approved fleet manifest.")
         subparser.set_defaults(handler=apply_approved, receipt=None)
         if action == "destroy":
             subparser.add_argument("--receipt", type=Path, required=True)

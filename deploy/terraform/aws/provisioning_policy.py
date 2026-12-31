@@ -33,7 +33,8 @@ def policies(deployment, *, managed_resources=None, phase=None):
     state, endpoint = (deployment[key] for key in ("state", "endpoint"))
     public = endpoint["mode"] == "public"
     spot = deployment.get("purchase") == "spot"
-    guided = deployment.get("contract_version") == 1
+    fleet = deployment.get("contract_version") == 2
+    guided = deployment.get("contract_version") in (1, 2)
     existing = deployment.get("existing_network")
     zone = endpoint.get("public_zone_id" if public else "private_zone_id")
     managed_zone = guided and not public and zone is None
@@ -54,6 +55,12 @@ def policies(deployment, *, managed_resources=None, phase=None):
     )
     if not all(isinstance(value, str) and re.fullmatch(pattern, value) for value, pattern in fields):
         raise ValueError("The policy inputs must be literal AWS identifiers and a lowercase hostname.")
+    nodes = []
+    if fleet:
+        from fleet_contract import fleet_nodes
+
+        nodes = fleet_nodes({**deployment, "fleet_active_nodes": None})
+    hostnames = [node["hostname"] for node in nodes] if fleet else [endpoint["hostname"]]
     partition = "aws-cn" if region.startswith("cn-") else "aws-us-gov" if region.startswith("us-gov-") else "aws"
     role = f"arn:{partition}:iam::{account}:role/{name}-runtime"
     boundary = f"arn:{partition}:iam::{account}:policy/{name}-runtime-boundary"
@@ -128,15 +135,15 @@ def policies(deployment, *, managed_resources=None, phase=None):
                 allow(runner, "route53:ChangeTagsForResource", zone_arn)
             else:
                 allow(runner, "route53:DeleteHostedZone", zone_arn)
-        records = [("A", endpoint["hostname"])]
+        records = [("A", hostnames)]
         if public:
-            records.append(("CNAME", f"_*.{endpoint['hostname']}"))
-        for record_type, name_pattern in records:
+            records.append(("CNAME", [f"_*.{hostname}" for hostname in hostnames]))
+        for record_type, name_patterns in records:
             condition = {
-                "ForAllValues:StringLike": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": [name_pattern]},
+                "ForAllValues:StringLike": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": name_patterns},
                 "ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsRecordTypes": [record_type]},
             }
-            if managed_zone:
+            if managed_zone or fleet:
                 record_action = "CREATE" if phase == "provision" else "DELETE"
                 condition["ForAllValues:StringEquals"]["route53:ChangeResourceRecordSetsActions"] = [record_action]
                 condition["Null"] = {key: "false" for operator in condition.values() for key in operator}
@@ -156,7 +163,13 @@ def policies(deployment, *, managed_resources=None, phase=None):
                    "iam:TagInstanceProfile"], profile)
     allow(runner, ["iam:ListRoles", "iam:ListInstanceProfiles", "tag:GetResources"], "*")
     allow(runner, ["ec2:Describe*"], "*", {"StringEquals": {"aws:RequestedRegion": region}})
-    allow(runner, "ec2:RunInstances", [f"{ec2}:instance/*", f"{ec2}:volume/*"], new_tags)
+    if fleet:
+        allow(runner, "ec2:RunInstances", f"{ec2}:instance/*", {
+            "StringEquals": {**new_tags["StringEquals"], "ec2:InstanceType": sorted({node["instance_type"] for node in nodes})},
+        })
+        allow(runner, "ec2:RunInstances", f"{ec2}:volume/*", new_tags)
+    else:
+        allow(runner, "ec2:RunInstances", [f"{ec2}:instance/*", f"{ec2}:volume/*"], new_tags)
     allow(runner, "ec2:RunInstances", [
         f"arn:{partition}:ec2:{region}::image/{deployment['ami_id']}", f"{ec2}:network-interface/*",
     ])
@@ -238,7 +251,7 @@ def policies(deployment, *, managed_resources=None, phase=None):
                 allow(public_endpoint, "acm:RequestCertificate", "*", {
                     "StringEquals": {**tags, "aws:RequestedRegion": region, "acm:ValidationMethod": "DNS"},
                     "StringEqualsIfExists": {"acm:Export": "DISABLED"},
-                    "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]], "aws:TagKeys": tag_keys},
+                    "ForAllValues:StringEquals": {"acm:DomainNames": hostnames, "aws:TagKeys": tag_keys},
                     "Null": {"acm:DomainNames": "false", "acm:CertificateAuthority": "true"},
                 })
                 # ACM uses this dependent action to tag a certificate whose
@@ -256,18 +269,20 @@ def policies(deployment, *, managed_resources=None, phase=None):
             if not isinstance(acm, str) or not re.fullmatch(acm_pattern, acm):
                 raise ValueError("Supply the approved ACM certificate ARN in this AWS account and region.")
             allow(public_endpoint, "acm:DescribeCertificate", acm)
-        alb, group, listener, rule = [
+        alb, listener, rule = [
             f"{elb}:{kind}/{name}-data/*"
-            for kind in ("loadbalancer/app", "targetgroup", "listener/app", "listener-rule/app")
+            for kind in ("loadbalancer/app", "listener/app", "listener-rule/app")
         ]
+        groups = [f"{elb}:targetgroup/{name}-{node['node_id']}/*" for node in nodes] if fleet else [f"{elb}:targetgroup/{name}-data/*"]
+        group_scope = groups if fleet else groups[0]
         child_tags = {"StringEquals": {**new_tags["StringEquals"], **existing_tags["StringEquals"]}}
         allow(public_endpoint, "elasticloadbalancing:Describe*", "*",
               {"StringEquals": {"aws:RequestedRegion": region}})
         allow(public_endpoint, "elasticloadbalancing:CreateLoadBalancer", alb, new_tags)
-        allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", group, new_tags)
+        allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", group_scope, new_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateListener", alb, child_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateRule", listener, child_tags)
-        allow(public_endpoint, "elasticloadbalancing:AddTags", [alb, group, listener, rule], {
+        allow(public_endpoint, "elasticloadbalancing:AddTags", [alb, *groups, listener, rule], {
             "StringEquals": {**new_tags["StringEquals"], "elasticloadbalancing:CreateAction": [
                 "CreateLoadBalancer", "CreateTargetGroup", "CreateListener", "CreateRule",
             ]},
@@ -276,7 +291,7 @@ def policies(deployment, *, managed_resources=None, phase=None):
             "DeleteLoadBalancer", "ModifyLoadBalancerAttributes", "SetSecurityGroups", "SetSubnets",
             "DeleteTargetGroup", "ModifyTargetGroupAttributes", "ModifyTargetGroup", "RegisterTargets",
             "DeregisterTargets", "DeleteListener", "ModifyListener", "DeleteRule", "ModifyRule",
-        )], [alb, group, listener, rule], existing_tags)
+        )], [alb, *groups, listener, rule], existing_tags)
     rendered = {
         "provisioner": {"Version": "2012-10-17", "Statement": runner},
         "public_endpoint": {"Version": "2012-10-17", "Statement": public_endpoint},

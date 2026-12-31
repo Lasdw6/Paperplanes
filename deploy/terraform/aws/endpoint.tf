@@ -33,7 +33,7 @@ resource "aws_route53_record" "private" {
   name    = local.hostname
   type    = "A"
   ttl     = 60
-  records = [aws_instance.host.private_ip]
+  records = [aws_instance.host[0].private_ip]
 
   lifecycle {
     precondition {
@@ -101,18 +101,22 @@ resource "aws_vpc_security_group_egress_rule" "host_to_alb" {
 locals {
   create_certificate = local.public && var.deployment.endpoint.public_certificate_arn == null
   certificate_arn    = local.create_certificate ? aws_acm_certificate.public[0].arn : var.deployment.endpoint.public_certificate_arn
+  certificate_options = local.create_certificate ? {
+    for record in aws_acm_certificate.public[0].domain_validation_options : record.domain_name => record
+  } : {}
   validation_record = !local.public ? null : local.create_certificate ? {
-    name  = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_name
-    type  = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_type
-    value = one(aws_acm_certificate.public[0].domain_validation_options).resource_record_value
+    name  = local.certificate_options[local.hostname].resource_record_name
+    type  = local.certificate_options[local.hostname].resource_record_type
+    value = local.certificate_options[local.hostname].resource_record_value
   } : data.external.public_certificate[0].result
 }
 
 resource "aws_acm_certificate" "public" {
-  count             = local.create_certificate ? 1 : 0
-  domain_name       = local.hostname
-  validation_method = "DNS"
-  tags              = local.tags
+  count                     = local.create_certificate ? 1 : 0
+  domain_name               = local.hostname
+  subject_alternative_names = [for key in keys(var.deployment.additional_nodes) : local.fleet_nodes[key].hostname]
+  validation_method         = "DNS"
+  tags                      = local.tags
 }
 
 data "external" "public_certificate" {
@@ -156,9 +160,12 @@ resource "aws_route53_record" "validation" {
 }
 
 resource "aws_acm_certificate_validation" "public" {
-  count                   = local.public ? 1 : 0
-  certificate_arn         = local.certificate_arn
-  validation_record_fqdns = [aws_route53_record.validation[0].fqdn]
+  count           = local.public ? 1 : 0
+  certificate_arn = local.certificate_arn
+  validation_record_fqdns = concat(
+    [aws_route53_record.validation[0].fqdn],
+    [for record in aws_route53_record.node_validation : record.fqdn]
+  )
 }
 
 resource "aws_lb" "public" {
@@ -186,7 +193,7 @@ resource "aws_lb" "public" {
 }
 
 resource "aws_lb_target_group" "host" {
-  count    = local.public ? 1 : 0
+  count    = local.public && !local.fleet ? 1 : 0
   name     = "${local.name}-data"
   vpc_id   = local.vpc_id
   port     = 8083
@@ -203,9 +210,9 @@ resource "aws_lb_target_group" "host" {
 }
 
 resource "aws_lb_target_group_attachment" "host" {
-  count            = local.public ? 1 : 0
+  count            = local.public && !local.fleet ? 1 : 0
   target_group_arn = aws_lb_target_group.host[0].arn
-  target_id        = aws_instance.host.id
+  target_id        = aws_instance.host[0].id
 }
 
 resource "aws_lb_listener" "https" {
@@ -252,7 +259,7 @@ resource "aws_lb_listener_rule" "block_sandbox_egress" {
 }
 
 resource "aws_lb_listener_rule" "data" {
-  count        = local.public ? 1 : 0
+  count        = local.public && !local.fleet ? 1 : 0
   listener_arn = aws_lb_listener.https[0].arn
   priority     = 10
 
@@ -276,7 +283,7 @@ resource "aws_lb_listener_rule" "data" {
 }
 
 resource "aws_route53_record" "public" {
-  count   = local.public ? 1 : 0
+  count   = local.public && !local.fleet ? 1 : 0
   zone_id = var.deployment.endpoint.public_zone_id
   name    = local.hostname
   type    = "A"
