@@ -15,6 +15,9 @@ installed_base_matches() {
 }
 [[ $EUID == 0 && $# == 2 && $1 == --approved && $2 == --enrollment-revoked ]] ||
     die 'Obtain human teardown approval and revoke the host enrollment in Settings before uninstalling.'
+for record in /var/lib/pilot-assess-install/{baseline,runtime-ownership}.json; do
+    [[ ! -e "$record" ]] || die 'This is a data center install. Remove it from the Console, or with pilot datacenter-remove.'
+done
 
 data=/var/lib/paperplanes
 config=/etc/paperplanes
