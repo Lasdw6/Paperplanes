@@ -5,6 +5,8 @@
 - A hosted wake order no longer fails with `conflict` when it arrives during the short
   backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
   is still busy, it answers `lifecycle_busy` with `Retry-After`.
+- The log says why a requested sleep was refused: CPU or disk use, a background
+  process or an open connection.
 - A restore that never finished, and that the control plane then moved to another
   server, no longer counts toward this server's sandbox limit. Its disk still counts
   until the sandbox is deleted. Before, its place stayed taken, also after a restart.
