@@ -575,6 +575,10 @@ directory, check for duplicates with
 `jq -r .id "$profiles_dir"/*.json | sort | uniq -d`. Remove or rename
 any duplicate it prints.
 
+After upgrading to `v0.1.0-alpha.28`, recreate sandboxes made before it if they
+run AI or heavy maths software on an Intel processor with AMX. Such software can
+silently get wrong results in them. New sandboxes are not affected.
+
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
   `v0.1.0-alpha.27`. Alpha.11 lacks the live reattach manifest. Also drain
   for incompatible releases, hosted runtimes, or changes to units, host

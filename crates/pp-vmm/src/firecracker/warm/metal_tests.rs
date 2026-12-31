@@ -1,4 +1,5 @@
 mod admission;
+mod amx;
 mod copy;
 mod crowd;
 mod disk_sleep;
