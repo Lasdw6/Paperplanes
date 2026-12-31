@@ -1096,6 +1096,16 @@ fn guest_wake_attempts_zero(attempts: &u8) -> bool {
 }
 
 impl Journal {
+    fn count_disk_start(&mut self, now: u64) {
+        self.cold_attempts = self.cold_attempts.saturating_add(1);
+        self.rest_after_disk_start(now);
+    }
+
+    fn rest_after_disk_start(&mut self, now: u64) {
+        let pause = pause_after_disk_starts(self.cold_attempts).as_millis() as u64;
+        self.retry_cold_at_ms = now.saturating_add(pause);
+    }
+
     fn resumes_checkpoint(&self) -> bool {
         self.phase == Phase::Waking && self.resume_checkpoint && self.memory_bytes != 0
     }
@@ -2519,23 +2529,45 @@ fn verified_snapshot(
     Ok(valid)
 }
 
+/// After this many quick tries the pauses get long.
+const QUICK_DISK_STARTS: u8 = 3;
+
+/// How long a hosted sandbox rests after `attempts` failed starts from disk. It is
+/// never given up: a busy server can be too slow for a while.
+fn pause_after_disk_starts(attempts: u8) -> Duration {
+    Duration::from_secs(match attempts {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 60,
+        4 => 2 * 60,
+        5 => 5 * 60,
+        _ => 15 * 60,
+    })
+}
+
+/// Whether a wake from disk starts the count again, or an error while the sandbox rests.
 fn reset_cold_retry(
     attempts: u8,
     retry_at: u64,
     now: u64,
     management: bool,
 ) -> Result<bool, VmmError> {
-    if attempts >= 3 {
-        return if management {
-            Ok(true)
-        } else {
-            Err(VmmError::ColdWakeExhausted)
-        };
+    let resting = attempts >= QUICK_DISK_STARTS;
+    if resting && management {
+        return Ok(true);
     }
-    if retry_at > now {
-        return Err(VmmError::SleepBusy);
+    // A pause cannot be longer than the last one that was set. If it is, the clock
+    // was set back.
+    let left = Duration::from_millis(retry_at.saturating_sub(now));
+    if left.is_zero() || left > pause_after_disk_starts(attempts) {
+        return Ok(false);
     }
-    Ok(false)
+    Err(if resting {
+        VmmError::DiskStartResting { left }
+    } else {
+        VmmError::SleepBusy
+    })
 }
 
 /// Hands out the wake slots in the order in which sandboxes first asked.
@@ -4270,7 +4302,8 @@ impl Firecracker {
             Phase::Loading
         } else {
             if hosted {
-                journal.cold_attempts += 1;
+                // Saved before the start, so a node that dies here counts it too.
+                journal.count_disk_start(now);
             }
             // A partially started disk boot may change the writable drive.
             journal.invalidate_backup_epoch(now);
@@ -4397,16 +4430,17 @@ impl Firecracker {
                     .map_err(driver_error)?;
             } else {
                 if hosted && !memory_restored {
-                    journal.retry_cold_at_ms = crate::unix_millis()?
-                        .saturating_add(1000 * (1 << journal.cold_attempts.saturating_sub(1)));
+                    journal.rest_after_disk_start(crate::unix_millis()?);
                 }
                 self.fail_sleep(&vm, &mut journal, RemoveCheckpoint::Incomplete)
                     .map_err(driver_error)?;
             }
             if hosted && !memory_restored {
                 tracing::warn!(sandbox = %id, %error, attempts = journal.cold_attempts, "hosted disk start failed");
-                return Err(if journal.cold_attempts >= 3 {
-                    VmmError::ColdWakeExhausted
+                return Err(if journal.cold_attempts >= QUICK_DISK_STARTS {
+                    VmmError::DiskStartResting {
+                        left: pause_after_disk_starts(journal.cold_attempts),
+                    }
                 } else {
                     VmmError::SleepBusy
                 });
@@ -5244,17 +5278,30 @@ mod tests {
     }
 
     #[test]
-    fn only_management_can_restart_an_exhausted_cold_wake() {
-        assert!(matches!(
-            reset_cold_retry(3, 100, 100, false),
-            Err(VmmError::ColdWakeExhausted)
-        ));
-        assert!(reset_cold_retry(3, 100, 100, true).unwrap());
-        assert!(matches!(
-            reset_cold_retry(2, 101, 100, false),
-            Err(VmmError::SleepBusy)
-        ));
-        assert!(!reset_cold_retry(2, 100, 100, false).unwrap());
+    fn failed_disk_starts_rest_longer_each_time_and_never_end() {
+        let rest = |attempts, retry_at, now| reset_cold_retry(attempts, retry_at, now, false);
+        let mut now = 1_000_000;
+        for (attempts, seconds) in [(3, 60), (4, 120), (5, 300), (6, 900), (7, 900), (255, 900)] {
+            let retry_at = now + seconds * 1000;
+            assert!(matches!(
+                rest(attempts, retry_at, now + 1000),
+                Err(VmmError::DiskStartResting { left }) if left.as_secs() == seconds - 1
+            ));
+            assert!(!rest(attempts, retry_at, retry_at).unwrap());
+            // Someone who asks for the wake does not have to wait.
+            assert!(reset_cold_retry(attempts, retry_at, now, true).unwrap());
+            now = retry_at;
+        }
+        // The first tries follow quickly, also for that caller.
+        for management in [false, true] {
+            assert!(matches!(
+                reset_cold_retry(2, 1100, 100, management),
+                Err(VmmError::SleepBusy)
+            ));
+            assert!(!reset_cold_retry(2, 100, 100, management).unwrap());
+        }
+        // A clock that was set back does not hold a sandbox for longer.
+        assert!(!rest(3, now, 0).unwrap());
     }
 
     #[test]

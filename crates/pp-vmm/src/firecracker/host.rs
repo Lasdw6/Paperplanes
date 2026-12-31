@@ -877,6 +877,24 @@ mod tests {
     }
 
     #[test]
+    fn a_large_template_has_enough_time_on_a_server_without_disk_limits() {
+        let mut resources = pp_profile::built_in_profiles().unwrap()[0]
+            .resources
+            .clone();
+        resources.memory_mb = NonZeroU32::new(4096).unwrap();
+        let mut budget = disk_budget();
+        // The 500 MiB/s that such a server assumes for its budget say nothing about its disk.
+        for peak in [None, NonZeroU32::new(500)] {
+            budget.peak_mib_per_sec = peak;
+            let speed = budget.save_limit(&resources);
+            assert_eq!(speed.get(), 125);
+            // 33 seconds at that speed, twice, and ten more.
+            let limit = super::super::snapshot_timeout(4096, speed);
+            assert_eq!(limit, Duration::from_secs(76));
+        }
+    }
+
+    #[test]
     fn launch_credit_grants_share_a_single_budget_and_replenish_slowly() {
         let budget = disk_budget();
         let now = Instant::now();

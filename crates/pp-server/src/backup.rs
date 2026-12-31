@@ -1726,7 +1726,10 @@ impl BackupService {
         placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
-        let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
+        let _permit = self
+            .transfer
+            .try_acquire()
+            .map_err(|_| RestoreError::NotStarted)?;
         let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check, placement);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
@@ -1753,8 +1756,13 @@ impl BackupService {
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
-        let mut guard =
-            handle.block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))?;
+        let mut guard = handle
+            .block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))
+            .map_err(|error| match error {
+                // The store registered nothing, for example during a cleanup.
+                BackupError::Busy => RestoreError::NotStarted,
+                error => error.into(),
+            })?;
         let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = match placement {
@@ -1970,6 +1978,8 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
 
 #[derive(Debug)]
 pub(crate) enum RestoreError {
+    /// Another transfer has the slot. No download, disk or reservation exists yet.
+    NotStarted,
     DiskSizeMismatch,
     NewerPlacementSnapshot(Uuid),
     UnreadablePlacementSnapshot(Uuid),

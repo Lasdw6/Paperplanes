@@ -241,9 +241,17 @@ A hosted VM still stops if its node loses lease ownership. If the guest
 does not acknowledge wake, the runtime keeps the restored VM and retries.
 Once three tries have failed, a wake that accepts memory loss stops the VM and
 returns a retryable error, and the next one starts from disk. Without that
-consent, the VM stays and later wakes keep trying. Hosted disk boots retry up
-to three times with growing delays. An explicit management wake can start a new attempt
-after those retries are exhausted. A cold boot increments `boot`. Data
+consent, the VM stays and later wakes keep trying.
+
+A hosted sandbox that cannot start from disk gets three quick tries, one and two
+seconds apart. After that it rests, and the first request after each rest starts
+one more try. The rests last 1, 2 and 5 minutes, then always 15. Until the next
+try, requests get a 503 with `x-paperplanes-queue-reason: disk_start_failed`, and
+`Retry-After` says how long that is. Nothing starts without a request, and the
+disk stays as it is. An explicit management wake starts a new round at once. A
+successful start ends the count, and a node restart does not.
+
+A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
 for that boot. A request waiting for wake can hold for up to 30 seconds,
 with at most eight holds per sandbox and 64 per host. While sleep is

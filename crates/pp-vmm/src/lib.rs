@@ -309,8 +309,8 @@ pub enum VmmError {
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,
-    #[error("sandbox could not start from disk after three attempts")]
-    ColdWakeExhausted,
+    #[error("sandbox could not start from disk, next try in {} seconds", left.as_secs())]
+    DiskStartResting { left: std::time::Duration },
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
     #[error("sleep checkpoint format or guest protocol is incompatible with this runtime")]
@@ -459,6 +459,11 @@ pub fn hosted_memory_mib(resources: &pp_profile::Resources) -> u64 {
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
+    /// Whether a create can use its image at once. After its start, a node first has
+    /// to read the whole image.
+    fn image_checked(&self, _config: &MachineConfig) -> bool {
+        true
+    }
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
     fn create_checked(
         &self,

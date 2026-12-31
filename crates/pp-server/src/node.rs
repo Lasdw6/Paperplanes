@@ -35,6 +35,8 @@ mod type_internet;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
+// A hosted create waits up to half of this for the first check of its image.
+const IMAGE_CHECK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize, Serialize)]
 struct Envelope<T> {
@@ -257,7 +259,11 @@ pub(crate) enum NodeReply {
     SleepStorageBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
+    // From a node that has not restarted since the update.
     ColdWakeExhausted,
+    DiskStartResting {
+        left_ms: u64,
+    },
     BootConfirmationRequired,
     SleepCheckpointIncompatible,
     Inventory {
@@ -306,6 +312,8 @@ pub(crate) enum NodeReply {
     GuestQueueTimeout,
     VmMissing(Uuid),
     ImageNotInstalled,
+    ImageUnchecked,
+    RestoreNotStarted,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -319,7 +327,8 @@ pub struct NodeClient {
     endpoint: String,
     token: String,
     agent: ureq::Agent,
-    create_window: Duration,
+    #[cfg(test)]
+    first_create_window: std::sync::Mutex<Option<Duration>>,
     #[cfg(target_os = "linux")]
     guest_socket: Option<(std::path::PathBuf, u32)>,
 }
@@ -362,14 +371,23 @@ impl NodeClient {
             endpoint,
             token,
             agent,
-            create_window: NODE_REQUEST_TIMEOUT,
+            #[cfg(test)]
+            first_create_window: Default::default(),
             #[cfg(target_os = "linux")]
             guest_socket: None,
         })
     }
 
+    fn create_window(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(window) = self.first_create_window.lock().unwrap().take() {
+            return window;
+        }
+        NODE_REQUEST_TIMEOUT
+    }
+
     pub(crate) fn create_deadline_us(&self) -> u64 {
-        create_clock_us() + self.create_window.as_micros() as u64
+        create_clock_us() + self.create_window().as_micros() as u64
     }
 
     pub(crate) fn restore_deadline_us(&self) -> u64 {
@@ -381,7 +399,7 @@ impl NodeClient {
     }
 
     pub(crate) fn bounded_create_deadline_us(&self, remaining: Duration) -> u64 {
-        create_clock_us() + remaining.min(self.create_window).as_micros() as u64
+        create_clock_us() + remaining.min(self.create_window()).as_micros() as u64
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
@@ -603,7 +621,12 @@ impl NodeClient {
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
-            NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
+            NodeReply::ColdWakeExhausted => Err(VmmError::DiskStartResting {
+                left: Duration::from_secs(60),
+            }),
+            NodeReply::DiskStartResting { left_ms } => Err(VmmError::DiskStartResting {
+                left: Duration::from_millis(left_ms),
+            }),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::SleepCheckpointIncompatible => Err(VmmError::SleepCheckpointIncompatible),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
@@ -1135,6 +1158,15 @@ async fn handle_node(
                 reply_for(Err(error))
             }
             NodeRequest::RestoreDisk {
+                lease: Some(_),
+                profile,
+                ..
+            } if machine_config(vmm, &profile)
+                .is_ok_and(|config| !wait_for_image(vmm, &config, check)) =>
+            {
+                NodeReply::ImageUnchecked
+            }
+            NodeRequest::RestoreDisk {
                 id,
                 snapshot,
                 hosted,
@@ -1169,6 +1201,12 @@ async fn handle_node(
                         }
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
+                        }
+                        Err(backup::RestoreError::NotStarted) if lease.is_some() => {
+                            NodeReply::RestoreNotStarted
+                        }
+                        Err(backup::RestoreError::NotStarted) => {
+                            NodeReply::Backup(backup::Reply::Error(BackupError::Busy))
                         }
                         Err(backup::RestoreError::Backup(error)) => {
                             NodeReply::Backup(backup::Reply::Error(error))
@@ -1220,7 +1258,9 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
-        Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
+        Err(VmmError::DiskStartResting { left }) => NodeReply::DiskStartResting {
+            left_ms: left.as_millis().try_into().unwrap_or(u64::MAX),
+        },
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::SleepCheckpointIncompatible) => NodeReply::SleepCheckpointIncompatible,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
@@ -1392,9 +1432,12 @@ pub(crate) fn apply(
             let config = machine_config(vmm, &profile)?;
             let warm_profile =
                 matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
-            return Ok(NodeReply::AdmissionCapacity(
-                vmm.admission_capacity(&config, warm_profile)?,
-            ));
+            let checked = vmm.image_checked(&config);
+            let mut report = vmm.admission_capacity(&config, warm_profile)?;
+            if !checked && let Some(report) = &mut report {
+                report.headroom.slots = 0;
+            }
+            return Ok(NodeReply::AdmissionCapacity(report));
         }
         NodeRequest::Inventory => {
             let inventory = vmm.power_inventory()?;
@@ -1441,6 +1484,9 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
+            if lease_seconds.is_some() && !wait_for_image(vmm, &config, check) {
+                return Ok(NodeReply::ImageUnchecked);
+            }
             let started = match profile.start {
                 StartMode::Cold => {
                     vmm.create_checked(id, &config, check)?;
@@ -1587,6 +1633,11 @@ fn start_placement(
             pp_vmm::PlacementPreparation::New => {}
         }
         let launch = (|| -> Result<(), backup::RestoreError> {
+            // A failed placement uses up its generation. Nothing happened yet, so the
+            // same order can come again.
+            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, check) {
+                return Err(BackupError::Busy.into());
+            }
             match source {
                 PlacementSource::Snapshot {
                     id: snapshot,
@@ -1620,9 +1671,11 @@ fn start_placement(
         }
         if matches!(
             launch,
-            Err(backup::RestoreError::Backup(
-                BackupError::Busy | BackupError::Unavailable | BackupError::Capture
-            ) | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
+            Err(backup::RestoreError::NotStarted
+                | backup::RestoreError::Backup(
+                    BackupError::Busy | BackupError::Unavailable | BackupError::Capture
+                )
+                | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
         ) && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;
@@ -1654,6 +1707,22 @@ fn start_placement(
         Ok(stopped)
     })();
     reply_for(result)
+}
+
+/// Whether the image was checked in time. A short check is worth waiting for, but the
+/// answer has to arrive before the caller's deadline, so at most half of that time.
+fn wait_for_image(vmm: &dyn Vmm, config: &MachineConfig, check: CreateCheck<'_>) -> bool {
+    let end = Instant::now()
+        + check
+            .limit(IMAGE_CHECK_WAIT)
+            .map_or(Duration::ZERO, |left| left / 2);
+    while !vmm.image_checked(config) {
+        if Instant::now() >= end || check.check().is_err() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {
@@ -1708,6 +1777,33 @@ mod tests {
                 resource: None,
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_resting_sandbox_says_when_the_next_disk_start_is_allowed() {
+        let resting = |left| {
+            let reply = reply_for(Err(VmmError::DiskStartResting { left }));
+            serde_json::to_value(Envelope::new(reply)).unwrap()
+        };
+        let mut older = resting(Duration::ZERO);
+        older["message"] = serde_json::json!({"result": "cold_wake_exhausted"});
+        for (wire, seconds) in [
+            (resting(Duration::from_millis(59_001)), "60"),
+            (resting(Duration::from_secs(900)), "900"),
+            (resting(Duration::ZERO), "1"),
+            // A node that runs the version before has no pause to tell.
+            (older, "60"),
+        ] {
+            let wire = serde_json::from_value(wire).unwrap();
+            let Err(error) = NodeClient::decode_reply(wire) else {
+                panic!("a failed start was accepted");
+            };
+            let response = axum::response::IntoResponse::into_response(
+                crate::http_error::HttpError::from(crate::runtime::RuntimeError::Driver(error)),
+            );
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], seconds);
+        }
     }
 
     #[tokio::test]

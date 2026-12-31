@@ -1245,7 +1245,8 @@ async fn startup_refills_sixteen_after_a_crash_and_replay_finishes_missing_disks
     let store = open_store(&db).await;
     let started = std::time::Instant::now();
     let app = hosted_router_with_release(store, 16, limit, true).management;
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // The start gives up on the sweep after five seconds.
+    assert!(started.elapsed() < Duration::from_secs(5));
     eprintln!("startup refill sweep: {:?}", started.elapsed());
     let items = disk_inventory(&app, true).await;
     assert_eq!(

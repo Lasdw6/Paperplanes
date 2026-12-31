@@ -78,6 +78,8 @@ pub(crate) struct IdleSleepFixture {
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     busy_wakes: AtomicUsize,
+    /// The server has no room for a sleeping sandbox.
+    pub(crate) full: AtomicBool,
     busy_backups: AtomicUsize,
     retired: Mutex<std::collections::HashSet<Uuid>>,
     waiter: tokio::sync::Notify,
@@ -192,6 +194,8 @@ struct TestVmm {
     fail_delete: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
+    image_unchecked: Arc<AtomicBool>,
+    placement_steps: Option<Arc<Mutex<Vec<&'static str>>>>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
     reattached_paused: Arc<Mutex<Vec<Uuid>>>,
@@ -218,6 +222,8 @@ impl TestVmm {
             missing_browser_image: None,
             capacity_resource: None,
             type_capacity: None,
+            image_unchecked: Arc::default(),
+            placement_steps: None,
             fail_delete: None,
             delete_gate: None,
             fail_template_cleanup: None,
@@ -225,6 +231,17 @@ impl TestVmm {
             warm_pools: Arc::default(),
             reattached_paused: Arc::default(),
         }
+    }
+}
+
+impl TestVmm {
+    fn placement_step(&self, step: &'static str) -> Result<(), VmmError> {
+        let steps = self
+            .placement_steps
+            .as_ref()
+            .ok_or_else(|| VmmError::Driver("placement is unavailable".into()))?;
+        steps.lock().unwrap().push(step);
+        Ok(())
     }
 }
 
@@ -243,6 +260,54 @@ impl Vmm for TestVmm {
             return Err(VmmError::ImageNotInstalled(guest.image_ref.clone()));
         }
         self.driver.prepare_image(guest)
+    }
+
+    fn image_checked(&self, _: &MachineConfig) -> bool {
+        !self.image_unchecked.load(Ordering::Acquire)
+    }
+
+    fn prepare_placement(
+        &self,
+        _: Uuid,
+        _: pp_vmm::PlacementLease,
+        _: bool,
+    ) -> Result<pp_vmm::PlacementPreparation, VmmError> {
+        self.placement_step("prepare")?;
+        Ok(pp_vmm::PlacementPreparation::New)
+    }
+
+    fn retry_placement(&self, _: Uuid, _: u64) -> Result<(), VmmError> {
+        self.placement_step("retry")
+    }
+
+    fn stage_retained_placement(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout), VmmError> {
+        self.placement_step("stage")?;
+        let disk = tempfile::NamedTempFile::new_in(&self.artifacts).map_err(driver_error)?;
+        let layout = pp_vmm::DiskLayout {
+            bytes: 0,
+            base_sha256: None,
+        };
+        Ok((pp_vmm::BackupDisk::from_staged_file(disk), layout))
+    }
+
+    fn boot_placement_disk(
+        &self,
+        _: Uuid,
+        _: &MachineConfig,
+        _: pp_vmm::BackupDisk,
+        _: &pp_vmm::DiskLayout,
+        _: pp_vmm::PlacementLease,
+        _: CreateCheck<'_>,
+    ) -> Result<(), VmmError> {
+        self.placement_step("boot")
+    }
+
+    fn finish_placement(&self, _: Uuid, ready: bool) -> Result<u64, VmmError> {
+        self.placement_step(if ready { "ready" } else { "failed" })?;
+        Ok(1)
     }
 
     fn admission_capacity(
@@ -284,12 +349,12 @@ impl Vmm for TestVmm {
     fn start_checked(&self, id: Uuid, check: CreateCheck<'_>) -> Result<(), VmmError> {
         if self.delay_launch_once.swap(false, Ordering::AcqRel) {
             check.check()?;
-            thread::sleep(Duration::from_millis(350));
+            thread::sleep(FIRST_CREATE_WINDOW + Duration::from_millis(100));
         }
         check.check()?;
         self.start(id)?;
         if self.delay_after_launch_once.swap(false, Ordering::AcqRel) {
-            thread::sleep(Duration::from_millis(350));
+            thread::sleep(FIRST_CREATE_WINDOW + Duration::from_millis(100));
         }
         Ok(())
     }
@@ -555,6 +620,13 @@ impl Vmm for TestVmm {
                 .is_ok()
             {
                 return Err(VmmError::SleepBusy);
+            }
+            if fixture.full.load(Ordering::Acquire) {
+                return Err(VmmError::HostCapacity {
+                    resource: "memory",
+                    limit: 8,
+                    current: 8,
+                });
             }
             let gate = fixture
                 .wake_gate
@@ -2353,6 +2425,9 @@ async fn a_vm_started_during_an_expired_claim_is_cleaned_up_before_ack() {
     check_expired_create(true).await;
 }
 
+// Long enough for a busy machine to reach the launch before it ends.
+const FIRST_CREATE_WINDOW: Duration = Duration::from_secs(4);
+
 async fn check_expired_create(started_before_cleanup: bool) {
     let artifacts = tempfile::tempdir().unwrap();
     let fixture = TestVmm::new(artifacts.path().to_owned());
@@ -2372,8 +2447,9 @@ async fn check_expired_create(started_before_cleanup: bool) {
             labels: Default::default(),
             on_wake: None,
         };
-        let mut node = client(address);
-        node.create_window = Duration::from_millis(250);
+        let mut node = client_with_timeout(address, Duration::from_secs(60));
+        // Only the first create has to run out of time.
+        *node.first_create_window.get_mut().unwrap() = Some(FIRST_CREATE_WINDOW);
         let runtime = Runtime::new(
             Store::in_memory("expire-launch").unwrap(),
             &[profile],
@@ -2726,11 +2802,16 @@ async fn a_hosted_create_that_runs_out_of_time_reports_its_deadline() {
                     .pin_hosted_enrollment("acct", "host", &enrollment.data_origin)
                     .unwrap()
             );
-            let runtime =
-                Runtime::new(store, &[profile], Some(client(address)), NonZeroU32::MIN).unwrap();
+            let runtime = Runtime::new(
+                store,
+                &[profile],
+                Some(client_with_timeout(address, Duration::from_secs(60))),
+                NonZeroU32::MIN,
+            )
+            .unwrap();
             // The slow launch sleeps past this deadline. The other launch fails
             // at once because the fixture cannot install a lease.
-            let budget = Duration::from_millis(if slow { 200 } else { 30_000 });
+            let budget = Duration::from_secs(if slow { 2 } else { 30 });
             let outcome = runtime
                 .hosted_create(&enrollment, request, None, Instant::now() + budget)
                 .unwrap();
@@ -3267,6 +3348,35 @@ async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
         StatusCode::ACCEPTED
     );
     assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_restore_goes_before_the_next_scheduled_backup() {
+    let fixture = IdleTestRuntime::new(
+        Some(backup::Policy {
+            schedule_seconds: NonZeroU32::new(3600),
+            ..Default::default()
+        }),
+        false,
+    )
+    .await;
+    let id = fixture.create().await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let events = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let events = || events.events.lock().unwrap().clone();
+        runtime
+            .let_restore_go_first(Duration::from_millis(500))
+            .unwrap();
+        runtime.tick_backup().unwrap();
+        assert!(events().is_empty(), "{:?}", events());
+        // The client went away, so the backups go on.
+        std::thread::sleep(Duration::from_millis(600));
+        runtime.tick_backup().unwrap();
+        assert_eq!(events(), [(id, "backup")]);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4965,6 +5075,177 @@ async fn the_node_checks_each_type_resource_against_empty_host_capacity() {
             );
         }
     });
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_before_the_image_is_checked_can_be_sent_again() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.allow_hosted_leases = true;
+    fixture.type_capacity = Some(hosted::Resources {
+        slots: 4,
+        cpu_millis: 4000,
+        memory_bytes: 1 << 40,
+        disk_bytes: 1 << 40,
+    });
+    let unchecked = Arc::clone(&fixture.image_unchecked);
+    unchecked.store(true, Ordering::Release);
+    let (address, server) = serve_fixture(fixture).await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = StartMode::Cold;
+    spawn_blocking(move || {
+        let enrollment = idle_enrollment(&profile.id);
+        let runtime = Runtime::new(
+            Store::in_memory("image-check").unwrap(),
+            std::slice::from_ref(&profile),
+            Some(client(address)),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        runtime.pin_hosted(&enrollment).unwrap();
+        let attempt = hosted::Attempt {
+            account_id: "acct".into(),
+            host_id: "host".into(),
+            operation_id: "op".into(),
+            attempt_key: "key".into(),
+        };
+        let create = |seconds| {
+            let request = hosted::Create {
+                attempt: attempt.clone(),
+                budget: idle_request_budget(),
+                profile_id: profile.id.clone(),
+                profile_revision: "1".into(),
+                metadata: BTreeMap::new(),
+                timeout_seconds: None,
+                binding: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            runtime.hosted_create(&enrollment, request, None, deadline)
+        };
+        let slots = || {
+            let report = runtime.hosted_capacity(&enrollment, &profile.id).unwrap();
+            report.unwrap().headroom.slots
+        };
+        assert_eq!(slots(), 0);
+        let error = create(1).unwrap_err();
+        assert!(matches!(error, RuntimeError::ImageUnchecked), "{error:?}");
+        let answer = crate::HttpError::from(error).api_error();
+        assert_eq!(answer.code, pp_api::ErrorCode::LifecycleBusy);
+        // Nothing is left of it: no failed attempt and no used place.
+        assert!(matches!(
+            runtime
+                .read_store()
+                .unwrap()
+                .hosted_attempt(&attempt)
+                .unwrap(),
+            hosted::CreateOutcome::Unknown { .. }
+        ));
+        unchecked.store(false, Ordering::Release);
+        assert_eq!(slots(), 4);
+        assert!(matches!(
+            create(10).unwrap(),
+            hosted::CreateOutcome::Ready { .. }
+        ));
+
+        // A check that ends in time costs the caller nothing but the wait.
+        unchecked.store(true, Ordering::Release);
+        let ends = Arc::clone(&unchecked);
+        let check = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            ends.store(false, Ordering::Release);
+        });
+        let attempt = hosted::Attempt {
+            attempt_key: "second".into(),
+            operation_id: "second".into(),
+            ..attempt.clone()
+        };
+        let request = hosted::Create {
+            attempt,
+            budget: idle_request_budget(),
+            profile_id: profile.id.clone(),
+            profile_revision: "1".into(),
+            metadata: BTreeMap::new(),
+            timeout_seconds: None,
+            binding: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(matches!(
+            runtime
+                .hosted_create(&enrollment, request, None, deadline)
+                .unwrap(),
+            hosted::CreateOutcome::Ready { .. }
+        ));
+        check.join().unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let steps = Arc::<Mutex<Vec<&'static str>>>::default();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.placement_steps = Some(Arc::clone(&steps));
+    let unchecked = Arc::clone(&fixture.image_unchecked);
+    unchecked.store(true, Ordering::Release);
+    let (address, server) = serve_fixture(fixture).await;
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    spawn_blocking(move || {
+        let node = client(address);
+        let restore = |seconds| {
+            node.call(NodeRequest::RestoreDisk {
+                id: Uuid::new_v4(),
+                snapshot: Uuid::new_v4(),
+                hosted: None,
+                lease: Some((60, 60)),
+                profile: Box::new(profile.clone()),
+                register_by_us: node.create_deadline_us(),
+                expires_at_us: node.bounded_restore_deadline_us(Duration::from_secs(seconds)),
+            })
+        };
+        let id = Uuid::new_v4();
+        let place = |seconds| {
+            node.call(NodeRequest::StartPlacement {
+                id,
+                source: PlacementSource::RetainedDisk,
+                lease: pp_vmm::PlacementLease {
+                    generation: 2,
+                    boot_id: Uuid::nil(),
+                    lease: pp_vmm::VmLease {
+                        revision: 1,
+                        expires_at_ms: u64::MAX,
+                    },
+                    maximum_expires_at_ms: u64::MAX,
+                },
+                profile: Box::new(profile.clone()),
+                register_by_us: node.create_deadline_us(),
+                expires_at_us: node.bounded_restore_deadline_us(Duration::from_secs(seconds)),
+            })
+        };
+        assert!(matches!(restore(1), Ok(NodeReply::ImageUnchecked)));
+        // The generation is given back, and the API reports the order as pending.
+        assert!(matches!(place(1), Err(VmmError::SleepBusy)));
+        assert_eq!(*steps.lock().unwrap(), ["prepare", "retry"]);
+
+        unchecked.store(false, Ordering::Release);
+        assert!(matches!(
+            restore(10),
+            Ok(NodeReply::Backup(backup::Reply::Error(
+                BackupError::Disabled
+            )))
+        ));
+        steps.lock().unwrap().clear();
+        assert!(matches!(place(10), Ok(NodeReply::HostedReady { .. })));
+        assert_eq!(
+            *steps.lock().unwrap(),
+            ["prepare", "stage", "boot", "ready"]
+        );
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 

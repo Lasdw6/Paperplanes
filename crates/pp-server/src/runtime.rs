@@ -56,6 +56,10 @@ pub enum RuntimeError {
     WakeCapacity,
     #[error("the sandbox node runs an older release")]
     NodeOutdated,
+    #[error("the server is still checking its sandbox image after a start")]
+    ImageUnchecked,
+    #[error("the server is busy with a backup")]
+    RestoreNotStarted,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]
@@ -1451,14 +1455,19 @@ impl Runtime {
     ) -> Result<RequestWoke, RuntimeError> {
         // Only a hosted sandbox may start from disk without being asked.
         let allow_memory_loss = self.read_store()?.sandbox_is_hosted(id)?;
-        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
+        let memory_restored = match self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss,
             management: false,
             generation: (generation > 1).then_some(generation),
-        })?
-        else {
-            return Err(VmmError::Driver("unexpected wake response".into()).into());
+        }) {
+            Ok(NodeReply::Woke(memory_restored)) => memory_restored,
+            Ok(NodeReply::HostCapacity { .. })
+            | Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => {
+                return Err(RuntimeError::WakeCapacity);
+            }
+            Ok(_) => return Err(VmmError::Driver("unexpected wake response".into()).into()),
+            Err(error) => return Err(error),
         };
         self.idle_sleep_woke(id);
         let power = self.power(id)?;

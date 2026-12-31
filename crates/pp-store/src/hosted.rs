@@ -475,6 +475,30 @@ impl Store {
         self.finish_pending_hosted(id, |attempt| rejected(&attempt, reason))
     }
 
+    /// Forgets a create that the node refused before it did anything.
+    pub fn withdraw_pending_hosted(&mut self, id: Uuid) -> Result<bool, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "DELETE FROM hosted_attempts WHERE runtime_account_id = ?1 AND sandbox_id = ?2
+               AND json_extract(outcome, '$.state') = 'pending'",
+            params![self.account_id, id],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        if tx.execute(
+            "DELETE FROM sandboxes WHERE account_id = ?1 AND id = ?2 AND ready = 0",
+            params![self.account_id, id],
+        )? != 1
+        {
+            return Err(StoreError::SandboxMissing(id));
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn finish_pending_hosted(
         &mut self,
         id: Uuid,

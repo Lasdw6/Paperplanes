@@ -45,6 +45,8 @@ pub(super) struct Schedule {
     policy: Option<Policy>,
     next_due: HashMap<Uuid, Instant>,
     stop_retries: HashMap<Uuid, StopRetry>,
+    /// A refused restore comes again soon. No scheduled backup starts before this.
+    restore_first_until: Option<Instant>,
 }
 
 struct StopRetry {
@@ -94,6 +96,15 @@ impl Runtime {
             .policy
     }
 
+    /// Backups that follow each other closely could take the slot every time.
+    pub(crate) fn let_restore_go_first(&self, wait: Duration) -> Result<(), RuntimeError> {
+        self.backup
+            .lock()
+            .map_err(|_| RuntimeError::Poisoned)?
+            .restore_first_until = Some(Instant::now() + wait);
+        Ok(())
+    }
+
     pub(crate) fn tick_backup(&self) -> Result<(), RuntimeError> {
         let policy = self.backup_policy();
         let interval = match policy.schedule_seconds {
@@ -116,6 +127,12 @@ impl Runtime {
         }
         let selected = {
             let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
+            if schedule
+                .restore_first_until
+                .is_some_and(|until| now < until)
+            {
+                return Ok(());
+            }
             schedule
                 .next_due
                 .retain(|id, _| candidates.contains_key(id));
