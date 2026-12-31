@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -563,6 +563,32 @@ class CutoverTest(unittest.TestCase):
         self.assertEqual(self.runtime.read_bytes(), NEW)
         self.assertEqual(self.retained_state(sandbox, archive), before)
         self.assertFalse(ops.already_draining())
+
+    def test_replaced_files_of_a_data_center_install_still_belong_to_it(self):
+        ledger = ops.STATE / "ownership.json"
+        (ops.SYSTEMD / ops.PROXY).touch()
+        with patch.object(ops, "OWNERSHIP", ledger), patch.object(ops, "root_json", lambda path, _: json.loads(path.read_text())):
+            def unhealthy(*_, rollback=False):
+                if not rollback:
+                    raise RuntimeError("fixture rejects the new runtime")
+
+            for healthy, phase, content in ((None, "succeeded", NEW), (unhealthy, "rolled_back", OLD)):
+                with self.subTest(phase):
+                    self.runtime.write_bytes(OLD)
+                    ledger.write_text(json.dumps({"version": 1, "files": {
+                        str(self.runtime): {"state": "owned", "postimage": {"inode": 1}}, "/other": {"state": "owned", "postimage": {}}}}))
+                    self.systemctl.reset_mock()
+                    self.healthy.side_effect = healthy
+                    self.request["id"] = str(uuid4())
+                    ops.execute(self.request)
+                    self.assertEqual(json.loads((ops.STATE / "status" / f"{self.request['id']}.json").read_text()), phase)
+                    files = json.loads(ledger.read_text())["files"]
+                    info = self.runtime.stat()
+                    self.assertEqual(files[str(self.runtime)], {"state": "owned", "postimage": {
+                        "inode": info.st_ino, "uid": info.st_uid, "gid": info.st_gid, "mode": 0o755, "kind": "file",
+                        "sha256": hashlib.sha256(content).hexdigest()}})
+                    self.assertEqual(files["/other"], {"state": "owned", "postimage": {}})
+                    self.assertIn(call("systemctl", "start", ops.PROXY), self.systemctl.mock_calls)
 
     def test_new_to_old_rollback_preserves_live_retained_state(self):
         sandbox, archive = self.seed_retained_disk()

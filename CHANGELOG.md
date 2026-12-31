@@ -66,6 +66,11 @@
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
+- Runtime and Pilot upgrades can be switched on for a customer's own data center
+  server. They use the same upgrade service, owner passkeys and release keys as on
+  AWS servers, so a runtime upgrade waits until running sandboxes have ended. The
+  server's address and its certificate are kept, a failed upgrade goes back by itself,
+  and removing the server also removes the upgrade service. Nothing switches it on yet.
 
 ## v0.1.0-alpha.27
 

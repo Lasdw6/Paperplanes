@@ -160,6 +160,26 @@ class DatacenterHostTest(unittest.TestCase):
         self.assertNotIn("node.env", lines)
         self.assertNotIn("runtime.sqlite3", lines)
 
+    def test_only_a_replaced_runtime_stops_the_drain_and_the_executor_goes_with_it(self):
+        lines = self.run_case("""
+            ops=/var/lib/paperplanes-host-ops
+            mkdir -p $ops/status /etc/paperplanes-host-ops /etc/systemd/system/paperplanes-node.socket.d
+            touch $ops/active-v2.json $ops/runtime-offline; echo x >/etc/paperplanes-host-ops/releases.json
+            echo x >/etc/systemd/system/paperplanes-node.socket.d/host-ops.conf
+            echo "[$(drain)]"; tail -n 1 /run/stderr; ls $data/server
+            rm $ops/runtime-offline; echo "[$(drain)]"; grep host-ops /run/systemctl
+            host clear-disk UUID; echo "[$(host remove-runtime)]"
+            ls -d $ops /etc/paperplanes-host-ops /etc/systemd/system/paperplanes-node.socket.d 2>/dev/null || echo gone""".replace("UUID", UUID))
+        self.assertEqual(lines, [
+            "[exit 1]", "An upgrade is replacing the runtime. Removal waits until it is done.", "runtime.sqlite3",
+            "[]", "disable --now paperplanes-host-ops.timer", "[]", "gone"])
+
+    def test_upgrades_keep_working_after_a_refused_removal(self):
+        lines = self.run_case("""
+            mkdir -p /var/lib/paperplanes-host-ops; sandbox running
+            drain; grep host-ops /run/systemctl""")
+        self.assertEqual(lines, ["exit 3", "disable --now paperplanes-host-ops.timer", "enable --now paperplanes-host-ops.timer"])
+
     def test_the_hosted_pilot_can_still_start_after_the_runtime_is_removed(self):
         lines = self.run_case("""
             own /etc/pilot/hosted-lifecycle.token secret

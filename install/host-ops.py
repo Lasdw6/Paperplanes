@@ -55,6 +55,10 @@ SERVER = "paperplanes-server.service"
 NODE = "paperplanes-node.service"
 SOCKET = "paperplanes-node.socket"
 PILOT = "pilot.service"
+# Only on a data center server.
+OWNERSHIP = Path("/var/lib/pilot-assess-install/runtime-ownership.json")
+PROXY = "paperplanes-datacenter-proxy.service"
+WORKER = "pilot-datacenter-install.service"
 PILOT_CONFIG = Path("/etc/pilot/pilot.toml")
 PILOT_ENROLLMENT = Path("/etc/pilot/hosted-enrollment.json")
 PILOT_SOCKET = Path("/run/pilot/admin.sock")
@@ -135,7 +139,36 @@ def sync_directory(path):
         os.close(fd)
 
 
+def keep_ownership(path, replacement):
+    """Record a replaced file of a data center install. Its removal only deletes files that match their
+    record. If the power fails before the new file is in place, the resumed operation records it again."""
+    if not OWNERSHIP.exists():
+        return
+    lock = os.open(OWNERSHIP.with_suffix(".lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ledger = root_json(OWNERSHIP, 512 * 1024)
+        if str(path) not in ledger["files"]:
+            return
+        info = replacement.lstat()
+        image = {"inode": info.st_ino, "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode)}
+        if stat.S_ISLNK(info.st_mode):
+            image |= {"kind": "symlink", "target": os.readlink(replacement)}
+        else:
+            with replacement.open("rb") as handle:
+                image |= {"kind": "file", "sha256": hashlib.file_digest(handle, "sha256").hexdigest()}
+        ledger["files"][str(path)] = {"state": "owned", "postimage": image}
+        body = json.dumps(ledger, sort_keys=True, separators=(",", ":"))
+        put_in_place(OWNERSHIP, lambda temp: temp.write_text(body), 0o600)
+    finally:
+        os.close(lock)
+
+
 def atomic(path, write, mode):
+    put_in_place(path, write, mode, keep_ownership)
+
+
+def put_in_place(path, write, mode, before=None):
     with tempfile.TemporaryDirectory(dir=path.parent) as stage:
         temp = Path(stage) / path.name
         write(temp)
@@ -143,6 +176,8 @@ def atomic(path, write, mode):
             temp.chmod(mode)
             with temp.open("rb") as handle:
                 os.fsync(handle.fileno())
+        if before is not None:
+            before(path, temp)
         temp.replace(path)
         sync_directory(path.parent)
 
@@ -1379,6 +1414,16 @@ def start_runtime():
     (STATE / "runtime-offline").unlink(missing_ok=True)
     sync_directory(STATE)
     run("systemctl", "start", SOCKET, NODE, SERVER, timeout=400)
+    # It stops with the server, and nothing else starts it before the next boot.
+    if (SYSTEMD / PROXY).exists():
+        run("systemctl", "start", PROXY)
+
+
+def restart_pilot():
+    run("systemctl", "restart", PILOT)
+    # The same binary runs the install worker. It saves every step, so it can stop at any time.
+    if (SYSTEMD / WORKER).exists():
+        run("systemctl", "try-restart", WORKER)
 
 
 def install(path, source, mode):
@@ -1695,7 +1740,7 @@ def restore(work, releases, baseline):
             check_held_storage(work, installed_cutover_release(work), rollback=True)
         start_runtime()
     if "pilot" in releases and (work / "pilot-ready").exists():
-        run("systemctl", "restart", PILOT)
+        restart_pilot()
     wait_healthy(releases, baseline, rollback=True)
 
 
@@ -1797,7 +1842,7 @@ def apply(work, releases, baseline, progress, expired, planned_sleepers, started
     if "pilot" in releases:
         save(work / "pilot-ready", True)
         install(BIN / "pilot", work / "pilot", 0o755)
-        run("systemctl", "restart", PILOT)
+        restart_pilot()
     progress("verifying")
     wait_healthy(releases, baseline)
     if "runtime" in releases:

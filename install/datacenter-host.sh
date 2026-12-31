@@ -17,11 +17,14 @@ source "$source_dir/deploy/terraform/aws/host/durable_files.sh"
 # shellcheck source=install/managed-staging.sh
 source "$source_dir/install/managed-staging.sh"
 
+# What the upgrade executor writes by itself, in folders that nothing else uses.
+upgrade_dirs=(/var/lib/paperplanes-host-ops /etc/paperplanes-host-ops /usr/local/lib/paperplanes-host-ops)
+
 # Children come before their parents so removal can walk the list in order.
 directories=("$unit_dir/paperplanes-node.service.d" "$unit_dir/paperplanes-server.service.d"
     /etc/paperplanes/profiles /etc/paperplanes /etc/pilot
     /var/lib/paperplanes/assets /var/lib/paperplanes/node /var/lib/paperplanes/server
-    /var/lib/paperplanes "$mount_dir" /run/paperplanes-host)
+    /var/lib/paperplanes "$mount_dir" /run/paperplanes-host "${upgrade_dirs[@]}")
 
 # Record what is missing before the first change. Removal only deletes from this list.
 record_baseline() {
@@ -98,6 +101,43 @@ stop_runtime() {
         unit="${runtime_units[index]}"
         if systemctl cat "$unit" >/dev/null 2>&1; then systemctl disable --now "$unit"; fi
     done
+}
+
+# Add the executor that upgrades AWS servers too. It takes the owner's passkeys, the release keys
+# and the installed versions from the file, and can run again after an interruption.
+enable_upgrades() {
+    local name path
+    for path in "${upgrade_dirs[@]}"; do
+        # Removal deletes these folders, so they have to be this install's own.
+        recorded directories | grep -Fxq "$path" || { echo "$path does not belong to this install." >&2; return 1; }
+    done
+    for name in upgrade_compat upgrade_node release_statement; do
+        durable_install 0644 "$source_dir/install/$name.py" "/usr/local/sbin/$name.py"
+    done
+    # After an executor update this is a link that belongs to the executor.
+    if [[ ! -L /usr/local/sbin/paperplanes-host-ops ]]; then
+        durable_install 0750 "$source_dir/install/host-ops.py" /usr/local/sbin/paperplanes-host-ops
+    fi
+    for name in service timer; do
+        durable_install 0644 "$source_dir/install/paperplanes-host-ops.$name" "$unit_dir/paperplanes-host-ops.$name"
+    done
+    systemctl daemon-reload
+    /usr/local/sbin/paperplanes-host-ops --enable --guided <"$1"
+}
+
+# While an upgrade replaces the runtime or its database, nobody can count the sandboxes. An
+# unfinished one that only waits for the Console does not matter: the Console may be gone.
+stop_upgrades() {
+    local ops=/var/lib/paperplanes-host-ops upgrade_lock
+    [[ -d "$ops" ]] || return 0
+    exec {upgrade_lock}>"$ops/executor.lock"
+    if ! flock --wait 5 "$upgrade_lock" || [[ -e "$ops/runtime-offline" ]]; then
+        exec {upgrade_lock}>&-
+        echo 'An upgrade is replacing the runtime. Removal waits until it is done.' >&2
+        return 1
+    fi
+    systemctl disable --now paperplanes-host-ops.timer
+    exec {upgrade_lock}>&-
 }
 
 # Drop the approved open profiles after a failed guest check. The installer then stages the closed ones.
@@ -184,6 +224,7 @@ nothing_left() {
 # Nothing was deleted, and the runtime runs again so the owner can delete what is left.
 drain_runtime() {
     local count code=0
+    stop_upgrades || return 1
     count="$(count_sandboxes)"
     if (( count > 0 )); then
         code=3
@@ -195,6 +236,7 @@ drain_runtime() {
         nothing_left || code=$?
     fi
     (( code > 0 )) || return 0
+    if [[ -d /var/lib/paperplanes-host-ops ]]; then systemctl enable --now paperplanes-host-ops.timer || :; fi
     if ! systemctl is-active --quiet paperplanes-server.service; then start_runtime || :; fi
     return "$code"
 }
@@ -246,6 +288,17 @@ restore_forwarding() {
     sysctl -q -w net.ipv4.ip_forward=0 "net.ipv4.conf.all.accept_redirects=$redirects"
 }
 
+remove_upgrades() {
+    local path unit
+    for unit in paperplanes-server.service paperplanes-node.service paperplanes-node.socket; do
+        rm -f -- "$unit_dir/$unit.d/host-ops.conf"
+        rmdir -- "$unit_dir/$unit.d" 2>/dev/null || :
+    done
+    for path in "${upgrade_dirs[@]}"; do
+        if recorded directories | grep -Fxq "$path"; then rm -rf --one-file-system -- "$path"; fi
+    done
+}
+
 # Prints what was kept, one item per line.
 remove_runtime() {
     local namespace family table keyword
@@ -256,6 +309,7 @@ remove_runtime() {
     fi
     managed_ownership remove
     clean_managed_staging
+    remove_upgrades
     if command -v ip >/dev/null; then
         while read -r namespace _; do
             if [[ "$namespace" =~ ^pp-[[:xdigit:]]{32}$ ]]; then ip netns del "$namespace"; fi
@@ -303,6 +357,7 @@ case "${1:-}" in
     mount) mount_disk "$2" ;;
     guard) configure_guard ;;
     start) start_runtime ;;
+    enable-upgrades) enable_upgrades "$2" ;;
     close-profiles) close_profiles ;;
     retire-probe) retire_probe ;;
     sandboxes) count_sandboxes ;;
