@@ -57,9 +57,12 @@ mount_disk() {
     durable_write 0644 "$unit_dir/paperplanes-datacenter-disk.service" printf '%s\n' \
         '[Unit]' 'Description=Check the approved Paperplanes sandbox disk' "Requires=$device" "After=$device" '' \
         '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/bin/pilot datacenter-check-disk-internal' 'TimeoutStartSec=60s'
+    # The check runs late in boot. A mount is ordered before local-fs.target by default,
+    # which would be a cycle, and systemd breaks a cycle by dropping some boot job.
     durable_write 0644 "$unit_dir/$mount_unit" printf '%s\n' \
-        '[Unit]' 'Description=Paperplanes sandbox disk' 'Requires=paperplanes-datacenter-disk.service' \
-        'After=paperplanes-datacenter-disk.service' '' \
+        '[Unit]' 'Description=Paperplanes sandbox disk' 'DefaultDependencies=no' \
+        'Conflicts=umount.target' 'Before=umount.target' \
+        'Requires=paperplanes-datacenter-disk.service' 'After=paperplanes-datacenter-disk.service' '' \
         '[Mount]' "What=/dev/disk/by-uuid/$uuid" "Where=$mount_dir" 'Type=xfs' 'Options=defaults' '' \
         '[Install]' 'WantedBy=multi-user.target'
     systemctl daemon-reload
