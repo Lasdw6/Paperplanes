@@ -102,8 +102,9 @@ same count for the profile and the runtime server. The Firecracker node still
 checks CPU, memory, disk, network slots, and file descriptors before admitting
 each sandbox.
 
-The host tells the runtime what the sandbox volume can do, in
-`paperplanes-node.service.d/30-disk-limits.conf`. Reads may use the full
+With `sandbox_disk_limits`, the host tells the runtime what the sandbox volume can
+do, in `paperplanes-node.service.d/30-disk-limits.conf`. Set it for new
+deployments, as in the example manifest. Reads may use the full
 throughput. Writes may use four fifths of the throughput and IOPS, so saving the
 memory of one sandbox leaves room for the others. A volume without its own
 values counts as a default gp3 volume: 125 MiB/s and 3,000 IOPS.
@@ -111,6 +112,22 @@ values counts as a default gp3 volume: 125 MiB/s and 3,000 IOPS.
 `sleep_copy_memory` is off by default. It lets sandboxes sleep automatically
 whose memory takes long to save. It needs a runtime that supports it; older ones
 ignore it.
+
+Both are off unless you set them, because they change the instance's user data.
+**On an existing deployment, setting either makes Terraform replace the server and
+delete its sandbox volume.** To keep the server, leave them out and create the same
+file on it by hand:
+
+```ini
+# /etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
+# For a gp3 volume with default settings
+[Service]
+Environment=PP_NODE_DISK_READ_MIB_PER_SEC=125
+Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=100
+Environment=PP_NODE_DISK_WRITE_IOPS=2400
+```
+
+Then run `systemctl daemon-reload && systemctl restart paperplanes-node`.
 
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
