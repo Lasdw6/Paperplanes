@@ -1,4 +1,4 @@
-use super::{copy_file, host, launch_assets, lock_for_create, run_storage_command};
+use super::{copy_file, host, launch_assets, lock_for_create, lock_io_error, run_storage_command};
 use crate::{CreateCheck, MachineConfig};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,8 +15,12 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::Mutex,
-    time::Instant,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(super) const LEGACY_ROOT: &str = "rootfs.ext4";
@@ -126,8 +130,17 @@ pub(super) fn managed_base(path: &Path, base_directory: &Path) -> io::Result<(Pa
     Ok((path, digest))
 }
 
+#[derive(Clone, Default)]
+pub(super) struct VerifiedBases(Arc<Bases>);
+
 #[derive(Default)]
-pub(super) struct VerifiedBases(Mutex<HashMap<String, PinnedBase>>);
+struct Bases {
+    // Held while an image is read, which takes long after a start of the node.
+    pinned: Mutex<HashMap<String, PinnedBase>>,
+    // When the first check of an image started, until it ends.
+    checking: Mutex<HashMap<String, Option<Instant>>>,
+    reported_slow: AtomicBool,
+}
 
 struct PinnedBase {
     file: File,
@@ -182,6 +195,47 @@ impl PinnedBase {
 }
 
 impl VerifiedBases {
+    /// Whether a create need not wait for the first check of this image. The check
+    /// starts here if it has not, and no deadline of a create ends it. A failed check
+    /// counts as ended, so the create meets the error itself.
+    pub(super) fn checked(&self, path: &Path, digest: &str) -> io::Result<bool> {
+        let mut checking = self.0.checking.lock().map_err(lock_io_error)?;
+        if let Some(since) = checking.get(digest) {
+            return Ok(since.is_none());
+        }
+        let (bases, path, name) = (self.clone(), path.to_owned(), digest.to_owned());
+        thread::Builder::new()
+            .name("base-image-check".into())
+            .spawn(move || {
+                if let Err(error) = bases.open(&path, &name, CreateCheck::default()) {
+                    tracing::error!(digest = %name, %error, "could not verify the base image");
+                }
+                if let Ok(mut checking) = bases.0.checking.lock() {
+                    checking.insert(name, None);
+                }
+            })?;
+        checking.insert(digest.to_owned(), Some(Instant::now()));
+        Ok(false)
+    }
+
+    /// Whether the first check of an image takes so long that someone should look.
+    /// The server takes no new sandboxes until it ends.
+    pub(super) fn check_is_slow(&self, limit: Duration) -> bool {
+        let slow = self.0.checking.lock().is_ok_and(|checking| {
+            checking
+                .values()
+                .flatten()
+                .any(|since| since.elapsed() >= limit)
+        });
+        if slow && !self.0.reported_slow.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                minutes = limit.as_secs() / 60,
+                "the base image is still being checked, so no new sandbox can start; the disk may be failing"
+            );
+        }
+        slow
+    }
+
     pub(super) fn open(
         &self,
         path: &Path,
@@ -196,7 +250,7 @@ impl VerifiedBases {
     fn verify_open(&self, file: File, digest: &str, check: CreateCheck<'_>) -> io::Result<File> {
         let stamp = BaseStamp::from(file.metadata()?);
         let started = Instant::now();
-        let mut bases = lock_for_create(&self.0, check)?;
+        let mut bases = lock_for_create(&self.0.pinned, check)?;
         crate::CreatePhase::record_debug(
             check.sandbox,
             "verified_rootfs_lock_wait",
@@ -408,6 +462,28 @@ pub(super) fn capture(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_first_check_of_an_image_ends_also_when_it_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let digest = "0".repeat(64);
+        let base = directory.path().join(base_name(&digest).unwrap());
+        let bases = VerifiedBases::default();
+        let reading = bases.0.pinned.lock().unwrap();
+        assert!(!bases.check_is_slow(Duration::ZERO));
+        fs::write(&base, b"other bytes").unwrap();
+        // Only root can own a real base, so this one fails after the start.
+        assert!(!bases.checked(&base, &digest).unwrap());
+        assert!(bases.check_is_slow(Duration::ZERO));
+        assert!(!bases.check_is_slow(Duration::from_secs(300)));
+        drop(reading);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !bases.checked(&base, &digest).unwrap() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!bases.check_is_slow(Duration::ZERO));
+    }
 
     #[test]
     fn base_verification_checks_bytes_and_pins_the_inode() {

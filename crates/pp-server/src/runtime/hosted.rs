@@ -562,6 +562,15 @@ impl Runtime {
                     image: profile.guest.image_ref.clone(),
                 });
             }
+            Ok(NodeReply::ImageUnchecked) => {
+                // The node did nothing yet, so the same attempt may come again.
+                if !self.store()?.withdraw_pending_hosted(id)? {
+                    return Err(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ));
+                }
+                return Err(RuntimeError::ImageUnchecked);
+            }
             Err(RuntimeError::Capacity(_)) => {
                 self.backend.delete(id)?;
                 return self

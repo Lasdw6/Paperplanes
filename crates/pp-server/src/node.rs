@@ -35,6 +35,8 @@ mod type_internet;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
+// A hosted create waits up to half of this for the first check of its image.
+const IMAGE_CHECK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize, Serialize)]
 struct Envelope<T> {
@@ -306,6 +308,7 @@ pub(crate) enum NodeReply {
     GuestQueueTimeout,
     VmMissing(Uuid),
     ImageNotInstalled,
+    ImageUnchecked,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -1392,9 +1395,12 @@ pub(crate) fn apply(
             let config = machine_config(vmm, &profile)?;
             let warm_profile =
                 matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
-            return Ok(NodeReply::AdmissionCapacity(
-                vmm.admission_capacity(&config, warm_profile)?,
-            ));
+            let checked = vmm.image_checked(&config);
+            let mut report = vmm.admission_capacity(&config, warm_profile)?;
+            if !checked && let Some(report) = &mut report {
+                report.headroom.slots = 0;
+            }
+            return Ok(NodeReply::AdmissionCapacity(report));
         }
         NodeRequest::Inventory => {
             let inventory = vmm.power_inventory()?;
@@ -1441,6 +1447,20 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
+            if lease_seconds.is_some() {
+                // A short check is worth waiting for. The answer has to arrive before
+                // the caller's deadline, so it takes at most half of that time.
+                let end = image
+                    + check
+                        .limit(IMAGE_CHECK_WAIT)
+                        .map_or(Duration::ZERO, |left| left / 2);
+                while !vmm.image_checked(&config) {
+                    if Instant::now() >= end || check.check().is_err() {
+                        return Ok(NodeReply::ImageUnchecked);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             let started = match profile.start {
                 StartMode::Cold => {
                     vmm.create_checked(id, &config, check)?;

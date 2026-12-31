@@ -29,6 +29,10 @@
   Pilots refuse, so customers saw `result_unavailable`. It now answers
   `readiness_failed`, also for creates that alpha.27 saved. The log keeps the exact
   reason.
+- After a start, a server reads its whole sandbox image before it can start one. Until
+  then it reports no free places, and a hosted create gets a retryable 503 and leaves
+  no failed attempt behind. Before, it was accepted and then ran out of time. If the
+  check takes more than five minutes, the health report says so.
 - An expired hosted sandbox says that it expired after a host reboot. Before, it asked
   to try again.
 - After a host reboot, waking a standalone sandbox without

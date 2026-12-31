@@ -192,6 +192,7 @@ struct TestVmm {
     fail_delete: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
+    image_unchecked: Arc<AtomicBool>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
     reattached_paused: Arc<Mutex<Vec<Uuid>>>,
@@ -218,6 +219,7 @@ impl TestVmm {
             missing_browser_image: None,
             capacity_resource: None,
             type_capacity: None,
+            image_unchecked: Arc::default(),
             fail_delete: None,
             delete_gate: None,
             fail_template_cleanup: None,
@@ -243,6 +245,10 @@ impl Vmm for TestVmm {
             return Err(VmmError::ImageNotInstalled(guest.image_ref.clone()));
         }
         self.driver.prepare_image(guest)
+    }
+
+    fn image_checked(&self, _: &MachineConfig) -> bool {
+        !self.image_unchecked.load(Ordering::Acquire)
     }
 
     fn admission_capacity(
@@ -4965,6 +4971,111 @@ async fn the_node_checks_each_type_resource_against_empty_host_capacity() {
             );
         }
     });
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_before_the_image_is_checked_can_be_sent_again() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.allow_hosted_leases = true;
+    fixture.type_capacity = Some(hosted::Resources {
+        slots: 4,
+        cpu_millis: 4000,
+        memory_bytes: 1 << 40,
+        disk_bytes: 1 << 40,
+    });
+    let unchecked = Arc::clone(&fixture.image_unchecked);
+    unchecked.store(true, Ordering::Release);
+    let (address, server) = serve_fixture(fixture).await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = StartMode::Cold;
+    spawn_blocking(move || {
+        let enrollment = idle_enrollment(&profile.id);
+        let runtime = Runtime::new(
+            Store::in_memory("image-check").unwrap(),
+            std::slice::from_ref(&profile),
+            Some(client(address)),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        runtime.pin_hosted(&enrollment).unwrap();
+        let attempt = hosted::Attempt {
+            account_id: "acct".into(),
+            host_id: "host".into(),
+            operation_id: "op".into(),
+            attempt_key: "key".into(),
+        };
+        let create = |seconds| {
+            let request = hosted::Create {
+                attempt: attempt.clone(),
+                budget: idle_request_budget(),
+                profile_id: profile.id.clone(),
+                profile_revision: "1".into(),
+                metadata: BTreeMap::new(),
+                timeout_seconds: None,
+                binding: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            runtime.hosted_create(&enrollment, request, None, deadline)
+        };
+        let slots = || {
+            let report = runtime.hosted_capacity(&enrollment, &profile.id).unwrap();
+            report.unwrap().headroom.slots
+        };
+        assert_eq!(slots(), 0);
+        let error = create(1).unwrap_err();
+        assert!(matches!(error, RuntimeError::ImageUnchecked), "{error:?}");
+        let answer = crate::HttpError::from(error).api_error();
+        assert_eq!(answer.code, pp_api::ErrorCode::LifecycleBusy);
+        // Nothing is left of it: no failed attempt and no used place.
+        assert!(matches!(
+            runtime
+                .read_store()
+                .unwrap()
+                .hosted_attempt(&attempt)
+                .unwrap(),
+            hosted::CreateOutcome::Unknown { .. }
+        ));
+        unchecked.store(false, Ordering::Release);
+        assert_eq!(slots(), 4);
+        assert!(matches!(
+            create(10).unwrap(),
+            hosted::CreateOutcome::Ready { .. }
+        ));
+
+        // A check that ends in time costs the caller nothing but the wait.
+        unchecked.store(true, Ordering::Release);
+        let ends = Arc::clone(&unchecked);
+        let check = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            ends.store(false, Ordering::Release);
+        });
+        let attempt = hosted::Attempt {
+            attempt_key: "second".into(),
+            operation_id: "second".into(),
+            ..attempt.clone()
+        };
+        let request = hosted::Create {
+            attempt,
+            budget: idle_request_budget(),
+            profile_id: profile.id.clone(),
+            profile_revision: "1".into(),
+            metadata: BTreeMap::new(),
+            timeout_seconds: None,
+            binding: None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(matches!(
+            runtime
+                .hosted_create(&enrollment, request, None, deadline)
+                .unwrap(),
+            hosted::CreateOutcome::Ready { .. }
+        ));
+        check.join().unwrap();
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 

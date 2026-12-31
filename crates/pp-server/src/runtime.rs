@@ -56,6 +56,8 @@ pub enum RuntimeError {
     WakeCapacity,
     #[error("the sandbox node runs an older release")]
     NodeOutdated,
+    #[error("the server is still checking its sandbox image after a start")]
+    ImageUnchecked,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]

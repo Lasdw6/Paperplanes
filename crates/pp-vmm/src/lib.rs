@@ -459,6 +459,11 @@ pub fn hosted_memory_mib(resources: &pp_profile::Resources) -> u64 {
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
+    /// Whether a create can use its image at once. After its start, a node first has
+    /// to read the whole image.
+    fn image_checked(&self, _config: &MachineConfig) -> bool {
+        true
+    }
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError>;
     fn create_checked(
         &self,
