@@ -10,8 +10,7 @@ Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
 needs agent protocol 7 and must report sleep support in its health reply. The
 activity report checks for a VMGenID driver on either the ACPI or platform
-bus. Firecracker 1.14.1 uses an older ACPI hardware ID. The pinned Linux
-6.1.155 guest bound its platform driver in the local KVM fixture. Wake
+bus. Firecracker 1.16.0 changed the ACPI hardware ID of this device. Wake
 requires the guest's reseed confirmation regardless of that binding.
 
 ```json
@@ -142,7 +141,7 @@ other sleeps, and sleeps you ask for, work as before.
 - If the copy cannot finish within the longest allowed pause of two minutes, or before
   the lease needs the time, the sandbox stays awake. For the next 15 minutes the node
   expects the lower speed.
-- It works only with the released Firecracker 1.14.1 for x86-64, which the node checks
+- It works only with the released Firecracker 1.19.0 for x86-64, which the node checks
   by its content. It does not cover sandboxes with more than 3 GiB, unless they started
   from a warm template or woke from sleep.
 - The saved files have the usual format. Turn the setting off and restart the node to
@@ -491,15 +490,16 @@ These guests use a full capture:
 - woken guests on a filesystem without reflinks
 - woken guests for which a full capture is estimated to be faster
 
-The 3 GiB limit works around Firecracker 1.14.1. On x86 a larger guest has two
-memory slots. If the first slot ends with untouched pages, a partial save
-writes the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
-([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)).
+The 3 GiB limit worked around a fault in Firecracker 1.14.1. On x86 a larger guest
+has two memory slots. If the first slot ended with untouched pages, a partial save
+wrote the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
+([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)). The limit
+stays until larger guests are tested without it.
 
 #### The first sleep of a clone
 
 A sandbox started from a warm template saves all its memory on its first sleep, and
-not only what differs from the template. Firecracker 1.14.1 finds the pages to save
+not only what differs from the template. Firecracker finds the pages to save
 by asking the kernel which ones are in memory. All clones share one template file and
 its cached pages, so nearly every page counts, whether the sandbox changed it or not.
 Two ways around that were rejected:

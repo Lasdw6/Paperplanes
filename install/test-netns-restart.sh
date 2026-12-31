@@ -131,7 +131,7 @@ PY
 cat >"$fixture/firecracker" <<'SH'
 #!/bin/sh
 test "$(cat "$PP_NETNS_RESTART_FIXTURE/phase")" != bad-version || exit 3
-printf '%s\n' 'Firecracker v1.14.1'
+printf '%s\n' 'Firecracker v1.19.0'
 SH
 chmod 0755 "$fixture/firecracker"
 printf 'fixture-node-token\n' >"$fixture/node.token"
