@@ -372,7 +372,7 @@ impl DataState {
                         ),
                     })),
                     Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(Err("waking")),
-                    Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => Ok(Err("no_room")),
+                    Err(RuntimeError::WakeCapacity) => Ok(Err("no_room")),
                     Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => {
                         Err(DataFailure::wake_queue("waiting_for_boot_confirmation"))
                     }

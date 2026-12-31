@@ -224,6 +224,34 @@ async fn a_wake_reports_only_what_it_did() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waits_for_room_on_a_full_server() {
+    use std::sync::atomic::Ordering;
+
+    let client = Client::new().await;
+    let full = &client.fixture.control.full;
+    let id = client.target.sandbox_id;
+    client.sleep(1).await;
+    full.store(true, Ordering::Release);
+    let runtime = Arc::clone(&client.fixture.state.runtime);
+    let refused = tokio::task::spawn_blocking(move || runtime.wake_for_request(id, 1))
+        .await
+        .unwrap();
+    assert!(matches!(refused, Err(RuntimeError::WakeCapacity)));
+
+    let exec = Body::from(json!({"argv":["true"]}).to_string());
+    let wake = client.send("wake");
+    let exec = client.request("POST", "exec", exec);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!wake.is_finished() && !exec.is_finished());
+    full.store(false, Ordering::Release);
+    check_wake(&wake.await.unwrap(), 1, false, false);
+    // This one got as far as the guest, which cannot run commands here.
+    let exec = exec.await.unwrap();
+    assert_eq!(exec.body["code"], "result_unavailable");
+    assert!(!exec.headers.contains_key("x-paperplanes-queue-reason"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sleep_finishes_after_its_client_leaves() {
     let client = Client::new().await;
     let id = client.target.sandbox_id;

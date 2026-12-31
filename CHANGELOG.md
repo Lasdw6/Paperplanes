@@ -35,6 +35,9 @@
   check takes more than five minutes, the health report says so.
 - The same goes for a hosted restore, and a sandbox that moves to this server keeps
   its order pending. Before, both could fail for good.
+- On a full server, a request to a sleeping sandbox waits up to 30 seconds for room,
+  as intended, and its 503 then says `no_room`. Since alpha.27 it got
+  `wake_unavailable` at once.
 - A hosted sandbox that failed to start from disk three times is no longer given up
   until someone wakes it. It rests for 1, 2, 5 and then 15 minutes, and the first
   request after each rest tries once more. The 503 `disk_start_failed` says in

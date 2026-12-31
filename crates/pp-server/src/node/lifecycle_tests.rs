@@ -78,6 +78,8 @@ pub(crate) struct IdleSleepFixture {
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     busy_wakes: AtomicUsize,
+    /// The server has no room for a sleeping sandbox.
+    pub(crate) full: AtomicBool,
     busy_backups: AtomicUsize,
     retired: Mutex<std::collections::HashSet<Uuid>>,
     waiter: tokio::sync::Notify,
@@ -618,6 +620,13 @@ impl Vmm for TestVmm {
                 .is_ok()
             {
                 return Err(VmmError::SleepBusy);
+            }
+            if fixture.full.load(Ordering::Acquire) {
+                return Err(VmmError::HostCapacity {
+                    resource: "memory",
+                    limit: 8,
+                    current: 8,
+                });
             }
             let gate = fixture
                 .wake_gate
