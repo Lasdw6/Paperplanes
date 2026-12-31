@@ -116,12 +116,12 @@ class DatacenterHostTest(unittest.TestCase):
     def test_a_prepared_sandbox_that_still_runs_stops_the_drain(self):
         lines = self.run_case("""
             mkdir -p $disk/jails/firecracker/one; echo '{"owner":"internal"}' >$disk/jails/firecracker/one/vm.json
-            vms 1; drain; ls $disk/jails/firecracker/one; tail -n 1 /run/systemctl
+            vms 1; drain; grep -o 'restart the server' /run/stderr; ls $disk/jails/firecracker/one; tail -n 1 /run/systemctl
             vms 0; drain; echo drained""")
-        self.assertEqual(lines[:2], ["exit 3", "vm.json"])
+        self.assertEqual(lines[:3], ["exit 3", "restart the server", "vm.json"])
         # The runtime ends it when it starts again.
-        self.assertTrue(lines[2].startswith("start ") and "paperplanes-node.service" in lines[2], lines)
-        self.assertEqual(lines[3:], ["drained"])
+        self.assertTrue(lines[3].startswith("start ") and "paperplanes-node.service" in lines[3], lines)
+        self.assertEqual(lines[4:], ["drained"])
 
     def test_a_virtual_machine_that_is_just_ending_does_not_stop_the_drain(self):
         lines = self.run_case("""
@@ -211,13 +211,24 @@ class DatacenterHostTest(unittest.TestCase):
             sysctl -qw net.ipv4.ip_forward=1; ip link add br0 type bridge
             host remove-runtime; values; ip link delete br0
             nft 'add table ip filter; add chain ip filter FORWARD { type filter hook forward priority 0; policy drop; }'
+            host remove-runtime; values
+            mkdir /etc/ufw /etc/default; echo ENABLED=yes >/etc/ufw/ufw.conf
+            for used in 'net/ipv4/ip_forward=1 /etc/ufw/sysctl.conf' '-A_ufw-user-forward_-j_ACCEPT /etc/ufw/user.rules' \\
+                'DEFAULT_FORWARD_POLICY="ACCEPT" /etc/default/ufw'; do
+                set -- $used; echo "${1//_-/ -}" | sed 's/^-A_/-A /' >$2; host remove-runtime; values; rm $2
+            done
+            nft 'add table inet mine; add chain inet mine routes { type filter hook forward priority 0; }'
+            host remove-runtime; values; nft delete table inet mine
+            echo '#net/ipv4/ip_forward=1' >/etc/ufw/sysctl.conf
+            printf '#!/bin/bash\\n[[ $* != "list ruleset" ]] || exit 1; exec /usr/sbin/nft "$@"\\n' >/run/nft; chmod 755 /run/nft
+            PATH=/run:$PATH host remove-runtime; values; rm /run/nft
             host remove-runtime; values""")
         self.assertEqual(lines[0], "0 0")
-        for kept in (1, 3):
+        for kept in range(1, 17, 2):
             self.assertIn("forwarding stays on", lines[kept])
             self.assertEqual(lines[kept + 1], "1 0")
-        # A firewall alone, such as ufw, does not route anything.
-        self.assertEqual(lines[5:], ["0 0"])
+        # ufw alone does not route anything.
+        self.assertEqual(lines[17:], ["0 0"])
 
     def test_folders_from_a_power_cut_are_removed(self):
         lines = self.run_case("""

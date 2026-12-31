@@ -165,7 +165,7 @@ nothing_left() {
     local count jail root jails=()
     count="$(count_sandboxes)" || return 1
     (( count == 0 )) || return 3
-    if vm_processes; then echo 'A virtual machine is still running.' >&2; return 3; fi
+    if vm_processes; then echo 'A virtual machine is still running. If the runtime cannot start and end it, restart the server.' >&2; return 3; fi
     for root in "$mount_dir" /var/lib/paperplanes/node; do
         [[ -d "$root" ]] || continue
         mapfile -d '' -O "${#jails[@]}" -t jails < <(find "$root" -mindepth 3 -maxdepth 3 -path "$root/jails/*" -print0)
@@ -214,20 +214,30 @@ clear_disk() {
 }
 
 # Something the owner added since setup, such as Docker, can depend on forwarding. It then
-# translates addresses, has its own bridge or tunnel, or a setting turns forwarding on. Forward
-# rules alone prove nothing, because a firewall such as ufw always adds them.
+# translates addresses, forwards by rules, has its own bridge or tunnel, or a setting turns
+# forwarding on. When this cannot tell, it counts as used. An enabled ufw always has a FORWARD
+# chain, so there its own settings and routes decide.
 forwarding_in_use() {
-    nft list ruleset | grep 'type nat hook' >/dev/null ||
-        ip -details link show | grep -E '^ +(bridge|wireguard|tun) ' >/dev/null ||
-        grep -Ehs '^[[:space:]]*-?net[./]ipv4[./](ip_forward|conf[./][^=[:space:]]+[./]forwarding)[[:space:]]*=[[:space:]]*1' \
-            /etc/sysctl.conf /{etc,run,usr/local/lib,usr/lib}/sysctl.d/*.conf >/dev/null
+    local rules links chains
+    rules="$(nft list ruleset)" && links="$(ip -details link show)" || return 0
+    chains="$(grep -B 1 'hook forward' <<<"$rules" | grep 'chain ')" || :
+    if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
+        chains="$(grep -v 'chain FORWARD {' <<<"$chains")" || :
+        ! grep -Eqs '^(-A ufw6?-user-forward |DEFAULT_FORWARD_POLICY="?ACCEPT)' \
+            /etc/ufw/{user,user6}.rules /etc/default/ufw || return 0
+    fi
+    [[ -z "$chains" ]] || return 0
+    grep -q 'type nat hook' <<<"$rules" ||
+        grep -Eq '^ +(bridge|wireguard|tun) ' <<<"$links" ||
+        grep -Eqs '^[[:space:]]*-?net[./]ipv4[./](ip_forward|conf[./][^=[:space:]]+[./]forwarding)[[:space:]]*=[[:space:]]*1' \
+            /etc/ufw/sysctl.conf /etc/sysctl.conf /{etc,run,usr/local/lib,usr/lib}/sysctl.d/*.conf
 }
 
 restore_forwarding() {
     local redirects
     [[ "$(recorded ip_forward)" == 0 && "$(sysctl -n net.ipv4.ip_forward)" == 1 ]] || return 0
     if forwarding_in_use; then
-        echo 'IPv4 forwarding stays on because other software on this server uses it.'
+        echo 'IPv4 forwarding stays on because other software on this server uses it or may use it.'
         return
     fi
     # The kernel changes this one with forwarding. Turning forwarding on left it at 0.
