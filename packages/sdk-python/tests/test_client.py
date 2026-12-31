@@ -461,6 +461,29 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(transport.request.call_count, 4)
         self.assertEqual(len({jwt_payload(item.args[3]["DPoP"])["jti"] for item in transport.request.call_args_list}), 4)
 
+    def test_sleep_and_wake_send_an_empty_post_and_keep_refusal_codes(self):
+        key = DpopKey.generate()
+        binding = RuntimeBinding(SANDBOX_ID, ORIGIN, "stub-grant", key)
+        token = Credential.parse(credential(key.thumbprint, int(time()) + 600), SANDBOX_ID, key)
+        transport = Mock()
+        transport.request.side_effect = [
+            Response(200, {}, b'{"state":"asleep","boot":1}', False),
+            Response(200, {}, b'{"state":"awake","boot":1,"started_from_disk":false}', False),
+            Response(409, {}, b'{"code":"sandbox_in_use"}', False),
+            Response(409, {}, b'{"code":"sleep_unavailable"}', False),
+        ]
+        runtime = RuntimeSandbox(binding, transport, token)
+        self.assertEqual(runtime.sleep(), {"state": "asleep", "boot": 1})
+        self.assertFalse(runtime.wake()["started_from_disk"])
+        for code in ("sandbox_in_use", "sleep_unavailable"):
+            with self.assertRaises(PaperplanesError) as raised:
+                runtime.sleep()
+            self.assertEqual((raised.exception.code, raised.exception.status), (code, 409))
+        self.assertEqual([item.args[:2] for item in transport.request.call_args_list][:2], [
+            ("POST", f"/data/v1/sandboxes/{SANDBOX_ID}/sleep"), ("POST", f"/data/v1/sandboxes/{SANDBOX_ID}/wake"),
+        ])
+        self.assertIsNone(transport.request.call_args.args[4])
+
     def test_lease_expiry_preserves_the_original_runtime_binding(self):
         key = DpopKey.generate()
         binding = RuntimeBinding(SANDBOX_ID, ORIGIN, "stub-grant", key)

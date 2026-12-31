@@ -13,6 +13,7 @@ use axum::{
     http::HeaderValue,
     middleware::Next,
 };
+use pp_api::power::{SandboxPower, SleepState};
 use pp_vmm::{VmmError, create_clock_us};
 use runtime::hosted::from_ms;
 use std::{collections::HashMap, sync::Mutex};
@@ -43,6 +44,7 @@ struct DataState {
     active: Arc<Mutex<Vec<Active>>>,
     wake_holds: Arc<Mutex<WakeHolds>>,
     upload_bodies: Arc<Mutex<WakeHolds>>,
+    sleep_requests: Arc<Mutex<WakeHolds>>,
     credentials: Arc<HostedDataCredentials>,
 }
 
@@ -126,17 +128,28 @@ impl Drop for WakeHold {
 struct RequestWake {
     until: tokio::time::Instant,
     permit: Mutex<Option<WakeHold>>,
-    ready: Mutex<Option<(u64, bool)>>,
+    // The boot and state this request found, if the sandbox was not awake.
+    found: Mutex<Option<(u64, SleepState)>>,
+    ready: Mutex<Option<Ready>>,
+}
+
+#[derive(Clone, Copy)]
+struct Ready {
+    boot: u64,
+    /// The boot started from disk, now or before an earlier request.
+    cold_boot: bool,
+    /// It started from disk while this request waited.
+    started_from_disk: bool,
 }
 
 impl RequestWake {
     fn hold_for_power(
         &self,
-        power: pp_api::power::SleepState,
+        power: SleepState,
         holds: &Arc<Mutex<WakeHolds>>,
         id: Uuid,
     ) -> Result<bool, DataFailure> {
-        if power == pp_api::power::SleepState::Awake {
+        if power == SleepState::Awake {
             return Ok(false);
         }
         let mut permit = self
@@ -148,6 +161,25 @@ impl RequestWake {
         }
         Ok(true)
     }
+
+    fn found(&self, power: &SandboxPower) -> Result<Option<(u64, SleepState)>, DataFailure> {
+        let mut found = self
+            .found
+            .lock()
+            .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
+        if found.is_none() && power.power != SleepState::Awake {
+            *found = Some((power.boot, power.power));
+        }
+        Ok(*found)
+    }
+}
+
+// Every start from disk raises the boot number first. A request that arrives
+// after that, while the sandbox is still waking, needs the node's own answer.
+fn started_from_disk(found: Option<(u64, SleepState)>, boot: u64, memory_restored: bool) -> bool {
+    found.is_some_and(|(before, state)| {
+        boot != before || (state == SleepState::Waking && !memory_restored)
+    })
 }
 
 const PREFIX: &str = "/data/v1/sandboxes/";
@@ -208,6 +240,7 @@ pub fn hosted_routers(
         active: Arc::new(Mutex::new(Vec::new())),
         wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
         upload_bodies: Arc::new(Mutex::new(WakeHolds::default())),
+        sleep_requests: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(config.data),
     };
     Ok(HostedRouters {
@@ -226,6 +259,8 @@ fn data_router(state: DataState) -> Router {
                 .put(write_file)
                 .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
+        .route("/data/v1/sandboxes/{id}/sleep", post(sleep))
+        .route("/data/v1/sandboxes/{id}/wake", post(wake))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_data_proof,
@@ -313,14 +348,29 @@ impl DataState {
                 let power = runtime
                     .power(id)
                     .map_err(|_| DataFailure::wake_queue("wake_unavailable"))?;
-                if !waiting.hold_for_power(power.power, &state.wake_holds, id)? {
-                    return Ok(Ok((power.boot, power.wake_reason.is_some())));
+                let found = waiting.found(&power)?;
+                let joined =
+                    matches!(found, Some((boot, SleepState::Waking)) if boot == power.boot);
+                if !waiting.hold_for_power(power.power, &state.wake_holds, id)? && !joined {
+                    return Ok(Ok(Ready {
+                        boot: power.boot,
+                        cold_boot: power.wake_reason.is_some(),
+                        started_from_disk: started_from_disk(found, power.boot, true),
+                    }));
                 }
                 if pp_vmm::retained_cutover_held() {
                     return Err(DataFailure::wake_queue("runtime_upgrade"));
                 }
                 match runtime.wake_for_request(id, access.grant.target.generation) {
-                    Ok(ready) => Ok(Ok(ready)),
+                    Ok(woke) => Ok(Ok(Ready {
+                        boot: woke.boot,
+                        cold_boot: woke.cold_boot,
+                        started_from_disk: started_from_disk(
+                            found,
+                            woke.boot,
+                            woke.memory_restored,
+                        ),
+                    })),
                     Err(RuntimeError::Driver(VmmError::SleepBusy)) => Ok(Err("waking")),
                     Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => Ok(Err("no_room")),
                     Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => {
@@ -340,14 +390,15 @@ impl DataState {
                 }
             };
             match ready {
-                Ok(ready) => {
+                Ok(mut ready) => {
                     let mut observed = wake_state
                         .ready
                         .lock()
                         .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
-                    let cold_boot =
-                        ready.1 || observed.is_some_and(|(boot, cold)| boot == ready.0 && cold);
-                    *observed = Some((ready.0, cold_boot));
+                    if let Some(earlier) = *observed {
+                        ready.cold_boot |= earlier.boot == ready.boot && earlier.cold_boot;
+                    }
+                    *observed = Some(ready);
                     return Ok(());
                 }
                 Err(wait) => reason = wait,
@@ -551,7 +602,9 @@ async fn require_data_proof(
         .ok_or(DataFailure::HIDDEN)?;
     let id = canonical_id(id)?;
     let operation = match (request.method().as_str(), route) {
-        ("POST", "exec") => wire::DataOperation::Exec,
+        // Running a command already wakes a sandbox, so the same grant covers
+        // asking for sleep or wake directly.
+        ("POST", "exec" | "sleep" | "wake") => wire::DataOperation::Exec,
         ("GET", "files") => wire::DataOperation::FilesRead,
         ("PUT", "files") => wire::DataOperation::FilesWrite,
         _ => return Err(DataFailure::HIDDEN),
@@ -616,6 +669,7 @@ async fn require_data_proof(
         Some(Arc::new(RequestWake {
             until: tokio::time::Instant::now() + Duration::from_secs(30),
             permit: Mutex::new(None),
+            found: Mutex::new(None),
             ready: Mutex::new(None),
         }))
     } else {
@@ -635,9 +689,9 @@ async fn require_data_proof(
         response = next.run(request) => response,
     };
     if let Some(wake) = wake
-        && let Some((boot, cold)) = *wake.ready.lock().map_err(|_| DataFailure::UNAVAILABLE)?
+        && let Some(ready) = *wake.ready.lock().map_err(|_| DataFailure::UNAVAILABLE)?
     {
-        report_boot(response.headers_mut(), boot, cold);
+        report_boot(response.headers_mut(), ready.boot, ready.cold_boot);
     }
     let check = state.run(move |state| {
         let store = state.host.app.runtime.read_store()?;
@@ -758,6 +812,110 @@ async fn exec(
     match state.guest(access, GuestRequest::exec(request)).await? {
         Reply::Exec(reply) => Ok(Json(reply.result)),
         _ => Err(DataFailure::UNAVAILABLE),
+    }
+}
+
+// Longer than the 120 seconds a save may take, so a repeated request can wait
+// for the first one to finish.
+const SLEEP_WAIT: Duration = Duration::from_secs(150);
+const SLEEP_REQUESTS_PER_SANDBOX: usize = 2;
+
+async fn sleep(
+    State(state): State<DataState>,
+    Extension(access): Extension<RequestAccess>,
+) -> Result<Json<SleepReply>, DataFailure> {
+    if pp_vmm::retained_cutover_held() {
+        return Err(DataFailure::wake_queue("runtime_upgrade"));
+    }
+    let id = access.access.grant.target.sandbox_id;
+    let hold = WakeHold::acquire(&state.sleep_requests, id, SLEEP_REQUESTS_PER_SANDBOX)?;
+    let access = Arc::clone(&access.access);
+    let power = state
+        .run(move |state| {
+            let _hold = hold;
+            let runtime = &state.host.app.runtime;
+            check_live_access(&*runtime.read_store()?, &access, now_ms()?, true)?;
+            runtime
+                .sleep_when_settled(id, true, SLEEP_WAIT)
+                .map_err(sleep_failure)
+        })
+        .await?
+        .ok_or(DataFailure::IN_USE)?;
+    Ok(Json(SleepReply {
+        state: power.power,
+        boot: power.boot,
+    }))
+}
+
+async fn wake(
+    State(state): State<DataState>,
+    Extension(access): Extension<RequestAccess>,
+) -> Result<Json<WakeReply>, DataFailure> {
+    let Some(waiting) = access.wake.clone() else {
+        // Sleep is off on this server. A running sandbox is already awake.
+        let id = access.access.grant.target.sandbox_id;
+        let power = state
+            .run(move |state| state.host.app.runtime.power(id).map_err(sleep_failure))
+            .await?;
+        if power.power != SleepState::Awake {
+            return Err(DataFailure::NO_SLEEP);
+        }
+        return Ok(Json(WakeReply::new(power.boot, false)));
+    };
+    state
+        .hold_for_wake(&access, Duration::from_secs(30))
+        .await?;
+    waiting
+        .permit
+        .lock()
+        .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?
+        .take();
+    let ready = *waiting
+        .ready
+        .lock()
+        .map_err(|_| DataFailure::wake_queue("hold_unavailable"))?;
+    let ready = ready.ok_or(DataFailure::UNAVAILABLE)?;
+    Ok(Json(WakeReply::new(ready.boot, ready.started_from_disk)))
+}
+
+#[derive(serde::Serialize)]
+struct SleepReply {
+    /// `awake` when another request woke the sandbox right after it slept.
+    state: SleepState,
+    boot: u64,
+}
+
+#[derive(serde::Serialize)]
+struct WakeReply {
+    state: SleepState,
+    boot: u64,
+    /// The sandbox started from disk while this request waited, so programs that
+    /// were running before are gone. False if it was already awake.
+    started_from_disk: bool,
+}
+
+impl WakeReply {
+    fn new(boot: u64, started_from_disk: bool) -> Self {
+        Self {
+            state: SleepState::Awake,
+            boot,
+            started_from_disk,
+        }
+    }
+}
+
+fn sleep_failure(error: RuntimeError) -> DataFailure {
+    match error {
+        RuntimeError::Driver(VmmError::SleepUnavailable) => DataFailure::NO_SLEEP,
+        RuntimeError::Driver(VmmError::SleepTooSlow { .. }) => DataFailure::SLEEP_TOO_SLOW,
+        RuntimeError::Driver(VmmError::SleepStorageBusy) => {
+            DataFailure::wake_queue("sleep_storage")
+        }
+        RuntimeError::Driver(VmmError::BootConfirmationRequired) => {
+            DataFailure::wake_queue("waiting_for_boot_confirmation")
+        }
+        RuntimeError::SandboxDead | RuntimeError::NotFound(_) => DataFailure::HIDDEN,
+        other => other.into(),
     }
 }
 
@@ -922,6 +1080,24 @@ impl DataFailure {
         StatusCode::BAD_REQUEST,
         "invalid_request",
         "Invalid data request",
+        None,
+    );
+    const NO_SLEEP: Self = Self(
+        StatusCode::CONFLICT,
+        "sleep_unavailable",
+        "Sleep is off for this sandbox",
+        None,
+    );
+    const SLEEP_TOO_SLOW: Self = Self(
+        StatusCode::CONFLICT,
+        "sleep_unavailable",
+        "This sandbox has too much memory to save quickly enough on this server",
+        None,
+    );
+    const IN_USE: Self = Self(
+        StatusCode::CONFLICT,
+        "sandbox_in_use",
+        "The sandbox is in use and stayed awake",
         None,
     );
     const UNAVAILABLE: Self = Self(

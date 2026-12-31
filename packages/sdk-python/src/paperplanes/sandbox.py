@@ -150,6 +150,16 @@ class Sandbox:
         self._ensure_open()
         self._runtime.upload_file(path, contents)
 
+    def sleep(self) -> dict:
+        """Save the sandbox's memory and stop using CPU and memory. Safe to repeat."""
+        self._ensure_open()
+        return self._runtime.sleep()
+
+    def wake(self) -> dict:
+        """Wake the sandbox and wait until it is ready. Any other request wakes it too."""
+        self._ensure_open()
+        return self._runtime.wake()
+
     def extend(self, seconds: int) -> SandboxVersion:
         """Add seconds to the current lease using its latest strong ETag."""
         self._ensure_open()

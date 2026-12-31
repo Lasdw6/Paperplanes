@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod placement;
+mod power;
 
 use super::*;
 use axum::body::Body;
@@ -718,6 +719,7 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
         active: Arc::new(Mutex::new(Vec::new())),
         wake_holds: Arc::new(Mutex::new(WakeHolds::default())),
         upload_bodies: Arc::new(Mutex::new(WakeHolds::default())),
+        sleep_requests: Arc::new(Mutex::new(WakeHolds::default())),
         credentials: Arc::new(HostedDataCredentials {
             trust_admin: RuntimeToken::new("signers").unwrap(),
             local_operator: RuntimeToken::new("operator").unwrap(),
@@ -745,6 +747,55 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
             .unwrap()
     };
     let token = issue_token(now / 1000 + 60);
+    // Both routes need the same proof as a command. The runtime then refuses,
+    // because this test's sandbox is on another node.
+    for (action, status, code) in [
+        (
+            "sleep",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "result_unavailable",
+        ),
+        ("wake", StatusCode::CONFLICT, "sleep_unavailable"),
+    ] {
+        let route = format!("{PREFIX}{}/{action}", target.sandbox_id);
+        let send = |proof_url: String| {
+            let request = Request::post(&route)
+                .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                .header(
+                    DPOP,
+                    sign_proof(
+                        &client,
+                        &jwk,
+                        "POST",
+                        &proof_url,
+                        now / 1000,
+                        Some(&token),
+                        None,
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let error = serde_json::from_slice::<wire::DataError>(&body).unwrap();
+                (status, error.code)
+            }
+        };
+        let refused = send(format!("{ORIGIN}{PREFIX}{}/exec", target.sandbox_id)).await;
+        assert_eq!(refused.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(format!("{ORIGIN}{route}")).await,
+            (status, code.into())
+        );
+    }
+    let off = sleep_failure(pp_vmm::VmmError::SleepUnavailable.into());
+    assert_eq!((off.0, off.1), (StatusCode::CONFLICT, "sleep_unavailable"));
+    assert!(state.active.lock().unwrap().is_empty());
     let check = |status, code, retry| {
         let app = app.clone();
         let request = request(&token);
@@ -952,13 +1003,13 @@ async fn authenticated_guest_queue_errors_release_the_active_registration() {
 #[tokio::test]
 async fn listener_credentials_are_purpose_scoped() {
     let routers = test_routers();
-    for operation in ["exec", "files"] {
+    for operation in ["exec", "sleep", "wake", "files"] {
         let reply = routers
             .data
             .clone()
             .oneshot(
                 Request::builder()
-                    .method(if operation == "exec" { "POST" } else { "GET" })
+                    .method(if operation == "files" { "GET" } else { "POST" })
                     .uri(format!("{PREFIX}{}/{operation}", Uuid::new_v4()))
                     .header(header::AUTHORIZATION, "Bearer standalone")
                     .body(Body::empty())
@@ -1126,6 +1177,7 @@ fn awake_requests_do_not_consume_a_wake_hold() {
     let request = RequestWake {
         until: tokio::time::Instant::now(),
         permit: Mutex::new(None),
+        found: Mutex::new(None),
         ready: Mutex::new(None),
     };
     assert!(

@@ -498,6 +498,9 @@ def _can_reconnect(error: PaperplanesError) -> bool:
 
 _RUNTIME_OVERHEAD_SECONDS = 60
 _RENEWAL_SECONDS = 30
+# The runtime waits up to 150 seconds for a sleep, and 30 for a wake.
+_SLEEP_SECONDS = 180
+_WAKE_SECONDS = 60
 _LOOKUP_WAIT_SECONDS = 10
 _LOOKUP_BUDGET_SECONDS = 30
 _MISSING_LOOKUP_WAIT_SECONDS = 2
@@ -659,7 +662,8 @@ class RuntimeSandbox:
         placement, seen = self._snapshot()
         retries = 0
         refreshed = False
-        mutation = {"POST": "exec", "PUT": "upload_file"}.get(method)
+        # Repeating a sleep or wake is harmless, so only these two report an unknown outcome.
+        mutation = "exec" if route == "exec" else "upload_file" if method == "PUT" else None
         while True:
             binding, transport = placement.binding, placement.transport
             endpoint = f"/data/v1/sandboxes/{binding.sandbox_id}/{route}"
@@ -722,6 +726,18 @@ class RuntimeSandbox:
         body = json_bytes({"argv": argv, "timeout_ms": timeout_ms})
         return self._request("POST", "exec", 200, body=body, content_type="application/json",
                              guest_seconds=timeout_ms / 1000).json()
+
+    def sleep(self) -> dict:
+        """Save the sandbox's memory and stop using CPU and memory. Safe to repeat."""
+        return self._request("POST", "sleep", 200, guest_seconds=_SLEEP_SECONDS).json()
+
+    def wake(self) -> dict:
+        """Wake the sandbox and wait until it is ready. Safe to repeat.
+
+        If started_from_disk is true, this call started the sandbox from disk and
+        programs that were running before are gone.
+        """
+        return self._request("POST", "wake", 200, guest_seconds=_WAKE_SECONDS).json()
 
     def upload_file(self, path: str, contents: bytes) -> None:
         if not isinstance(contents, bytes) or len(contents) > 1024 * 1024:

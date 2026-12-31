@@ -29,6 +29,7 @@ _ERROR_CODES = {
     "use_dpop_nonce", "create_no_effect", "capacity_exhausted", "no_eligible_host", "host_unreachable",
     "account_quota_exceeded", "invalid_token", "insufficient_scope", "grant_revoked", "lease_expired",
     "result_unavailable", "guest_busy", "guest_queue_full", "guest_queue_timeout", "sandbox_moved",
+    "sandbox_in_use", "sleep_unavailable",
 }
 
 

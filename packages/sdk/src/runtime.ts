@@ -4,7 +4,7 @@ import type { Response } from 'undici';
 import { diagnostic, OutcomeUnknownError, PaperplanesError, RefusedMoveError, RequestNotSentError } from './errors.js';
 import { DpopKey } from './dpop.js';
 import { Transport } from './transport.js';
-import type { ExecRequest, ExecResult, RequestOptions } from './types.js';
+import type { ExecRequest, ExecResult, RequestOptions, SleepResult, WakeResult } from './types.js';
 
 export interface RuntimeBinding {
   id: string;
@@ -24,6 +24,9 @@ export interface DataCredential {
 // Keep the guest timeouts in sync with pp-guest's exec_timeout.
 const DEFAULT_GUEST_EXEC_MS = 30_000;
 const MAX_GUEST_EXEC_MS = 300_000;
+// The runtime waits up to 150 seconds for a sleep, and 30 for a wake.
+const SLEEP_BUDGET_MS = 180_000;
+const WAKE_BUDGET_MS = 60_000;
 const RENEWAL_BUDGET_MS = 30_000;
 const RESPONSE_BUDGET_MS = 30_000;
 const GUEST_QUEUE_RETRIES = 3;
@@ -156,6 +159,29 @@ export class RuntimeSandbox {
       async response => Buffer.from(await response.arrayBuffer()), options);
   }
 
+  /** Save the sandbox's memory and stop using CPU and memory. Safe to repeat. */
+  sleep(options?: RequestOptions): Promise<SleepResult> {
+    return this.#power<SleepResult>('sleep', SLEEP_BUDGET_MS, options);
+  }
+
+  /** Wake the sandbox and wait until it is ready. Safe to repeat. Any other request wakes it too. */
+  wake(options?: RequestOptions): Promise<WakeResult> {
+    return this.#power<WakeResult>('wake', WAKE_BUDGET_MS, options);
+  }
+
+  async #power<T>(route: 'sleep' | 'wake', budgetMs: number, options?: RequestOptions): Promise<T> {
+    try {
+      return await this.#request('POST', route, undefined, undefined, undefined,
+        (response, transport) => transport.json<T>(response), options, budgetMs);
+    } catch (error) {
+      if (!(error instanceof PaperplanesError) || error.code !== 'not_found') throw error;
+      const failure = new PaperplanesError(error.code,
+        `The sandbox is unavailable, or its server is too old for ${route} requests`, error.options);
+      failure.reconnectError = error.reconnectError;
+      throw failure;
+    }
+  }
+
   async renew(options?: RequestOptions): Promise<void> {
     const deadline = AbortSignal.timeout(RENEWAL_BUDGET_MS);
     const signal = withCaller(deadline, options?.signal);
@@ -271,7 +297,8 @@ export class RuntimeSandbox {
     const expires = performance.now() + budget;
     const deadline = AbortSignal.timeout(budget);
     const signal = withCaller(deadline, options?.signal);
-    const mutation = method === 'GET' ? undefined : method === 'POST' ? 'exec' : 'uploadFile';
+    // Repeating a sleep or wake is harmless, so only these two report an unknown outcome.
+    const mutation = route === 'exec' ? 'exec' : method === 'PUT' ? 'uploadFile' : undefined;
     let nonce: string | undefined;
     let retries = 0;
     let refreshed = false;

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { CreateRecoveryError, DpopKey, PaperplanesClient, PaperplanesError } from './index.js';
 import type {
   DataOperation, ExecResult, PaperplanesClientOptions, PatchResult, RequestOptions, RuntimeBinding, RuntimeSandbox,
+  SleepResult, WakeResult,
 } from './index.js';
 import type { Sandbox as SandboxResource } from './types.js';
 import { canonicalOrigin } from './transport.js';
@@ -84,6 +85,16 @@ export class ConnectedSandbox {
   writeFile(path: string, data: Uint8Array, options?: RequestOptions): Promise<void> {
     if (data.byteLength > maxFileBytes) throw new TypeError('File exceeds the 1 MiB transfer limit');
     return this.runtime.uploadFile(path, data, options);
+  }
+
+  /** Save the sandbox's memory and stop using CPU and memory. Safe to repeat. */
+  sleep(options?: RequestOptions): Promise<SleepResult> {
+    return this.runtime.sleep(options);
+  }
+
+  /** Wake the sandbox and wait until it is ready. Safe to repeat. Any other request wakes it too. */
+  wake(options?: RequestOptions): Promise<WakeResult> {
+    return this.runtime.wake(options);
   }
 
   extend(seconds: number, options?: RequestOptions): Promise<PatchResult> {

@@ -118,6 +118,8 @@ pub(crate) struct Runtime {
     backend: Backend,
     max_sandboxes: NonZeroU32,
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
+    // Sandboxes with a requested sleep in progress.
+    requested_sleeps: Mutex<HashSet<Uuid>>,
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     recovery: Mutex<RecoveryHealth>,
@@ -277,6 +279,14 @@ fn is_parked(state: pp_api::power::SleepState) -> bool {
     matches!(state, Asleep | Failed)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RequestWoke {
+    pub boot: u64,
+    pub cold_boot: bool,
+    /// Whether the latest wake used the saved memory.
+    pub memory_restored: bool,
+}
+
 impl Runtime {
     pub(crate) fn new(
         mut store: Store,
@@ -348,6 +358,7 @@ impl Runtime {
             backend,
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
+            requested_sleeps: Mutex::default(),
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
             recovery: Mutex::new(RecoveryHealth::default()),
@@ -1120,6 +1131,9 @@ impl Runtime {
             .sandbox_sleep_policy(sandbox.id)?
             .filter(|policy| policy.enabled)
             .ok_or(VmmError::SleepUnavailable)?;
+        // Waiting for an automatic sleep below cancels a save that already runs.
+        // A repeated request must not do that to the first one.
+        let _request = RequestedSleep::begin(&self.requested_sleeps, id)?;
         self.wait_for_idle_sleep(id, Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP)?;
         drop(_guard);
         let reply = self.call_live_vm(NodeRequest::Sleep { id, policy })?;
@@ -1132,6 +1146,43 @@ impl Runtime {
             self.backup_after_sleep(sandbox, hosted);
         }
         Ok(power)
+    }
+
+    /// Sleep on request, waiting out a sleep or wake that is already running.
+    /// `None` means the sandbox stayed awake because it is in use.
+    pub(crate) fn sleep_when_settled(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        wait: Duration,
+    ) -> Result<Option<pp_api::power::SandboxPower>, RuntimeError> {
+        use pp_api::power::SleepState;
+        const IN_USE_WAIT: Duration = Duration::from_secs(2);
+        let started = Instant::now();
+        let mut awake_since = None;
+        loop {
+            match self.sleep(id, hosted) {
+                Err(RuntimeError::Driver(VmmError::SleepBusy)) => {}
+                result => return result.map(Some),
+            }
+            let sleeping = lock_requests(&self.requested_sleeps).contains(&id);
+            // If the node cannot answer, the next try reports the reason.
+            let awake = !sleeping
+                && self
+                    .power(id)
+                    .is_ok_and(|power| power.power == SleepState::Awake);
+            // Another caller can hold the sandbox for a moment before its
+            // power state changes, so one awake reading is not enough.
+            if !awake {
+                awake_since = None;
+            } else if awake_since.get_or_insert_with(Instant::now).elapsed() >= IN_USE_WAIT {
+                return Ok(None);
+            }
+            if started.elapsed() >= wait {
+                return Err(VmmError::SleepBusy.into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn backup_after_sleep(&self, sandbox: Sandbox, hosted: bool) {
@@ -1356,8 +1407,8 @@ impl Runtime {
         &self,
         id: Uuid,
         generation: u64,
-    ) -> Result<(u64, bool), RuntimeError> {
-        let NodeReply::Woke(_) = self.call_live_vm(NodeRequest::Wake {
+    ) -> Result<RequestWoke, RuntimeError> {
+        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss: true,
             management: false,
@@ -1368,7 +1419,11 @@ impl Runtime {
         };
         self.idle_sleep_woke(id);
         let power = self.power(id)?;
-        Ok((power.boot, power.wake_reason.is_some()))
+        Ok(RequestWoke {
+            boot: power.boot,
+            cold_boot: power.wake_reason.is_some(),
+            memory_restored,
+        })
     }
 
     pub(crate) fn activity(
@@ -1763,6 +1818,33 @@ fn ensure_unprotected(sandbox: &Sandbox) -> Result<(), RuntimeError> {
         return Err(RuntimeError::Conflict("sandbox is protected by ppr.ignore"));
     }
     Ok(())
+}
+
+struct RequestedSleep<'a> {
+    requests: &'a Mutex<HashSet<Uuid>>,
+    id: Uuid,
+}
+
+impl<'a> RequestedSleep<'a> {
+    fn begin(requests: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, VmmError> {
+        if lock_requests(requests).insert(id) {
+            Ok(Self { requests, id })
+        } else {
+            Err(VmmError::SleepBusy)
+        }
+    }
+}
+
+impl Drop for RequestedSleep<'_> {
+    fn drop(&mut self) {
+        lock_requests(self.requests).remove(&self.id);
+    }
+}
+
+fn lock_requests(requests: &Mutex<HashSet<Uuid>>) -> std::sync::MutexGuard<'_, HashSet<Uuid>> {
+    requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

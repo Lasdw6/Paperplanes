@@ -50,6 +50,17 @@ with Sandbox.create("agent", placement=placement) as sandbox:
 `run` accepts `cwd`, `env`, and `timeout_ms`. Guest failures return an
 `exit_code` alongside `stdout` and `stderr`. Use `read_file` and `write_file`
 with bytes, and `extend(seconds)` to add time to the current lease.
+
+`sleep()` saves the sandbox's memory to the server's disk and frees its CPU and
+memory. The sandbox keeps its ID, and its lease keeps running. The next command
+or file transfer wakes it, or call `wake()` ahead of time. Both are safe to
+repeat. `sleep()` fails with `sandbox_in_use` while a command or other work is
+running, and with `sleep_unavailable` if sleep is off for the sandbox. If
+`wake()` returns `started_from_disk` as true, this call started the sandbox from
+disk: the files are there but the programs that were running before are gone. It
+is false if the sandbox was already awake. Both need `exec` access and a server on
+0.1.0-alpha.28 or later.
+
 Creation and key-based reconnect request `exec`, `files:read`, and
 `files:write` by default. Pass a narrower `operations` list, such as
 `operations=["exec"]`, when your workload needs fewer permissions. A saved

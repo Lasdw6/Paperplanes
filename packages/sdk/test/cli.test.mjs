@@ -73,6 +73,12 @@ async function apiFixture(t) {
     }
     assert.equal(req.headers.authorization, 'DPoP ' + state.token);
     assert.equal(proof(req, data.url + url.pathname, usedProofs, state.token), state.jkt);
+    if (route === 'sleep' || route === 'wake') {
+      assert.equal(req.method, 'POST');
+      assert.equal((await bytes(req)).length, 0);
+      const [status, reply] = power(route);
+      return json(res, status, reply);
+    }
     if (route === 'exec') {
       const { argv } = await jsonBody(req);
       if (argv[0] === 'ppr-fixture-wait') {
@@ -113,6 +119,7 @@ async function apiFixture(t) {
     return json(res, 202, { id: op, state: 'pending' }, { Location: '/v1/operations/' + op, 'Retry-After': '0' });
   }
   let onExec;
+  let power;
   let failCleanup = false;
   let rejectCreate;
   let onCreate;
@@ -223,6 +230,7 @@ async function apiFixture(t) {
   });
   return {
     data, tls, baseUrl: control.url + '/v1', resources, attempts,
+    onPower: callback => { power = callback; },
     onExec: callback => { onExec = callback; }, failCleanup: value => { failCleanup = value; },
     onCreate: callback => { onCreate = callback; },
     rejectCreate: value => { rejectCreate = value; }, failCreateReplay: value => { failCreateReplay = value; },
@@ -337,6 +345,24 @@ test('the built CLI keeps config, pins, recovery and access across processes', {
     assert.equal(api.resources.size, 0);
   }
   assert.deepEqual(await ok(['logout']), { configured: false });
+});
+
+test('the CLI puts a sandbox to sleep and wakes it', { skip: Boolean(binary) }, async t => {
+  const { api, call, ok } = await loggedIn(t);
+  const { sandbox: { id } } = await ok(['create', '--profile', 'agent', '--lease', '60s']);
+  api.onPower(route => [200, route === 'sleep' ? { state: 'asleep', boot: 1 } : { state: 'awake', boot: 2, started_from_disk: true }]);
+  assert.deepEqual(await ok(['sleep', id]), { id, state: 'asleep', boot: 1 });
+  assert.deepEqual(await call(['sleep', id]), { code: 0, stdout: 'The sandbox is asleep.\n', stderr: '' });
+  assert.deepEqual(await ok(['wake', id]), { id, state: 'awake', boot: 2, started_from_disk: true });
+  assert.match((await call(['wake', id])).stdout, /awake\. It started from disk/);
+  for (const code of ['sandbox_in_use', 'sleep_unavailable']) {
+    api.onPower(() => [409, { code }]);
+    const refused = await call(['--json', 'sleep', id]);
+    assert.equal(refused.code, 3);
+    assert.equal(JSON.parse(refused.stderr).error.code, code);
+  }
+  assert.equal((await call(['sleep'])).code, 2);
+  assert.equal((await call(['wake', 'not-an-id'])).code, 2);
 });
 
 test('config migrates legacy fields, preserves additions, and refuses newer schemas', async t => {

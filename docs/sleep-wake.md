@@ -101,6 +101,32 @@ clients can use the equivalent management endpoints under
 stays `running`. Hosted lifecycle clients can update a
 profile's stored policy with `PUT /hosted/v1/sleep-policy`.
 
+Clients of a hosted sandbox use its data address, the SDKs' `sleep()` and
+`wake()`, or `ppr sleep` and `ppr wake`. These need a grant with `exec`.
+
+| Request | Reply |
+| --- | --- |
+| `POST /data/v1/sandboxes/{id}/sleep` | `{"state":"asleep","boot":1}` |
+| `POST /data/v1/sandboxes/{id}/wake` | `{"state":"awake","boot":1,"started_from_disk":false}` |
+
+Neither takes a body, and both are safe to repeat. A sleep request that finds the
+sandbox already falling asleep or waking waits for that to finish, for up to 150
+seconds. Two sleep requests can wait for one sandbox at a time. A wake request
+waits up to 30 seconds, like any other request. `started_from_disk` is true only
+if the sandbox started from disk during that request. Waking a sandbox that is
+already awake returns false. `boot` goes up by one with every start from disk, so
+compare it if an earlier reply was lost. When the wait runs out, or the
+server is busy, the reply is a retryable 503.
+
+| Refusal | Meaning |
+| --- | --- |
+| 409 `sandbox_in_use` | A command or other work kept the sandbox awake. Try again later. |
+| 409 `sleep_unavailable` | Sleep is off for this sandbox, or it has too much memory to save quickly enough. |
+
+A command or upload that arrives during a sleep wins: it ends the sleep, or wakes
+the sandbox if the sleep was already done. On the standalone API, a repeated sleep
+or wake also succeeds, but one that overlaps another returns 409.
+
 Sleep flushes the writable disk, pauses the VM, and syncs the image and
 journal before ending the Firecracker process. If the disk fills during
 capture, the node removes the partial image and returns a disk capacity

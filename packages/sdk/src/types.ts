@@ -78,6 +78,23 @@ export interface ExecResult {
   guest_oom_kills?: number;
 }
 
+export interface SleepResult {
+  /** `asleep`, unless another request woke the sandbox right away. New states can be added. */
+  state: string;
+  /** Goes up by one each time the sandbox starts from disk. */
+  boot: number;
+}
+
+export interface WakeResult {
+  state: string;
+  boot: number;
+  /**
+   * Whether this call started the sandbox from disk. If so, programs that were running before
+   * are gone. False if it was already awake. Compare `boot` if an earlier reply was lost.
+   */
+  started_from_disk: boolean;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clients with `exec` access can put a sandbox to sleep and wake it on its data
+  address, with `POST /data/v1/sandboxes/{id}/sleep` and `/wake`. Repeating either
+  is safe. The SDKs have `sleep()` and `wake()`, and the CLI has `ppr sleep` and
+  `ppr wake`.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.
