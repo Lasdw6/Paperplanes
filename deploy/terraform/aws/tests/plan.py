@@ -191,6 +191,9 @@ def check_pilot_plan(root, manifest, case):
     cloud_config = gzip.decompress(user_data).decode()
     assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
     assert ("30-managed-guest-access.conf" in cloud_config) is managed
+    # Both ways to open sandbox internet need the internet profile from the first start.
+    assert ('"guest_egress":"internet"' in cloud_config.replace(r'\"', '"')) is (
+        managed or deployment["guest_egress"] == "internet")
     assert ("/etc/systemd/system/paperplanes-spot.timer" in cloud_config) is spot
     check_disk_limits(cloud_config, deployment)
     if managed:

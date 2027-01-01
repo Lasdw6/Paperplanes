@@ -46,10 +46,11 @@ locals {
           max_sandboxes      = server.sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
           sandbox_gib        = server.gib
-          guest_egress       = local.internet ? "internet" : null
-          runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
-          pilot              = var.deployment.pilot
-          spot_log_group     = server.spot ? one(aws_cloudwatch_log_group.spot[*].name) : null
+          # Also with the managed switch: that one controls forwarding, and the profile must allow internet.
+          guest_egress   = local.internet_transport ? "internet" : null
+          runtime        = { for key, value in var.deployment.runtime : key => value if value != null }
+          pilot          = var.deployment.pilot
+          spot_log_group = server.spot ? one(aws_cloudwatch_log_group.spot[*].name) : null
         } : key => value if key != "guest_egress" || value != null })
       },
       {

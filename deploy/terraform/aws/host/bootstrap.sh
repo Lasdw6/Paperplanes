@@ -146,31 +146,33 @@ durable_write preserve "$node_dropin/10-sandbox-mount.conf" printf '[Unit]\nRequ
 durable_write preserve "$node_dropin/20-fd-budget.conf" printf '[Service]\nLimitNOFILE=65536\n'
 sync -- /etc/systemd/system
 slots="$(jq -er .max_sandboxes "$config")"
-profile_args=()
+# The API stores the profiles at its first start and refuses changed ones later.
+# So they must be complete before the installer starts it.
+profile_dir="$stage/host-profiles"
+install -d -m 0700 "$profile_dir"
+cp -- "$stage/runtime/profiles/"*.json "$profile_dir/"
+if [[ "$guest_egress" = internet ]]; then
+    jq '.egress = {"mode":"internet","allowlist":[]}' "$stage/runtime/profiles/agent.json" > "$profile_dir/agent.json"
+fi
 if [[ "$(jq -r '.pin_agent_capacity // false' "$config")" == true ]]; then
-    profile_dir="$stage/host-profiles"
-    install -d -m 0700 "$profile_dir"
-    cp -- "$stage/runtime/profiles/"*.json "$profile_dir/"
     jq -e --argjson slots "$slots" '
       if .id == "agent" and .start.mode == "warm" and
         .resources.vcpu == 1 and .resources.memory_mb == 1024 and .resources.disk_mb == 4096
       then .admission.max_per_node = $slots | .start.pool_size = ([$slots, 2] | min)
       else error("the pinned agent profile differs from the capacity catalog")
       end
-    ' "$stage/runtime/profiles/agent.json" > "$profile_dir/agent.json"
-    profile_args=(--profiles-dir "$profile_dir")
+    ' "$profile_dir/agent.json" > "$stage/agent.json"
+    mv -- "$stage/agent.json" "$profile_dir/agent.json"
 fi
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
-    --max-sandboxes "$slots" "${profile_args[@]}"
+    --max-sandboxes "$slots" --profiles-dir "$profile_dir"
 if [[ "$guest_egress" = internet ]]; then
     image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
     if ! [[ "$image_protocol" =~ ^[0-9]+$ ]] || (( image_protocol < 7 )); then
         echo 'Sandbox internet requires a guest image that supports public DNS.' >&2
         exit 1
     fi
-    profile=/etc/paperplanes/profiles/agent.json
-    durable_write preserve "$profile" jq '.egress = {"mode":"internet","allowlist":[]}' "$profile"
 fi
 paperplanes server --help | grep -F -- --hosted-config >/dev/null
 durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot

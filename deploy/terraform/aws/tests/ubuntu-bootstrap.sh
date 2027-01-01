@@ -65,17 +65,27 @@ for arg; do
 done
 exec /usr/bin/curl "$@"
 EOF
+export FIXTURE_REPO="$host_dir/../../../.."
 cat > /fixture/bin/git <<'EOF'
 #!/bin/bash
 if [[ "$*" == *"rev-parse HEAD" ]]; then
     echo fixture-commit
+elif [[ "$*" == *" show fixture-commit:"* ]]; then
+    cat "$FIXTURE_REPO/${!##fixture-commit:}"
 else
     mkdir -p "${!#}/install"
+    cp -R "$FIXTURE_REPO/profiles" "${!#}/"
     cat > "${!#}/install/install.sh" <<'SCRIPT'
 set -e
 grep -qx 'enable --now paperplanes-spot.timer' "$FIXTURE_LOG"
 test -s /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
 printf 'runtime installer ran\n' >> "$FIXTURE_LOG"
+# The real installer starts the API, which stores the profiles as they are now.
+while [[ "$1" != --profiles-dir ]]; do shift; done
+rm -rf /fixture/stored
+cp -R "$2" /fixture/stored
+mkdir -p /var/lib/paperplanes/assets
+echo 7 > /var/lib/paperplanes/assets/agent-rootfs.pp-guest
 cat > /fixture/bin/paperplanes <<'BINARY'
 #!/bin/bash
 [[ "$*" == "server --help" ]]
@@ -98,6 +108,23 @@ grep -qx 'runtime installer ran' "$FIXTURE_LOG"
 unit_limit=$(grep '^LimitNOFILE=' "$host_dir/../../../../install/paperplanes-node.service")
 bootstrap_limit=$(grep '^LimitNOFILE=' /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf)
 [[ "$bootstrap_limit" == "$unit_limit" ]]
+# The API stores the profiles at its first start, so the installer must already get the final ones.
+bootstrap_config=$(cat /etc/paperplanes-bootstrap.json)
+agent="$FIXTURE_REPO/profiles/agent.json"
+pin='.admission.max_per_node = 3 | .start.pool_size = 2'
+internet='.egress = {"mode":"internet","allowlist":[]}'
+check_profiles() { # NAME CHANGES_TO_THE_CONFIG EXPECTED_CHANGES_TO_THE_PROFILE
+    jq "$2" <<< "$bootstrap_config" > /etc/paperplanes-bootstrap.json
+    bash "$host_dir/bootstrap.sh"
+    diff <(jq -S "$3" "$agent") <(jq -S . /fixture/stored/agent.json)
+    diff -r --exclude=agent.json "$FIXTURE_REPO/profiles" /fixture/stored
+    echo "Profiles at the first start: $1 passed."
+}
+check_profiles 'no internet' . .
+check_profiles 'pinned capacity' '.max_sandboxes = 3 | .pin_agent_capacity = true' "$pin"
+check_profiles internet '.guest_egress = "internet"' "$internet"
+check_profiles 'internet and pinned capacity' \
+    '.guest_egress = "internet" | .max_sandboxes = 3 | .pin_agent_capacity = true' "$internet | $pin"
 # Check that an altered archive is rejected before unzip or installation.
 mkdir -p /fixture/bad-download
 cat > /fixture/bad-download/curl <<'EOF'

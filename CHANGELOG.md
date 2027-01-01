@@ -59,6 +59,14 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- A server set up by the AWS Terraform module with `guest_egress = "internet"` starts again
+  after a restart. Setup changed the `agent` sandbox type after the server had stored it,
+  and the server refuses a changed type. Setup now writes it before the first start, also
+  for servers with the switch for sandbox internet.
+- **Upgrade note for the AWS Terraform module:** the setup script has changed, so Terraform
+  replaces a server that an earlier version of the module made, and deletes its sandboxes.
+  Before you apply, close the server to new sandboxes and delete the ones that are left, or
+  stay on your module version.
 
 ## v0.1.0-alpha.28
 

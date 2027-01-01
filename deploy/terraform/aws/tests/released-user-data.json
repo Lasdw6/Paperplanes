@@ -1,15 +1,15 @@
 {
-  "release": "v0.1.0-alpha.27",
+  "release": "v0.1.0-alpha.29",
   "user_data_sha256": {
-    "private": "150e48fddead23f08c3bd8aab19a97ec3007c25084797824bb40ff14dcf7551a",
-    "private-spot": "0f83746576283ed1227c5b24bfa0a0e942c2bca196686789c37493a874662629",
-    "public": "8d32ae2461e3dcd189d456cac1555e7b6ec8eb191527e5225a83ca6e7efda153",
-    "public-sized": "2c97c238f437874692ccd16c3131f4f919de700593734a151195e614e2f7f387",
-    "public-spot": "e0664fa87883893bf605336521fa7c1cdc884d2c2005e85c2f85d3ddac54d46c",
-    "public-metal": "8d32ae2461e3dcd189d456cac1555e7b6ec8eb191527e5225a83ca6e7efda153",
-    "public-internet": "c19497df1966b0834d5006357770613d9674698c4b854dd00158a1f9ff9b9147",
-    "public-managed": "d2c5a37a45a7d79cf348db2c8bb67a525f9c9176f4fc73630d22b3dd34d2fa01",
-    "public-managed-spot": "6b4ca5d773c485f26d1a7f126b6015b68a7f34bef076b14552aef2aa05ae4122",
-    "public-managed-internet": "8e44cf80f03b6b5558baac5b7d8302ecf72a6724cbde90322432f2c6e6df29de"
+    "private": "caaa3afc50c8083019c342034b659782914ca268132b2c2de429f19b4ebbb2a6",
+    "private-spot": "01ba2411c64cd9454f7ae92c41acca1da37fff76fcb67773d34e430968ff7c3d",
+    "public": "e60e3053bae03b0a2e4fc5475ccdf42cbe8cf765201d3fa117982868b9fd5064",
+    "public-sized": "36c39e697c1ff1e432e9cae2e954219fdd777d5dd7b28c7fbf24699b1b563e06",
+    "public-spot": "3afe03e77fc814c97ab0af25422d7263850acf523934d9d461d50b67d37ecef3",
+    "public-metal": "e60e3053bae03b0a2e4fc5475ccdf42cbe8cf765201d3fa117982868b9fd5064",
+    "public-internet": "2e9ba753e450516ce84769b594634c0f823f377a7b59b2ff0608d420d2d0ace7",
+    "public-managed": "f5b1ae14260a7dda96a999c0cbe1a3652fa77d4a7c9ff29fc48518092347128b",
+    "public-managed-spot": "0602c80cb8ef3339aa5c9e3cb634ea3ddc90c6b2cc38389814f46306b0c5265f",
+    "public-managed-internet": "f5b1ae14260a7dda96a999c0cbe1a3652fa77d4a7c9ff29fc48518092347128b"
   }
 }
