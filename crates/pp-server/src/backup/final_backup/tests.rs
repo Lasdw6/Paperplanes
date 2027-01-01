@@ -24,6 +24,8 @@ struct Machine {
     /// In blocks. Zero is a disk that is smaller than one block.
     size: AtomicU64,
     free_mib: AtomicU64,
+    /// Nobody can read where its files are.
+    lost_journal: AtomicBool,
 }
 
 impl Vmm for Machine {
@@ -65,6 +67,12 @@ impl Vmm for Machine {
     }
     fn final_disks(&self, discard: bool) -> Result<u32, VmmError> {
         Ok(pp_vmm::final_disks_in(&self.staging, discard).unwrap())
+    }
+    fn sleep_away(&self, _: Uuid) -> Result<Option<pp_vmm::SleepAway>, VmmError> {
+        if self.lost_journal.load(Ordering::Acquire) {
+            return Err(VmmError::Driver("damaged sleep journal".into()));
+        }
+        Ok(None)
     }
     fn capture_disk(&self, _: Uuid) -> Result<(pp_vmm::BackupDisk, DiskLayout, u64), VmmError> {
         let byte = self.disk.lock().unwrap();
@@ -148,6 +156,7 @@ impl Server {
                 disk: Mutex::new(Some(7)),
                 size: AtomicU64::new(0),
                 free_mib: AtomicU64::new(DEFAULT_SANDBOX_MIB),
+                lost_journal: AtomicBool::new(false),
             }),
             source: manifest().source,
             host: None,
@@ -1152,6 +1161,7 @@ fn kept_disks_can_be_removed_after_backups_were_turned_off() {
         disk: Mutex::default(),
         size: AtomicU64::new(0),
         free_mib: AtomicU64::new(0),
+        lost_journal: AtomicBool::new(false),
     };
     for (give_up, expected) in [(None, (2, 0)), (Some(GiveUp::All), (0, 2)), (None, (0, 0))] {
         // Nobody knows whose they are.
@@ -1168,4 +1178,14 @@ fn kept_disks_can_be_removed_after_backups_were_turned_off() {
     let one = final_disks_without_backups(&vmm, None, Some(&one));
     assert!(matches!(one, Reply::Error(BackupError::Disabled)));
     assert!(dir.path().join("other").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_without_a_readable_journal_still_gets_its_last_backup() {
+    let server = Server::new().await;
+    server.vmm.lost_journal.store(true, Ordering::Release);
+    assert!(matches!(server.delete().await, Reply::Snapshot(_)));
+    server.all_stored().await;
+    assert_eq!(server.stored().await.len(), 1);
+    assert_eq!(server.counts(), (0, 0));
 }

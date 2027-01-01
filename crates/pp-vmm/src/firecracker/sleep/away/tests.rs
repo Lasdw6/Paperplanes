@@ -448,3 +448,35 @@ fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
     drop(arriving);
     assert_returned(&sleeper);
 }
+
+/// The last backup needs only the disk.
+#[test]
+#[ignore = "requires a reflink XFS mount at PP_BACKUP_TEST_XFS_DIR"]
+fn the_disk_can_be_read_without_a_readable_journal() {
+    for ended in [false, true] {
+        let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
+        let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+        let bytes = u64::from(sleeper.vm.record.config.resources.disk_mb.get()) * MIB;
+        let file = File::options().write(true).open(disk(&sleeper)).unwrap();
+        file.set_len(bytes).unwrap();
+        fs::create_dir_all(&node.snapshots).unwrap();
+        write_json(
+            &sleeper.vm.directory.join("vm.json"),
+            &serde_json::to_value(&sleeper.vm.record).unwrap(),
+        )
+        .unwrap();
+        fs::write(sleeper.vm.directory.join(JOURNAL), b"{").unwrap();
+        if ended {
+            fs::create_dir_all(&node.retained_dir).unwrap();
+            let retained = node.retained_dir.join(id.to_string());
+            fs::rename(&sleeper.vm.directory, retained).unwrap();
+            node.machines().unwrap().remove(&id);
+        }
+        assert!(node.away(id).is_err(), "{ended}");
+        let (copy, layout, _) = node.capture_backup_disk(id).unwrap();
+        assert_eq!(layout.bytes, bytes);
+        let mut start = [0; LOCAL.len()];
+        copy.file.as_file().read_exact_at(&mut start, 0).unwrap();
+        assert_eq!(start, LOCAL);
+    }
+}

@@ -30,16 +30,38 @@ impl BackupService {
         vmm: &dyn Vmm,
         sandbox: Uuid,
     ) -> Result<(Captured, DiskLayout, u64), VmmError> {
-        let away = vmm.sleep_away(sandbox)?;
-        if let Some(away) = away.filter(|away| away.stage != AwayStage::Leaving) {
-            let layout = DiskLayout {
-                bytes: 0,
-                base_sha256: None,
-            };
-            return Ok((Captured::Away(away), layout, pp_vmm::unix_millis()?));
+        if let Some(copied) = self.copied_source(vmm, sandbox)? {
+            return Ok(copied);
         }
-        let (disk, layout, captured_at_ms) = vmm.capture_disk(sandbox)?;
-        Ok((Captured::File(disk), layout, captured_at_ms))
+        match vmm.capture_disk(sandbox) {
+            Ok((disk, layout, captured_at_ms)) => {
+                Ok((Captured::File(disk), layout, captured_at_ms))
+            }
+            // Its files can have left since the first look.
+            Err(error) => self.copied_source(vmm, sandbox)?.ok_or(error),
+        }
+    }
+
+    fn copied_source(
+        &self,
+        vmm: &dyn Vmm,
+        sandbox: Uuid,
+    ) -> Result<Option<(Captured, DiskLayout, u64)>, VmmError> {
+        let away = match vmm.sleep_away(sandbox) {
+            Ok(Some(away)) if away.stage != AwayStage::Leaving => away,
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                // The disk can be whole all the same. If it is not here, its capture fails.
+                tracing::warn!(%sandbox, %error, "could not read where the files of a sandbox are");
+                return Ok(None);
+            }
+        };
+        let layout = DiskLayout {
+            bytes: 0,
+            base_sha256: None,
+        };
+        let captured_at_ms = pp_vmm::unix_millis()?;
+        Ok(Some((Captured::Away(away), layout, captured_at_ms)))
     }
 
     /// See `complete_capture_while`.

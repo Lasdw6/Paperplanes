@@ -29,6 +29,8 @@ pub(in crate::backup) struct Sleep {
     /// The file for which the disk has no room in the middle of a download.
     pub(in crate::backup) no_room_for: Mutex<Option<&'static str>>,
     unfinished: std::sync::atomic::AtomicUsize,
+    /// Its files leave right before its disk is read.
+    pub(in crate::backup) leaves_during_capture: AtomicBool,
     /// As in the journal.
     away: Mutex<Option<SleepAway>>,
     arrived: Mutex<Option<Arrived>>,
@@ -92,6 +94,7 @@ impl Sleep {
             full: AtomicBool::new(false),
             no_room_for: Mutex::default(),
             unfinished: std::sync::atomic::AtomicUsize::new(0),
+            leaves_during_capture: AtomicBool::new(false),
             away: Mutex::default(),
             arrived: Mutex::default(),
             damaged: AtomicBool::new(false),
@@ -331,6 +334,12 @@ impl Vmm for Sleeper {
         };
         entry.stage = AwayStage::Away;
         Ok(())
+    }
+    fn capture_disk(&self, _: Uuid) -> Result<(pp_vmm::BackupDisk, DiskLayout, u64), VmmError> {
+        if self.sleep.leaves_during_capture.load(Ordering::Acquire) {
+            self.sleep.away.lock().unwrap().as_mut().unwrap().stage = AwayStage::Away;
+        }
+        Err(VmmError::Driver("No such file or directory".into()))
     }
     fn sleep_away(&self, _: Uuid) -> Result<Option<SleepAway>, VmmError> {
         Ok(self.sleep.away())
