@@ -210,6 +210,14 @@ impl Server {
         self.service.load_final(&names[0]).unwrap()
     }
 
+    fn make_loss_old(&self) {
+        let dir = self.service.lost_dir().unwrap();
+        let record = dir.join(&records(&dir).unwrap()[0]);
+        let mut lost: Lost = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        lost.at_ms -= SHOW_LOST_MS;
+        fs::write(&record, serde_json::to_vec(&lost).unwrap()).unwrap();
+    }
+
     async fn call(&self, request: Request) -> Reply {
         let (service, vmm) = (Arc::clone(&self.service), Arc::clone(&self.vmm));
         tokio::task::spawn_blocking(move || service.call(&*vmm, request))
@@ -764,10 +772,7 @@ async fn restart_after_giving_up(old: bool, renamed: bool) {
     write_record(&dir, &kept.manifest.id.to_string(), &kept).unwrap();
     let lost_dir = server.service.lost_dir().unwrap();
     if old {
-        let record = lost_dir.join(&records(&lost_dir).unwrap()[0]);
-        let mut lost: Lost = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-        lost.at_ms -= SHOW_LOST_MS;
-        fs::write(&record, serde_json::to_vec(&lost).unwrap()).unwrap();
+        server.make_loss_old();
     }
     server.bucket.lock().unwrap().come_back();
     for _ in 0..2 {
@@ -808,6 +813,30 @@ async fn a_disk_that_cannot_be_removed_is_tried_again_and_never_uploaded() {
         assert_eq!(server.files(), 0);
         assert!(server.stored().await.is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_loss_is_remembered_until_its_disk_is_gone() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let disk = server.kept().disk;
+    fs::remove_file(&disk).unwrap();
+    fs::create_dir(&disk).unwrap();
+    let sandbox = GiveUp::Sandboxes(vec![server.source.id]);
+    server.final_backups(Some(sandbox)).await;
+    server.make_loss_old();
+    server.restart();
+    assert_eq!(server.counts(), (0, 0));
+    // Now it could be uploaded again.
+    fs::remove_dir(&disk).unwrap();
+    fs::write(&disk, block(7)).unwrap();
+    server.restart();
+    server.bucket.lock().unwrap().come_back();
+    server.try_again().await;
+    assert!(server.stored().await.is_empty());
+    assert_eq!(server.files(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
