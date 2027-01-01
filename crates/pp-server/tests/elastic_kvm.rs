@@ -242,6 +242,7 @@ impl Relay {
 
 struct Server {
     app: Router,
+    standalone: Router,
     node: Child,
     /// The runtime reaches the node through this when a test sets it.
     relay: Option<Arc<Relay>>,
@@ -270,6 +271,7 @@ impl Client {
         let bearer = match path {
             "/hosted/v1/sandboxes/delete" => "delete",
             "/hosted/v1/signer-set" => "signers",
+            path if path.starts_with("/v0/") => "standalone",
             _ => "lifecycle",
         };
         let response = self
@@ -517,6 +519,7 @@ impl Server {
         let node = Self::spawn_node(work.path());
         let mut server = Self {
             app: Router::new(),
+            standalone: Router::new(),
             node,
             relay: None,
             root: Key::new(),
@@ -592,7 +595,7 @@ impl Server {
     }
 
     async fn restart_runtime(&mut self) {
-        self.app = Router::new();
+        (self.app, self.standalone) = (Router::new(), Router::new());
         let work = self.work.path().to_path_buf();
         let trust = DataTrust {
             bootstrap_issuer: "https://paperplanes.sh".into(),
@@ -610,7 +613,7 @@ impl Server {
         } else {
             "n.sock"
         };
-        self.app = tokio::task::spawn_blocking(move || {
+        let routers = tokio::task::spawn_blocking(move || {
             let store = open_store(&work.join("runtime.sqlite"));
             let socket = work.join(socket);
             let uid = fs::metadata(&socket).unwrap().uid();
@@ -635,10 +638,11 @@ impl Server {
                 switch,
             )
             .unwrap()
-            .management
         })
         .await
         .unwrap();
+        self.app = routers.management;
+        self.standalone = routers.standalone;
     }
 
     /// Only an operator can protect a sandbox, so this edits the record while
@@ -649,7 +653,7 @@ impl Server {
         target: &Value,
         saved: Option<pp_store::HostedRecord>,
     ) -> pp_store::HostedRecord {
-        self.app = Router::new();
+        (self.app, self.standalone) = (Router::new(), Router::new());
         let path = self.work.path().join("runtime.sqlite");
         let target: pp_api::hosted::Target = serde_json::from_value(target.clone()).unwrap();
         let record = tokio::task::spawn_blocking(move || {
@@ -1545,7 +1549,7 @@ async fn an_earlier_release_keeps_a_closed_server_closed_and_its_deadline() {
     };
     server.close().await;
     let closed = server.client().status().await.state;
-    server.app = Router::new();
+    (server.app, server.standalone) = (Router::new(), Router::new());
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let (old, client) = OldRuntime::start(&server).await;
@@ -1586,7 +1590,7 @@ async fn an_earlier_release_keeps_a_closed_server_closed_and_its_deadline() {
     ));
 
     // Retirement holds as well.
-    server.app = Router::new();
+    (server.app, server.standalone) = (Router::new(), Router::new());
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_old, client) = OldRuntime::start(&server).await;
     assert_ne!(client.create(1800).await["state"], "ready");
@@ -1603,4 +1607,213 @@ fn rfc3339(ms: u64) -> String {
         .output()
         .unwrap();
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Limits how fast this test, its node and their VMs read the sandbox disk.
+/// The next start of the node then checks its image for a while.
+fn read_limit(directory: &Path, mib_per_second: Option<u64>) {
+    let device = fs::metadata(directory.join("s")).unwrap().dev();
+    let (major, minor) = (libc::major(device), libc::minor(device));
+    let group = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let group = group.trim().trim_start_matches("0::");
+    let rate = mib_per_second.map_or("max".into(), |mib| (mib << 20).to_string());
+    fs::write(
+        format!("/sys/fs/cgroup{group}/io.max"),
+        format!("{major}:{minor} rbps={rate}"),
+    )
+    .unwrap();
+}
+
+/// The next start reads the image from the disk and not from memory.
+fn forget_image(image: &Path) {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(image).unwrap();
+    file.sync_all().unwrap();
+    // SAFETY: the descriptor is open, and a length of zero means the whole file.
+    let code = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert_eq!(code, 0);
+}
+
+fn base_image(directory: &Path) -> PathBuf {
+    let mut images = fs::read_dir(directory.join("s/base-images")).unwrap();
+    images.next().unwrap().unwrap().path()
+}
+
+impl Client {
+    async fn image(&self) -> (Value, u64) {
+        let (status, body) = self
+            .call("GET", "/hosted/v1/capacity?image=1", json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (
+            body["image"].clone(),
+            body["headroom"]["slots"].as_u64().unwrap(),
+        )
+    }
+
+    async fn create_once(&self) -> (StatusCode, Value) {
+        let operation = Uuid::new_v4();
+        self.call(
+            "POST",
+            "/hosted/v1/sandboxes",
+            json!({"attempt": {"account_id": "account", "host_id": "host",
+                    "attempt_key": operation, "operation_id": operation},
+                "budget": budget(14_000), "profile_id": "agent", "profile_revision": "rev-1",
+                "metadata": {}, "timeout_seconds": 1800}),
+        )
+        .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn a_slow_image_check_delays_creates_and_nothing_else() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let client = server.client();
+    let (sleeping, unwanted) = (client.ready().await, client.ready().await);
+    client.asleep(&sleeping).await;
+    assert_eq!(client.image().await.0, "ready");
+
+    server.kill_node();
+    forget_image(&base_image(&server.directory));
+    read_limit(&server.directory, Some(40));
+    server.start_node().await;
+    assert_eq!(client.image().await, (json!("checking"), 0));
+    let started = Instant::now();
+
+    let everything_else = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client.deleted(&unwanted).await;
+            for _ in 0..2 {
+                let (status, body) = client.wake(&sleeping).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                client.asleep(&sleeping).await;
+            }
+            assert_eq!(client.image().await.0, "checking", "it ended too early");
+            eprintln!("wake, delete and sleep took {:?}", started.elapsed());
+        }
+    });
+    // Nobody repeats a standalone create, so it waits for the whole check.
+    let standalone = Client(server.standalone.clone());
+    let waiting = tokio::spawn({
+        let standalone = standalone.clone();
+        async move {
+            let body = json!({"profile_id": "agent"});
+            let answer = standalone.call("POST", "/v0/sandboxes", body).await;
+            (started.elapsed(), answer)
+        }
+    });
+    let mut creates = Vec::new();
+    loop {
+        creates.push(tokio::spawn({
+            let client = client.clone();
+            async move { (started.elapsed(), client.create_once().await) }
+        }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (image, slots) = client.image().await;
+        if image == "ready" {
+            assert!(slots > 0);
+            break;
+        }
+        assert_eq!((image, slots), (json!("checking"), 0));
+        assert!(started.elapsed() < Duration::from_secs(120));
+    }
+    eprintln!("the check ended after {:?}", started.elapsed());
+    read_limit(&server.directory, None);
+    everything_else.await.unwrap();
+    let (waited, (status, body)) = waiting.await.unwrap();
+    eprintln!("standalone create took {waited:?}: {status} {body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let path = format!("/v0/sandboxes/{}", body["id"].as_str().unwrap());
+    let (status, body) = standalone.call("DELETE", &path, json!({})).await;
+    assert!(status.is_success(), "{status} {body}");
+
+    let (mut refused, mut ready) = (0, 0);
+    for create in creates {
+        let (sent, (status, body)) = create.await.unwrap();
+        eprintln!("create after {sent:?}: {status} {body}");
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(body["code"], "lifecycle_busy");
+            refused += 1;
+        } else {
+            assert_eq!(body["state"], "ready", "{body}");
+            ready += 1;
+        }
+    }
+    assert!(refused > 0 && ready > 0, "{refused} refused, {ready} ready");
+    client.ready().await;
+    server.delete_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn a_damaged_image_is_reported_until_it_is_repaired() {
+    use std::os::unix::fs::FileExt;
+
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let client = server.client();
+    // A plain restart of the node stops running sandboxes and keeps sleeping ones.
+    let kept = client.ready().await;
+    client.asleep(&kept).await;
+    server.kill_node();
+
+    let image = base_image(&server.directory);
+    // Root may write to it although it is read-only.
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&image)
+        .unwrap();
+    let (mut byte, place) = ([0], file.metadata().unwrap().len() / 2);
+    file.read_exact_at(&mut byte, place).unwrap();
+    file.write_all_at(&[!byte[0]], place).unwrap();
+    forget_image(&image);
+    server.start_node().await;
+    let started = Instant::now();
+    while client.image().await == (json!("checking"), 0) {
+        assert!(started.elapsed() < Duration::from_secs(120));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(client.image().await, (json!("failed"), 0));
+    let (status, body) = client.create_once().await;
+    eprintln!("create on a damaged image: {status} {body}");
+    assert_eq!(
+        (status, &body["state"], &body["reason"]),
+        (StatusCode::OK, &json!("failed"), &json!("readiness_failed")),
+        "{body}"
+    );
+    assert!(body["released_at"].is_string(), "{body}");
+    let standalone = Client(server.standalone.clone());
+    let (status, body) = standalone
+        .call("POST", "/v0/sandboxes", json!({"profile_id": "agent"}))
+        .await;
+    eprintln!("standalone create on a damaged image: {status} {body}");
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("image_unusable")),
+        "{body}"
+    );
+    assert_eq!(client.image().await, (json!("failed"), 0));
+    let (status, body) = client.wake(&kept).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    file.write_all_at(&byte, place).unwrap();
+    file.sync_all().unwrap();
+    loop {
+        let (image, slots) = client.image().await;
+        if image == "ready" {
+            assert!(slots > 0);
+            break;
+        }
+        // It must not offer itself before a check has passed.
+        assert_eq!((image, slots), (json!("failed"), 0));
+        assert!(started.elapsed() < Duration::from_secs(600));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    eprintln!("usable again after {:?}", started.elapsed());
+    client.ready().await;
+    server.delete_all().await;
 }

@@ -41,6 +41,20 @@ charge live warm clones until eviction. Hosted disk quota still applies to
 the new reservation. During a hosted drain or teardown fence, slot headroom
 is zero while the capacity totals remain measured.
 
+With `?image=1` the response also has `image`, the state of the sandbox image.
+After a start, a server reads that image once before it takes new sandboxes.
+
+| `image` | Meaning |
+|---|---|
+| `checking` | New sandboxes have to wait. Slot headroom is zero. |
+| `ready` | The image is good. |
+| `failed` | The image is missing, damaged or unreadable, so no new sandbox can start. The check is repeated after five minutes, when somebody asks again. |
+| `timed_out` | The check has run for five minutes, so the disk may hang. No new sandbox can start until it ends. |
+
+Sandboxes that are already on the server are not affected. The field is missing
+when the node does not know the state. It describes the image of the same profile
+as the slots.
+
 Measurements reflect a point in time. Admission can change while a request
 is in flight, and idle pool eviction can free additional capacity. The
 endpoint returns 503 when capacity is unavailable. If multiple profiles are
@@ -70,6 +84,10 @@ the reservation and records a `profile_unavailable` rejection. Replays and
 status lookups return that rejection. Use a new attempt key after installing
 the image. Pilot reports non-retryable `invalid_params` without the names, which
 are available in the runtime error response and server log.
+
+While the sandbox image on the server is damaged, or its check does not finish, a
+create starts nothing. It answers HTTP 200 with the terminal state `failed`, the
+reason `readiness_failed` and `released_at`. Use a new attempt key after the repair.
 
 The account, host and attempt key identify one local create. Operation ID and the normalized create content are immutable for that key. Exclude the dispatch budget from the request fingerprint. Serialize admission against the local runtime's durable store. Apply the selected immutable profile revision, metadata, lease and optional continuation grant in the same durable lifecycle. Return ready only when the guest and enrolled data listener are ready. Convert the remaining dispatch budget to a local monotonic deadline bounded by deadline_ms. Once dispatch has happened, losing the caller or crossing its deadline does not establish the outcome.
 

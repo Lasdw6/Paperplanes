@@ -9,7 +9,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use pp_api::{BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
+use pp_api::{
+    BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus,
+    hosted::ImageCheck,
+};
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
@@ -36,7 +39,7 @@ mod type_internet;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
-// A hosted create waits up to half of this for the first check of its image.
+// A hosted create or restore waits up to half of this for the first check of its image.
 const IMAGE_CHECK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize, Serialize)]
@@ -80,6 +83,9 @@ pub(crate) enum NodeRequest {
         check_internet: bool,
     },
     AdmissionCapacity {
+        profile: Box<Profile>,
+    },
+    ImageCheck {
         profile: Box<Profile>,
     },
     Create {
@@ -296,6 +302,7 @@ pub(crate) enum NodeReply {
     },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
+    ImageCheck(ImageCheck),
     TypeProfileCheck(Option<TypeProfileRejection>),
     TypeApprovalVerified(bool),
     RestoreDiskSizeMismatch,
@@ -327,6 +334,7 @@ pub(crate) enum NodeReply {
     VmMissing(Uuid),
     ImageNotInstalled,
     ImageUnchecked,
+    ImageUnusable,
     RestoreNotStarted,
     HostCapacity {
         limit: u32,
@@ -1193,10 +1201,11 @@ async fn handle_node(
                 lease: Some(_),
                 profile,
                 ..
-            } if machine_config(vmm, &profile)
-                .is_ok_and(|config| !wait_for_image(vmm, &config, check)) =>
+            } if let Ok(config) = machine_config(vmm, &profile)
+                && let image = wait_for_image(vmm, &config, check)
+                && !matches!(image, Ok(true)) =>
             {
-                NodeReply::ImageUnchecked
+                reply_for(image.map(|_| NodeReply::ImageUnchecked))
             }
             NodeRequest::RestoreDisk {
                 id,
@@ -1469,12 +1478,21 @@ pub(crate) fn apply(
             let config = machine_config(vmm, &profile)?;
             let warm_profile =
                 matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
-            let checked = vmm.image_checked(&config);
+            let image = vmm.image_check(&config);
             let mut report = vmm.admission_capacity(&config, warm_profile)?;
-            if !checked && let Some(report) = &mut report {
+            if image != ImageCheck::Ready
+                && let Some(report) = &mut report
+            {
                 report.headroom.slots = 0;
             }
             return Ok(NodeReply::AdmissionCapacity(report));
+        }
+        NodeRequest::ImageCheck { profile } => {
+            let state = match machine_config(vmm, &profile) {
+                Err(VmmError::ImageNotInstalled(_)) => ImageCheck::Failed,
+                config => vmm.image_check(&config?),
+            };
+            return Ok(NodeReply::ImageCheck(state));
         }
         NodeRequest::Inventory => {
             let inventory = vmm.power_inventory()?;
@@ -1521,8 +1539,20 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
-            if lease_seconds.is_some() && !wait_for_image(vmm, &config, check) {
-                return Ok(NodeReply::ImageUnchecked);
+            if lease_seconds.is_some() {
+                if !wait_for_image(vmm, &config, check)? {
+                    return Ok(NodeReply::ImageUnchecked);
+                }
+            } else {
+                // Nobody repeats this create, so it may wait for the whole check.
+                let end = Instant::now() + check.limit(NODE_REQUEST_TIMEOUT)?;
+                match wait_for_image_until(vmm, &config, check, end) {
+                    ImageCheck::Ready => {}
+                    ImageCheck::Checking => return Ok(NodeReply::ImageUnchecked),
+                    ImageCheck::Failed | ImageCheck::TimedOut => {
+                        return Ok(NodeReply::ImageUnusable);
+                    }
+                }
             }
             let started = match profile.start {
                 StartMode::Cold => {
@@ -1672,7 +1702,7 @@ fn start_placement(
         let launch = (|| -> Result<(), backup::RestoreError> {
             // A failed placement uses up its generation. Nothing happened yet, so the
             // same order can come again.
-            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, check) {
+            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, check)? {
                 return Err(BackupError::Busy.into());
             }
             match source {
@@ -1746,20 +1776,41 @@ fn start_placement(
     reply_for(result)
 }
 
-/// Whether the image was checked in time. A short check is worth waiting for, but the
+/// Whether the check of the image ended in time. A short check is worth waiting for, but the
 /// answer has to arrive before the caller's deadline, so at most half of that time.
-fn wait_for_image(vmm: &dyn Vmm, config: &MachineConfig, check: CreateCheck<'_>) -> bool {
+/// An image that failed is not read again for a create.
+fn wait_for_image(
+    vmm: &dyn Vmm,
+    config: &MachineConfig,
+    check: CreateCheck<'_>,
+) -> Result<bool, VmmError> {
     let end = Instant::now()
         + check
             .limit(IMAGE_CHECK_WAIT)
             .map_or(Duration::ZERO, |left| left / 2);
-    while !vmm.image_checked(config) {
-        if Instant::now() >= end || check.check().is_err() {
-            return false;
+    match wait_for_image_until(vmm, config, check, end) {
+        ImageCheck::Ready => Ok(true),
+        ImageCheck::Checking => Ok(false),
+        ImageCheck::Failed | ImageCheck::TimedOut => {
+            Err(driver_error("the server cannot use its sandbox image"))
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    true
+}
+
+fn wait_for_image_until(
+    vmm: &dyn Vmm,
+    config: &MachineConfig,
+    check: CreateCheck<'_>,
+    end: Instant,
+) -> ImageCheck {
+    loop {
+        match vmm.image_check(config) {
+            ImageCheck::Checking if Instant::now() < end && check.check().is_ok() => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            state => return state,
+        }
+    }
 }
 
 fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {

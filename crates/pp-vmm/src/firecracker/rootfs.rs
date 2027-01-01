@@ -1,5 +1,6 @@
 use super::{copy_file, host, launch_assets, lock_for_create, lock_io_error, run_storage_command};
 use crate::{CreateCheck, MachineConfig};
+use pp_api::hosted::ImageCheck;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -137,9 +138,20 @@ pub(super) struct VerifiedBases(Arc<Bases>);
 struct Bases {
     // Held while an image is read, which takes long after a start of the node.
     pinned: Mutex<HashMap<String, PinnedBase>>,
-    // When the first check of an image started, until it ends.
-    checking: Mutex<HashMap<String, Option<Instant>>>,
+    checks: Mutex<HashMap<String, BaseCheck>>,
     reported_slow: AtomicBool,
+}
+
+/// A failed check is repeated after this time, because somebody can repair the image.
+const CHECK_AGAIN: Duration = Duration::from_secs(300);
+/// Bytes per second. Sandboxes may use the disk while a check is repeated.
+const REPEAT_RATE: u64 = 64 * host::MIB;
+
+/// The newest check of an image. It stays failed while it is repeated.
+struct BaseCheck {
+    started: Instant,
+    running: bool,
+    failed: bool,
 }
 
 struct PinnedBase {
@@ -172,7 +184,10 @@ impl PinnedBase {
         stamp: BaseStamp,
         digest: &str,
         check: CreateCheck<'_>,
+        rate: Option<u64>,
     ) -> io::Result<Self> {
+        let started = Instant::now();
+        let mut total = 0;
         let mut stream = &file;
         let mut hash = Sha256::new();
         let mut buffer = [0; 128 * 1024];
@@ -183,6 +198,11 @@ impl PinnedBase {
                 break;
             }
             hash.update(&buffer[..read]);
+            total += read as u64;
+            if let Some(rate) = rate {
+                let due = Duration::from_millis(total * 1000 / rate);
+                thread::sleep(due.saturating_sub(started.elapsed()));
+            }
         }
         if format!("{:x}", hash.finalize()) != digest || BaseStamp::from(file.metadata()?) != stamp
         {
@@ -195,37 +215,80 @@ impl PinnedBase {
 }
 
 impl VerifiedBases {
-    /// Whether a create need not wait for the first check of this image. The check
-    /// starts here if it has not, and no deadline of a create ends it. A failed check
-    /// counts as ended, so the create meets the error itself.
-    pub(super) fn checked(&self, path: &Path, digest: &str) -> io::Result<bool> {
-        let mut checking = self.0.checking.lock().map_err(lock_io_error)?;
-        if let Some(since) = checking.get(digest) {
-            return Ok(since.is_none());
-        }
+    /// Starts the first check of this image if it has not run, and no deadline of a
+    /// create ends it. Only one check of an image runs at a time, also a hanging one.
+    pub(super) fn state(
+        &self,
+        path: &Path,
+        digest: &str,
+        limit: Duration,
+    ) -> io::Result<ImageCheck> {
+        self.state_after(path, digest, limit, CHECK_AGAIN)
+    }
+
+    fn state_after(
+        &self,
+        path: &Path,
+        digest: &str,
+        limit: Duration,
+        again: Duration,
+    ) -> io::Result<ImageCheck> {
+        let mut checks = self.0.checks.lock().map_err(lock_io_error)?;
+        let failed = match checks.get(digest) {
+            Some(check) if !check.failed => {
+                return Ok(if !check.running {
+                    ImageCheck::Ready
+                } else if check.started.elapsed() < limit {
+                    ImageCheck::Checking
+                } else {
+                    ImageCheck::TimedOut
+                });
+            }
+            Some(check) if check.running || check.started.elapsed() < again => {
+                return Ok(ImageCheck::Failed);
+            }
+            check => check.is_some(),
+        };
         let (bases, path, name) = (self.clone(), path.to_owned(), digest.to_owned());
         thread::Builder::new()
             .name("base-image-check".into())
             .spawn(move || {
-                if let Err(error) = bases.open(&path, &name, CreateCheck::default()) {
+                let result = open_base(&path, &name).and_then(|file| {
+                    let rate = failed.then_some(REPEAT_RATE);
+                    bases.verify_open(file, &name, CreateCheck::default(), rate)
+                });
+                if let Err(error) = &result {
                     tracing::error!(digest = %name, %error, "could not verify the base image");
                 }
-                if let Ok(mut checking) = bases.0.checking.lock() {
-                    checking.insert(name, None);
+                if let Ok(mut checks) = bases.0.checks.lock()
+                    && let Some(check) = checks.get_mut(&name)
+                {
+                    (check.running, check.failed) = (false, result.is_err());
                 }
             })?;
-        checking.insert(digest.to_owned(), Some(Instant::now()));
-        Ok(false)
+        let started = Instant::now();
+        checks.insert(
+            digest.to_owned(),
+            BaseCheck {
+                started,
+                running: true,
+                failed,
+            },
+        );
+        Ok(if failed {
+            ImageCheck::Failed
+        } else {
+            ImageCheck::Checking
+        })
     }
 
     /// Whether the first check of an image takes so long that someone should look.
     /// The server takes no new sandboxes until it ends.
     pub(super) fn check_is_slow(&self, limit: Duration) -> bool {
-        let slow = self.0.checking.lock().is_ok_and(|checking| {
-            checking
+        let slow = self.0.checks.lock().is_ok_and(|checks| {
+            checks
                 .values()
-                .flatten()
-                .any(|since| since.elapsed() >= limit)
+                .any(|check| check.running && !check.failed && check.started.elapsed() >= limit)
         });
         if slow && !self.0.reported_slow.swap(true, Ordering::Relaxed) {
             tracing::error!(
@@ -244,10 +307,16 @@ impl VerifiedBases {
     ) -> io::Result<File> {
         check.check().map_err(io::Error::other)?;
         let file = open_base(path, digest)?;
-        self.verify_open(file, digest, check)
+        self.verify_open(file, digest, check, None)
     }
 
-    fn verify_open(&self, file: File, digest: &str, check: CreateCheck<'_>) -> io::Result<File> {
+    fn verify_open(
+        &self,
+        file: File,
+        digest: &str,
+        check: CreateCheck<'_>,
+        rate: Option<u64>,
+    ) -> io::Result<File> {
         let stamp = BaseStamp::from(file.metadata()?);
         let started = Instant::now();
         let mut bases = lock_for_create(&self.0.pinned, check)?;
@@ -266,7 +335,7 @@ impl VerifiedBases {
         }
         let started = Instant::now();
         let bytes = stamp.size;
-        let base = PinnedBase::verify(file, stamp, digest, check)?;
+        let base = PinnedBase::verify(file, stamp, digest, check, rate)?;
         tracing::info!(target: "pp_startup", %digest, bytes, elapsed_ms = started.elapsed().as_millis() as u64, "base image verified");
         let file = base.file.try_clone()?;
         bases.insert(digest.to_owned(), base);
@@ -473,16 +542,69 @@ mod tests {
         assert!(!bases.check_is_slow(Duration::ZERO));
         fs::write(&base, b"other bytes").unwrap();
         // Only root can own a real base, so this one fails after the start.
-        assert!(!bases.checked(&base, &digest).unwrap());
+        let long = Duration::from_secs(300);
+        let state_within = |limit, again| bases.state_after(&base, &digest, limit, again).unwrap();
+        let state = |again| state_within(long, again);
+        let ended = || !bases.0.checks.lock().unwrap()[&digest].running;
+        let end = Instant::now() + Duration::from_secs(10);
+        let wait = || {
+            while !ended() {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(state(CHECK_AGAIN), ImageCheck::Checking);
+        assert_eq!(state(Duration::ZERO), ImageCheck::Checking);
+        // One that hangs is reported, and no second one starts next to it.
+        let first = bases.0.checks.lock().unwrap()[&digest].started;
+        assert_eq!(
+            state_within(Duration::ZERO, Duration::ZERO),
+            ImageCheck::TimedOut
+        );
+        assert_eq!(bases.0.checks.lock().unwrap()[&digest].started, first);
         assert!(bases.check_is_slow(Duration::ZERO));
         assert!(!bases.check_is_slow(Duration::from_secs(300)));
         drop(reading);
-        let end = Instant::now() + Duration::from_secs(10);
-        while !bases.checked(&base, &digest).unwrap() {
-            assert!(Instant::now() < end);
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait();
+        assert_eq!(state(CHECK_AGAIN), ImageCheck::Failed);
+        assert!(ended(), "it is not repeated at once");
         assert!(!bases.check_is_slow(Duration::ZERO));
+
+        // The repeated check still reports the failure, and its result replaces it.
+        let started = bases.0.checks.lock().unwrap()[&digest].started;
+        assert_eq!(state(Duration::ZERO), ImageCheck::Failed);
+        assert!(bases.0.checks.lock().unwrap()[&digest].started > started);
+        assert!(!bases.check_is_slow(Duration::ZERO));
+        wait();
+        assert_eq!(state(CHECK_AGAIN), ImageCheck::Failed);
+        bases
+            .0
+            .checks
+            .lock()
+            .unwrap()
+            .get_mut(&digest)
+            .unwrap()
+            .failed = false;
+        assert_eq!(state(Duration::ZERO), ImageCheck::Ready);
+    }
+
+    #[test]
+    fn a_repeated_check_reads_slowly() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = vec![7; 512 * 1024];
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let base = directory.path().join(base_name(&digest).unwrap());
+        fs::write(&base, bytes).unwrap();
+        let started = Instant::now();
+        VerifiedBases::default()
+            .verify_open(
+                File::open(&base).unwrap(),
+                &digest,
+                CreateCheck::default(),
+                Some(host::MIB),
+            )
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
@@ -494,13 +616,23 @@ mod tests {
         let bases = VerifiedBases::default();
         fs::write(&base, b"invalid base image").unwrap();
         let error = bases
-            .verify_open(File::open(&base).unwrap(), &digest, CreateCheck::default())
+            .verify_open(
+                File::open(&base).unwrap(),
+                &digest,
+                CreateCheck::default(),
+                None,
+            )
             .unwrap_err();
         assert!(error.to_string().contains("SHA-256"));
 
         fs::write(&base, original).unwrap();
         let pin = bases
-            .verify_open(File::open(&base).unwrap(), &digest, CreateCheck::default())
+            .verify_open(
+                File::open(&base).unwrap(),
+                &digest,
+                CreateCheck::default(),
+                None,
+            )
             .unwrap();
         let snapshot = directory.path().join("snapshot");
         fs::create_dir(&snapshot).unwrap();
@@ -511,14 +643,20 @@ mod tests {
                 .verify_open(
                     File::open(&snapshot_base).unwrap(),
                     &digest,
-                    CreateCheck::default()
+                    CreateCheck::default(),
+                    None
                 )
                 .is_ok()
         );
         fs::remove_file(&base).unwrap();
         fs::write(&base, original).unwrap();
         let error = bases
-            .verify_open(File::open(&base).unwrap(), &digest, CreateCheck::default())
+            .verify_open(
+                File::open(&base).unwrap(),
+                &digest,
+                CreateCheck::default(),
+                None,
+            )
             .unwrap_err();
         assert!(error.to_string().contains("verified inode"));
 

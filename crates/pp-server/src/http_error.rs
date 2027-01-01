@@ -156,6 +156,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::LifecycleBusy,
                 "the server is still checking its sandbox image after a start; try again shortly",
             ),
+            RuntimeError::ImageUnusable => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::ImageUnusable,
+                "the sandbox image on this server is missing or damaged, so no sandbox was created",
+            ),
             RuntimeError::RestoreNotStarted => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,

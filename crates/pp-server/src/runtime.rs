@@ -61,6 +61,8 @@ pub enum RuntimeError {
     NodeOutdated,
     #[error("the server is still checking its sandbox image after a start")]
     ImageUnchecked,
+    #[error("the sandbox image on this server is missing or damaged")]
+    ImageUnusable,
     #[error("the server is busy with a backup")]
     RestoreNotStarted,
     #[error("the sandbox is falling asleep, waking up or being backed up")]
@@ -973,8 +975,13 @@ impl Runtime {
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
             let error = self.observe_store_error(error);
-            // The node reports a missing image before it allocates any VM resources.
-            let cleanup = if matches!(error, RuntimeError::ImageNotInstalled { .. }) {
+            // The node reports a problem with the image before it allocates any VM resources.
+            let cleanup = if matches!(
+                error,
+                RuntimeError::ImageNotInstalled { .. }
+                    | RuntimeError::ImageUnchecked
+                    | RuntimeError::ImageUnusable
+            ) {
                 self.cancel_reservation(sandbox.id)
             } else {
                 self.backend
@@ -1752,6 +1759,8 @@ impl Runtime {
                 profile: profile.id.clone(),
                 image: profile.guest.image_ref.clone(),
             }),
+            NodeReply::ImageUnchecked => Err(RuntimeError::ImageUnchecked),
+            NodeReply::ImageUnusable => Err(RuntimeError::ImageUnusable),
             _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
         }
     }

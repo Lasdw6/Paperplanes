@@ -240,6 +240,23 @@ impl Runtime {
         Ok(Some(report))
     }
 
+    /// `None` when the node does not say.
+    pub(crate) fn hosted_image_check(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<pp_api::hosted::ImageCheck>, RuntimeError> {
+        let Some(profile) = self.profile(profile_id)? else {
+            return Ok(None);
+        };
+        let request = NodeRequest::ImageCheck {
+            profile: Box::new((*profile).clone()),
+        };
+        Ok(match self.backend.call(request) {
+            Ok(NodeReply::ImageCheck(state)) => Some(state),
+            _ => None,
+        })
+    }
+
     pub(crate) fn pin_hosted(&self, enrollment: &HostedEnrollment) -> Result<(), RuntimeError> {
         enrollment.validate()?;
         if !self.store()?.pin_hosted_enrollment(

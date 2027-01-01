@@ -82,6 +82,19 @@ pub struct AdmissionCapacity {
     pub headroom: Resources,
 }
 
+/// After its start, a server reads its sandbox image once. Until that succeeds it
+/// takes no new sandboxes. The sandboxes it already has are not affected.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCheck {
+    Ready,
+    Checking,
+    /// The image is missing, damaged or unreadable. The check is repeated.
+    Failed,
+    /// The first check does not end. The disk may hang. It keeps running.
+    TimedOut,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeasePolicy {

@@ -195,6 +195,7 @@ struct TestVmm {
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     image_unchecked: Arc<AtomicBool>,
+    image_damaged: Arc<AtomicBool>,
     placement_steps: Option<Arc<Mutex<Vec<&'static str>>>>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
@@ -223,6 +224,7 @@ impl TestVmm {
             capacity_resource: None,
             type_capacity: None,
             image_unchecked: Arc::default(),
+            image_damaged: Arc::default(),
             placement_steps: None,
             fail_delete: None,
             delete_gate: None,
@@ -262,8 +264,14 @@ impl Vmm for TestVmm {
         self.driver.prepare_image(guest)
     }
 
-    fn image_checked(&self, _: &MachineConfig) -> bool {
-        !self.image_unchecked.load(Ordering::Acquire)
+    fn image_check(&self, _: &MachineConfig) -> hosted::ImageCheck {
+        if self.image_damaged.load(Ordering::Acquire) {
+            hosted::ImageCheck::Failed
+        } else if self.image_unchecked.load(Ordering::Acquire) {
+            hosted::ImageCheck::Checking
+        } else {
+            hosted::ImageCheck::Ready
+        }
     }
 
     fn prepare_placement(
@@ -1722,6 +1730,82 @@ async fn host_capacity_resource_reaches_the_create_response() {
             "details": {"scope": "host", "limit": 118, "current": 118, "resource": "file descriptors"}
         }})
     );
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_create_waits_for_the_image_or_says_that_it_is_unusable() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let fixture = TestVmm::new(artifacts.path().to_owned());
+    let unchecked = Arc::clone(&fixture.image_unchecked);
+    let damaged = Arc::clone(&fixture.image_damaged);
+    let starts = Arc::clone(&fixture.starts);
+    let (address, node) = serve_fixture(fixture).await;
+    let (app, state) = spawn_blocking(move || {
+        let state = crate::runtime_state(
+            Store::in_memory("standalone-image").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        (app, state)
+    })
+    .await
+    .unwrap();
+    let create = || {
+        let request = Request::post("/v0/sandboxes")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "image")
+            .body(Body::from(r#"{"profile_id":"agent"}"#))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+
+    damaged.store(true, Ordering::Release);
+    let refused = json!({"error": {
+        "code": "image_unusable",
+        "message": "the sandbox image on this server is missing or damaged, so no sandbox was created",
+    }});
+    for _ in 0..2 {
+        assert_eq!(
+            create().await,
+            (StatusCode::SERVICE_UNAVAILABLE, refused.clone())
+        );
+    }
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    {
+        let store = state.runtime.read_store().unwrap();
+        assert!(store.sandboxes().unwrap().is_empty());
+        assert!(store.pending_sandboxes().unwrap().is_empty());
+    }
+
+    // The same key works after the repair, and the create waits for a running check.
+    unchecked.store(true, Ordering::Release);
+    damaged.store(false, Ordering::Release);
+    let ends = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        unchecked.store(false, Ordering::Release);
+    });
+    let (status, body) = create().await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(ends.is_finished(), "it did not wait");
     node.abort();
 }
 
@@ -5173,6 +5257,8 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
     });
     let unchecked = Arc::clone(&fixture.image_unchecked);
     unchecked.store(true, Ordering::Release);
+    let damaged = Arc::clone(&fixture.image_damaged);
+    let starts = Arc::clone(&fixture.starts);
     let (address, server) = serve_fixture(fixture).await;
     let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
     profile.start = StartMode::Cold;
@@ -5209,7 +5295,8 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             let report = runtime.hosted_capacity(&enrollment, &profile.id).unwrap();
             report.unwrap().headroom.slots
         };
-        assert_eq!(slots(), 0);
+        let image = || runtime.hosted_image_check(&profile.id).unwrap().unwrap();
+        assert_eq!((slots(), image()), (0, hosted::ImageCheck::Checking));
         let error = create(1).unwrap_err();
         assert!(matches!(error, RuntimeError::ImageUnchecked), "{error:?}");
         let answer = crate::HttpError::from(error).api_error();
@@ -5224,7 +5311,7 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             hosted::CreateOutcome::Unknown { .. }
         ));
         unchecked.store(false, Ordering::Release);
-        assert_eq!(slots(), 4);
+        assert_eq!((slots(), image()), (4, hosted::ImageCheck::Ready));
         assert!(matches!(
             create(10).unwrap(),
             hosted::CreateOutcome::Ready { .. }
@@ -5237,28 +5324,42 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             std::thread::sleep(Duration::from_millis(100));
             ends.store(false, Ordering::Release);
         });
-        let attempt = hosted::Attempt {
-            attempt_key: "second".into(),
-            operation_id: "second".into(),
-            ..attempt.clone()
+        let other = |key: &str| {
+            let request = hosted::Create {
+                attempt: hosted::Attempt {
+                    attempt_key: key.into(),
+                    operation_id: key.into(),
+                    ..attempt.clone()
+                },
+                budget: idle_request_budget(),
+                profile_id: profile.id.clone(),
+                profile_revision: "1".into(),
+                metadata: BTreeMap::new(),
+                timeout_seconds: None,
+                binding: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            runtime.hosted_create(&enrollment, request, None, deadline)
         };
-        let request = hosted::Create {
-            attempt,
-            budget: idle_request_budget(),
-            profile_id: profile.id.clone(),
-            profile_revision: "1".into(),
-            metadata: BTreeMap::new(),
-            timeout_seconds: None,
-            binding: None,
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
         assert!(matches!(
-            runtime
-                .hosted_create(&enrollment, request, None, deadline)
-                .unwrap(),
+            other("second").unwrap(),
             hosted::CreateOutcome::Ready { .. }
         ));
         check.join().unwrap();
+
+        // A failed check is final for a create, and nothing starts.
+        damaged.store(true, Ordering::Release);
+        assert_eq!((slots(), image()), (0, hosted::ImageCheck::Failed));
+        let before = starts.load(Ordering::Relaxed);
+        for _ in 0..2 {
+            let outcome = other("third").unwrap();
+            assert!(
+                matches!(&outcome, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                    if reason == "readiness_failed"),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(starts.load(Ordering::Relaxed), before);
     })
     .await
     .unwrap();
@@ -5273,6 +5374,7 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
     fixture.placement_steps = Some(Arc::clone(&steps));
     let unchecked = Arc::clone(&fixture.image_unchecked);
     unchecked.store(true, Ordering::Release);
+    let damaged = Arc::clone(&fixture.image_damaged);
     let (address, server) = serve_fixture(fixture).await;
     let profile = pp_profile::built_in_profiles().unwrap().remove(0);
     spawn_blocking(move || {
@@ -5313,6 +5415,12 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
         assert_eq!(*steps.lock().unwrap(), ["prepare", "retry"]);
 
         unchecked.store(false, Ordering::Release);
+        damaged.store(true, Ordering::Release);
+        steps.lock().unwrap().clear();
+        assert!(matches!(restore(10), Err(VmmError::Driver(_))));
+        assert!(!matches!(place(10), Ok(NodeReply::HostedReady { .. })));
+        assert_eq!(*steps.lock().unwrap(), ["prepare", "failed"]);
+        damaged.store(false, Ordering::Release);
         assert!(matches!(
             restore(10),
             Ok(NodeReply::Backup(backup::Reply::Error(

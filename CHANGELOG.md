@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `GET /hosted/v1/capacity?image=1` also says whether the server is still checking its
+  sandbox image after a start, or whether that check failed. Before, a server that was
+  checking looked like a full one. A failed check is repeated after five minutes.
+- `POST /v0/sandboxes` waits for that check too. On a server whose sandbox image is
+  missing or damaged it answers 503 `image_unusable` and creates nothing. Before, it
+  answered 500 `internal`.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

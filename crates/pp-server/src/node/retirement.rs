@@ -81,6 +81,7 @@ fn kind(request: &NodeRequest) -> Kind {
         | VerifyTypeApproval { .. }
         | CheckTypeProfile { .. }
         | AdmissionCapacity { .. }
+        | ImageCheck { .. }
         | PlacementFinalSnapshot { .. }
         | Backup { .. }
         | SleepSupported
