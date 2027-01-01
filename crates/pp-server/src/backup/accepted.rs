@@ -90,8 +90,13 @@ impl BackupService {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
+            let id = record.snapshot.id;
+            if self.lost_final(id) {
+                self.forget_accepted(id);
+                continue;
+            }
             // Counted as a final backup.
-            if !self.keeps_final(record.snapshot.id) && !self.settle_accepted(record) {
+            if !self.keeps_final(id) && !self.settle_accepted(record) {
                 unsettled += 1;
             }
         }
