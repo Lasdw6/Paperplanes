@@ -328,6 +328,8 @@ pub enum VmmError {
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),
     #[error("guest image '{0}' is not installed")]
     ImageNotInstalled(String),
+    #[error("the server cannot use its sandbox image")]
+    ImageUnusable,
     #[error("VM {0} not found")]
     NotFound(Uuid),
     #[error("VM {0} already exists")]
@@ -393,6 +395,19 @@ pub enum PlacementPreparation {
     New,
     Ready(u64),
     Stopped,
+    Failed(PlacementFailure),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementFailure {
+    Backup(pp_api::BackupError),
+    DiskSizeMismatch,
+    ImageUnusable,
+    ReadinessFailed,
+    DeadlineExceeded,
+    NewerSnapshot(Uuid),
+    UnreadableSnapshot(Uuid),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -820,6 +835,15 @@ pub trait Vmm: Send + Sync {
         _after_us: u64,
     ) -> Result<bool, VmmError> {
         Ok(false)
+    }
+
+    fn fail_placement(
+        &self,
+        id: Uuid,
+        _generation: u64,
+        _failure: PlacementFailure,
+    ) -> Result<(), VmmError> {
+        self.finish_placement(id, false).map(drop)
     }
 
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {

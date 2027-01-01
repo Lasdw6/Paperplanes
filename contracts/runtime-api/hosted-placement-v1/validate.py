@@ -89,4 +89,26 @@ for invalid in (
 bad = copy.deepcopy(proof)
 bad["superseded"][0]["started_from"] = snapshot
 validate("SnapshotFallback", bad, expected=False)
+hosted = json.loads(
+    (Path(__file__).resolve().parent.parent / "hosted-v1" / "schema.json").read_text(encoding="utf-8")
+)
+create_outcome = Draft202012Validator(
+    {**hosted, "$ref": "#/$defs/CreateOutcome"},
+    format_checker=FormatChecker(),
+)
+failure = {
+    "state": "failed",
+    "attempt": {"account_id": "account", "host_id": "destination",
+                "attempt_key": "place", "operation_id": "place"},
+    "released_at": "2026-12-28T16:00:00Z",
+}
+for reason, message in (
+    ("image_unusable", "The server cannot use this sandbox image."),
+    (f"newer_snapshot:{snapshot}", "A newer backup is available."),
+    (f"unreadable_snapshot:{snapshot}", "The selected backup could not be read."),
+    ("restore_disk_size_mismatch", "The backup does not fit the requested disk."),
+):
+    create_outcome.validate({**failure, "reason": reason, "message": message})
+for malformed in ("newer_snapshot:", "unreadable_snapshot:not-a-uuid"):
+    assert not create_outcome.is_valid({**failure, "reason": malformed, "message": "Backup error."})
 print("Hosted placement contract validated.")

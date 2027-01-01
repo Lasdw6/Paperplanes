@@ -51,7 +51,6 @@ struct ProfileSlot {
     before_refill_publish: TestHook,
 }
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
-const PREPARE_RETRY: Duration = Duration::from_secs(5);
 const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
 const WAKE_BACKGROUND_WAIT: Duration = Duration::from_secs(2);
@@ -59,6 +58,28 @@ const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 // Bump when the retained clone, snapshot, or initialization contract changes.
 // Version 2 came with alpha.28. Machines prepared before it are replaced.
 const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
+
+struct WarmRetry {
+    next: Instant,
+    failures: u32,
+}
+
+impl WarmRetry {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now,
+            failures: 0,
+        }
+    }
+
+    fn failed(&mut self, now: Instant, random: u64) {
+        let base_ms = (5_000_u64 << self.failures.min(4)).min(60_000);
+        let spread_ms = base_ms / 4;
+        let minimum_ms = base_ms.min(60_000 - spread_ms);
+        self.next = now + Duration::from_millis(minimum_ms + random % (spread_ms + 1));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
 
 impl ProfileSlot {
     fn available_cache(&self) -> Option<std::sync::MutexGuard<'_, ProfileCache>> {
@@ -958,7 +979,7 @@ impl WarmStarts {
                     slot,
                     target,
                 },
-                Instant::now(),
+                WarmRetry::new(Instant::now()),
                 false,
             ));
         }
@@ -980,7 +1001,7 @@ impl WarmStarts {
                     }
                     // Build templates before filling the pools. Once a
                     // profile has a template, refill only uses free capacity.
-                    for (profile, pool, retry_at, gave_way) in &mut pools {
+                    for (profile, pool, retry, gave_way) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
                         }
@@ -988,7 +1009,7 @@ impl WarmStarts {
                             break;
                         }
                         if pool.slot.preparing.load(Ordering::Acquire) {
-                            if Instant::now() < *retry_at {
+                            if Instant::now() < retry.next {
                                 continue;
                             }
                             let id = Uuid::new_v4();
@@ -1001,9 +1022,14 @@ impl WarmStarts {
                                 }
                             };
                             let prefetch = matches!(&profile.start, StartMode::Warm { warmup, .. } if prefetch_node(warmup));
-                            match vmm.warm.prepare_template(&vmm, id, profile, prefetch) {
+                            let prepared = vmm.warm.prepare_template(&vmm, id, profile, prefetch);
+                            if prepared.is_err() {
+                                retry.failed(Instant::now(), Uuid::new_v4().as_u128() as u64);
+                            }
+                            match prepared {
                                 Ok(_) => {
                                     *gave_way = false;
+                                    *retry = WarmRetry::new(Instant::now());
                                     vmm.warm.record_health(&pool.id, Ok(()));
                                     pool.slot.preparing.store(false, Ordering::Release);
                                     tracing::info!(profile = %pool.id, target = pool.target, "warm template prepared");
@@ -1014,21 +1040,18 @@ impl WarmStarts {
                                 {
                                     tracing::info!(profile = %pool.id, %error, "a wake took the room of a warm template");
                                     *gave_way = true;
-                                    *retry_at = Instant::now() + PREPARE_RETRY;
                                     continue;
                                 }
                                 // The guest that woke still uses that room. From the
                                 // next try on, pool health shows that it is missing.
                                 Err(VmmError::HostCapacity { .. }) if *gave_way => {
                                     *gave_way = false;
-                                    *retry_at = Instant::now() + PREPARE_RETRY;
                                     continue;
                                 }
                                 Err(error) => {
                                     vmm.warm.record_health(&pool.id, Err(RecoveryErrorClass::WarmTemplate));
                                     vmm.warm.explain_failure(&pool.id, super::plain_snapshot_error(&error));
                                     tracing::warn!(profile = %pool.id, %error, "could not prepare warm template");
-                                    *retry_at = Instant::now() + PREPARE_RETRY;
                                     continue;
                                 }
                             }
@@ -1036,12 +1059,20 @@ impl WarmStarts {
                         }
                     }
                     let mut filled = false;
-                    for (_, pool, ..) in &pools {
+                    for (_, pool, retry, _) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) || !vmm.refill_allowed() {
                             break;
                         }
-                        if !pool.slot.preparing.load(Ordering::Acquire) {
-                            filled |= vmm.warm.record_refill(&pool.id, refill_one(&vmm, pool, true));
+                        if !pool.slot.preparing.load(Ordering::Acquire)
+                            && Instant::now() >= retry.next
+                        {
+                            let result = refill_one(&vmm, pool, true);
+                            match &result {
+                                Err(_) => retry.failed(Instant::now(), Uuid::new_v4().as_u128() as u64),
+                                Ok(Refill::Added | Refill::Satisfied) => *retry = WarmRetry::new(Instant::now()),
+                                Ok(Refill::Deferred) => {}
+                            }
+                            filled |= vmm.warm.record_refill(&pool.id, result);
                         }
                     }
                     drop(vmm);
@@ -1057,7 +1088,7 @@ impl WarmStarts {
     fn recover_pools(
         &self,
         vmm: &Firecracker,
-        profiles: &[(Profile, PoolProfile, Instant, bool)],
+        profiles: &[(Profile, PoolProfile, WarmRetry, bool)],
     ) -> Result<(), VmmError> {
         let machines = vmm.machines()?.clone();
         let mut retained = HashSet::new();
@@ -2038,6 +2069,25 @@ mod tests {
         );
         result.unwrap();
         assert_eq!(sent, [true, false, true]);
+    }
+
+    #[test]
+    fn warm_failures_wait_longer_with_a_random_spread_and_a_limit() {
+        let now = Instant::now();
+        let mut retry = WarmRetry::new(now);
+        retry.failed(now, 1000);
+        assert_eq!(retry.next - now, Duration::from_secs(6));
+        retry.failed(now, 0);
+        assert_eq!(retry.next - now, Duration::from_secs(10));
+        for _ in 0..10 {
+            retry.failed(now, 15_000);
+        }
+        assert_eq!(retry.next - now, Duration::from_secs(60));
+        retry.failed(now, 0);
+        assert_eq!(retry.next - now, Duration::from_secs(45));
+        retry = WarmRetry::new(now);
+        retry.failed(now, 0);
+        assert_eq!(retry.next - now, Duration::from_secs(5));
     }
 
     #[test]

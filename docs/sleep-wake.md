@@ -177,6 +177,13 @@ minutes). `cannot_sleep` under `recovery.idle_sleep` counts these sandboxes. Aft
 tries the server tries again only once an hour, or when the sandbox was used. The field
 goes away once the sandbox gets past that check. Hosted lists include it when asked with
 `power=1&cannot_sleep=1`, on servers that report `sandbox_cannot_sleep`.
+
+If a save runs out of time, for example because other sandboxes keep the disk busy, the
+server expects a slow disk for 15 minutes, or until a large save is fast again. A large
+sandbox may not fit its time limits until then. It is refused with `disk_slow`, which
+shows only in the counters, and is tried again about every minute. The sandbox whose own
+save failed waits longer after each failure, up to an hour.
+
 Health also shows whether the support check is starting, ready, or disabled.
 Restart the API if the node gains sleep support after reporting sleep disabled.
 Saved memory is discarded after `max_sleep_seconds`. The sandbox then shows as
@@ -431,6 +438,7 @@ which capture starts. A save on a slower disk can use all the time that the leas
 and the 120 second pause limit leave. After a repeat sleep runs out of time, that
 VM uses full captures until a sleep succeeds or 15 minutes pass. A save that ran
 out of time also lowers the expected speed, to what it wrote in that time or less.
+That lasts 15 minutes, or until a large save shows that the disk is faster again.
 
 Until a save has been measured, the runtime assumes 125 MiB/s. That can make it
 refuse every automatic sleep of a large guest. If you configured a higher limit for

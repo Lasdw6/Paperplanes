@@ -2104,7 +2104,8 @@ async fn a_stopped_type_restores_an_open_snapshot_under_its_current_blocked_revi
             Some("wrong-version"),
         );
         assert!(
-            matches!(wrong_source, CreateOutcome::Failed { reason, .. } if reason == "readiness_failed")
+            matches!(&wrong_source, CreateOutcome::Failed { reason, .. } if reason == "snapshot_incompatible"),
+            "{wrong_source:?}"
         );
         let original_backup = objects.lock().unwrap().objects[&oversized_key].clone();
         let oversized = attempt(
@@ -2438,7 +2439,7 @@ async fn a_restore_that_is_throttled_after_its_download_stays_failed() {
         host.restore("same").unwrap(),
     ] {
         assert!(
-            matches!(&outcome, CreateOutcome::Failed { reason, .. } if reason == "readiness_failed"),
+            matches!(&outcome, CreateOutcome::Failed { reason, .. } if reason == "backup_busy"),
             "{outcome:?}"
         );
     }

@@ -1156,7 +1156,7 @@ async fn recovery_fences_an_unfinished_hosted_reservation() {
     let released: CreateOutcome = posted(&app, STATUS_PATH, MANAGEMENT, &status).await;
     assert!(matches!(
         &released,
-        CreateOutcome::Failed { attempt, reason, released_at: Some(timestamp) }
+        CreateOutcome::Failed { attempt, reason, released_at: Some(timestamp), .. }
             if attempt == &status.attempt && reason == "interrupted_create" && timestamp.ends_with('Z')
     ));
     drop(app);

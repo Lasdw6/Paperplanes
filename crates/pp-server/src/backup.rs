@@ -52,7 +52,17 @@ const CHUNK: u64 = 4 * MIB;
 const IO_BLOCK: usize = 256 * 1024;
 const RESTORE_DOWNLOADS: usize = 4;
 /// The pause before a chunk is read again doubles from the first to the last.
-const RESTORE_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(30)];
+const RESTORE_MAX_RETRY_MS: u64 = 30_000;
+
+fn restore_retry(previous_ms: u64, random: u64) -> (u64, Duration) {
+    let base_ms = (previous_ms * 2).clamp(1_000, RESTORE_MAX_RETRY_MS);
+    let spread_ms = base_ms / 4;
+    let minimum_ms = base_ms.min(RESTORE_MAX_RETRY_MS - spread_ms);
+    (
+        base_ms,
+        Duration::from_millis(minimum_ms + random % (spread_ms + 1)),
+    )
+}
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
@@ -2250,11 +2260,11 @@ impl BackupService {
         let started = Instant::now();
         let mut bytes = 0;
         let mut retries = 0_u32;
-        let read = |offset: u64, len: usize, digest: String, pause: Duration| {
+        let read = |offset: u64, len: usize, digest: String, base_ms: u64, pause: Duration| {
             let download = transfer.download_chunk(digest.clone(), len);
             async move {
                 tokio::time::sleep(pause).await;
-                (offset, len, digest, pause, download.await)
+                (offset, len, digest, base_ms, download.await)
             }
         };
         let result = (|| {
@@ -2270,7 +2280,7 @@ impl BackupService {
                     let offset = chunk.index * CHUNK;
                     let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
                     network.charge(len)?;
-                    downloads.spawn(read(offset, len, chunk.sha256.clone(), Duration::ZERO));
+                    downloads.spawn(read(offset, len, chunk.sha256.clone(), 0, Duration::ZERO));
                 }
                 if downloads.is_empty() {
                     break;
@@ -2281,7 +2291,7 @@ impl BackupService {
                 let Ok(Some(completed)) = completed else {
                     continue;
                 };
-                let (offset, len, digest, pause, data) =
+                let (offset, len, digest, base_ms, data) =
                     completed.map_err(|_| BackupError::Unavailable)?;
                 let data = match data {
                     Ok(data) => data,
@@ -2289,8 +2299,8 @@ impl BackupService {
                     // The storage was away for a moment. The time of the restore
                     // itself limits how often the same chunk is read again.
                     Err(s3::ReadFailure::Interrupted) => {
-                        let [first, last] = RESTORE_RETRY_PAUSES;
-                        let pause = (pause * 2).clamp(first, last);
+                        let (base_ms, pause) =
+                            restore_retry(base_ms, Uuid::new_v4().as_u128() as u64);
                         retries += 1;
                         tracing::warn!(
                             snapshot = %manifest.id,
@@ -2299,7 +2309,7 @@ impl BackupService {
                             "state backup storage did not answer; the restore will read this part again"
                         );
                         network.charge(len)?;
-                        downloads.spawn(read(offset, len, digest, pause));
+                        downloads.spawn(read(offset, len, digest, base_ms, pause));
                         continue;
                     }
                 };
@@ -2573,6 +2583,20 @@ fn require_standalone_prefix(config: &Config) -> Result<(), BackupError> {
 fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {
     host.filter(|host| crate::runtime::hosted::identifier(host))
         .ok_or(BackupError::Unavailable)
+}
+
+#[test]
+fn interrupted_restore_waits_longer_with_a_random_spread_and_a_limit() {
+    assert_eq!(restore_retry(0, 250), (1_000, Duration::from_millis(1_250)));
+    assert_eq!(restore_retry(1_000, 0), (2_000, Duration::from_secs(2)));
+    assert_eq!(
+        restore_retry(16_000, 0),
+        (30_000, Duration::from_millis(22_500))
+    );
+    assert_eq!(
+        restore_retry(30_000, 7_500),
+        (30_000, Duration::from_secs(30))
+    );
 }
 
 #[cfg(test)]

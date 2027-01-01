@@ -166,6 +166,9 @@ impl Entry {
                 self.retry_at = now + Duration::from_secs(1 << self.busy) + jitter;
             }
             IdleSleepRefusal::Request => {}
+            // The node remembers a slow save for some minutes, whichever sandbox it was.
+            // That says nothing about this one, so look again until it has passed.
+            IdleSleepRefusal::DiskSlow => self.retry_at = now + MAX_BACKOFF + jitter,
             IdleSleepRefusal::Failed | IdleSleepRefusal::CaptureFailed => {
                 self.capture_failures = self.capture_failures.saturating_add(1);
                 let delay = Duration::from_secs(30 << self.capture_failures.min(7));
@@ -944,6 +947,26 @@ mod tests {
         entry.note_reason(Some(IdleSleepRefusal::AbortTooSlow), 7);
         entry.note_reason(None, 8);
         assert_eq!(entry.cannot_sleep, None);
+    }
+
+    #[test]
+    fn idle_disk_slow_for_now_is_tried_again_every_minute() {
+        let start = Instant::now();
+        let mut entry = Entry::new(start, false);
+        let spread = jitter(Uuid::from_u128(255));
+        let mut now = start + IDLE;
+        for _ in 0..30 {
+            entry.refused(now, IdleSleepRefusal::DiskSlow, spread);
+            entry.note_reason(Some(IdleSleepRefusal::DiskSlow), 1);
+            assert!(!entry.due(now + MAX_BACKOFF, IDLE, Duration::ZERO));
+            now += MAX_BACKOFF + spread;
+            assert!(entry.due(now, IDLE, Duration::ZERO));
+        }
+        // None of it counts against the sandbox, and it is not shown as lasting.
+        assert_eq!((entry.failures, entry.capture_failures), (0, 0));
+        assert_eq!(entry.cannot_sleep, None);
+        entry.refused(now, IdleSleepRefusal::Unavailable, Duration::ZERO);
+        assert!(entry.due(now + Duration::from_secs(2), IDLE, Duration::ZERO));
     }
 
     #[test]
