@@ -117,10 +117,11 @@ ignore it.
 sandbox profile or type still decides whether its sandboxes sleep. See
 [Same-host sandbox sleep](sleep-wake.md).
 
-All three are off unless you set them, because they change the instance's user data.
-**On an existing deployment, setting any of them makes Terraform replace the server and
-delete its sandbox volume.** To keep the server, leave them out and create the same
-file on it by hand:
+All three are off unless you set them. Terraform passes them to a server only at its
+first boot. **On an existing server they change nothing**, and neither do a new module
+version, `runtime`, `pilot` or `max_sandboxes`: Terraform keeps the server and its
+sandboxes. To change these three settings on an existing server, create the same file
+on it by hand:
 
 ```ini
 # /etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
@@ -133,6 +134,10 @@ Environment=PP_NODE_DISK_WRITE_IOPS=2400
 
 For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true`. Then run
 `systemctl daemon-reload && systemctl restart paperplanes-node paperplanes-server`.
+
+To get a new server with the current settings instead, drain the old one and ask for the
+replacement with `terraform plan -replace=module.host.aws_instance.host`. That deletes the
+old server and its sandboxes.
 
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
