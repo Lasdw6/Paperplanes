@@ -640,10 +640,14 @@ impl Runtime {
                     switches_revision && matches!(&started, Ok(NodeReply::RestoreDiskSizeMismatch));
                 let reason = if Instant::now() >= deadline {
                     "deadline_exceeded"
-                } else if disk_size_mismatch {
-                    "restore_disk_size_mismatch"
                 } else {
-                    "readiness_failed"
+                    match &started {
+                        Ok(NodeReply::RestoreDiskSizeMismatch) => "restore_disk_size_mismatch",
+                        Ok(NodeReply::Backup(crate::backup::Reply::Error(error)))
+                        | Err(RuntimeError::Backup(error)) => error.restore_reason(),
+                        Err(RuntimeError::ImageUnusable) => "image_unusable",
+                        _ => "readiness_failed",
+                    }
                 };
                 let error = started.err().map(|error| error.to_string());
                 tracing::warn!(sandbox = %id, reason, error, "hosted sandbox did not become ready");

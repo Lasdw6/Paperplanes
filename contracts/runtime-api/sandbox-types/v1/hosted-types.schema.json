@@ -873,6 +873,10 @@
         "reason": {
           "const": "restore_disk_size_mismatch"
         },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
         "released_at": {
           "type": "string",
           "format": "date-time"

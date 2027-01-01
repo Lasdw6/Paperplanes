@@ -25,6 +25,21 @@ pub enum BackupError {
     Limit,
 }
 
+impl BackupError {
+    pub fn restore_reason(self) -> &'static str {
+        match self {
+            Self::Disabled => "backups_disabled",
+            Self::Busy => "backup_busy",
+            Self::Missing => "snapshot_not_found",
+            Self::Capture => "restore_disk_write_failed",
+            Self::Incompatible => "snapshot_incompatible",
+            Self::Corrupt => "snapshot_damaged",
+            Self::Limit => "snapshot_limit_exceeded",
+            _ => "backup_storage_unavailable",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct BackupHealth {
     #[serde(flatten)]

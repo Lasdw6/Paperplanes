@@ -64,8 +64,11 @@ async fn placement_fixture() -> (
                                 NodeReply::SleepBusy
                             } else {
                                 match node.restore_stopped.load(Ordering::SeqCst) {
-                                    1 => NodeReply::PlacementStopped { retained: true },
-                                    2 => NodeReply::PlacementStopped { retained: false },
+                                    1 => NodeReply::PlacementStopped {
+                                        retained: true,
+                                        reason: Some("snapshot_damaged".into()),
+                                    },
+                                    2 => NodeReply::PlacementStopped { retained: false, reason: None },
                                     _ => NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() },
                                 }
                             }
@@ -856,6 +859,8 @@ async fn placement_http_local_transition_matrix() {
                 match initial {
                     KeptDisk => {
                         assert_eq!(seeded.1["state"], "failed");
+                        assert_eq!(seeded.1["reason"], "snapshot_damaged");
+                        assert_eq!(seeded.1["message"], "The backup is damaged.");
                         assert!(seeded.1.get("released_at").is_none());
                     }
                     FailedBeforeDisk => {

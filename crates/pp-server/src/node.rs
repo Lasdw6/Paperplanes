@@ -308,6 +308,8 @@ pub(crate) enum NodeReply {
     RestoreDiskSizeMismatch,
     PlacementStopped {
         retained: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     PlacementNewerSnapshot {
         snapshot_id: Uuid,
@@ -1752,10 +1754,12 @@ fn start_placement(
             tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");
         }
         vmm.finish_placement(id, false)?;
-        let stopped = placement_stopped(vmm, id)?;
+        let mut stopped = placement_stopped(vmm, id)?;
         if let (
             Err(backup::RestoreError::NewerPlacementSnapshot(snapshot_id)),
-            NodeReply::PlacementStopped { retained: false },
+            NodeReply::PlacementStopped {
+                retained: false, ..
+            },
         ) = (&launch, &stopped)
         {
             return Ok(NodeReply::PlacementNewerSnapshot {
@@ -1764,12 +1768,29 @@ fn start_placement(
         }
         if let (
             Err(backup::RestoreError::UnreadablePlacementSnapshot(snapshot_id)),
-            NodeReply::PlacementStopped { retained: false },
+            NodeReply::PlacementStopped {
+                retained: false, ..
+            },
         ) = (&launch, &stopped)
         {
             return Ok(NodeReply::PlacementUnreadableSnapshot {
                 snapshot_id: *snapshot_id,
             });
+        }
+        if let NodeReply::PlacementStopped { reason, .. } = &mut stopped {
+            let cause = match launch {
+                Err(backup::RestoreError::NotStarted) => "backup_busy",
+                Err(backup::RestoreError::Backup(error)) => error.restore_reason(),
+                Err(backup::RestoreError::DiskSizeMismatch) => "restore_disk_size_mismatch",
+                Err(backup::RestoreError::Driver(VmmError::ImageNotInstalled(_))) => {
+                    "image_unusable"
+                }
+                Err(backup::RestoreError::UnreadablePlacementSnapshot(_)) => "snapshot_damaged",
+                Err(backup::RestoreError::NewerPlacementSnapshot(_)) => "placement_interrupted",
+                Err(backup::RestoreError::Driver(_)) => "readiness_failed",
+                Ok(()) => "deadline_exceeded",
+            };
+            *reason = Some(cause.into());
         }
         Ok(stopped)
     })();
@@ -1824,7 +1845,10 @@ fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {
             });
         }
     };
-    Ok(NodeReply::PlacementStopped { retained })
+    Ok(NodeReply::PlacementStopped {
+        retained,
+        reason: None,
+    })
 }
 
 pub(crate) fn machine_config(vmm: &dyn Vmm, profile: &Profile) -> Result<MachineConfig, VmmError> {

@@ -615,8 +615,22 @@
             "readiness_failed",
             "creation_failed",
             "interrupted_create",
-            "policy_denied"
+            "policy_denied",
+            "deadline_exceeded",
+            "image_unusable",
+            "backups_disabled",
+            "backup_busy",
+            "snapshot_not_found",
+            "backup_storage_unavailable",
+            "restore_disk_write_failed",
+            "snapshot_incompatible",
+            "snapshot_damaged",
+            "snapshot_limit_exceeded"
           ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
         },
         "released_at": {
           "type": "string",
