@@ -491,6 +491,10 @@ impl Firecracker {
             record.expired = record.expiry_observed;
             write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
         }
+        if super::sleep::away::disk_removed(&machine.directory) {
+            record.disk_mib = 0;
+            write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
+        }
         if machine.network_started.load(Ordering::Relaxed) {
             machine
                 .record

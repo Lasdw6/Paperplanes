@@ -29,6 +29,8 @@ pub(in crate::backup) struct Sleep {
     /// The file for which the disk has no room in the middle of a download.
     pub(in crate::backup) no_room_for: Mutex<Option<&'static str>>,
     unfinished: std::sync::atomic::AtomicUsize,
+    /// Its files cannot be removed right now.
+    pub(in crate::backup) keeps_files: AtomicBool,
     /// As in the journal.
     away: Mutex<Option<SleepAway>>,
     arrived: Mutex<Option<Arrived>>,
@@ -92,6 +94,7 @@ impl Sleep {
             full: AtomicBool::new(false),
             no_room_for: Mutex::default(),
             unfinished: std::sync::atomic::AtomicUsize::new(0),
+            keeps_files: AtomicBool::new(false),
             away: Mutex::default(),
             arrived: Mutex::default(),
             damaged: AtomicBool::new(false),
@@ -330,6 +333,18 @@ impl Vmm for Sleeper {
             return Err(VmmError::SleepBusy);
         };
         entry.stage = AwayStage::Away;
+        Ok(())
+    }
+    fn remove_left_files(&self, _: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        let mut away = self.sleep.away.lock().unwrap();
+        let Some(entry) = away.as_mut().filter(|away| {
+            away.copy == copy
+                && away.stage != AwayStage::Leaving
+                && !self.sleep.keeps_files.load(Ordering::Acquire)
+        }) else {
+            return Err(VmmError::SleepBusy);
+        };
+        entry.stage = AwayStage::Removed;
         Ok(())
     }
     fn sleep_away(&self, _: Uuid) -> Result<Option<SleepAway>, VmmError> {

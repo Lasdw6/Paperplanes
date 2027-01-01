@@ -1971,6 +1971,10 @@ impl Vmm for Firecracker {
         self.confirm_left(id, copy)
     }
 
+    fn remove_left_files(&self, id: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        self.remove_left(id, copy)
+    }
+
     fn sleep_away(&self, id: Uuid) -> Result<Option<crate::SleepAway>, VmmError> {
         self.away(id)
     }

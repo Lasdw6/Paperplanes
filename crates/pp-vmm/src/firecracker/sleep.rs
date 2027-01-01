@@ -4,7 +4,7 @@ use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState}
 use pp_guest::{ACTIVITY_SAMPLE_MS, ActivityUsage};
 use std::{collections::VecDeque, io::Read, num::NonZeroU32};
 
-mod away;
+pub(super) mod away;
 mod changed;
 pub(super) mod copy;
 pub(super) mod cutover;
@@ -1133,6 +1133,11 @@ impl Journal {
         }
     }
 
+    fn files_removed(&self) -> bool {
+        let away = self.away.as_ref();
+        away.is_some_and(|away| away.stage == crate::AwayStage::Removed)
+    }
+
     // Asleep with only its disk. The next wake starts from it.
     fn disk_only(&self) -> bool {
         self.phase == Phase::Asleep && self.memory_bytes == 0 && self.state_bytes == 0
@@ -1173,6 +1178,9 @@ impl Journal {
     }
 
     fn storage_mib(&self) -> u64 {
+        if self.files_removed() {
+            return 0;
+        }
         self.memory_storage_bytes().div_ceil(MIB) + self.state_bytes.div_ceil(MIB)
     }
 }
@@ -4770,9 +4778,7 @@ impl Firecracker {
                 // It only takes space, and the next download replaces it.
                 tracing::warn!(sandbox = %journal.id, %error, "could not remove an unfinished download");
             }
-            let reserved = journal
-                .original_disk_mib
-                .unwrap_or(record.reserved_disk_mib);
+            let (reserved, image) = away::reserved_mib(&record, &journal);
             let updated = record.disk_rate_limit;
             let warm_profile = record.warm_profile.clone();
             let vm = Arc::new(Machine {
@@ -4788,7 +4794,7 @@ impl Firecracker {
                 finishing_save: AtomicBool::new(false),
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(reserved),
-                sleep_image_mib: AtomicU64::new(journal.storage_mib()),
+                sleep_image_mib: AtomicU64::new(image),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),

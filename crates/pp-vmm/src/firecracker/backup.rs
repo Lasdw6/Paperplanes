@@ -167,6 +167,9 @@ impl Firecracker {
         }
         let _retained = self.retained.lock().map_err(lock_error)?;
         let directory = self.retained_dir.join(id.to_string());
+        if super::sleep::away::disk_removed(&directory) {
+            return Err(VmmError::NotFound(id));
+        }
         let record = read_json::<MachineRecord>(&directory.join("vm.json")).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 VmmError::NotFound(id)

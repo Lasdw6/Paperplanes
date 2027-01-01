@@ -105,7 +105,7 @@ impl BackupService {
         let store = self.store()?;
         Handle::current().block_on(store.release_sleep_copy(&folder, &note.host_id, proven))?;
         confirm_left(vmm, sandbox, note.copy);
-        Ok(())
+        self.remove_left(vmm, sandbox, &away)
     }
 
     /// An earlier try got no answer, or the server stopped.
@@ -115,6 +115,9 @@ impl BackupService {
         sandbox: Uuid,
         away: &SleepAway,
     ) -> Result<(), BackupError> {
+        if away.stage == AwayStage::Away {
+            return self.remove_left(vmm, sandbox, away);
+        }
         let folder = folder_of(sandbox, away);
         let store = self.store()?;
         let handle = Handle::current();
@@ -123,6 +126,34 @@ impl BackupService {
             handle.block_on(store.release_sleep_copy(&folder, &away.host_id, proven))?;
         }
         confirm_left(vmm, sandbox, away.copy);
+        self.remove_left(vmm, sandbox, away)
+    }
+
+    /// Only now do the files here go. S3 said that it has the only copy, so no cleanup
+    /// touches it. Still, every part of it is looked up once more.
+    fn remove_left(
+        &self,
+        vmm: &dyn Vmm,
+        sandbox: Uuid,
+        away: &SleepAway,
+    ) -> Result<(), BackupError> {
+        let record = self.record_of_copy(sandbox, away)?;
+        let folder = folder_of(sandbox, away);
+        let store = self.store()?;
+        if !Handle::current().block_on(store.sleep_copy_complete(&folder, &record))? {
+            tracing::error!(%sandbox, copy = %away.copy,
+                "a part of the only copy of a sleeping sandbox is gone; the files on this server stay");
+            return Err(BackupError::Missing);
+        }
+        // A wake that is downloading now would have to begin again.
+        let returns = self.sleep_returns();
+        if matches!(returns.get(&sandbox), Some(Progress::Running)) {
+            return Ok(());
+        }
+        if let Err(error) = vmm.remove_left_files(sandbox, away.copy) {
+            // A wake or a delete came first.
+            tracing::debug!(%sandbox, %error, "the files of a sandbox that left stay for now");
+        }
         Ok(())
     }
 

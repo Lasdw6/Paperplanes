@@ -63,7 +63,11 @@ impl BackupService {
         self.complete_capture_while(may_go_on, disk, manifest, None, placement, reuse_unchanged)
     }
 
-    fn record_of_copy(&self, sandbox: Uuid, away: &SleepAway) -> Result<SleepRecord, BackupError> {
+    pub(super) fn record_of_copy(
+        &self,
+        sandbox: Uuid,
+        away: &SleepAway,
+    ) -> Result<SleepRecord, BackupError> {
         let folder = CopyFolder {
             sandbox,
             generation: away.generation,

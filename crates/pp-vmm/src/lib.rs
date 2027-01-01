@@ -458,6 +458,8 @@ pub enum AwayStage {
     Leaving,
     /// It has.
     Away,
+    /// The files here are removed, and their room is free again.
+    Removed,
 }
 
 /// Why a sandbox could not come back from the backup storage.
@@ -735,6 +737,10 @@ pub trait Vmm: Send + Sync {
     }
     /// The storage confirmed that it has the only copy.
     fn confirm_sleep_left(&self, _id: Uuid, _copy: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    /// Removes the files of a sleep that is away and gives back their room.
+    fn remove_left_files(&self, _id: Uuid, _copy: Uuid) -> Result<(), VmmError> {
         Err(VmmError::SleepUnavailable)
     }
     fn sleep_away(&self, _id: Uuid) -> Result<Option<SleepAway>, VmmError> {

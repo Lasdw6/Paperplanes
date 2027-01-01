@@ -29,11 +29,12 @@
   them up. So can `POST /hosted/v1/final-backups`. A server with such backups is not
   empty and says `final_backup_waiting`. The uninstaller stops and names them, unless it
   gets `--discard-last-backups`.
-- Sleeping hosted sandboxes can wake from the backup storage, also without usable files on
-  their server. Every part is checked before the sandbox starts, and only one server can
-  wake it. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
-  Both are off by default. The files on the server are not removed yet. Backups of such
-  a sandbox are made from its copy in the storage.
+- Sleeping hosted sandboxes can move to the backup storage and wake from it. Every part is
+  checked before the server removes its own files, and again before the sandbox starts.
+  Only one server can wake it. The space on the server is free for other sandboxes in the
+  meantime. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
+  Both are off by default. Backups of such a sandbox are made from its copy in the
+  storage.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

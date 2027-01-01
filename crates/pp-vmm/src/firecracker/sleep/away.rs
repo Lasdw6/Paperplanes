@@ -33,6 +33,36 @@ struct Saved {
     sparse: bool,
 }
 
+/// Room that the sandbox takes here: for its disk, and for its saved memory.
+pub(super) fn reserved_mib(record: &MachineRecord, journal: &Journal) -> (u64, u64) {
+    let disk = if journal.files_removed() {
+        0
+    } else {
+        let original = journal.original_disk_mib;
+        original.unwrap_or(record.reserved_disk_mib)
+    };
+    (disk, journal.storage_mib())
+}
+
+/// Whether the folder has lost its disk to the storage. An unreadable journal says no, so
+/// that its room stays reserved.
+pub(in crate::firecracker) fn disk_removed(directory: &Path) -> bool {
+    read_journal(directory)
+        .ok()
+        .flatten()
+        .is_some_and(|journal| journal.files_removed())
+}
+
+/// Nothing here may be needed any more.
+fn remove_files(vm: &Machine) -> io::Result<()> {
+    let drive =
+        crate::firecracker::rootfs::writable_drive(vm.record.config.image.rootfs_sha256.is_some());
+    for name in [drive, SLEEP_MEMORY, SLEEP_VMSTATE] {
+        unlink(&vm.root().join(name))?;
+    }
+    File::open(vm.root())?.sync_all()
+}
+
 /// Removes what an earlier try left behind.
 pub(super) fn remove_arriving(directory: &Path) -> io::Result<()> {
     for name in [ARRIVING_DISK, ARRIVING_MEMORY, ARRIVING_STATE] {
@@ -90,6 +120,40 @@ impl Firecracker {
         };
         away.stage = AwayStage::Away;
         journal.save(&vm.directory).map_err(driver_error)
+    }
+
+    /// The room counts as free only once the journal says that the files are gone.
+    pub(in crate::firecracker) fn remove_left(&self, id: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        // An upgrade must find every sleeper as it left it.
+        self.check_sleep_upgrade(id)?;
+        let vm = self.machine(id)?;
+        let _lifecycle = lifecycle(&vm)?;
+        let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
+        let mut journal = read_journal(&vm.directory)
+            .map_err(driver_error)?
+            .ok_or(VmmError::SleepBusy)?;
+        let Some(away) = journal
+            .away
+            .as_mut()
+            .filter(|away| away.copy == copy && away.stage != AwayStage::Leaving)
+        else {
+            return Err(VmmError::SleepBusy);
+        };
+        if away.stage == AwayStage::Removed {
+            return Ok(());
+        }
+        if journal.phase != Phase::Asleep || vm.alive().map_err(driver_error)? {
+            return Err(VmmError::SleepBusy);
+        }
+        away.stage = AwayStage::Removed;
+        remove_files(&vm).map_err(driver_error)?;
+        #[cfg(test)]
+        checkpoint_test_fault("left_files_removed");
+        journal.save(&vm.directory).map_err(driver_error)?;
+        *vm.verified_sleep_image.lock().map_err(lock_error)? = None;
+        vm.reserve_files(&journal);
+        self.warm.capacity_released();
+        Ok(())
     }
 
     pub(in crate::firecracker) fn away(&self, id: Uuid) -> Result<Option<SleepAway>, VmmError> {
@@ -156,6 +220,10 @@ impl Firecracker {
             bytes: u64::from(resources.disk_mb.get()) * MIB,
             base_sha256: vm.record.config.image.rootfs_sha256.clone(),
         };
+        if away.stage == AwayStage::Removed {
+            // A crash right before the end of an earlier try can have left some.
+            remove_files(&vm).map_err(driver_error)?;
+        }
         let space = if away.stage == AwayStage::Leaving {
             // The files here are still whole.
             None
@@ -182,6 +250,14 @@ impl Firecracker {
             reserved: Arc::clone(&self.snapshot_disk_mib),
             mib,
         })
+    }
+}
+
+impl Machine {
+    fn reserve_files(&self, journal: &Journal) {
+        let (disk, image) = reserved_mib(&self.record, journal);
+        self.reserved_disk_mib.store(disk, Ordering::Release);
+        self.sleep_image_mib.store(image, Ordering::Release);
     }
 }
 
@@ -244,9 +320,8 @@ impl Return {
         checkpoint_test_fault("arrived_files");
         journal.away = None;
         journal.save(&self.vm.directory).map_err(driver_error)?;
-        self.vm
-            .sleep_image_mib
-            .store(journal.storage_mib(), Ordering::Release);
+        // Counted twice until the download gives back its room.
+        self.vm.reserve_files(&journal);
         Ok(())
     }
 

@@ -59,7 +59,7 @@ impl BackupService {
         match vmm.sleep_away(id) {
             Ok(None) => {}
             Ok(Some(away)) => {
-                if away.stage == AwayStage::Away || !self.policy.sleep_release {
+                if away.stage == AwayStage::Removed || !self.policy.sleep_release {
                     return Ok(SleepCopied::Done);
                 }
                 return Ok(

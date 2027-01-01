@@ -228,6 +228,17 @@ impl S3 {
 }
 
 impl S3 {
+    /// Whether S3 has everything that the record names.
+    pub(in crate::backup) async fn sleep_copy_complete(
+        &self,
+        folder: &CopyFolder,
+        record: &SleepRecord,
+    ) -> Result<bool, BackupError> {
+        let files = self.sleep_files(folder, record);
+        self.all_exist(files.map(|(key, stored)| (key, stored.bytes)))
+            .await
+    }
+
     /// Everything that the record names, by its key.
     fn sleep_files(
         &self,
@@ -301,10 +312,7 @@ impl Guard<'_> {
         folder: &CopyFolder,
         record: &SleepRecord,
     ) -> Result<bool, BackupError> {
-        let files = self.store.sleep_files(folder, record);
-        self.store
-            .all_exist(files.map(|(key, stored)| (key, stored.bytes)))
-            .await
+        self.store.sleep_copy_complete(folder, record).await
     }
 
     /// Like `sleep_copy_complete`, with a proof of the content.

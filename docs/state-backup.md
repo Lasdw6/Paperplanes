@@ -464,8 +464,15 @@ Totals have a <code>sleep_objects</code> field only if there are copies.
 
 With <code>PP_BACKUP_SLEEP_RELEASE=true</code>, a finished copy becomes the only one
 that counts. The server first checks the SHA-256 of every file of the copy in the
-bucket. From then on the sandbox wakes only from the bucket. In this version the old
-files also stay on the server's disk, so this saves no space yet.
+bucket. From then on the sandbox wakes only from the bucket.
+
+After that, the server looks up every file of the copy once more and removes its own
+disk and memory files of the sandbox. Only when they are gone does it count their space
+as free for other sandboxes. If a file is missing in the bucket or the bucket does not
+answer, the server keeps its files and tries again later. It removes them as soon as the
+copy counts, not only when it needs the space.
+
+The disk limit of an account still counts the whole sandbox while it is in the bucket.
 
 A wake goes in this order:
 
@@ -473,8 +480,8 @@ A wake goes in this order:
    fails and nothing changes.
 2. It claims the copy with a file that can be created only once. So two servers can
    never wake the same sandbox.
-3. It downloads the disk and the memory next to the old files and checks every part.
-4. Only then do the new files replace the old ones, and the sandbox starts.
+3. It downloads the disk and the memory into new files and checks every part.
+4. Only then are the new files used, and the sandbox starts.
 
 A server that stops at any point repeats the wake with its own claim. Until the
 download is done, a wake answers that the sandbox is busy. After that:
@@ -492,10 +499,14 @@ backup names the disk blocks that its copy already has there, so nothing is uplo
 and the sandbox is not woken. After a delete, the copy stays until the last backup is
 stored or [given up](#last-backups-that-are-not-stored-yet).
 
+A sandbox that stops while it is in the bucket, for example because nobody confirmed it
+after a server reboot, cannot start again from the disk of its server. It stays stopped.
+Restore its last backup instead.
+
 Keep the bucket settings of a server for as long as it has sandboxes there. If you turn
 this off, sandboxes that are already in the bucket still wake from it, and no others
 are moved. Do not install an older version while sandboxes are in the bucket: it does
-not know that its local files are out of date.
+not know that their files on the server are out of date or removed.
 
 Use an S3-compatible endpoint that implements conditional PUT and DELETE
 atomically. Keep current-key object lifecycle rules disabled and upgrade

@@ -5,7 +5,7 @@ use super::{
     },
     *,
 };
-use pp_vmm::AwayStage::{Away, Leaving};
+use pp_vmm::AwayStage::{Away, Leaving, Removed};
 
 /// A server whose sleeping sandbox has a finished copy and may leave.
 async fn copied(sleep: Arc<Sleep>) -> Server {
@@ -19,11 +19,11 @@ fn release(service: &mut Arc<BackupService>) {
     Arc::get_mut(service).unwrap().policy.sleep_release = true;
 }
 
-/// Like `copied`, and S3 has the only copy that counts.
+/// Like `copied`, and S3 has the only copy. The files here are gone.
 async fn left(sleep: Arc<Sleep>) -> Server {
     let server = copied(sleep).await;
     server.ask_to_leave().await;
-    assert_eq!(server.vmm.sleep.stage(), Some(Away));
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
     server
 }
 
@@ -211,7 +211,7 @@ async fn nothing_leaves_before_s3_proves_every_checksum() {
     let server = copied(Sleep::new()).await;
     server.bucket.lock().unwrap().checksums.clear();
     server.ask_to_leave().await;
-    assert_eq!(server.vmm.sleep.stage(), Some(Away));
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -261,10 +261,10 @@ async fn stop_while_leaving(writes: usize, stored: bool, wake: bool) {
         let claim = server.copy().key(CopyFile::Claim);
         assert_eq!(server.keys("sleep/").contains(&claim), stage.is_some());
         // The files here were still whole.
-        assert_eq!(sleep.has_arrived(), stage == Some(Away));
+        assert_eq!(sleep.has_arrived(), matches!(stage, Some(Away | Removed)));
     } else {
         server.ask_to_leave().await;
-        assert_eq!(sleep.stage(), Some(Away), "{writes} {stored}");
+        assert_eq!(sleep.stage(), Some(Removed), "{writes} {stored}");
         server.bring_back().await.unwrap();
         assert!(sleep.arrived().disk == sleep.disk());
     }
@@ -289,7 +289,7 @@ async fn a_lost_answer_to_a_claim_does_not_lose_the_sandbox() {
             server.bring_back().await,
             Err(VmmError::SleepReturn(ReturnFailure::StorageUnavailable))
         ));
-        assert_eq!(server.vmm.sleep.stage(), Some(Away));
+        assert_eq!(server.vmm.sleep.stage(), Some(Removed));
         assert!(!server.vmm.sleep.has_arrived());
         server.bucket.lock().unwrap().come_back();
         server.bring_back().await.unwrap();
@@ -321,7 +321,7 @@ async fn of_two_servers_only_one_gets_the_sandbox() {
                 "{lost:?}"
             );
             assert!(!loser.vmm.sleep.has_arrived());
-            assert_eq!(loser.vmm.sleep.stage(), Some(Away));
+            assert_eq!(loser.vmm.sleep.stage(), Some(Removed));
         }
     }
 }
@@ -333,7 +333,7 @@ async fn a_server_that_stopped_goes_on_with_its_own_claim() {
     server.vmm.sleep.fail_to_finish(1);
     server.ask_to_bring_back().await;
     server.returns_ended().await;
-    assert_eq!(server.vmm.sleep.stage(), Some(Away));
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
     let mut restarted = service(server.service.store().unwrap().clone());
     release(&mut restarted);
     server.service = restarted;
@@ -368,7 +368,7 @@ async fn a_disk_that_fills_up_during_the_download_loses_nothing() {
         server.returns_ended().await;
         // Above all, this does not mean that the memory in S3 is damaged.
         assert!(!sleep.has_arrived(), "{file}");
-        assert_eq!(sleep.stage(), Some(Away));
+        assert_eq!(sleep.stage(), Some(Removed));
         *sleep.no_room_for.lock().unwrap() = None;
         server.bring_back().await.unwrap();
         assert!(sleep.arrived().disk == sleep.disk());
@@ -417,7 +417,7 @@ async fn a_missing_or_damaged_disk_never_starts() {
                 "{damage}"
             );
             assert!(!server.vmm.sleep.has_arrived());
-            assert_eq!(server.vmm.sleep.stage(), Some(Away));
+            assert_eq!(server.vmm.sleep.stage(), Some(Removed));
         }
     }
 }
@@ -434,7 +434,7 @@ async fn a_storage_that_goes_away_in_the_middle_loses_nothing() {
             ));
             // Above all, good memory is not thrown away.
             assert!(!server.vmm.sleep.has_arrived());
-            assert_eq!(server.vmm.sleep.stage(), Some(Away));
+            assert_eq!(server.vmm.sleep.stage(), Some(Removed));
         }
         server.bucket.lock().unwrap().deny = None;
         server.bring_back().await.unwrap();
@@ -525,7 +525,7 @@ async fn a_release_that_s3_already_has_is_enough() {
     let block = server.keys("chunks/").pop().unwrap();
     store.lose_cleanup(&block).await;
     server.ask_to_leave().await;
-    assert_eq!(server.vmm.sleep.stage(), Some(Away));
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
 
     // But not that of another record.
     away.record_sha256 = "0".repeat(64);
@@ -574,7 +574,7 @@ async fn minio_state_backup_round_trip_brings_a_sleeping_sandbox_back() {
     server.upload().await.unwrap();
     server.ask_to_leave().await;
     let sleep = &server.vmm.sleep;
-    assert_eq!(sleep.stage(), Some(Away));
+    assert_eq!(sleep.stage(), Some(Removed));
 
     let other = server.twin().await;
     let mut away = sleep.away().unwrap();
@@ -588,9 +588,83 @@ async fn minio_state_backup_round_trip_brings_a_sleeping_sandbox_back() {
     assert!(arrived.memory.unwrap().0 == winner.memory);
 }
 
+/// Like `left`, but its files could not be removed yet.
+async fn left_with_files(sleep: Arc<Sleep>) -> Server {
+    sleep.keeps_files.store(true, Ordering::Release);
+    let server = copied(sleep).await;
+    server.ask_to_leave().await;
+    let sleep = &server.vmm.sleep;
+    assert_eq!(sleep.stage(), Some(Away));
+    sleep.keeps_files.store(false, Ordering::Release);
+    server
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_stay_here_while_any_part_in_s3_is_missing() {
+    for file in ["/record.json", "/memory/", "/state", "chunks/"] {
+        let server = left_with_files(Sleep::new()).await;
+        let (key, lost) = {
+            let mut bucket = server.bucket.lock().unwrap();
+            let key = bucket.objects.keys().find(|key| key.contains(file));
+            let key = key.unwrap().clone();
+            let lost = bucket.objects.remove(&key).unwrap();
+            (key, lost)
+        };
+        for _ in 0..2 {
+            server.ask_to_leave().await;
+            assert_eq!(server.vmm.sleep.stage(), Some(Away), "{file}");
+        }
+        // Another size is another file.
+        let mut short = lost.clone();
+        short.1.pop();
+        server
+            .bucket
+            .lock()
+            .unwrap()
+            .objects
+            .insert(key.clone(), short);
+        server.ask_to_leave().await;
+        assert_eq!(server.vmm.sleep.stage(), Some(Away), "{file}");
+
+        server.bucket.lock().unwrap().objects.insert(key, lost);
+        server.ask_to_leave().await;
+        assert_eq!(server.vmm.sleep.stage(), Some(Removed), "{file}");
+        server.bring_back().await.unwrap();
+        assert!(server.vmm.sleep.arrived().disk == server.vmm.sleep.disk());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_stay_here_while_s3_does_not_answer() {
+    let server = left_with_files(Sleep::new()).await;
+    for request in [("GET", "/record.json"), ("HEAD", "chunks/")] {
+        server.bucket.lock().unwrap().deny = Some(request);
+        server.ask_to_leave().await;
+        assert_eq!(server.vmm.sleep.stage(), Some(Away), "{request:?}");
+    }
+    server.bucket.lock().unwrap().deny = None;
+    server.ask_to_leave().await;
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_stay_here_while_the_sandbox_comes_back() {
+    let server = left_with_files(Sleep::new()).await;
+    let id = server.source.id;
+    let running = Progress::Running;
+    server.service.sleep_returns().insert(id, running);
+    server.ask_to_leave().await;
+    assert_eq!(server.vmm.sleep.stage(), Some(Away));
+    // One that has failed does not count.
+    let failed = Progress::Failed(Failure::Local);
+    server.service.sleep_returns().insert(id, failed);
+    server.ask_to_leave().await;
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
+}
+
 #[test]
 fn a_stage_survives_a_restart() {
-    for stage in [Leaving, Away] {
+    for stage in [Leaving, Away, Removed] {
         let text = serde_json::to_string(&stage).unwrap();
         assert_eq!(serde_json::from_str::<AwayStage>(&text).unwrap(), stage);
     }
