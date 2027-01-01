@@ -1203,6 +1203,7 @@ impl Runtime {
             if !awake {
                 awake_since = None;
             } else if awake_since.get_or_insert_with(Instant::now).elapsed() >= IN_USE_WAIT {
+                tracing::info!(sandbox = %id, "a requested sleep ended because the sandbox stayed in use");
                 return Ok(None);
             }
             if started.elapsed() >= wait {

@@ -3457,6 +3457,11 @@ impl Firecracker {
                 tracing::debug!(name: "sleep_refused", sandbox = %id, ?reason, sync_disks,
                     cpu_busy_percent = ?activity.cpu_busy_percent, ?usage, background_processes = ?activity.background_processes,
                     connections = ?activity.network_may_be_active, "sleep refused");
+                if automatic.is_none() {
+                    tracing::info!(sandbox = %id, reason = reason.as_str(),
+                        cpu_busy_percent = ?activity.cpu_busy_percent, ?usage,
+                        "a requested sleep found the sandbox in use");
+                }
                 // An explicit sleep tries again after `CpuBusy` and reports
                 // `SleepBusy` in the end.
                 return Err(
