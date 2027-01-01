@@ -1734,6 +1734,82 @@ async fn host_capacity_resource_reaches_the_create_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_create_waits_for_the_image_or_says_that_it_is_unusable() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, header},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let fixture = TestVmm::new(artifacts.path().to_owned());
+    let unchecked = Arc::clone(&fixture.image_unchecked);
+    let damaged = Arc::clone(&fixture.image_damaged);
+    let starts = Arc::clone(&fixture.starts);
+    let (address, node) = serve_fixture(fixture).await;
+    let (app, state) = spawn_blocking(move || {
+        let state = crate::runtime_state(
+            Store::in_memory("standalone-image").unwrap(),
+            &pp_profile::built_in_profiles().unwrap(),
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+        (app, state)
+    })
+    .await
+    .unwrap();
+    let create = || {
+        let request = Request::post("/v0/sandboxes")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", "image")
+            .body(Body::from(r#"{"profile_id":"agent"}"#))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+
+    damaged.store(true, Ordering::Release);
+    let refused = json!({"error": {
+        "code": "image_unusable",
+        "message": "the sandbox image on this server is missing or damaged, so no sandbox was created",
+    }});
+    for _ in 0..2 {
+        assert_eq!(
+            create().await,
+            (StatusCode::SERVICE_UNAVAILABLE, refused.clone())
+        );
+    }
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    {
+        let store = state.runtime.read_store().unwrap();
+        assert!(store.sandboxes().unwrap().is_empty());
+        assert!(store.pending_sandboxes().unwrap().is_empty());
+    }
+
+    // The same key works after the repair, and the create waits for a running check.
+    unchecked.store(true, Ordering::Release);
+    damaged.store(false, Ordering::Release);
+    let ends = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        unchecked.store(false, Ordering::Release);
+    });
+    let (status, body) = create().await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(ends.is_finished(), "it did not wait");
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_guest_burst_preserves_fifo_and_rejects_only_before_dispatch() {
     use crate::guest_slots::GuestSlots;
     use axum::{
@@ -5275,14 +5351,14 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
         damaged.store(true, Ordering::Release);
         assert_eq!((slots(), image()), (0, hosted::ImageCheck::Failed));
         let before = starts.load(Ordering::Relaxed);
-        let outcome = other("third");
-        assert!(
-            !matches!(
-                outcome,
-                Ok(hosted::CreateOutcome::Ready { .. }) | Err(RuntimeError::ImageUnchecked)
-            ),
-            "{outcome:?}"
-        );
+        for _ in 0..2 {
+            let outcome = other("third").unwrap();
+            assert!(
+                matches!(&outcome, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                    if reason == "readiness_failed"),
+                "{outcome:?}"
+            );
+        }
         assert_eq!(starts.load(Ordering::Relaxed), before);
     })
     .await

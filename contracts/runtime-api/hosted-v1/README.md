@@ -85,6 +85,10 @@ status lookups return that rejection. Use a new attempt key after installing
 the image. Pilot reports non-retryable `invalid_params` without the names, which
 are available in the runtime error response and server log.
 
+While the sandbox image on the server is damaged, or its check does not finish, a
+create starts nothing. It answers HTTP 200 with the terminal state `failed`, the
+reason `readiness_failed` and `released_at`. Use a new attempt key after the repair.
+
 The account, host and attempt key identify one local create. Operation ID and the normalized create content are immutable for that key. Exclude the dispatch budget from the request fingerprint. Serialize admission against the local runtime's durable store. Apply the selected immutable profile revision, metadata, lease and optional continuation grant in the same durable lifecycle. Return ready only when the guest and enrolled data listener are ready. Convert the remaining dispatch budget to a local monotonic deadline bounded by deadline_ms. Once dispatch has happened, losing the caller or crossing its deadline does not establish the outcome.
 
 - **pending** means the runtime has a live attempt. Hold the account reservation.

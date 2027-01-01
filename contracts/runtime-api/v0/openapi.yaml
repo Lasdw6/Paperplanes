@@ -362,7 +362,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable or the create worker wait expired
+          description: Runtime state storage is unavailable, the create worker wait expired, the server is still checking its sandbox image (lifecycle_busy), or that image is missing or damaged (image_unusable)
           headers:
             Retry-After:
               schema:
@@ -371,7 +371,7 @@ paths:
                 - 'null'
                 format: int32
                 minimum: 0
-              description: Retry delay in seconds after an expired create wait
+              description: Retry delay in seconds after an expired create wait or during the image check
           content:
             application/json:
               schema:
@@ -462,7 +462,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '503':
-          description: Runtime state storage is unavailable or the create worker wait expired
+          description: Runtime state storage is unavailable, the create worker wait expired, the server is still checking its sandbox image (lifecycle_busy), or that image is missing or damaged (image_unusable)
           headers:
             Retry-After:
               schema:
@@ -471,7 +471,7 @@ paths:
                 - 'null'
                 format: int32
                 minimum: 0
-              description: Retry delay in seconds after an expired create wait
+              description: Retry delay in seconds after an expired create wait or during the image check
           content:
             application/json:
               schema:
@@ -1551,6 +1551,7 @@ components:
       - conflict
       - capacity_exceeded
       - image_not_installed
+      - image_unusable
       - lifecycle_busy
       - create_queue_full
       - create_queue_timeout

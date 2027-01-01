@@ -353,6 +353,7 @@ pub enum ErrorCode {
     Conflict,
     CapacityExceeded,
     ImageNotInstalled,
+    ImageUnusable,
     LifecycleBusy,
     CreateQueueFull,
     CreateQueueTimeout,

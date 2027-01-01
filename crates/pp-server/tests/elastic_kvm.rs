@@ -242,6 +242,7 @@ impl Relay {
 
 struct Server {
     app: Router,
+    standalone: Router,
     node: Child,
     /// The runtime reaches the node through this when a test sets it.
     relay: Option<Arc<Relay>>,
@@ -270,6 +271,7 @@ impl Client {
         let bearer = match path {
             "/hosted/v1/sandboxes/delete" => "delete",
             "/hosted/v1/signer-set" => "signers",
+            path if path.starts_with("/v0/") => "standalone",
             _ => "lifecycle",
         };
         let response = self
@@ -517,6 +519,7 @@ impl Server {
         let node = Self::spawn_node(work.path());
         let mut server = Self {
             app: Router::new(),
+            standalone: Router::new(),
             node,
             relay: None,
             root: Key::new(),
@@ -592,7 +595,7 @@ impl Server {
     }
 
     async fn restart_runtime(&mut self) {
-        self.app = Router::new();
+        (self.app, self.standalone) = (Router::new(), Router::new());
         let work = self.work.path().to_path_buf();
         let trust = DataTrust {
             bootstrap_issuer: "https://paperplanes.sh".into(),
@@ -610,7 +613,7 @@ impl Server {
         } else {
             "n.sock"
         };
-        self.app = tokio::task::spawn_blocking(move || {
+        let routers = tokio::task::spawn_blocking(move || {
             let store = open_store(&work.join("runtime.sqlite"));
             let socket = work.join(socket);
             let uid = fs::metadata(&socket).unwrap().uid();
@@ -635,10 +638,11 @@ impl Server {
                 switch,
             )
             .unwrap()
-            .management
         })
         .await
         .unwrap();
+        self.app = routers.management;
+        self.standalone = routers.standalone;
     }
 
     /// Only an operator can protect a sandbox, so this edits the record while
@@ -649,7 +653,7 @@ impl Server {
         target: &Value,
         saved: Option<pp_store::HostedRecord>,
     ) -> pp_store::HostedRecord {
-        self.app = Router::new();
+        (self.app, self.standalone) = (Router::new(), Router::new());
         let path = self.work.path().join("runtime.sqlite");
         let target: pp_api::hosted::Target = serde_json::from_value(target.clone()).unwrap();
         let record = tokio::task::spawn_blocking(move || {
@@ -1545,7 +1549,7 @@ async fn an_earlier_release_keeps_a_closed_server_closed_and_its_deadline() {
     };
     server.close().await;
     let closed = server.client().status().await.state;
-    server.app = Router::new();
+    (server.app, server.standalone) = (Router::new(), Router::new());
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let (old, client) = OldRuntime::start(&server).await;
@@ -1586,7 +1590,7 @@ async fn an_earlier_release_keeps_a_closed_server_closed_and_its_deadline() {
     ));
 
     // Retirement holds as well.
-    server.app = Router::new();
+    (server.app, server.standalone) = (Router::new(), Router::new());
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_old, client) = OldRuntime::start(&server).await;
     assert_ne!(client.create(1800).await["state"], "ready");
@@ -1691,6 +1695,16 @@ async fn a_slow_image_check_delays_creates_and_nothing_else() {
             eprintln!("wake, delete and sleep took {:?}", started.elapsed());
         }
     });
+    // Nobody repeats a standalone create, so it waits for the whole check.
+    let standalone = Client(server.standalone.clone());
+    let waiting = tokio::spawn({
+        let standalone = standalone.clone();
+        async move {
+            let body = json!({"profile_id": "agent"});
+            let answer = standalone.call("POST", "/v0/sandboxes", body).await;
+            (started.elapsed(), answer)
+        }
+    });
     let mut creates = Vec::new();
     loop {
         creates.push(tokio::spawn({
@@ -1709,6 +1723,12 @@ async fn a_slow_image_check_delays_creates_and_nothing_else() {
     eprintln!("the check ended after {:?}", started.elapsed());
     read_limit(&server.directory, None);
     everything_else.await.unwrap();
+    let (waited, (status, body)) = waiting.await.unwrap();
+    eprintln!("standalone create took {waited:?}: {status} {body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let path = format!("/v0/sandboxes/{}", body["id"].as_str().unwrap());
+    let (status, body) = standalone.call("DELETE", &path, json!({})).await;
+    assert!(status.is_success(), "{status} {body}");
 
     let (mut refused, mut ready) = (0, 0);
     for create in creates {
@@ -1760,7 +1780,22 @@ async fn a_damaged_image_is_reported_until_it_is_repaired() {
     assert_eq!(client.image().await, (json!("failed"), 0));
     let (status, body) = client.create_once().await;
     eprintln!("create on a damaged image: {status} {body}");
-    assert!(!status.is_success() || body["state"] != "ready", "{body}");
+    assert_eq!(
+        (status, &body["state"], &body["reason"]),
+        (StatusCode::OK, &json!("failed"), &json!("readiness_failed")),
+        "{body}"
+    );
+    assert!(body["released_at"].is_string(), "{body}");
+    let standalone = Client(server.standalone.clone());
+    let (status, body) = standalone
+        .call("POST", "/v0/sandboxes", json!({"profile_id": "agent"}))
+        .await;
+    eprintln!("standalone create on a damaged image: {status} {body}");
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("image_unusable")),
+        "{body}"
+    );
     assert_eq!(client.image().await, (json!("failed"), 0));
     let (status, body) = client.wake(&kept).await;
     assert_eq!(status, StatusCode::OK, "{body}");

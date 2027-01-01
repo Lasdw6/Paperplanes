@@ -39,7 +39,7 @@ mod type_internet;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
-// A hosted create waits up to half of this for the first check of its image.
+// A hosted create or restore waits up to half of this for the first check of its image.
 const IMAGE_CHECK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize, Serialize)]
@@ -334,6 +334,7 @@ pub(crate) enum NodeReply {
     VmMissing(Uuid),
     ImageNotInstalled,
     ImageUnchecked,
+    ImageUnusable,
     RestoreNotStarted,
     HostCapacity {
         limit: u32,
@@ -1538,8 +1539,20 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
-            if lease_seconds.is_some() && !wait_for_image(vmm, &config, check)? {
-                return Ok(NodeReply::ImageUnchecked);
+            if lease_seconds.is_some() {
+                if !wait_for_image(vmm, &config, check)? {
+                    return Ok(NodeReply::ImageUnchecked);
+                }
+            } else {
+                // Nobody repeats this create, so it may wait for the whole check.
+                let end = Instant::now() + check.limit(NODE_REQUEST_TIMEOUT)?;
+                match wait_for_image_until(vmm, &config, check, end) {
+                    ImageCheck::Ready => {}
+                    ImageCheck::Checking => return Ok(NodeReply::ImageUnchecked),
+                    ImageCheck::Failed | ImageCheck::TimedOut => {
+                        return Ok(NodeReply::ImageUnusable);
+                    }
+                }
             }
             let started = match profile.start {
                 StartMode::Cold => {
@@ -1775,16 +1788,27 @@ fn wait_for_image(
         + check
             .limit(IMAGE_CHECK_WAIT)
             .map_or(Duration::ZERO, |left| left / 2);
+    match wait_for_image_until(vmm, config, check, end) {
+        ImageCheck::Ready => Ok(true),
+        ImageCheck::Checking => Ok(false),
+        ImageCheck::Failed | ImageCheck::TimedOut => {
+            Err(driver_error("the server cannot use its sandbox image"))
+        }
+    }
+}
+
+fn wait_for_image_until(
+    vmm: &dyn Vmm,
+    config: &MachineConfig,
+    check: CreateCheck<'_>,
+    end: Instant,
+) -> ImageCheck {
     loop {
         match vmm.image_check(config) {
-            ImageCheck::Ready => return Ok(true),
-            ImageCheck::Failed | ImageCheck::TimedOut => {
-                return Err(driver_error("the server cannot use its sandbox image"));
+            ImageCheck::Checking if Instant::now() < end && check.check().is_ok() => {
+                std::thread::sleep(Duration::from_millis(50));
             }
-            ImageCheck::Checking if Instant::now() >= end || check.check().is_err() => {
-                return Ok(false);
-            }
-            ImageCheck::Checking => std::thread::sleep(Duration::from_millis(50)),
+            state => return state,
         }
     }
 }
