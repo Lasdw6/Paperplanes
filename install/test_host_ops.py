@@ -309,6 +309,34 @@ class HostOperationsTest(unittest.TestCase):
             self.assertEqual(subprocess.run([*command, sandbox_dir]).returncode, 0)
             self.assertNotEqual(subprocess.run([*command, sandbox_dir.parent]).returncode, 0)
 
+    def test_uninstall_names_last_backups_that_are_not_stored(self):
+        with tempfile.TemporaryDirectory() as folder:
+            node, sandboxes = Path(folder) / "node", Path(folder) / "sandboxes"
+            records, disks = node / "backup-checks" / "final", sandboxes / "snapshots"
+            records.mkdir(parents=True)
+            source = Path(__file__).with_name("uninstall.sh").resolve()
+
+            def check():
+                command = ["bash", "-c", 'source "$1"; check_last_backups "$2" "$3"', "bash", source, node, sandboxes]
+                return subprocess.run(command, capture_output=True, text=True)
+
+            self.assertEqual(check().returncode, 0)
+            disks.mkdir(parents=True)
+            (disks / "other").touch()
+            self.assertEqual(check().returncode, 0)
+            disk = disks / "final-1"
+            disk.touch()
+            (disks / "final-2").touch()
+            record = {"disk": str(disk), "manifest": {"source": {"id": "sandbox-1"}}}
+            (records / "1").write_text(json.dumps(record))
+            (records / "2").write_text("{")
+            (records / ".unfinished").write_text("{")
+            result = check()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("2 last backups are not stored yet", result.stderr)
+            self.assertIn("sandbox sandbox-1", result.stderr)
+            self.assertIn(f"unknown, {disks / 'final-2'}", result.stderr)
+
     @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
     def test_unpacked_image_leaves_out_the_zeros(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 aws-config = "1"
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-smithy-async = "1"
 axum.workspace = true
 base64 = "0.22"
 ring = "0.17"

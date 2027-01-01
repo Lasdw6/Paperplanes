@@ -1483,13 +1483,12 @@ impl Runtime {
             while let DeleteCapture::Pending(capture) = status {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    // Upload uses the staged copy. The node still checks for a
-                    // reader of the live disk when it handles Delete.
-                    return;
+                    // That upload has one try, and the disk goes now. Copy it once more.
+                    break;
                 }
                 thread::sleep(remaining.min(Duration::from_millis(200)));
                 if Instant::now() >= deadline {
-                    return;
+                    break;
                 }
                 status = self.lookup_delete_capture(target, capture, deadline);
                 if status == DeleteCapture::Missing {
@@ -1500,9 +1499,7 @@ impl Runtime {
                 DeleteCapture::Complete | DeleteCapture::Reading => return,
                 DeleteCapture::MissingManifest | DeleteCapture::Unknown => {
                     status.warn_unverified(id);
-                    return;
                 }
-                DeleteCapture::NonFinal if Instant::now() >= deadline => return,
                 DeleteCapture::Missing | DeleteCapture::NonFinal | DeleteCapture::Pending(_) => {}
             }
         }
