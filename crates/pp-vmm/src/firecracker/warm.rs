@@ -56,7 +56,7 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
 const WAKE_BACKGROUND_WAIT: Duration = Duration::from_secs(2);
 const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 // Bump when the retained clone, snapshot, or initialization contract changes.
-// Version 2 hides AMX. Machines prepared before that are replaced, see `amx.rs`.
+// Version 2 came with alpha.28. Machines prepared before it are replaced.
 const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
 
 struct WarmRetry {

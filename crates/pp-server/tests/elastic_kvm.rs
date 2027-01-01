@@ -37,6 +37,15 @@ const NODE: &str = "kvm-elastic-node";
 const SLOTS: NonZeroU32 = NonZeroU32::new(10).unwrap();
 const STATUS: &str = "/hosted/v1/elastic";
 
+/// What a node reports for a sandbox that it has.
+const ON_DISK: [BlockReason; 5] = [
+    BlockReason::Awake,
+    BlockReason::Sleeping,
+    BlockReason::Stopped,
+    BlockReason::Deleting,
+    BlockReason::LocalDisk,
+];
+
 fn required(name: &str) -> PathBuf {
     PathBuf::from(env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
 }
@@ -594,7 +603,17 @@ impl Server {
         self.node.wait().unwrap();
     }
 
+    /// A network command that the killed node was running keeps the host lock until it
+    /// ends, and a new node is refused until then. systemd tries again every 2 seconds.
+    /// This starts the node in the first moment in which it can work.
     async fn start_node(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let host = fs::File::open("/run/paperplanes-host").unwrap();
+        while host.try_lock().is_err() {
+            assert!(Instant::now() < deadline, "the host lock stayed taken");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(host);
         self.node = Self::spawn_node(self.work.path());
         if let Some(relay) = &self.relay {
             *relay.node.lock().unwrap() = self.node.id();
@@ -1022,10 +1041,22 @@ async fn killing_the_node_at_any_step_never_hides_a_sandbox() {
             drop(client);
 
             server.start_node().await;
-            let had_files = !server.sandbox_files().is_empty();
+            let before = server.sandbox_files();
             let receipt = server.checked_receipt().await;
+            let after = server.sandbox_files();
+            let has_files = before.iter().any(|path| after.contains(path));
             eprintln!(
-                "{step} killed after {delay_ms} ms: {answer}; files {had_files}; {:?}",
+                "{step} killed after {delay_ms} ms: {answer}; files {has_files}; {:?}",
+                receipt.blockers
+            );
+            // The API's own record also blocks here, with its lease. The node has to
+            // name what is on its disk as well.
+            assert!(
+                !has_files
+                    || reasons(&receipt)
+                        .iter()
+                        .any(|reason| ON_DISK.contains(reason)),
+                "the node did not report {after:?}: {:?}",
                 receipt.blockers
             );
             if delay_ms == 60 {
@@ -1037,6 +1068,67 @@ async fn killing_the_node_at_any_step_never_hides_a_sandbox() {
             server.open().await;
         }
     }
+}
+
+/// A network command that hangs keeps the host lock, so no new node can start. Even
+/// a server that has nothing must then count as unknown and not as empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn a_server_is_unknown_while_a_left_over_command_blocks_its_node() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    server.close().await;
+    let empty = server.becomes_empty().await;
+    server.kill_node();
+
+    // `flock` keeps the lock like a command that the killed node had started.
+    let mut hanging = Command::new("flock")
+        .args(["--no-fork", "/run/paperplanes-host", "sleep", "600"])
+        .spawn()
+        .unwrap();
+    let host = fs::File::open("/run/paperplanes-host").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while host.try_lock().is_ok() {
+        host.unlock().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "the command did not take the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..3 {
+        let refused = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "node_process", "--nocapture"])
+            .env("PP_ELASTIC_NODE_WORK", server.work.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success());
+        assert!(
+            said.contains("another node holds the host network lock"),
+            "{said}"
+        );
+    }
+
+    let unknown = [BlockReason::InventoryUnavailable];
+    assert_eq!(reasons(&server.checked_receipt().await), unknown);
+    // systemd keeps the socket open without a node. A request then gets no answer.
+    let socket = server.work.path().join("n.sock");
+    fs::remove_file(&socket).unwrap();
+    let silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(reasons(&server.checked_receipt().await), unknown);
+    let refused = server.retire(&empty).await;
+    assert!(
+        matches!(refused, elastic::Outcome::Refused { .. }),
+        "{refused:?}"
+    );
+    drop(silent);
+    fs::remove_file(&socket).unwrap();
+
+    hanging.kill().unwrap();
+    hanging.wait().unwrap();
+    server.start_node().await;
+    server.becomes_empty().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

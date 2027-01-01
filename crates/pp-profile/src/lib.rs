@@ -8,7 +8,7 @@ use thiserror::Error;
 use utoipa::ToSchema;
 
 pub const SCHEMA_VERSION: &str = "v0";
-// Matches MAX_SUPPORTED_VCPUS in the pinned Firecracker v1.14.1.
+// The pinned Firecracker accepts 64. More than 32 has not been tested here.
 const MAX_VCPUS: u16 = 32;
 pub const INVALID_VCPU_MESSAGE: &str =
     "profile resources.vcpu must be 1 or an even integer from 2 through 32";
