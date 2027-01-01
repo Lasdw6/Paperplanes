@@ -3432,17 +3432,17 @@ impl Firecracker {
             })
         };
         let plan_capture = |rates: &mut SaveRates| {
-            plan_capture(rates).or_else(|error| {
+            plan_capture(rates).map_err(|error| {
                 if automatic.is_some()
                     && let Some(later) = rates.after_slow_time(Instant::now())
                     && plan_capture(&later).is_ok()
                 {
-                    return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSlow));
+                    return VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSlow);
                 }
                 if too_slow(&error) {
                     self.measure_disk(rates, image_mib, peak);
                 }
-                Err(error)
+                error
             })
         };
         if automatic.is_some() && keep_memory {
