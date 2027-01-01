@@ -1741,7 +1741,7 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "sleeping":captures.lock().unwrap().first().filter(|_| !stopped.load(Ordering::SeqCst))
                             .map(|saved| json!({saved["source"]["id"].as_str().unwrap():"asleep"})).unwrap_or(json!({})),
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":true,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "sleep" if disk_full.load(Ordering::SeqCst) => json!({
                         "result":"host_capacity", "value":{"limit":100,"current":100,"resource":"disk"}

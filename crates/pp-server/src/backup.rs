@@ -80,6 +80,14 @@ pub(crate) struct Policy {
     pub sleep_release: bool,
 }
 
+impl Policy {
+    /// Retention is always set, so it does not say that the owner wants backups.
+    pub(crate) fn backs_up_sleepers(&self) -> bool {
+        self.retention_days.is_some()
+            && (self.schedule_seconds.is_some() || self.on_pause || self.on_stop)
+    }
+}
+
 struct Config {
     bucket: String,
     account: Option<String>,

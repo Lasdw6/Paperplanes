@@ -214,6 +214,7 @@ async fn order(host: HostedState, action: &str, credential: &str, body: Value) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wake_order_waits_for_the_backup_after_an_automatic_sleep() {
     let client = Client::with_backups(Some(crate::backup::Policy {
+        on_pause: true,
         retention_days: std::num::NonZeroU16::new(7),
         hosted: true,
         ..Default::default()
@@ -258,6 +259,7 @@ async fn a_delete_order_is_refused_clearly_until_it_is_accepted() {
     use std::sync::atomic::Ordering;
 
     let client = Client::with_backups(Some(crate::backup::Policy {
+        on_pause: true,
         retention_days: std::num::NonZeroU16::new(7),
         hosted: true,
         ..Default::default()
@@ -393,6 +395,34 @@ async fn a_request_waits_for_room_on_a_full_server() {
     let exec = exec.await.unwrap();
     assert_eq!(exec.body["code"], "result_unavailable");
     assert!(!exec.headers.contains_key("x-paperplanes-queue-reason"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_that_cannot_come_back_is_not_a_full_queue() {
+    use pp_vmm::ReturnFailure::{Claimed, Damaged, StorageUnavailable};
+
+    let client = Client::new().await;
+    client.sleep(1).await;
+    let exec = || Body::from(json!({"argv":["true"]}).to_string());
+    for (failure, status, code) in [
+        (Damaged, StatusCode::CONFLICT, "conflict"),
+        (Claimed, StatusCode::CONFLICT, "conflict"),
+        (
+            StorageUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backup_unavailable",
+        ),
+    ] {
+        *client.fixture.control.not_back.lock().unwrap() = Some(failure);
+        for request in [client.send("wake"), client.request("POST", "exec", exec())] {
+            let answer = request.await.unwrap();
+            assert_eq!(answer.status, status, "{}", answer.body);
+            assert_eq!(answer.body["code"], code);
+            assert!(!answer.headers.contains_key("x-paperplanes-queue-reason"));
+        }
+    }
+    *client.fixture.control.not_back.lock().unwrap() = None;
+    check_wake(&client.send("wake").await.unwrap(), 1, false, false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

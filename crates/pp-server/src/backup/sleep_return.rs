@@ -254,11 +254,8 @@ impl BackupService {
             back.keep_local()?;
             return Ok(back.memory_bytes().is_some());
         }
-        let digest = handle.block_on(store.sleep_record_digest(&folder))?;
-        let record = handle
-            .block_on(store.sleep_record(&folder))?
-            .ok_or(ReturnFailure::Damaged)?;
-        if digest != away.record_sha256 || record.disk.disk != *back.layout() {
+        let record = handle.block_on(store.released_record(&folder, &away.record_sha256))?;
+        if record.disk.disk != *back.layout() {
             return Err(ReturnFailure::Damaged.into());
         }
         let memory = record
