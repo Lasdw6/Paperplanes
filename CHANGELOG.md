@@ -2,129 +2,106 @@
 
 ## Unreleased
 
-- The node keeps and reports sandbox disks whose records are missing or unreadable.
-- An expired restore order leaves no launch record.
-- With backups turned off, sleeping sandboxes are no longer backed up. Before, a server
-  with no schedule and with the backups on pause and on stop both off still backed up
-  every sandbox that fell asleep.
-- With backups turned off, an expired sandbox also gets no last backup, even if someone
-  asked for a backup of it before. The next cleanup removes its whole copy from the
-  sleep storage, not only the memory.
-- With backups turned off, `/v0/healthz` shows the backup status `off`. Before, it showed
-  `pending` or `complete`. Failures still show as `failed`. This includes a storage that
-  does not take copies of sleeping sandboxes, which was only in the log before.
-- The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
-  deployment's region as free. Before, such a plan had no estimate. Any other VPC
-  endpoint still leaves the estimate unknown.
-- `GET /hosted/v1/capacity?image=1` also says whether the server is still checking its
-  sandbox image after a start, or whether that check failed. Before, a server that was
-  checking looked like a full one. A failed check is repeated after five minutes.
-- `POST /v0/sandboxes` waits for that check too. On a server whose sandbox image is
-  missing or damaged it answers 503 `image_unusable` and creates nothing. Before, it
-  answered 500 `internal`.
-- A restore no longer fails when the backup storage does not answer for a while. It
-  reads the missing parts again, with pauses of 1 to 30 seconds, until the time of the
-  restore itself ends. Every part is still checked against its checksum. Wrong data
-  and refused access end the restore at once, as before.
-- A cleanup that was interrupted can no longer damage later backups. After its lock is
-  cleared, its last deletes could still reach the backup storage and remove a disk block
-  that a new backup had used again. Now such a backup fails with `unfinished_cleanup`
-  and is tried again until the storage refuses those deletes, which the servers check
-  after 24 hours. Backup health shows `unfinished_cleanups` and `deletes_settle_at_ms`.
-  Update every server and maintenance binary that uses the bucket.
-- The servers clear the lock of a cleanup that stopped in the middle after about 30
-  minutes, once the storage proves that it refuses the deletes of that cleanup. Before,
-  such a lock stopped every backup until somebody cleared it by hand.
-- An empty folder that somebody made by hand in the backup storage, such as `sleep/`, no
-  longer stops every cleanup. Any other unknown file there still does.
-- The last backup of a deleted sandbox is no longer lost if it cannot be stored at once.
-  The server keeps a copy of the disk and tries again, also after a restart. Backups and
-  restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
-  `final_backups_lost`. No copy is kept if there would be no room for another sandbox.
-- `paperplanes final-backups` shows the last backups that are not stored yet, names the
-  sandboxes whose last backup was lost, and can give up waiting ones.
-  `POST /hosted/v1/final-backups` only shows them. A server with such backups is not empty
-  and says `final_backup_waiting`. The uninstaller stops and names them, unless it gets
-  `--discard-last-backups`.
-- Sleeping hosted sandboxes can move to the backup storage and wake from it. Every part is
-  checked before the server removes its own files, and again before the sandbox starts.
-  Only one server can wake it. In the meantime its space on the server and under
-  `retained_disk_limit_mib` is free for other sandboxes. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
-  Both are off by default. Backups of such a sandbox are made from its copy in the
-  storage. The capacity report says how many there are in `power.in_storage`. Servers
-  with a backup bucket list the feature `sandbox_sleep_storage`. After the switches are
-  turned off, the sandboxes that are still there wake as before. `paperplanes version
-  --sleep-storage` prints a number if `backup-gc` of that version can clean up such a
-  storage. An older version refuses the option and must not be used for it.
-- Restores that are refused because a backup is running hold back scheduled backups
-  for 60 seconds at most. Then the next backup that is due has its turn.
-- The AWS Terraform module can prepare one extra On-Demand server for peaks with
-  `extra_server`: its address, network interface and a launch template for each server
-  type. It does not start the server. It is off by default, and existing servers
-  keep their user data.
-- A delete that is refused because the sandbox is falling asleep, waking up or being
-  backed up says so, asks to try again and sends `Retry-After`. The status stays 409.
-- After a node restart, a delete of a sandbox whose save was given up waits up to 22
-  seconds for its stopped VM, as it does otherwise. Before, it was refused at once.
-- A hosted wake order no longer fails with `conflict` when it arrives during the short
-  backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
-  is still busy, it answers `lifecycle_busy` with `Retry-After`.
-- The list of supported features depends only on the server's version and
-  configuration. Before, a server with sleep off listed sleep for as long as one
-  sandbox was asleep. Now every server with a node lists `sandbox_sleep_wake`: sleeping
-  sandboxes stay visible and can wake, also with sleep off. The new `sandbox_sleep_enabled` says
-  whether sleep is on. With sleep off, a hosted sleep order is refused with 409
-  `sleep_unavailable`.
-- Sleep can be turned on when a server is installed: `install.sh --sleep-enabled`, or
-  `sleep_enabled` in the AWS Terraform module. Both are off by default. Later installs
-  and upgrades keep the installer's setting. Existing AWS servers keep their user data.
-- The log says why a requested sleep was refused: CPU or disk use, a background
-  process or an open connection.
-- An idle sandbox falls asleep by itself with the default sleep settings. Its image counted
-  our own supervisor and a helper of the kernel as background programs, so automatic
-  sleep only worked with `allow_background`. Sandboxes need an image with this
-  version's `pp-guest`.
-- A restore that never finished, and that the control plane then moved to another
-  server, no longer counts toward this server's sandbox limit. Its disk still counts
-  until the sandbox is deleted. Before, its place stayed taken, also after a restart.
-- A hosted delete that cannot start yet, because the sandbox is being backed up or put
-  to sleep, answers `lifecycle_busy` with `Retry-After` instead of `conflict`. The
-  sandbox still exists, and the delete can be ordered again. The answer now comes
-  before the deadline of the request.
-- A server can be closed to new sandboxes, prove that it is empty and be marked
-  for retirement, with signed orders and receipts. A lease deadline can keep every
-  sandbox within the time a server is meant to run. Off by default. See
-  `docs/hosted-runtime.md`.
-- An install or upgrade on a running server no longer stops with "base image failed
-  validation" because the server starts a sandbox while the image is being checked. An
-  image with changed contents is still refused.
-- An upgrade that is refused because too much memory of sleeping sandboxes is saved now
-  says how much, what the limit is and what to do.
-- A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
-  and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
-  server keeps its own files, and nothing wakes from a copy yet.
-- An idle sandbox no longer stays awake for up to an hour because the save of another one
-  was slow. The server expects a slow disk for 15 minutes after such a save, or until a
-  large save is fast again. Sandboxes refused during that time are tried again about every
-  minute, and the counters show them as `disk_slow`.
-- Failed warm template builds and interrupted restores retry with longer, staggered pauses.
-- Hosted start failures report a reason code and a short explanation. Retried moves keep the original failure.
-- An expired restore order leaves no launch record.
-- A server set up by the AWS Terraform module with `guest_egress = "internet"` starts again
-  after a restart. Setup changed the `agent` sandbox type after the server had stored it,
-  and the server refuses a changed type. Setup now writes it before the first start, also
-  for servers with the switch for sandbox internet.
-- AWS bootstrap and this release's installer wait for the package install and
-  archive locks. The installer also waits for the package index lock. Each
-  allows up to 10 minutes total for these locks.
-- The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
-  because its setup script or a setting for the first boot has changed. Those changes reach
-  new servers only. Changing manual sandbox internet or moving to or from the
-  managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
-- Sandboxes run on Firecracker 1.19.0. AMX is available again on Intel processors
-  that have it, and keeps its data after a prepared start, a wake and a restore.
-  Guest clocks no longer jump or run backwards after a wake.
-- Install fresh; servers with Firecracker 1.14.1 are not upgraded.
+## v0.1.0-alpha.29
+
+Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
+or snapshots from 1.14.1. The database schema stays at version 15. See the
+[open AWS checks](docs/validation/v0.1.0-alpha.29.md).
+
+### Sleep and wake
+
+- Hosted sandboxes can keep their sleeping state in S3. `PP_BACKUP_SLEEP_COPIES`
+  makes a checked copy, and `PP_BACKUP_SLEEP_RELEASE` lets the server free its
+  local disk space and wake from S3. Both switches are off by default. Only one
+  server can claim a copy. The wake checks the files, starts from disk if saved
+  memory is unusable, and reports when storage is unavailable or the disk cannot
+  be read. Downloads share a server-wide limit and are cleaned up if the
+  sandbox is deleted or expires. Copies already in S3 can still wake after
+  the switches are turned off.
+- Capacity reports sleepers in S3 as `power.in_storage`. The count excludes
+  sandboxes whose disks are still local. The server advertises
+  `sandbox_sleep_storage` when a backup bucket is configured. Check cleanup
+  compatibility with `paperplanes version --sleep-storage` before enabling
+  copies. Use a cleanup binary that prints 1 or higher.
+- Sleep is still off by default. Enable it with `install.sh --sleep-enabled` or
+  the AWS module's `sleep_enabled`. Reinstalls keep the chosen setting. Hosted
+  sleepers stay visible and can wake even with sleep off. The features response
+  always lists `sandbox_sleep_wake` when there is a node and uses
+  `sandbox_sleep_enabled` for the switch. Hosted sleep returns 409
+  `sleep_unavailable` while it is off.
+- Idle sandboxes can sleep with the default settings and this release's guest
+  image. The log explains refusals caused by CPU or disk use, background work,
+  or open connections. After a slow save, the server retries other idle
+  sandboxes about once a minute and reports `disk_slow` for up to 15 minutes.
+  A fast large save ends that wait early.
+- A hosted wake waits briefly for the backup after an automatic sleep. Busy
+  hosted wakes and deletes return `lifecycle_busy` with `Retry-After`. Other
+  busy deletes also return 409 with a reason and `Retry-After`. After a node
+  restart, a delete waits for the VM from an abandoned save to stop.
+
+### Backups and restores
+
+- With backups off, the server skips both sleep backups and the last backup
+  of an expired sandbox. Cleanup removes the expired sandbox's whole sleep copy
+  when no last backup is owed. Backup health at `/v0/healthz` reports `off` and
+  still shows failures, including failed copies to S3 and sleeping sandboxes
+  that could not be recovered from storage.
+- If the last backup of a deleted sandbox cannot be saved right away, the server
+  keeps its local disk or S3 copy and retries after restart. Other backups and
+  restores go first. If keeping a local copy would leave no room for another
+  sandbox, the server reports the loss. Health shows `final_backups_waiting`
+  and `final_backups_lost`. Use `paperplanes final-backups` to list them or
+  discard waiting copies. `POST /hosted/v1/final-backups` lists them. A server
+  with waiting final backups reports `final_backup_waiting` instead of empty.
+  Uninstall stops and names them unless run with `--discard-last-backups`.
+- An interrupted cleanup's pending deletes cannot remove disk blocks that later
+  backups reuse. The server clears a dead cleanup's lock after about 30 minutes
+  once storage rejects its old requests. Backups blocked by pending deletes retry
+  with `unfinished_cleanup`. Health shows `unfinished_cleanups` and
+  `deletes_settle_at_ms`. Update all servers and maintenance binaries sharing
+  the bucket before running cleanup. Empty folder markers are allowed. Unknown
+  files still stop cleanup.
+- Restores retry temporary storage failures until the restore deadline. Bad
+  checksums and denied access still end a restore immediately. Interrupted
+  restores and failed warm template builds retry with staggered pauses. A
+  restore waiting on a backup can hold scheduled backups back for up to one
+  minute.
+- Hosted start failures return a reason code and explanation. Retrying a move
+  keeps the original failure. An expired restore order leaves no launch record.
+  A restore moved to another server frees its sandbox slot on the old server.
+  Any disk left behind still counts until deleted.
+
+### Server setup and recovery
+
+- Sandboxes run on Firecracker 1.19.0. AMX is available again on Intel CPUs
+  that support it and keeps its state across prepared starts, wakes, and
+  restores. Guest clocks stay steady when a sandbox wakes.
+- The node starts even if some sandbox records are missing or unreadable. It
+  keeps their disks, reports them in health, and logs where to find them. Startup
+  also explains that a leftover command can hold the host lock.
+- Hosted capacity reports a pending or failed image check with
+  `GET /hosted/v1/capacity?image=1`. Failed checks retry after five minutes.
+  Standalone creates wait for the same check and return 503 `image_unusable`
+  if the image is missing or damaged. An install no longer rejects a valid
+  image just because a sandbox starts during the check. Refused upgrades with
+  too much saved memory explain the amount, the limit, and how to proceed.
+- AWS setup applies sandbox internet settings before the first runtime start,
+  so manual Internet mode still works after a restart. Updating the setup script
+  or first-boot settings keeps a running server and its sandbox disk. Changes
+  apply to new servers. Changing manual sandbox internet or switching between
+  manual and managed mode still replaces the server. See the [AWS guide](docs/aws-hosted.md).
+- Removal with sandbox backups can verify that the S3 gateway endpoint is gone.
+  Terraform estimates count an S3 gateway endpoint in the deployment region as
+  free. Other VPC endpoints still make the estimate unknown.
+- The AWS module can prepare an address, network interface, and launch
+  templates for one extra On-Demand server with `extra_server`. This is off by
+  default and leaves launch to the manager. Signed orders can close a server
+  to new sandboxes, prove it is empty, mark it for retirement, and cap sandbox
+  leases at its deadline. This is off by default.
+- AWS bootstrap and the installer wait up to ten minutes for package locks.
+  The installer also waits for the package index lock. On a server set up
+  outside AWS, a partially removed service account is cleaned up before the
+  next setup. The release includes the source archive for that setup.
 
 ## v0.1.0-alpha.28
 

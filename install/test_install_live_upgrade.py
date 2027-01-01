@@ -20,10 +20,10 @@ class UpgradeNodeTests(unittest.TestCase):
         block = upgrade.split("Run this command for either path.\n\n~~~bash\n", 1)[1].split("\n~~~", 1)[0]
         command = 'sudo() { printf "%s\\n" "$@"; }\n' + block
         result = subprocess.run(["bash", "-eu", "-c", command], check=True, capture_output=True, text=True,
-                                env={**os.environ, "checksums_sha256": "d" * 64})
+                                env={**os.environ, "checksums_sha256": "d" * 64, "target_release": "v2.0.0"})
         args = result.stdout.splitlines()
         self.assertEqual(args[:3], ["bash", "install/install.sh", "--release"])
-        self.assertRegex(args[3], r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$")
+        self.assertEqual(args[3], "v2.0.0")
         self.assertEqual(args[4:], ["--release-checksums-sha256", "d" * 64])
 
     @unittest.skipUnless(shutil.which("jq"), "the documented fixture uses jq")

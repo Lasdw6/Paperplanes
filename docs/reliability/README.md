@@ -19,6 +19,9 @@ for a predecessor without matching live compatibility. Schedule the
 when both artifacts publish matching compatibility. The release gate scores
 any scheduled live upgrade using its rollback and VM continuity evidence.
 
+See the [alpha.29 AWS checks](../validation/v0.1.0-alpha.29.md) for the open
+sleep, backup, and server-removal validation.
+
 ### Upgrading from runtime v0.1.0-alpha.23 to v0.1.0-alpha.24
 
 Alpha.24 keeps retained disks through compatible same-schema upgrades, supports

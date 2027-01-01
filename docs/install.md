@@ -10,17 +10,18 @@ that it can create a KVM VM before making system changes.
 ## Check out and verify the release
 
 Use one Bash session for the install and verification. Check out the installer
-from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.28)
-and verify the release's checksum file against the pinned SHA-256 below.
+from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.29)
+and verify its checksum file. Obtain the expected SHA-256 for the alpha.29
+`SHA256SUMS` independently before downloading the file.
 
 ~~~bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git jq openssl python3
-git clone --branch v0.1.0-alpha.28 --depth 1 https://github.com/Lasdw6/Paperplanes.git
+git clone --branch v0.1.0-alpha.29 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
-checksums_sha256=3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c
+read -r -p 'Expected alpha.29 SHA256SUMS SHA-256: ' checksums_sha256
 checksums=$(mktemp)
-curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.28/SHA256SUMS \
+curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.29/SHA256SUMS \
     -o "$checksums" &&
     printf '%s  %s\n' "$checksums_sha256" "$checksums" | sha256sum --check --strict
 ~~~
@@ -127,7 +128,7 @@ download of `SHA256SUMS` against the pin before verifying the prebuilt
 binaries, guest kernel, root filesystem, and compatibility files.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.28 \
+sudo bash install/install.sh --release v0.1.0-alpha.29 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}" \
     --token-config "$token_dir/runtime-tokens.json"
 ~~~
@@ -583,7 +584,9 @@ A release with another Firecracker version is not an upgrade. Install it on a fr
 server. It cannot take over running sandboxes, saved memory or snapshots. The live path
 and the host upgrade from Pilot refuse it before they change anything.
 
-Install `v0.1.0-alpha.28` fresh; sandboxes from earlier alphas are not carried over.
+Install `v0.1.0-alpha.29` on a fresh server. It uses Firecracker 1.19.0;
+save any data you need from sandboxes on earlier alphas before retiring
+their server. See the [open AWS checks](validation/v0.1.0-alpha.29.md).
 
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
   `v0.1.0-alpha.27`. Alpha.11 lacks the live reattach manifest. Also drain
@@ -604,10 +607,11 @@ Install `v0.1.0-alpha.28` fresh; sandboxes from earlier alphas are not carried o
   installer selects the live path automatically. If compatibility checks
   fail, resolve the mismatch or use the drained procedure.
 
-Run this command for either path.
+Set `target_release` to the compatible release tag matching your verified
+checksum. Run this command for either path.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.28 \
+sudo bash install/install.sh --release "${target_release:?Set the verified release tag}" \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}"
 ~~~
 
@@ -939,12 +943,14 @@ sudo systemctl daemon-reload
 Create `/etc/paperplanes-host-ops/releases.json` as root with mode `0600`.
 Use the release tags and independently verified SHA-256 digests. For Pilot
 pin the Linux archive. For the runtime pin the release's `SHA256SUMS` file.
-The file is a map from component to tag to digest:
+The file maps each component and tag to its digest. Replace the runtime
+placeholder with the independently verified digest before enabling host
+operations. Use this release only on hosts with compatible Firecracker.
 
 ~~~json
 {
   "pilot": { "v0.1.0-alpha.18": "51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39" },
-  "runtime": { "v0.1.0-alpha.28": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c" }
+  "runtime": { "v0.1.0-alpha.29": "VERIFIED_RUNTIME_SHA256SUMS_SHA256" }
 }
 ~~~
 
