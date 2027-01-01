@@ -4,12 +4,11 @@ For automated deployments, use the [versioned Terraform contract for Pilot](PILO
 
 ## Release notes
 
-The EC2 user data sets up a server at its first boot only. Terraform ignores
-later changes to it, so a new module version or a changed first-boot setting
-does not replace a running server, and does not change it either. To build the
-server again with the new user data, run Terraform with
-`-replace=module.host.aws_instance.host`. This deletes its sandbox EBS volume
-and every sandbox on it.
+EC2 user data sets up a server at first boot. Terraform keeps the running server
+when the module or most first-boot settings change. Changing manual sandbox
+internet or moving to or from the managed switch requires replacement. Review
+a replacement plan before applying it. Applying the plan deletes the server's
+sandbox EBS volume and every sandbox on it.
 
 Follow the [AWS hosted runtime guide](../../../docs/aws-hosted.md) from account
 setup through enrollment and sandbox creation. The [root configuration](root)

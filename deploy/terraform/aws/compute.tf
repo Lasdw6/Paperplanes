@@ -180,6 +180,16 @@ resource "aws_iam_instance_profile" "host" {
   tags = local.tags
 }
 
+locals {
+  boot_guest_egress = var.deployment.managed_guest_egress ? "managed" : var.deployment.guest_egress
+  # Let Terraform read known user data during plan even if other host attributes change.
+  host_boot_user_data = aws_instance.host.user_data_base64
+}
+
+resource "terraform_data" "boot_guest_egress" {
+  input = local.boot_guest_egress
+}
+
 resource "aws_instance" "host" {
   ami                         = var.deployment.ami_id
   instance_type               = var.deployment.instance_type
@@ -249,11 +259,13 @@ resource "aws_instance" "host" {
     create = var.deployment.virtualization == "metal" ? "30m" : null
   }
 
-  user_data_base64 = local.cloud_init["main"]
+  user_data_base64            = local.cloud_init["main"]
+  user_data_replace_on_change = true
 
   lifecycle {
-    # A server uses this only at its first boot. A later change must not replace it and delete its sandboxes.
-    ignore_changes = [user_data_base64]
+    # Only boot-time egress changes need a replacement.
+    ignore_changes       = [user_data_base64, user_data_replace_on_change]
+    replace_triggered_by = [terraform_data.boot_guest_egress]
     precondition {
       condition     = local.create_vpc ? true : data.aws_subnet.existing_host[0].vpc_id == local.vpc_id
       error_message = "The host subnet must be in the selected VPC."
@@ -267,4 +279,14 @@ resource "aws_instance" "host" {
   # Boot in the private subnet while NAT and its route are being created.
   # Bootstrap retries the signed package index until HTTPS egress is available.
   depends_on = [aws_iam_role_policy.session, aws_vpc_security_group_egress_rule.host_https]
+}
+
+# The first plan on older state creates the trigger without replacing the host.
+# Check the retained user data so that plan cannot also change egress in place.
+data "external" "host_boot_egress" {
+  program = ["python3", "${path.module}/host_boot_egress.py"]
+  query = {
+    user_data = local.host_boot_user_data
+    requested = local.boot_guest_egress
+  }
 }
