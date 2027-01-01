@@ -9,6 +9,10 @@
   is still busy, it answers `lifecycle_busy` with `Retry-After`.
 - The log says why a requested sleep was refused: CPU or disk use, a background
   process or an open connection.
+- An idle sandbox falls asleep by itself with the default sleep settings. Its image counted
+  our own supervisor and a helper of the kernel as background programs, so automatic
+  sleep only worked with `allow_background`. Sandboxes need an image with this
+  version's `pp-guest`.
 - A restore that never finished, and that the control plane then moved to another
   server, no longer counts toward this server's sandbox limit. Its disk still counts
   until the sandbox is deleted. Before, its place stayed taken, also after a restart.

@@ -3605,6 +3605,91 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and a fixture with the current pp-guest"]
+fn only_a_background_program_keeps_an_idle_guest_awake_by_default() {
+    use pp_api::power::{IdleSleepRefusal, SleepState};
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let _reaper = node.start_exit_reaper().unwrap();
+    let policy = pp_profile::SleepPolicy {
+        allow_background: false,
+        ..sleep_policy()
+    };
+    let attempt = || crate::IdleSleepAttempt {
+        number: crate::create_clock_us(),
+        lease_cutoff_ms: None,
+    };
+    // A guest can be busy for a moment after a start or a wake.
+    let settled = |id| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match node.idle_sleep(id, policy, attempt()) {
+                Err(VmmError::IdleSleepRefused(
+                    IdleSleepRefusal::CpuBusy | IdleSleepRefusal::Busy,
+                )) if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+                result => return result,
+            }
+        }
+    };
+    let (profile, config) = profile_and_config(&node);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    for warm in [false, true] {
+        let id = Uuid::new_v4();
+        if warm {
+            node.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+                .unwrap();
+        } else {
+            node.create(id, &config).unwrap();
+            node.start(id).unwrap();
+        }
+        exec(&node, id, "true");
+        for _ in 0..2 {
+            let result = settled(id);
+            assert!(
+                result.is_ok(),
+                "warm {warm}: {result:?} {:?}",
+                node.sandbox_activity(id)
+            );
+            assert_eq!(node.power(id).unwrap().power, SleepState::Asleep);
+            assert!(node.wake(id, false).unwrap());
+        }
+        // The shell ends at once, so PID 1 adopts the program.
+        exec(
+            &node,
+            id,
+            "(setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $! >/root/program)",
+        );
+        assert_eq!(
+            exec(&node, id, "cut -d' ' -f4 /proc/$(cat /root/program)/stat").trim(),
+            "1"
+        );
+        for _ in 0..3 {
+            let result = settled(id);
+            assert!(
+                matches!(
+                    result,
+                    Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Background))
+                ),
+                "warm {warm}: {result:?}"
+            );
+            assert_eq!(
+                node.sandbox_activity(id).unwrap().background_processes,
+                Some(1)
+            );
+        }
+        assert!(matches!(node.sleep(id, policy), Err(VmmError::SleepBusy)));
+        assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
+        // It may sleep again once the program ended.
+        exec(&node, id, "kill $(cat /root/program)");
+        settled(id).unwrap();
+        assert_eq!(node.power(id).unwrap().power, SleepState::Asleep);
+        node.delete(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and a fixture with the current pp-guest"]
 fn small_disk_writes_do_not_keep_a_guest_awake() {
     use pp_api::power::{IdleSleepRefusal, SleepState};
     let fixture = Fixture::from_env();
