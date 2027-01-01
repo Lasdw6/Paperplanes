@@ -85,6 +85,9 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- Failed warm template builds and interrupted restores retry with longer, staggered pauses.
+- Hosted start failures report a reason code and a short explanation. Retried moves keep the original failure.
+- An expired restore order leaves no launch record.
 - A server set up by the AWS Terraform module with `guest_egress = "internet"` starts again
   after a restart. Setup changed the `agent` sandbox type after the server had stored it,
   and the server refuses a changed type. Setup now writes it before the first start, also

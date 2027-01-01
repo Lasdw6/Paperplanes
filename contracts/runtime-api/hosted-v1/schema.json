@@ -611,12 +611,34 @@
         },
         "reason": {
           "type": "string",
-          "enum": [
-            "readiness_failed",
-            "creation_failed",
-            "interrupted_create",
-            "policy_denied"
+          "oneOf": [
+            {
+              "enum": [
+                "readiness_failed",
+                "creation_failed",
+                "interrupted_create",
+                "policy_denied",
+                "deadline_exceeded",
+                "image_unusable",
+                "backups_disabled",
+                "backup_busy",
+                "snapshot_not_found",
+                "backup_storage_unavailable",
+                "restore_disk_write_failed",
+                "snapshot_incompatible",
+                "snapshot_damaged",
+                "snapshot_limit_exceeded",
+                "restore_disk_size_mismatch"
+              ]
+            },
+            {
+              "pattern": "^(newer_snapshot|unreadable_snapshot):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            }
           ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
         },
         "released_at": {
           "type": "string",

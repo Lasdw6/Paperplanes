@@ -5474,7 +5474,7 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             std::thread::sleep(Duration::from_millis(100));
             ends.store(false, Ordering::Release);
         });
-        let other = |key: &str| {
+        let other = |key: &str, snapshot| {
             let request = hosted::Create {
                 attempt: hosted::Attempt {
                     attempt_key: key.into(),
@@ -5489,10 +5489,10 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
                 binding: None,
             };
             let deadline = Instant::now() + Duration::from_secs(10);
-            runtime.hosted_create(&enrollment, request, None, deadline)
+            runtime.hosted_create(&enrollment, request, snapshot, deadline)
         };
         assert!(matches!(
-            other("second").unwrap(),
+            other("second", None).unwrap(),
             hosted::CreateOutcome::Ready { .. }
         ));
         check.join().unwrap();
@@ -5502,14 +5502,92 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
         assert_eq!((slots(), image()), (0, hosted::ImageCheck::Failed));
         let before = starts.load(Ordering::Relaxed);
         for _ in 0..2 {
-            let outcome = other("third").unwrap();
+            let outcome = other("third", None).unwrap();
             assert!(
                 matches!(&outcome, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
-                    if reason == "readiness_failed"),
+                    if reason == "image_unusable"),
                 "{outcome:?}"
             );
         }
+        let restored = other(
+            "restore",
+            Some(crate::runtime::backup::SnapshotSource {
+                sandbox_id: Uuid::new_v4(),
+                snapshot_id: Uuid::new_v4(),
+                profile_revision: None,
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(&restored, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                if reason == "image_unusable"),
+            "{restored:?}"
+        );
         assert_eq!(starts.load(Ordering::Relaxed), before);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_restore_reports_an_expired_registration_as_a_deadline() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let (address, server) = serve_fixture(TestVmm::new(artifacts.path().to_owned())).await;
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    spawn_blocking(move || {
+        let enrollment = idle_enrollment(&profile.id);
+        let mut node = client(address);
+        *node.first_create_window.get_mut().unwrap() = Some(Duration::ZERO);
+        let runtime = Runtime::new(
+            Store::in_memory("restore-registration").unwrap(),
+            std::slice::from_ref(&profile),
+            Some(node),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        runtime.pin_hosted(&enrollment).unwrap();
+
+        let restore = |key: &str| {
+            let request = hosted::Create {
+                attempt: hosted::Attempt {
+                    account_id: "acct".into(),
+                    host_id: "host".into(),
+                    operation_id: key.into(),
+                    attempt_key: key.into(),
+                },
+                budget: idle_request_budget(),
+                profile_id: profile.id.clone(),
+                profile_revision: "1".into(),
+                metadata: BTreeMap::new(),
+                timeout_seconds: None,
+                binding: None,
+            };
+            let snapshot = crate::runtime::backup::SnapshotSource {
+                sandbox_id: Uuid::new_v4(),
+                snapshot_id: Uuid::new_v4(),
+                profile_revision: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let outcome = runtime
+                .hosted_create(&enrollment, request, Some(snapshot), deadline)
+                .unwrap();
+            assert!(Instant::now() < deadline);
+            outcome
+        };
+
+        let expired = restore("expired");
+        assert!(
+            matches!(&expired, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                if reason == "deadline_exceeded"),
+            "{expired:?}"
+        );
+        let registered = restore("registered");
+        assert!(
+            matches!(&registered, hosted::CreateOutcome::Failed { reason, .. }
+                if reason == "backups_disabled"),
+            "{registered:?}"
+        );
     })
     .await
     .unwrap();
@@ -5567,8 +5645,8 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
         unchecked.store(false, Ordering::Release);
         damaged.store(true, Ordering::Release);
         steps.lock().unwrap().clear();
-        assert!(matches!(restore(10), Err(VmmError::Driver(_))));
-        assert!(!matches!(place(10), Ok(NodeReply::HostedReady { .. })));
+        assert!(matches!(restore(10), Ok(NodeReply::ImageUnusable)));
+        assert!(matches!(place(10), Ok(NodeReply::PlacementStopped { reason: Some(reason), .. }) if reason == "image_unusable"));
         assert_eq!(*steps.lock().unwrap(), ["prepare", "failed"]);
         damaged.store(false, Ordering::Release);
         assert!(matches!(

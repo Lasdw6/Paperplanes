@@ -84,7 +84,7 @@ fn free_disk_room_leaves_out_the_reserve_and_kept_disks_are_counted() {
 }
 
 pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
-    fs::create_dir(path.join("retained")).unwrap();
+    fs::create_dir_all(path.join("retained")).unwrap();
     let disk_budget = DiskBudget {
         bandwidth_mib_per_sec: NonZeroU32::MIN,
         read_mib_per_sec: None,

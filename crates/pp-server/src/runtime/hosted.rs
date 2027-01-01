@@ -544,12 +544,6 @@ impl Runtime {
             );
         }
         let profile = profile.expect("admitted profile");
-        let expires_at_us = match &self.backend {
-            Backend::Node(node) => {
-                node.bounded_create_deadline_us(deadline.saturating_duration_since(Instant::now()))
-            }
-            Backend::Fake(_) => 0,
-        };
         let max = policy.expect("admitted lease policy").maximum_seconds;
         let started = match (snapshot, &self.backend) {
             (Some(snapshot), Backend::Node(node)) => node
@@ -588,7 +582,13 @@ impl Runtime {
                 .map_err(RuntimeError::from)
                 .and_then(Self::check_host_capacity),
             (Some(_), Backend::Fake(_)) => Err(RuntimeError::Backup(pp_api::BackupError::Disabled)),
-            (None, _) => {
+            (None, backend) => {
+                let expires_at_us = match backend {
+                    Backend::Node(node) => node.bounded_create_deadline_us(
+                        deadline.saturating_duration_since(Instant::now()),
+                    ),
+                    Backend::Fake(_) => 0,
+                };
                 self.start_vm_with_deadline(id, &profile, expires_at_us, Some((lease_seconds, max)))
             }
         };
@@ -638,16 +638,27 @@ impl Runtime {
             started => {
                 let disk_size_mismatch =
                     switches_revision && matches!(&started, Ok(NodeReply::RestoreDiskSizeMismatch));
-                let reason = if Instant::now() >= deadline {
+                let image_unusable = matches!(
+                    &started,
+                    Ok(NodeReply::ImageUnusable) | Err(RuntimeError::ImageUnusable)
+                );
+                let reason = if image_unusable {
+                    "image_unusable"
+                } else if matches!(&started, Ok(NodeReply::RegistrationExpired))
+                    || Instant::now() >= deadline
+                {
                     "deadline_exceeded"
-                } else if disk_size_mismatch {
-                    "restore_disk_size_mismatch"
                 } else {
-                    "readiness_failed"
+                    match &started {
+                        Ok(NodeReply::RestoreDiskSizeMismatch) => "restore_disk_size_mismatch",
+                        Ok(NodeReply::Backup(crate::backup::Reply::Error(error)))
+                        | Err(RuntimeError::Backup(error)) => error.restore_reason(),
+                        _ => "readiness_failed",
+                    }
                 };
                 let error = started.err().map(|error| error.to_string());
                 tracing::warn!(sandbox = %id, reason, error, "hosted sandbox did not become ready");
-                if !disk_size_mismatch {
+                if !disk_size_mismatch && !image_unusable {
                     self.backend.delete(id)?;
                 }
                 return self

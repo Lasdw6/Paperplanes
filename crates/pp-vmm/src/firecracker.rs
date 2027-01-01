@@ -2066,6 +2066,18 @@ impl Vmm for Firecracker {
         self.schedule_placement_cleanup(id, generation, after_us)
     }
 
+    fn fail_placement(
+        &self,
+        id: Uuid,
+        generation: u64,
+        failure: crate::PlacementFailure,
+    ) -> Result<(), VmmError> {
+        if let Err(error) = self.record_placement_failure(id, generation, failure) {
+            tracing::warn!(sandbox = %id, generation, %error, "could not record placement failure");
+        }
+        self.complete_placement(id, false).map(drop)
+    }
+
     fn finish_placement(&self, id: Uuid, ready: bool) -> Result<u64, VmmError> {
         self.complete_placement(id, ready)
     }

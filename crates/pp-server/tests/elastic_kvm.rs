@@ -197,6 +197,7 @@ enum Fault {
 struct Relay {
     fault: Mutex<Option<Fault>>,
     node: Mutex<u32>,
+    placement: bool,
 }
 
 impl Relay {
@@ -223,9 +224,16 @@ impl Relay {
                     .to_owned();
                 let path = request.uri().path().to_owned();
                 let body = to_bytes(request.into_body(), usize::MAX).await.unwrap();
-                let locks = serde_json::from_slice::<Value>(&body)
-                    .is_ok_and(|body| body["message"]["operation"] == "retirement_lock");
-                let fault = locks.then(|| relay.fault.lock().unwrap().take()).flatten();
+                let operation = if relay.placement {
+                    "start_placement"
+                } else {
+                    "retirement_lock"
+                };
+                let matches = serde_json::from_slice::<Value>(&body)
+                    .is_ok_and(|body| body["message"]["operation"] == operation);
+                let fault = matches
+                    .then(|| relay.fault.lock().unwrap().take())
+                    .flatten();
                 if matches!(fault, Some(Fault::KillBefore)) {
                     relay.kill();
                 }
@@ -1978,7 +1986,7 @@ async fn a_damaged_image_is_reported_until_it_is_repaired() {
     eprintln!("create on a damaged image: {status} {body}");
     assert_eq!(
         (status, &body["state"], &body["reason"]),
-        (StatusCode::OK, &json!("failed"), &json!("readiness_failed")),
+        (StatusCode::OK, &json!("failed"), &json!("image_unusable")),
         "{body}"
     );
     assert!(body["released_at"].is_string(), "{body}");
@@ -2012,4 +2020,136 @@ async fn a_damaged_image_is_reported_until_it_is_repaired() {
     eprintln!("usable again after {:?}", started.elapsed());
     client.ready().await;
     server.delete_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires KVM and the isolated warm pool XFS fixture"]
+async fn hosted_bad_image_failures_keep_their_reason_after_a_lost_node_reply() {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    use time::{Duration as TimeSpan, OffsetDateTime, format_description::well_known::Rfc3339};
+
+    let directory = required("PP_WARM_POOL_TEST_DIR");
+    let mut images = fs::read_dir(directory.join("s/base-images"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("agent-rootfs-")
+        });
+    let image = images.next().unwrap();
+    assert!(images.next().is_none());
+    assert!(image.file_type().unwrap().is_file());
+    let image = image.path();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o644)).unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&image)
+        .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, 0).unwrap();
+    byte[0] ^= 1;
+    file.write_all_at(&byte, 0).unwrap();
+    file.sync_all().unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o444)).unwrap();
+    drop(file);
+
+    let mut server = Server::start(false).await;
+    server.open().await;
+    let check_failure = |answer: &Value| {
+        assert_eq!(answer["state"], "failed", "{answer}");
+        assert_eq!(answer["reason"], "image_unusable", "{answer}");
+        assert_eq!(
+            answer["message"],
+            "The server cannot use this sandbox image."
+        );
+    };
+    let check_saved = |client: Client, answer: Value| async move {
+        let (status, saved) = client
+            .call(
+                "POST",
+                "/hosted/v1/create-status",
+                json!({"attempt": answer["attempt"]}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved, answer);
+    };
+    let client = server.client();
+    let created = client.create(120).await;
+    check_failure(&created);
+    check_saved(client.clone(), created).await;
+
+    let operation = Uuid::new_v4();
+    let restore = json!({
+        "create": {"attempt": {"account_id":"account", "host_id":"host",
+            "attempt_key":operation, "operation_id":operation}, "budget":budget(60_000),
+            "profile_id":"agent", "profile_revision":"rev-1", "metadata":{}},
+        "source":{"sandbox_id":Uuid::new_v4(), "snapshot_id":Uuid::new_v4()}
+    });
+    let (status, restored) = client
+        .call("POST", "/hosted/v1/snapshots/restore", restore)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    check_failure(&restored);
+    check_saved(client.clone(), restored).await;
+    drop(client);
+
+    let signed_order = || {
+        let sandbox = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let now = OffsetDateTime::now_utc();
+        server.signer.sign(pp_api::placement::PLACE, "signer", &json!({
+            "iss":"https://paperplanes.sh", "aud":pp_api::placement::AUDIENCE,
+            "iat":now.unix_timestamp(), "exp":now.unix_timestamp()+240, "boot_id":boot_id.trim(),
+            "target":{"account_id":"account", "host_id":"host", "sandbox_id":sandbox, "generation":2},
+            "order":{"operation_id":operation, "profile_id":"agent", "profile_revision":"rev-1",
+                "source":{"kind":"snapshot", "snapshot_id":Uuid::new_v4(), "generation":1},
+                "predecessor":{"account_id":"account", "host_id":"source", "sandbox_id":sandbox,
+                    "generation":1},
+                "fence":{"kind":"runtime_released", "evidence_id":"evidence"},
+                "revision_floor":3,
+                "lease_expires_at":(now+TimeSpan::seconds(120)).format(&Rfc3339).unwrap(),
+                "lease_maximum_at":(now+TimeSpan::seconds(240)).format(&Rfc3339).unwrap(),
+                "metadata":{}}
+        }))
+    };
+    let first_order = signed_order();
+    let replay_order = signed_order();
+    let place = |client: Client, signed_order: String| async move {
+        let (status, answer) = client
+            .call(
+                "POST",
+                "/hosted/v1/placements",
+                json!({"signed_order":signed_order, "budget":budget(60_000)}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    };
+    let moved = place(server.client(), first_order).await;
+    check_failure(&moved);
+    check_saved(server.client(), moved).await;
+
+    let relay = Arc::new(Relay {
+        placement: true,
+        ..Relay::default()
+    });
+    *relay.fault.lock().unwrap() = Some(Fault::LoseReply);
+    relay.listen(server.work.path());
+    server.relay = Some(Arc::clone(&relay));
+    server.restart_runtime().await;
+    let pending = place(server.client(), replay_order.clone()).await;
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert!(relay.fault.lock().unwrap().is_none());
+    server.kill_node();
+    server.start_node().await;
+    server.restart_runtime().await;
+    let replay = place(server.client(), replay_order).await;
+    assert_eq!(replay["attempt"], pending["attempt"]);
+    check_failure(&replay);
+    check_saved(server.client(), replay).await;
 }

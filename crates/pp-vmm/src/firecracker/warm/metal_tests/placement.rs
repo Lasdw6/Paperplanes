@@ -273,3 +273,61 @@ fn placement_retires_a_lower_generation_after_a_diskless_failure() {
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "requires an isolated root-owned XFS fixture"]
+fn expired_placement_leaves_no_new_intent_after_restart() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let fresh = Uuid::new_v4();
+    let retry_id = Uuid::new_v4();
+    let mut expired = order(&vmm, fresh, 2);
+    expired.lease.expires_at_ms = crate::unix_millis().unwrap();
+    let mut retry = order(&vmm, retry_id, 2);
+    retry.lease.expires_at_ms = crate::unix_millis().unwrap() + 2_000;
+
+    assert!(matches!(
+        vmm.prepare_placement(fresh, expired, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert!(!vmm.placement_path(fresh).exists());
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::New
+    ));
+    vmm.retry_placement(retry_id, retry.generation).unwrap();
+    let retry_record = fs::read(vmm.placement_path(retry_id)).unwrap();
+    wait_for(|| crate::unix_millis().unwrap() >= retry.lease.expires_at_ms);
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert_eq!(
+        fs::read(vmm.placement_path(retry_id)).unwrap(),
+        retry_record
+    );
+    drop(vmm);
+
+    let vmm = fixture.open();
+    assert!(!vmm.placement_path(fresh).exists());
+    assert!(matches!(
+        vmm.prepare_placement(fresh, expired, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert!(!vmm.placement_path(fresh).exists());
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert_eq!(
+        fs::read(vmm.placement_path(retry_id)).unwrap(),
+        retry_record
+    );
+    for id in [fresh, retry_id] {
+        assert!(matches!(
+            vmm.prepare_placement(id, order(&vmm, id, 2), false)
+                .unwrap(),
+            PlacementPreparation::New
+        ));
+    }
+}

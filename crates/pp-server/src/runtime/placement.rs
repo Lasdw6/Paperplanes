@@ -294,8 +294,8 @@ impl Runtime {
             expires_at_us: node
                 .bounded_restore_deadline_us(deadline.saturating_duration_since(Instant::now())),
         });
-        let (ready_at, stopped, retained) = match result {
-            Ok(NodeReply::HostedReady { ready_at_ms }) => (ready_at_ms, false, true),
+        let (ready_at, stopped, retained, reason) = match result {
+            Ok(NodeReply::HostedReady { ready_at_ms }) => (ready_at_ms, false, true, None),
             Ok(NodeReply::PlacementUnreadableSnapshot { snapshot_id }) => {
                 let mut store = self.store()?;
                 if store.placement_fenced(&placement.target)? {
@@ -322,18 +322,22 @@ impl Runtime {
                     )?
                     .ok_or(RuntimeError::Conflict("placement reservation disappeared"));
             }
-            Ok(NodeReply::PlacementStopped { retained }) => {
-                (now_ms()?.min(placement.expires_at_ms), true, retained)
-            }
+            Ok(NodeReply::PlacementStopped { retained, reason }) => (
+                now_ms()?.min(placement.expires_at_ms),
+                true,
+                retained,
+                reason,
+            ),
             _ => return Ok(pending()),
         };
         let mut store = self.store()?;
         if store.placement_fenced(&placement.target)? {
             return Ok(pending());
         }
+        let reason = reason.as_deref().unwrap_or("placement_interrupted");
         if stopped && !retained {
             return store
-                .fail_hosted(id, "placement_interrupted", from_ms(now_ms()?)?)?
+                .fail_hosted(id, reason, from_ms(now_ms()?)?)?
                 .ok_or(RuntimeError::Conflict("placement reservation disappeared"));
         }
         let target = placement.target.clone();
@@ -376,7 +380,7 @@ impl Runtime {
             boot_id: Some(placement.boot_id),
         };
         if stopped {
-            Ok(store.publish_stopped_placement(&request.attempt, &record)?)
+            Ok(store.publish_stopped_placement(&request.attempt, &record, reason)?)
         } else {
             self.idle_sleep.track(&store, id, true);
             Ok(store.publish_hosted(&request.attempt, &record)?)
