@@ -10,7 +10,7 @@ use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
     fs, io,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
     sync::{atomic::AtomicUsize, mpsc},
     thread,
@@ -3493,6 +3493,35 @@ async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_sandbox_is_not_backed_up_when_every_backup_is_off() {
+    for (on_pause, on_stop) in [(false, false), (true, false), (false, true)] {
+        let fixture = IdleTestRuntime::new(
+            Some(backup::Policy {
+                on_pause,
+                on_stop,
+                // Always set, whatever else is on.
+                retention_days: NonZeroU16::new(7),
+                ..Default::default()
+            }),
+            false,
+        )
+        .await;
+        let id = fixture.create().await;
+        fixture.run(fixture.claim().await).await.unwrap();
+        assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.tick_backup())
+            .await
+            .unwrap()
+            .unwrap();
+        let events = fixture.control.events.lock().unwrap();
+        let backups = events.iter().filter(|event| **event == (id, "backup"));
+        let expected = usize::from(on_pause || on_stop);
+        assert_eq!(backups.count(), expected, "{on_pause} {on_stop}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_restore_goes_before_the_next_scheduled_backup() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {
@@ -4814,7 +4843,8 @@ async fn hosted_delete_reaches_node_when_final_backup_stays_busy_until_deadline(
 async fn idle_pause_and_snapshot_wait_for_parked_backup_and_wake_slots() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {
-            retention_days: std::num::NonZeroU16::new(7),
+            on_stop: true,
+            retention_days: NonZeroU16::new(7),
             ..Default::default()
         }),
         false,
