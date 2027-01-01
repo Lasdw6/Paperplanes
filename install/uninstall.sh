@@ -8,32 +8,36 @@ installed_base_matches() {
     image="$(readlink -e -- "$1")" || return 1
     [[ "${image%/*}" == "$2/base-images" && "${image##*/}" =~ ^agent-rootfs-[a-f0-9]{64}\.ext4$ ]]
 }
-# The disks of deleted sandboxes that are not in the backup storage yet.
+# Deleted sandboxes whose last backup is not in the backup storage yet.
 check_last_backups() {
-    local node="$1" sandboxes="$2" disk waiting=()
-    for disk in "$sandboxes"/snapshots/final-*; do
-        if [[ -e "$disk" ]]; then waiting+=("$disk"); fi
-    done
-    (( ${#waiting[@]} > 0 )) || return 0
-    echo "${#waiting[@]} last backups are not stored yet. Uninstalling deletes them for good:" >&2
-    python3 - "$node/backup-checks/final" "${waiting[@]}" >&2 <<'PY'
+    local node="$1" sandboxes="$2"
+    python3 - "$node/backup-checks/final" "$sandboxes/snapshots" >&2 <<'PY' || return 1
 import json
 import sys
 from pathlib import Path
 
-names = {}
-records = Path(sys.argv[1])
+records, snapshots = map(Path, sys.argv[1:])
+names, waiting = {}, []
 for path in records.iterdir() if records.is_dir() else []:
     try:
         record = json.loads(path.read_text())
-        names[record["disk"]] = record["manifest"]["source"]["id"]
+        sandbox = record["manifest"]["source"]["id"]
+        if record.get("away"):
+            waiting.append(sandbox)
+        else:
+            names[record["disk"]] = sandbox
     except (OSError, ValueError, KeyError, TypeError):
         pass
-for disk in sys.argv[2:]:
-    print("  sandbox", names.get(disk, f"unknown, {disk}"))
+for disk in map(str, snapshots.glob("final-*")):
+    waiting.append(names.get(disk, f"unknown, {disk}"))
+if not waiting:
+    sys.exit()
+print(f"{len(waiting)} last backups are not stored yet. Uninstalling deletes them for good:")
+for sandbox in sorted(waiting):
+    print("  sandbox", sandbox)
+print('Let the server store them (see "paperplanes final-backups"), or add --discard-last-backups.')
+sys.exit(1)
 PY
-    echo 'Let the server store them (see "paperplanes final-backups"), or add --discard-last-backups.' >&2
-    return 1
 }
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 [[ "${1:-}" == --help ]] && {

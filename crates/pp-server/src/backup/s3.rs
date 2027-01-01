@@ -1868,8 +1868,8 @@ pub(super) mod recovery_tests;
 pub(super) mod tests {
     use super::*;
     use crate::backup::{
-        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB, Policy,
-        checksum, tests::manifest,
+        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, Disk, MIB,
+        Policy, checksum, tests::manifest,
     };
     use axum::{
         Router,
@@ -2635,7 +2635,7 @@ pub(super) mod tests {
             repeat.source = first.source.clone();
             repeat.captured_at_ms = first.captured_at_ms + 1;
             service
-                .upload(&|| Ok(()), &mut disk, &mut repeat, None, None)
+                .upload(&|| Ok(()), Disk::File(&mut disk), &mut repeat, None, None)
                 .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
@@ -2795,7 +2795,7 @@ pub(super) mod tests {
                 snapshot.source.id = sandbox;
                 snapshot.disk.bytes = source.metadata().unwrap().len();
                 let verified_at = service
-                    .upload(&|| Ok(()), &mut disk, &mut snapshot, base, None)
+                    .upload(&|| Ok(()), Disk::File(&mut disk), &mut snapshot, base, None)
                     .unwrap();
 
                 let handle = tokio::runtime::Handle::current();

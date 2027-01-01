@@ -115,7 +115,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             service
                 .upload(
                     &|| Ok(()),
-                    disk.file.as_file_mut(),
+                    crate::backup::Disk::File(disk.file.as_file_mut()),
                     &mut manifest,
                     None,
                     Some(&crate::backup::CapturePlacement {

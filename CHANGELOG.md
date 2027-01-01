@@ -32,7 +32,8 @@
 - Sleeping hosted sandboxes can wake from the backup storage, also without usable files on
   their server. Every part is checked before the sandbox starts, and only one server can
   wake it. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
-  Both are off by default. The files on the server are not removed yet.
+  Both are off by default. The files on the server are not removed yet. Backups of such
+  a sandbox are made from its copy in the storage.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

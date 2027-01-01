@@ -336,6 +336,15 @@ class HostOperationsTest(unittest.TestCase):
             self.assertIn("2 last backups are not stored yet", result.stderr)
             self.assertIn("sandbox sandbox-1", result.stderr)
             self.assertIn(f"unknown, {disks / 'final-2'}", result.stderr)
+            # One of a sandbox that sleeps in the storage has no disk here.
+            disk.unlink()
+            (disks / "final-2").unlink()
+            self.assertEqual(check().returncode, 0)
+            record = {"away": {"stage": "away"}, "manifest": {"source": {"id": "sandbox-3"}}}
+            (records / "3").write_text(json.dumps(record))
+            result = check()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("sandbox sandbox-3", result.stderr)
 
     @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
     def test_unpacked_image_leaves_out_the_zeros(self):

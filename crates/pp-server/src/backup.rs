@@ -3,6 +3,7 @@
 mod accepted;
 mod census;
 mod checks;
+mod copied;
 mod extents;
 mod fence;
 mod final_backup;
@@ -13,6 +14,7 @@ mod sleep_return;
 mod sleep_upload;
 
 use checks::{Checked, Publication};
+use copied::Captured;
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
@@ -401,6 +403,13 @@ struct Manifest {
 struct Chunk {
     index: u64,
     sha256: String,
+}
+
+/// What a backup is made from.
+enum Disk<'a> {
+    File(&'a mut File),
+    /// Every block is in the storage already, because a sleeping sandbox left this server.
+    Copied(&'a [Chunk]),
 }
 
 impl Manifest {
@@ -1059,6 +1068,10 @@ impl BackupService {
         expires: Option<u64>,
     ) -> Result<Reply, BackupError> {
         self.check_account(Some(account))?;
+        // After the mark, a cleanup can remove the copy. The runtime asks again.
+        if expires.is_none() && self.final_needs_copy(placement.sandbox_id) {
+            return Err(BackupError::Busy);
+        }
         Handle::current().block_on(self.store()?.mark_retired(placement, expires))?;
         Ok(Reply::Deleted)
     }
@@ -1130,7 +1143,8 @@ impl BackupService {
             vmm.check_placement_capture(source.id, placement.generation.get())
                 .map_err(|_| BackupError::Busy)?;
         }
-        let (mut disk, layout, captured_at_ms) = match vmm.capture_disk(source.id) {
+        let captured = self.capture_source(vmm, source.id);
+        let (mut disk, layout, captured_at_ms) = match captured {
             Ok(disk) => disk,
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
@@ -1179,16 +1193,26 @@ impl BackupService {
             let _upload = upload;
             let source_id = manifest.source.id;
             let base = service.bases().take(source_id);
-            let result = service.complete_capture(
-                disk.file.as_file_mut(),
-                &mut manifest,
-                base.as_ref(),
-                placement.as_ref(),
-                options.reuse_unchanged,
-            );
+            let result = match &mut disk {
+                Captured::File(disk) => service.complete_capture(
+                    disk.file.as_file_mut(),
+                    &mut manifest,
+                    base.as_ref(),
+                    placement.as_ref(),
+                    options.reuse_unchanged,
+                ),
+                Captured::Away(away) => service.back_up_copy(
+                    &|| Ok(()),
+                    away,
+                    &mut manifest,
+                    placement.as_ref(),
+                    options.reuse_unchanged,
+                ),
+            };
             drop(base);
             if let Ok(verified_at) = result
                 && !service.full_verify.is_zero()
+                && let Captured::File(disk) = disk
             {
                 // The unlinked capture stays private to this process. Its
                 // allocated blocks count in statvfs, and it cannot grow.
@@ -1484,14 +1508,21 @@ impl BackupService {
         placement: Option<&CapturePlacement>,
         reuse_unchanged: bool,
     ) -> Result<Instant, BackupError> {
-        self.complete_capture_while(&|| Ok(()), file, manifest, base, placement, reuse_unchanged)
+        self.complete_capture_while(
+            &|| Ok(()),
+            Disk::File(file),
+            manifest,
+            base,
+            placement,
+            reuse_unchanged,
+        )
     }
 
     /// Asks `may_go_on` before each block. It can wait, or end the upload.
     fn complete_capture_while(
         &self,
         may_go_on: &dyn Fn() -> Result<(), BackupError>,
-        file: &mut File,
+        mut disk: Disk<'_>,
         manifest: &mut Manifest,
         base: Option<&Base>,
         placement: Option<&CapturePlacement>,
@@ -1500,7 +1531,7 @@ impl BackupService {
         let attempt = manifest.id;
         let at = manifest.captured_at_ms;
         if reuse_unchanged {
-            let checked = self.confirm_unchanged(may_go_on, file, manifest, base, placement);
+            let checked = self.confirm_unchanged(may_go_on, &mut disk, manifest, base, placement);
             if let Ok(Some((canonical, verified_at, verified_at_ms))) = checked {
                 self.save_check(attempt, &canonical, at, verified_at_ms)?;
                 *manifest = canonical;
@@ -1516,7 +1547,7 @@ impl BackupService {
         if let Some(dir) = &self.checks_dir {
             Checked::clear(dir, manifest.source.id)?;
         }
-        let verified_at = self.upload(may_go_on, file, manifest, base, placement)?;
+        let verified_at = self.upload(may_go_on, disk, manifest, base, placement)?;
         let verified_at_ms = pp_vmm::unix_millis()
             .unwrap_or(at)
             .saturating_sub(verified_at.elapsed().as_millis() as u64);
@@ -1543,7 +1574,7 @@ impl BackupService {
     fn confirm_unchanged(
         &self,
         may_go_on: &dyn Fn() -> Result<(), BackupError>,
-        file: &mut File,
+        disk: &mut Disk<'_>,
         request: &Manifest,
         base: Option<&Base>,
         placement: Option<&CapturePlacement>,
@@ -1588,37 +1619,12 @@ impl BackupService {
                 && base.manifest == previous
                 && base.verified_at.elapsed() < self.full_verify
         });
-        let changes =
-            cached.and_then(|base| extents::changed_chunks(&base.file, file, request.disk.bytes));
-        let _priority = DiskPriority::idle();
-        let check = CreateCheck::new(
-            &self.stopping,
-            pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
-        );
-        let mut io = Pacer::new(self.rate, check);
-        let mut chunks = previous.chunks.iter().peekable();
-        let mut next_data_offset = 0;
-        for index in 0..request.disk.bytes.div_ceil(CHUNK) {
-            io.check()?;
-            may_go_on()?;
-            let old = chunks.next_if(|chunk| chunk.index == index);
-            if changes
-                .as_ref()
-                .is_some_and(|changed| !changed[index as usize])
-            {
-                continue;
-            }
-            let offset = index * CHUNK;
-            let len = (request.disk.bytes - offset).min(CHUNK) as usize;
-            #[cfg(test)]
-            self.unchanged_disk_reads.fetch_add(1, Ordering::Relaxed);
-            let data = read_backup_chunk(file, &mut io, &mut next_data_offset, offset, len)?;
-            match (old, data) {
-                (None, None) => {}
-                (None, Some(data)) if data.iter().all(|&byte| byte == 0) => {}
-                (Some(old), Some(data)) if checksum(&data) == old.sha256 => {}
-                _ => return Ok(None),
-            }
+        let unchanged = match disk {
+            Disk::File(file) => self.same_content(may_go_on, file, request, &previous, cached)?,
+            Disk::Copied(chunks) => previous.chunks == *chunks,
+        };
+        if !unchanged {
+            return Ok(None);
         }
         let (verified_at, verified_at_ms) = if let Some((at, age)) = recently_verified {
             let instant = cached
@@ -1661,6 +1667,50 @@ impl BackupService {
             )
         };
         Ok(Some((previous, verified_at, verified_at_ms)))
+    }
+
+    /// Whether the disk still has exactly the content of an earlier backup.
+    fn same_content(
+        &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
+        file: &mut File,
+        request: &Manifest,
+        previous: &Manifest,
+        cached: Option<&Base>,
+    ) -> Result<bool, BackupError> {
+        let changes =
+            cached.and_then(|base| extents::changed_chunks(&base.file, file, request.disk.bytes));
+        let _priority = DiskPriority::idle();
+        let check = CreateCheck::new(
+            &self.stopping,
+            pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
+        );
+        let mut io = Pacer::new(self.rate, check);
+        let mut chunks = previous.chunks.iter().peekable();
+        let mut next_data_offset = 0;
+        for index in 0..request.disk.bytes.div_ceil(CHUNK) {
+            io.check()?;
+            may_go_on()?;
+            let old = chunks.next_if(|chunk| chunk.index == index);
+            if changes
+                .as_ref()
+                .is_some_and(|changed| !changed[index as usize])
+            {
+                continue;
+            }
+            let offset = index * CHUNK;
+            let len = (request.disk.bytes - offset).min(CHUNK) as usize;
+            #[cfg(test)]
+            self.unchanged_disk_reads.fetch_add(1, Ordering::Relaxed);
+            let data = read_backup_chunk(file, &mut io, &mut next_data_offset, offset, len)?;
+            match (old, data) {
+                (None, None) => {}
+                (None, Some(data)) if data.iter().all(|&byte| byte == 0) => {}
+                (Some(old), Some(data)) if checksum(&data) == old.sha256 => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn lookup(&self, id: Uuid, source: Option<Uuid>) -> Result<StateSnapshot, BackupError> {
@@ -1716,7 +1766,7 @@ impl BackupService {
     fn upload(
         &self,
         may_go_on: &dyn Fn() -> Result<(), BackupError>,
-        file: &mut File,
+        mut disk: Disk<'_>,
         manifest: &mut Manifest,
         base: Option<&Base>,
         placement: Option<&CapturePlacement>,
@@ -1737,6 +1787,7 @@ impl BackupService {
         let changes = base
             .filter(|base| base.manifest.disk == manifest.disk)
             .and_then(|base| {
+                let Disk::File(file) = &disk else { return None };
                 extents::changed_chunks(&base.file, file, manifest.disk.bytes)
                     .map(|changed| (base, changed))
             });
@@ -1751,14 +1802,18 @@ impl BackupService {
                     ))
                     .is_ok_and(|stored| stored == base.manifest)
         });
-        let result = self.upload_chunks(
-            &guard,
-            file,
-            manifest,
-            reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
-            self.rate,
-            may_go_on,
-        ).and_then(|scanned_bytes| {
+        let read = match &mut disk {
+            Disk::File(file) => self.upload_chunks(
+                &guard,
+                file,
+                manifest,
+                reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
+                self.rate,
+                may_go_on,
+            ),
+            Disk::Copied(chunks) => self.reuse_chunks(&guard, chunks, manifest),
+        };
+        let result = read.and_then(|scanned_bytes| {
             if reuse.is_none()
                 && let Some((base, changed)) = &changes
             {
@@ -1843,6 +1898,25 @@ impl BackupService {
         self.record(result.map(drop).and(release), RecoveryErrorClass::Backup);
         // The manifest is already discoverable if publication succeeded.
         result
+    }
+
+    /// No cleanup can remove a block between this check and the end of the registration.
+    fn reuse_chunks(
+        &self,
+        transfer: &s3::Guard<'_>,
+        chunks: &[Chunk],
+        manifest: &mut Manifest,
+    ) -> Result<u64, BackupError> {
+        let chunks = chunks.iter().map(|chunk| Chunk {
+            index: chunk.index,
+            sha256: chunk.sha256.clone(),
+        });
+        manifest.chunks.extend(chunks);
+        manifest.validate(manifest.id)?;
+        if !Handle::current().block_on(transfer.verify_manifest_chunks(manifest))? {
+            return Err(BackupError::Missing);
+        }
+        Ok(0)
     }
 
     fn upload_chunks(

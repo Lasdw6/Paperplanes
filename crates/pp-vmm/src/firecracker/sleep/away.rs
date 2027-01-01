@@ -93,9 +93,22 @@ impl Firecracker {
     }
 
     pub(in crate::firecracker) fn away(&self, id: Uuid) -> Result<Option<SleepAway>, VmmError> {
-        let vm = self.machine(id)?;
-        let journal = read_journal(&vm.directory).map_err(driver_error)?;
-        Ok(journal.and_then(|journal| journal.away))
+        let directory = match self.machine(id) {
+            Ok(vm) => vm.directory.clone(),
+            // Its lifetime ended. A last backup can still be due.
+            Err(VmmError::NotFound(_)) => {
+                let directory = self.retained_dir.join(id.to_string());
+                if !directory.try_exists().map_err(driver_error)? {
+                    return Err(VmmError::NotFound(id));
+                }
+                directory
+            }
+            Err(error) => return Err(error),
+        };
+        let journal = read_journal(&directory).map_err(driver_error)?;
+        Ok(journal
+            .filter(|journal| journal.id == id)
+            .and_then(|journal| journal.away))
     }
 
     /// Reserves the room before anything is asked of the storage.

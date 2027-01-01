@@ -70,7 +70,7 @@ pub(in crate::backup) struct MemoryBucket {
     recent_manifests: std::collections::HashSet<String>,
     /// The checksums that came with uploads, as S3 keeps them.
     pub(in crate::backup) checksums: BTreeMap<String, String>,
-    pub(super) list_dates: BTreeMap<String, &'static str>,
+    pub(in crate::backup) list_dates: BTreeMap<String, &'static str>,
     pause_chunks: Option<Arc<ScanPause>>,
     /// Holds the first delete of data, before it takes effect.
     pub(super) pause_delete: Option<Arc<ScanPause>>,

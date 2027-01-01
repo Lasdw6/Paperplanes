@@ -487,6 +487,11 @@ download is done, a wake answers that the sandbox is busy. After that:
 | Another server claimed the copy | The wake fails with 409 here |
 | The sandbox is deleted or expires | The download ends and its files are removed |
 
+A sandbox in the bucket is still backed up, also when it is deleted or expires. The
+backup names the disk blocks that its copy already has there, so nothing is uploaded
+and the sandbox is not woken. After a delete, the copy stays until the last backup is
+stored or [given up](#last-backups-that-are-not-stored-yet).
+
 Keep the bucket settings of a server for as long as it has sandboxes there. If you turn
 this off, sandboxes that are already in the bucket still wake from it, and no others
 are moved. Do not install an older version while sandboxes are in the bucket: it does
