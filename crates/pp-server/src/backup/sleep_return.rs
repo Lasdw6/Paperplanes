@@ -12,7 +12,7 @@ use pp_vmm::{ArrivingFiles, AwayStage, ReturnFailure, SleepAway, SleepCopyNote, 
 
 /// Downloads at the same time. Wakes from the local disk have their own places.
 pub(super) const AT_ONCE: usize = 2;
-/// A wake with somebody waiting gets three quarters of the disk. A restore gets one.
+/// Wakes with somebody waiting get three quarters of the disk together. A restore gets one.
 const RATE: u64 = 3;
 /// How long a download waits for a storage that does not answer.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
@@ -250,6 +250,12 @@ impl BackupService {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    /// What each of the downloads that run now may use.
+    fn return_rate(&self) -> u64 {
+        let running = AT_ONCE - self.sleep_return_slots.available_permits();
+        self.restore_rate.saturating_mul(RATE) / running.max(1) as u64
+    }
+
     /// Returns whether the sandbox still has its memory.
     fn bring_back_files(&self, id: Uuid, back: &dyn SleepReturn) -> Result<bool, Failure> {
         let store = self.store()?;
@@ -361,9 +367,8 @@ impl Download<'_> {
             &self.service.stopping,
             pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
         );
-        let rate = self.service.restore_rate.saturating_mul(RATE);
-        let mut io = Pacer::new(rate, check);
-        let mut network = Pacer::new(rate, check);
+        let mut io = Pacer::new(self.service.return_rate(), check);
+        let mut network = Pacer::new(self.service.return_rate(), check);
         let mut parts = self.parts(folder, record).into_iter();
         let mut reads = JoinSet::new();
         let mut answered = Instant::now();
@@ -379,6 +384,8 @@ impl Download<'_> {
                 break Err(Failure::Local);
             }
             io.check()?;
+            io.rate = self.service.return_rate();
+            network.rate = io.rate;
             while reads.len() < RESTORE_DOWNLOADS {
                 let Some(part) = parts.next() else { break };
                 if matches!(part.place, Place::Disk(_)) || self.memory.is_some() {

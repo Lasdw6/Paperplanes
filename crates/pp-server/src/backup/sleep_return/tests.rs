@@ -866,3 +866,17 @@ async fn one_sandbox_does_not_hide_the_failure_of_another() {
     server.ask(Request::SettleSleepCopies).await;
     assert!(!degraded());
 }
+
+#[tokio::test]
+async fn downloads_share_one_limit() {
+    let server = Server::new(Sleep::new()).await;
+    let service = &server.service;
+    let slot = || service.sleep_return_slots.try_acquire().unwrap();
+    let alone = service.restore_rate.saturating_mul(RATE);
+    let _first = slot();
+    assert_eq!(service.return_rate(), alone);
+    let second = slot();
+    assert_eq!(service.return_rate(), alone / 2);
+    drop(second);
+    assert_eq!(service.return_rate(), alone);
+}
