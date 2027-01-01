@@ -53,7 +53,7 @@ async fn placement_fixture() -> (
                         "inventory" => NodeReply::Inventory {
                             machines: Vec::new(),
                             sleeping: node.power.lock().unwrap().iter().copied().collect(), wake_reserve_slots: None,
-                            untracked_jails: Vec::new(), reattached_paused: Vec::new(),
+                            untracked_jails: Vec::new(), sandbox_record_issues: Vec::new(), unused_pool_vms: Vec::new(), reattached_paused: Vec::new(),
                             warm_pools: Default::default(), backup: None,
                         },
                         "sleep_supported" => NodeReply::SleepSupported(false),
@@ -64,8 +64,11 @@ async fn placement_fixture() -> (
                                 NodeReply::SleepBusy
                             } else {
                                 match node.restore_stopped.load(Ordering::SeqCst) {
-                                    1 => NodeReply::PlacementStopped { retained: true },
-                                    2 => NodeReply::PlacementStopped { retained: false },
+                                    1 => NodeReply::PlacementStopped {
+                                        retained: true,
+                                        reason: Some("snapshot_damaged".into()),
+                                    },
+                                    2 => NodeReply::PlacementStopped { retained: false, reason: None },
                                     _ => NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() },
                                 }
                             }
@@ -856,6 +859,8 @@ async fn placement_http_local_transition_matrix() {
                 match initial {
                     KeptDisk => {
                         assert_eq!(seeded.1["state"], "failed");
+                        assert_eq!(seeded.1["reason"], "snapshot_damaged");
+                        assert_eq!(seeded.1["message"], "The backup is damaged.");
                         assert!(seeded.1.get("released_at").is_none());
                     }
                     FailedBeforeDisk => {

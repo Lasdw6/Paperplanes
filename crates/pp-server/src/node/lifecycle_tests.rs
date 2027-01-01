@@ -201,6 +201,7 @@ struct TestVmm {
     capacity_resource: Option<&'static str>,
     type_capacity: Option<hosted::Resources>,
     fail_delete: Option<Uuid>,
+    unused_pool_vm: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     image_unchecked: Arc<AtomicBool>,
@@ -236,6 +237,7 @@ impl TestVmm {
             image_damaged: Arc::default(),
             placement_steps: None,
             fail_delete: None,
+            unused_pool_vm: None,
             delete_gate: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
@@ -913,6 +915,10 @@ impl Vmm for TestVmm {
         self.warm_pools.lock().unwrap().clone()
     }
 
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self.unused_pool_vm.into_iter().collect())
+    }
+
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         let live = self.inventory()?;
         Ok(fs::read_dir(&self.artifacts)
@@ -1237,13 +1243,38 @@ async fn recovery_health_reports_failure_streaks_without_changing_liveness() {
     // Run the usual maintenance entry point explicitly to control when each
     // health snapshot is taken.
     let state = thread::spawn(move || {
-        crate::runtime_state(
-            Store::in_memory("recovery-health").unwrap(),
-            &[],
-            Some(client(address)),
-            NonZeroU32::MIN,
-        )
-        .unwrap()
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut store = Store::in_memory("recovery-health").unwrap();
+        store
+            .register_catalog(
+                std::slice::from_ref(&profile),
+                &Node {
+                    id: REMOTE_NODE.into(),
+                    state: ApiNodeState::Ready,
+                    protocol_version: NODE_PROTOCOL_VERSION.into(),
+                },
+            )
+            .unwrap();
+        let sandbox = Sandbox {
+            id: orphan,
+            template_id: profile.id.clone(),
+            profile_id: profile.id,
+            node_id: REMOTE_NODE.into(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 1, 1)
+            .unwrap();
+        store
+            .write_reservations([pp_store::ReservationWrite::Ready(orphan)])
+            .unwrap()
+            .results[0]
+            .as_ref()
+            .unwrap();
+        store.mark_sandbox_deleted(orphan).unwrap();
+        crate::runtime_state(store, &[], Some(client(address)), NonZeroU32::MIN).unwrap()
     })
     .join()
     .unwrap();
@@ -2520,8 +2551,10 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
                 .unwrap(),
             NodeReply::Ok
         ));
-        let orphan_jail = artifacts.path().join(Uuid::new_v4().to_string());
+        let orphan_disk_id = Uuid::new_v4();
+        let orphan_jail = artifacts.path().join(orphan_disk_id.to_string());
         fs::create_dir(&orphan_jail).unwrap();
+        fs::write(orphan_jail.join("disk"), b"kept").unwrap();
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
             NodeReply::Inventory { machines, .. } if machines == vec![orphan]
@@ -2530,9 +2563,17 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
             NodeReply::Inventory { machines, untracked_jails, .. }
-                if machines.is_empty() && untracked_jails.is_empty()
+                if machines == vec![orphan] && untracked_jails.contains(&orphan_disk_id)
         ));
-        assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
+        let health = runtime.recovery_health();
+        assert_eq!(health.missing_sandbox_records, 2);
+        assert!(health.degraded);
+        assert_eq!(fs::read(orphan_jail.join("disk")).unwrap(), b"kept");
+        // Exercise the next reservation after explicitly cleaning up the test artifacts.
+        client.call(NodeRequest::Delete { id: orphan }).unwrap();
+        client
+            .call(NodeRequest::Delete { id: orphan_disk_id })
+            .unwrap();
         let Ok(CreateOutcome::Ready(replacement, _)) =
             runtime.create(&request, None, Instant::now(), Instant::now())
         else {
@@ -2668,6 +2709,34 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
         };
         runtime.delete(replacement.id).unwrap();
     }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_vm_whose_cleanup_failed_is_removed_without_a_catalog_record() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let [pool, unknown] = [(); 2].map(|()| Uuid::new_v4());
+    for id in [pool, unknown] {
+        fs::create_dir(artifacts.path().join(id.to_string())).unwrap();
+    }
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.unused_pool_vm = Some(pool);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let runtime = Runtime::new(
+            Store::in_memory("unused-pool-vm").unwrap(),
+            &[],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        runtime.reconcile_node().unwrap();
+        assert!(!artifacts.path().join(pool.to_string()).exists());
+        assert!(artifacts.path().join(unknown.to_string()).exists());
+        assert_eq!(runtime.recovery_health().missing_sandbox_records, 1);
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 
@@ -5405,7 +5474,7 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             std::thread::sleep(Duration::from_millis(100));
             ends.store(false, Ordering::Release);
         });
-        let other = |key: &str| {
+        let other = |key: &str, snapshot| {
             let request = hosted::Create {
                 attempt: hosted::Attempt {
                     attempt_key: key.into(),
@@ -5420,10 +5489,10 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
                 binding: None,
             };
             let deadline = Instant::now() + Duration::from_secs(10);
-            runtime.hosted_create(&enrollment, request, None, deadline)
+            runtime.hosted_create(&enrollment, request, snapshot, deadline)
         };
         assert!(matches!(
-            other("second").unwrap(),
+            other("second", None).unwrap(),
             hosted::CreateOutcome::Ready { .. }
         ));
         check.join().unwrap();
@@ -5433,14 +5502,92 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
         assert_eq!((slots(), image()), (0, hosted::ImageCheck::Failed));
         let before = starts.load(Ordering::Relaxed);
         for _ in 0..2 {
-            let outcome = other("third").unwrap();
+            let outcome = other("third", None).unwrap();
             assert!(
                 matches!(&outcome, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
-                    if reason == "readiness_failed"),
+                    if reason == "image_unusable"),
                 "{outcome:?}"
             );
         }
+        let restored = other(
+            "restore",
+            Some(crate::runtime::backup::SnapshotSource {
+                sandbox_id: Uuid::new_v4(),
+                snapshot_id: Uuid::new_v4(),
+                profile_revision: None,
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(&restored, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                if reason == "image_unusable"),
+            "{restored:?}"
+        );
         assert_eq!(starts.load(Ordering::Relaxed), before);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_restore_reports_an_expired_registration_as_a_deadline() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let (address, server) = serve_fixture(TestVmm::new(artifacts.path().to_owned())).await;
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    spawn_blocking(move || {
+        let enrollment = idle_enrollment(&profile.id);
+        let mut node = client(address);
+        *node.first_create_window.get_mut().unwrap() = Some(Duration::ZERO);
+        let runtime = Runtime::new(
+            Store::in_memory("restore-registration").unwrap(),
+            std::slice::from_ref(&profile),
+            Some(node),
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        runtime.pin_hosted(&enrollment).unwrap();
+
+        let restore = |key: &str| {
+            let request = hosted::Create {
+                attempt: hosted::Attempt {
+                    account_id: "acct".into(),
+                    host_id: "host".into(),
+                    operation_id: key.into(),
+                    attempt_key: key.into(),
+                },
+                budget: idle_request_budget(),
+                profile_id: profile.id.clone(),
+                profile_revision: "1".into(),
+                metadata: BTreeMap::new(),
+                timeout_seconds: None,
+                binding: None,
+            };
+            let snapshot = crate::runtime::backup::SnapshotSource {
+                sandbox_id: Uuid::new_v4(),
+                snapshot_id: Uuid::new_v4(),
+                profile_revision: None,
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let outcome = runtime
+                .hosted_create(&enrollment, request, Some(snapshot), deadline)
+                .unwrap();
+            assert!(Instant::now() < deadline);
+            outcome
+        };
+
+        let expired = restore("expired");
+        assert!(
+            matches!(&expired, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                if reason == "deadline_exceeded"),
+            "{expired:?}"
+        );
+        let registered = restore("registered");
+        assert!(
+            matches!(&registered, hosted::CreateOutcome::Failed { reason, .. }
+                if reason == "backups_disabled"),
+            "{registered:?}"
+        );
     })
     .await
     .unwrap();
@@ -5498,8 +5645,8 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
         unchecked.store(false, Ordering::Release);
         damaged.store(true, Ordering::Release);
         steps.lock().unwrap().clear();
-        assert!(matches!(restore(10), Err(VmmError::Driver(_))));
-        assert!(!matches!(place(10), Ok(NodeReply::HostedReady { .. })));
+        assert!(matches!(restore(10), Ok(NodeReply::ImageUnusable)));
+        assert!(matches!(place(10), Ok(NodeReply::PlacementStopped { reason: Some(reason), .. }) if reason == "image_unusable"));
         assert_eq!(*steps.lock().unwrap(), ["prepare", "failed"]);
         damaged.store(false, Ordering::Release);
         assert!(matches!(

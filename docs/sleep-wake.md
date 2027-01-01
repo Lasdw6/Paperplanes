@@ -566,7 +566,7 @@ incompatible checkpoint while the runtime is online. If the host reboots
 during a held cutover, the executor rolls back to the previous runtime and
 the hosted wake path requires its usual after-reboot confirmation.
 
-At startup, a jail with damaged records is renamed to
+At startup, a jail with a damaged sleep record is renamed to
 `<id>.quarantined-<id>` in the instances directory instead of being deleted.
 It keeps its disk. If its sandbox cannot be identified from any record, no
 hosted disk on that node can be confirmed missing, so quota stays held and a
@@ -578,6 +578,14 @@ with a readable `awake` marker can pass because startup retries its removal
 outside the live inventory. The next check runs without a restart. Resolve any quarantined sleeper with the current runtime
 before manually reinstalling an older binary. Older runtimes can treat its
 disk as missing and release the disk charge.
+
+A jail or a `retained` directory whose `vm.json` or `retain.json` is missing or
+unreadable stays where it is. The node starts, stops that sandbox, keeps its
+disk charge, and refuses to delete, replace or release it. `/v0/healthz` counts
+it under `recovery.missing_sandbox_records` or
+`recovery.unreadable_sandbox_records`, and the node log names it. To resolve it,
+stop the node and repair the record, or move the whole directory out of
+`jails/firecracker` or `retained` and keep it. Then start the node again.
 
 Changing the `sleep` section in a profile file after the profile was first
 registered does not change the stored policy, including turning sleep off.

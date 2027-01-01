@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The node keeps and reports sandbox disks whose records are missing or unreadable.
+- An expired restore order leaves no launch record.
 - With backups turned off, sleeping sandboxes are no longer backed up. Before, a server
   with no schedule and with the backups on pause and on stop both off still backed up
   every sandbox that fell asleep.
@@ -87,6 +89,9 @@
   was slow. The server expects a slow disk for 15 minutes after such a save, or until a
   large save is fast again. Sandboxes refused during that time are tried again about every
   minute, and the counters show them as `disk_slow`.
+- Failed warm template builds and interrupted restores retry with longer, staggered pauses.
+- Hosted start failures report a reason code and a short explanation. Retried moves keep the original failure.
+- An expired restore order leaves no launch record.
 - A server set up by the AWS Terraform module with `guest_egress = "internet"` starts again
   after a restart. Setup changed the `agent` sandbox type after the server had stored it,
   and the server refuses a changed type. Setup now writes it before the first start, also

@@ -144,6 +144,8 @@ pub struct Capabilities {
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct NodeDiagnostics {
     pub instances: Vec<InstanceDiagnostics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_record_issues: Vec<pp_api::SandboxRecordIssue>,
     pub launch_credits: Option<LaunchCreditDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<CapacityDiagnostics>,
@@ -320,6 +322,8 @@ pub enum VmmError {
     InvalidVcpu(#[from] pp_profile::InvalidVcpu),
     #[error("guest image '{0}' is not installed")]
     ImageNotInstalled(String),
+    #[error("the server cannot use its sandbox image")]
+    ImageUnusable,
     #[error("VM {0} not found")]
     NotFound(Uuid),
     #[error("VM {0} already exists")]
@@ -385,6 +389,19 @@ pub enum PlacementPreparation {
     New,
     Ready(u64),
     Stopped,
+    Failed(PlacementFailure),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementFailure {
+    Backup(pp_api::BackupError),
+    DiskSizeMismatch,
+    ImageUnusable,
+    ReadinessFailed,
+    DeadlineExceeded,
+    NewerSnapshot(Uuid),
+    UnreadableSnapshot(Uuid),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -724,6 +741,15 @@ pub trait Vmm: Send + Sync {
         Ok(false)
     }
 
+    fn fail_placement(
+        &self,
+        id: Uuid,
+        _generation: u64,
+        _failure: PlacementFailure,
+    ) -> Result<(), VmmError> {
+        self.finish_placement(id, false).map(drop)
+    }
+
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }
@@ -830,7 +856,15 @@ pub trait Vmm: Send + Sync {
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
         Ok(NodeDiagnostics::default())
     }
+    fn sandbox_record_issues(&self) -> Vec<pp_api::SandboxRecordIssue> {
+        Vec::new()
+    }
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(Vec::new())
+    }
+    /// Pool and template VMs whose cleanup failed. No sandbox ever used them, so
+    /// they have no catalog record and removing them again is safe.
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
     }
     /// Whether the volume with the sandboxes has its usual reserve free, and `mib` more.

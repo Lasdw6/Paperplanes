@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PlacementLease, PlacementPreparation};
+use crate::{PlacementFailure, PlacementLease, PlacementPreparation};
 
 const SOURCE_SUFFIX: &str = "placement-source";
 
@@ -8,6 +8,8 @@ struct Launch {
     generation: u64,
     boot_id: Uuid,
     ready_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<PlacementFailure>,
     #[serde(default)]
     fenced: bool,
     #[serde(default)]
@@ -105,6 +107,7 @@ impl Firecracker {
                 generation,
                 boot_id: self.boot_id,
                 ready_at_ms: None,
+                failure: None,
                 fenced: true,
                 retryable: false,
                 delete_after_us: None,
@@ -186,11 +189,18 @@ impl Firecracker {
                 // An interrupted launch never starts twice. Fence any remaining
                 // compute and keep a recoverable disk before returning the result.
                 self.complete_placement(id, false)?;
-                return Ok(PlacementPreparation::Stopped);
+                return Ok(saved
+                    .failure
+                    .map_or(PlacementPreparation::Stopped, PlacementPreparation::Failed));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(driver_error(error)),
+        }
+        // A fresh or retryable order that already expired has no launch to
+        // recover. Earlier branches preserve fences and settle spent launches.
+        if crate::unix_millis()? >= order.lease.expires_at_ms {
+            return Ok(PlacementPreparation::Stopped);
         }
         let safe = if retained {
             matches!(self.retained_status(id)?, crate::LeaseStatus::Retired {
@@ -216,12 +226,18 @@ impl Firecracker {
         if retained {
             self.verify_no_placement_jail(id)?;
         }
+        // An expired order cannot begin a launch. A durable intent would
+        // make another request look like an interrupted launch.
+        if crate::unix_millis()? >= order.lease.expires_at_ms {
+            return Ok(PlacementPreparation::Stopped);
+        }
         write_json(
             &path,
             &Launch {
                 generation: order.generation,
                 boot_id: order.boot_id,
                 ready_at_ms: None,
+                failure: None,
                 fenced: false,
                 retryable: false,
                 delete_after_us: None,
@@ -230,10 +246,32 @@ impl Firecracker {
         .map_err(driver_error)?;
         #[cfg(test)]
         pause_placement_test(id, "intent");
-        if crate::unix_millis()? >= order.lease.expires_at_ms {
-            return Ok(PlacementPreparation::Stopped);
-        }
         Ok(PlacementPreparation::New)
+    }
+
+    pub(super) fn record_placement_failure(
+        &self,
+        id: Uuid,
+        generation: u64,
+        failure: PlacementFailure,
+    ) -> Result<(), VmmError> {
+        let path = self.placement_path(id);
+        let mut launch: Launch = read_json(&path).map_err(driver_error)?;
+        if launch.generation != generation
+            || launch.fenced
+            || launch.retryable
+            || launch.ready_at_ms.is_some()
+            || launch.failure.is_some()
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "record a placement failure",
+            });
+        }
+        // A retry must know the outcome even if the reply or disk settlement
+        // is interrupted. Replay still has to finish settlement before replying.
+        launch.failure = Some(failure);
+        write_json(&path, &launch).map_err(driver_error)
     }
 
     // The node uses this only for an explicit pre-launch refusal while its
@@ -248,6 +286,7 @@ impl Firecracker {
         if saved.generation != generation
             || saved.fenced
             || saved.ready_at_ms.is_some()
+            || saved.failure.is_some()
             || self.machines()?.contains_key(&id)
         {
             return Err(VmmError::InvalidState {
@@ -356,6 +395,12 @@ impl Firecracker {
         pause_placement_test(id, "guest_ready");
         let path = self.placement_path(id);
         let mut launch: Launch = read_json(&path).map_err(driver_error)?;
+        if launch.fenced || launch.failure.is_some() {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "publish placement readiness",
+            });
+        }
         let ready = crate::unix_millis()?;
         launch.ready_at_ms = Some(ready);
         write_json(&path, &launch).map_err(driver_error)?;
@@ -566,6 +611,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fenced_placement_is_settled_when_its_failure_cannot_be_recorded() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = retained::hold_tests::fixture_driver(directory.path());
+        let id = Uuid::new_v4();
+        let generation = 2;
+        let archive = node.retained_dir.join(id.to_string());
+        let staged = archive.with_extension(SOURCE_SUFFIX);
+        retained::hold_tests::seed_archive(&staged, id);
+        node.fence_placement(id, generation).unwrap();
+
+        node.fail_placement(id, generation, PlacementFailure::DeadlineExceeded)
+            .unwrap();
+
+        assert!(!staged.exists());
+        assert!(matches!(
+            node.retained_status(id).unwrap(),
+            crate::LeaseStatus::Retired { .. }
+        ));
+    }
+
+    #[test]
+    fn terminal_placement_failures_survive_node_restart() {
+        const STATE_DIR: &str = "PP_TEST_PLACEMENT_FAILURE_STATE_DIR";
+        let lease = PlacementLease {
+            generation: 2,
+            boot_id: Uuid::nil(),
+            lease: crate::VmLease {
+                revision: 1,
+                expires_at_ms: u64::MAX,
+            },
+            maximum_expires_at_ms: u64::MAX,
+        };
+        let attempts = [
+            (
+                Uuid::from_u128(1),
+                PlacementFailure::NewerSnapshot(Uuid::from_u128(3)),
+            ),
+            (
+                Uuid::from_u128(2),
+                PlacementFailure::UnreadableSnapshot(Uuid::from_u128(4)),
+            ),
+        ];
+        if let Some(directory) = std::env::var_os(STATE_DIR) {
+            let node = retained::hold_tests::fixture_driver(Path::new(&directory));
+            fs::create_dir_all(node.instances()).unwrap();
+            for (id, _) in attempts {
+                assert!(matches!(
+                    node.prepare_placement(id, lease, false).unwrap(),
+                    PlacementPreparation::New
+                ));
+            }
+            // Exit after settlement for the first refusal and before settlement for the second.
+            let [(first, first_failure), (second, second_failure)] = attempts;
+            node.fail_placement(first, lease.generation, first_failure)
+                .unwrap();
+            node.record_placement_failure(second, lease.generation, second_failure)
+                .unwrap();
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "firecracker::placement::tests::terminal_placement_failures_survive_node_restart",
+            ])
+            .env(STATE_DIR, directory.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let node = retained::hold_tests::fixture_driver(directory.path());
+        for (id, failure) in attempts {
+            let replay = node.prepare_placement(id, lease, false).unwrap();
+            assert!(
+                matches!(replay, PlacementPreparation::Failed(saved) if saved == failure),
+                "placement {id} lost its failure reason {failure:?}"
+            );
+            assert!(node.confirm_hosted_disk_missing(id).unwrap());
+        }
+    }
+
+    #[test]
     fn only_fenced_and_settled_deletes_outside_the_registration_window_are_pruned() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
@@ -575,6 +703,7 @@ mod tests {
             generation: 2,
             boot_id: boot,
             ready_at_ms: None,
+            failure: None,
             fenced: true,
             retryable: false,
             delete_after_us: None,

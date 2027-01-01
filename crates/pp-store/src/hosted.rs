@@ -396,8 +396,9 @@ impl Store {
         &mut self,
         attempt: &Attempt,
         record: &HostedRecord,
+        reason: &str,
     ) -> Result<CreateOutcome, StoreError> {
-        self.publish_hosted_result(attempt, record, Some("placement_interrupted"))
+        self.publish_hosted_result(attempt, record, Some(reason))
     }
 
     fn publish_hosted_result(
@@ -440,6 +441,7 @@ impl Store {
             Some(reason) => CreateOutcome::Failed {
                 attempt: attempt.clone(),
                 reason: reason.into(),
+                message: None,
                 released_at: None,
             },
             None => CreateOutcome::Ready {
@@ -467,6 +469,7 @@ impl Store {
         self.finish_pending_hosted(id, |attempt| CreateOutcome::Failed {
             attempt,
             reason: reason.into(),
+            message: None,
             released_at: Some(released_at),
         })
     }

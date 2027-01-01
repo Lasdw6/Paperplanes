@@ -306,28 +306,62 @@ fn hosted_error_codes_are_listed_in_the_schema() {
     }
 }
 
-/// The saved reason can say more than callers may see: released Pilots refuse a whole
-/// answer with a reason that `hosted-v1` does not list. Runtime 0.1.0-alpha.27 also
-/// saved such reasons.
 fn published(mut outcome: wire::CreateOutcome) -> wire::CreateOutcome {
-    if let wire::CreateOutcome::Failed { reason, .. } = &mut outcome {
-        *reason = published_reason(reason).into();
+    if let wire::CreateOutcome::Failed {
+        reason, message, ..
+    } = &mut outcome
+    {
+        let (code, text) = failure_details(reason);
+        *reason = code.into();
+        *message = Some(text.into());
     }
     outcome
 }
 
-fn published_reason(saved: &str) -> &str {
-    match saved {
-        "readiness_failed" | "creation_failed" | "interrupted_create" | "policy_denied" => saved,
-        "deadline_exceeded" => "readiness_failed",
-        "placement_interrupted" | "deleted_during_placement" => "interrupted_create",
-        // Listed by the contracts for revision-changing restores and for placements.
-        "restore_disk_size_mismatch" => saved,
-        _ if saved.starts_with("newer_snapshot:") || saved.starts_with("unreadable_snapshot:") => {
-            saved
+fn failure_details(saved: &str) -> (&str, &'static str) {
+    let text = match saved {
+        "readiness_failed" => "The sandbox could not start.",
+        "deadline_exceeded" => "The request ran out of time.",
+        "creation_failed" => "The sandbox could not be created.",
+        "policy_denied" => "The server policy refused the request.",
+        "interrupted_create" | "placement_interrupted" | "deleted_during_placement" => {
+            return ("interrupted_create", "The sandbox start was interrupted.");
         }
-        _ => "creation_failed",
-    }
+        "image_unusable" => "The server cannot use this sandbox image.",
+        "backups_disabled" => "State backups are disabled on this server.",
+        "backup_busy" => "The backup service is busy.",
+        "snapshot_not_found" => "The backup could not be found.",
+        "backup_storage_unavailable" => "The server could not reach backup storage.",
+        "restore_disk_write_failed" => "The server could not write the restored disk.",
+        "snapshot_incompatible" => "The backup is incompatible with this sandbox.",
+        "snapshot_damaged" => "The backup is damaged.",
+        "snapshot_limit_exceeded" => "The backup exceeds the server limit.",
+        "restore_disk_size_mismatch" => "The backup does not fit the requested disk.",
+        _ if saved.starts_with("newer_snapshot:") => "A newer backup is available.",
+        _ if saved.starts_with("unreadable_snapshot:") => "The selected backup could not be read.",
+        _ => return ("creation_failed", "The sandbox could not be created."),
+    };
+    (saved, text)
+}
+
+#[test]
+fn a_failed_hosted_start_publishes_its_reason_and_explanation() {
+    let attempt = wire::Attempt {
+        account_id: "test-account".into(),
+        host_id: "test-host".into(),
+        operation_id: "test-operation".into(),
+        attempt_key: "test-attempt".into(),
+    };
+    let answer = serde_json::to_value(published(wire::CreateOutcome::Failed {
+        attempt,
+        reason: pp_api::BackupError::Missing.restore_reason().into(),
+        message: None,
+        released_at: None,
+    }))
+    .unwrap();
+    assert_eq!(answer["state"], "failed");
+    assert_eq!(answer["reason"], "snapshot_not_found");
+    assert_eq!(answer["message"], "The backup could not be found.");
 }
 
 #[test]
@@ -349,9 +383,20 @@ fn create_answers_only_have_reasons_that_the_schema_lists() {
         "deleted_during_placement",
         "placement_interrupted",
         "a_later_reason",
+        "image_unusable",
+        "backups_disabled",
+        "backup_busy",
+        "snapshot_not_found",
+        "backup_storage_unavailable",
+        "restore_disk_write_failed",
+        "snapshot_incompatible",
+        "snapshot_damaged",
+        "snapshot_limit_exceeded",
+        "restore_disk_size_mismatch",
     ] {
-        let failed = &schema["$defs"]["Failed"]["properties"]["reason"];
-        let reason = published_reason(saved);
+        let failed = &schema["$defs"]["Failed"]["properties"]["reason"]["oneOf"][0];
+        let (reason, text) = failure_details(saved);
+        assert!(!text.is_empty());
         assert!(listed(failed, reason), "{saved}: {reason}");
     }
     let types: serde_json::Value = serde_json::from_str(include_str!(
@@ -360,7 +405,7 @@ fn create_answers_only_have_reasons_that_the_schema_lists() {
     .unwrap();
     assert_eq!(
         types["$defs"]["RestoreDiskSizeMismatchOutcome"]["properties"]["reason"]["const"],
-        published_reason("restore_disk_size_mismatch")
+        failure_details("restore_disk_size_mismatch").0
     );
     use wire::RejectionReason::*;
     for reason in [

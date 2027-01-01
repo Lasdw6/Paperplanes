@@ -229,6 +229,8 @@ pub enum CreateOutcome {
         attempt: Attempt,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         released_at: Option<String>,
     },
     #[serde(rename = "unknown")]

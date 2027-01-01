@@ -288,6 +288,10 @@ pub(crate) enum NodeReply {
         wake_reserve_slots: Option<u32>,
         untracked_jails: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sandbox_record_issues: Vec<pp_api::SandboxRecordIssue>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unused_pool_vms: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reattached_paused: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
@@ -308,6 +312,8 @@ pub(crate) enum NodeReply {
     RestoreDiskSizeMismatch,
     PlacementStopped {
         retained: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     PlacementNewerSnapshot {
         snapshot_id: Uuid,
@@ -336,6 +342,7 @@ pub(crate) enum NodeReply {
     ImageUnchecked,
     ImageUnusable,
     RestoreNotStarted,
+    RegistrationExpired,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -1062,9 +1069,7 @@ async fn handle_node(
         {
             let now = create_clock_us();
             if *register_by_us <= now || *register_by_us > now + REQUEST_WINDOW_US {
-                return Ok(Json(Envelope::new(NodeReply::Backup(
-                    backup::Reply::Error(BackupError::Unavailable),
-                ))));
+                return Ok(Json(Envelope::new(NodeReply::RegistrationExpired)));
             }
         }
         match ClaimGuard::register(&state.creates, *id, *expires_at_us, window) {
@@ -1219,13 +1224,10 @@ async fn handle_node(
             {
                 reply_for(Err(error))
             }
-            NodeRequest::RestoreDisk {
-                lease: Some(_),
-                profile,
-                ..
-            } if let Ok(config) = machine_config(vmm, &profile)
-                && let image = wait_for_image(vmm, &config, check)
-                && !matches!(image, Ok(true)) =>
+            NodeRequest::RestoreDisk { lease, profile, .. }
+                if let Ok(config) = machine_config(vmm, &profile)
+                    && let image = wait_for_image(vmm, &config, lease.is_some(), check)
+                    && !matches!(image, Ok(true)) =>
             {
                 reply_for(image.map(|_| NodeReply::ImageUnchecked))
             }
@@ -1313,6 +1315,7 @@ async fn handle_node(
 fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
     match result {
         Ok(reply) => reply,
+        Err(VmmError::ImageUnusable) => NodeReply::ImageUnusable,
         Err(VmmError::GuestUnavailable) => NodeReply::GuestUnavailable,
         Err(VmmError::GuestBusy) => NodeReply::GuestBusy,
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
@@ -1523,6 +1526,8 @@ pub(crate) fn apply(
                 sleeping: inventory.sleeping,
                 wake_reserve_slots: vmm.wake_reserve_slots(),
                 untracked_jails: vmm.untracked_jails()?,
+                sandbox_record_issues: vmm.sandbox_record_issues(),
+                unused_pool_vms: vmm.unused_pool_vms()?,
                 reattached_paused: vmm.reattached_paused()?,
                 warm_pools: vmm.warm_pool_health(),
                 backup: None,
@@ -1561,20 +1566,8 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
-            if lease_seconds.is_some() {
-                if !wait_for_image(vmm, &config, check)? {
-                    return Ok(NodeReply::ImageUnchecked);
-                }
-            } else {
-                // Nobody repeats this create, so it may wait for the whole check.
-                let end = Instant::now() + check.limit(NODE_REQUEST_TIMEOUT)?;
-                match wait_for_image_until(vmm, &config, check, end) {
-                    ImageCheck::Ready => {}
-                    ImageCheck::Checking => return Ok(NodeReply::ImageUnchecked),
-                    ImageCheck::Failed | ImageCheck::TimedOut => {
-                        return Ok(NodeReply::ImageUnusable);
-                    }
-                }
+            if !wait_for_image(vmm, &config, lease_seconds.is_some(), check)? {
+                return Ok(NodeReply::ImageUnchecked);
             }
             let started = match profile.start {
                 StartMode::Cold => {
@@ -1718,13 +1711,16 @@ fn start_placement(
             pp_vmm::PlacementPreparation::Ready(ready_at_ms) => {
                 return Ok(NodeReply::HostedReady { ready_at_ms });
             }
-            pp_vmm::PlacementPreparation::Stopped => return placement_stopped(vmm, id),
+            pp_vmm::PlacementPreparation::Stopped => return placement_stopped(vmm, id, None),
+            pp_vmm::PlacementPreparation::Failed(failure) => {
+                return placement_stopped(vmm, id, Some(failure));
+            }
             pp_vmm::PlacementPreparation::New => {}
         }
         let launch = (|| -> Result<(), backup::RestoreError> {
             // A failed placement uses up its generation. Nothing happened yet, so the
             // same order can come again.
-            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, check)? {
+            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, true, check)? {
                 return Err(BackupError::Busy.into());
             }
             match source {
@@ -1773,27 +1769,24 @@ fn start_placement(
         if let Err(error) = &launch {
             tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");
         }
-        vmm.finish_placement(id, false)?;
-        let stopped = placement_stopped(vmm, id)?;
-        if let (
-            Err(backup::RestoreError::NewerPlacementSnapshot(snapshot_id)),
-            NodeReply::PlacementStopped { retained: false },
-        ) = (&launch, &stopped)
-        {
-            return Ok(NodeReply::PlacementNewerSnapshot {
-                snapshot_id: *snapshot_id,
-            });
-        }
-        if let (
-            Err(backup::RestoreError::UnreadablePlacementSnapshot(snapshot_id)),
-            NodeReply::PlacementStopped { retained: false },
-        ) = (&launch, &stopped)
-        {
-            return Ok(NodeReply::PlacementUnreadableSnapshot {
-                snapshot_id: *snapshot_id,
-            });
-        }
-        Ok(stopped)
+        use backup::RestoreError;
+        use pp_vmm::PlacementFailure;
+        let failure = match launch {
+            Ok(()) => PlacementFailure::DeadlineExceeded,
+            Err(RestoreError::NotStarted) => PlacementFailure::Backup(BackupError::Busy),
+            Err(RestoreError::Backup(error)) => PlacementFailure::Backup(error),
+            Err(RestoreError::DiskSizeMismatch) => PlacementFailure::DiskSizeMismatch,
+            Err(RestoreError::Driver(VmmError::ImageNotInstalled(_) | VmmError::ImageUnusable)) => {
+                PlacementFailure::ImageUnusable
+            }
+            Err(RestoreError::NewerPlacementSnapshot(id)) => PlacementFailure::NewerSnapshot(id),
+            Err(RestoreError::UnreadablePlacementSnapshot(id)) => {
+                PlacementFailure::UnreadableSnapshot(id)
+            }
+            Err(RestoreError::Driver(_)) => PlacementFailure::ReadinessFailed,
+        };
+        vmm.fail_placement(id, lease.generation, failure)?;
+        placement_stopped(vmm, id, Some(failure))
     })();
     reply_for(result)
 }
@@ -1804,18 +1797,21 @@ fn start_placement(
 fn wait_for_image(
     vmm: &dyn Vmm,
     config: &MachineConfig,
+    hosted: bool,
     check: CreateCheck<'_>,
 ) -> Result<bool, VmmError> {
-    let end = Instant::now()
-        + check
+    let wait = if hosted {
+        check
             .limit(IMAGE_CHECK_WAIT)
-            .map_or(Duration::ZERO, |left| left / 2);
-    match wait_for_image_until(vmm, config, check, end) {
+            .map_or(Duration::ZERO, |left| left / 2)
+    } else {
+        // A standalone request has no hosted retry loop.
+        check.limit(NODE_REQUEST_TIMEOUT)?
+    };
+    match wait_for_image_until(vmm, config, check, Instant::now() + wait) {
         ImageCheck::Ready => Ok(true),
         ImageCheck::Checking => Ok(false),
-        ImageCheck::Failed | ImageCheck::TimedOut => {
-            Err(driver_error("the server cannot use its sandbox image"))
-        }
+        ImageCheck::Failed | ImageCheck::TimedOut => Err(VmmError::ImageUnusable),
     }
 }
 
@@ -1835,7 +1831,12 @@ fn wait_for_image_until(
     }
 }
 
-fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {
+fn placement_stopped(
+    vmm: &dyn Vmm,
+    id: Uuid,
+    failure: Option<pp_vmm::PlacementFailure>,
+) -> Result<NodeReply, VmmError> {
+    use pp_vmm::PlacementFailure::*;
     let retained = match vmm.hosted_lease_status(id)? {
         LeaseStatus::Retired { .. } => true,
         LeaseStatus::Missing if vmm.confirm_hosted_disk_missing(id)? => false,
@@ -1846,7 +1847,23 @@ fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {
             });
         }
     };
-    Ok(NodeReply::PlacementStopped { retained })
+    let reason = match failure {
+        None => None,
+        Some(NewerSnapshot(snapshot_id)) if !retained => {
+            return Ok(NodeReply::PlacementNewerSnapshot { snapshot_id });
+        }
+        Some(UnreadableSnapshot(snapshot_id)) if !retained => {
+            return Ok(NodeReply::PlacementUnreadableSnapshot { snapshot_id });
+        }
+        Some(NewerSnapshot(snapshot_id)) => Some(format!("newer_snapshot:{snapshot_id}")),
+        Some(UnreadableSnapshot(snapshot_id)) => Some(format!("unreadable_snapshot:{snapshot_id}")),
+        Some(Backup(error)) => Some(error.restore_reason().into()),
+        Some(DiskSizeMismatch) => Some("restore_disk_size_mismatch".into()),
+        Some(ImageUnusable) => Some("image_unusable".into()),
+        Some(ReadinessFailed) => Some("readiness_failed".into()),
+        Some(DeadlineExceeded) => Some("deadline_exceeded".into()),
+    };
+    Ok(NodeReply::PlacementStopped { retained, reason })
 }
 
 pub(crate) fn machine_config(vmm: &dyn Vmm, profile: &Profile) -> Result<MachineConfig, VmmError> {

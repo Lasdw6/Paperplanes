@@ -84,7 +84,7 @@ fn free_disk_room_leaves_out_the_reserve_and_kept_disks_are_counted() {
 }
 
 pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
-    fs::create_dir(path.join("retained")).unwrap();
+    fs::create_dir_all(path.join("retained")).unwrap();
     let disk_budget = DiskBudget {
         bandwidth_mib_per_sec: NonZeroU32::MIN,
         read_mib_per_sec: None,
@@ -119,6 +119,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
         retained_dir: path.join("retained"),
         retained: Mutex::new(()),
         retained_disk_mib: Arc::new(AtomicU64::new(1)),
+        sandbox_record_issues: Vec::new(),
         network_setups: NetworkSetups::new(NonZeroUsize::MIN),
         network_pool: NetworkPool::new(Arc::clone(&host_network), 1, UID_BASE),
         host_network,
@@ -465,26 +466,103 @@ fn held_template_delete_never_falls_through_to_archive_removal() {
 }
 
 #[test]
-fn node_startup_recovers_after_the_damaged_archive_is_moved_aside() {
+fn damaged_archive_does_not_hide_a_healthy_disk() {
     let root = tempfile::tempdir().unwrap();
     let retained = root.path().join("retained");
-    let quarantine = root.path().join("retained-recovery");
-    fs::create_dir(&quarantine).unwrap();
-    let damaged = retained.join(Uuid::new_v4().to_string());
-    fs::create_dir_all(&damaged).unwrap();
+    let id = Uuid::new_v4();
+    let damaged = retained.join(id.to_string());
+    let disk = damaged.join("root").join(rootfs::UPPER);
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
     fs::write(damaged.join(MARKER), b"corrupt").unwrap();
+    fs::write(&disk, DISK).unwrap();
     let good = Uuid::new_v4();
     let good_archive = retained.join(good.to_string());
     seed_archive(&good_archive, good);
-    assert!(recover_retained(root.path(), &retained, Uuid::nil(), &[]).is_err());
-    let moved = quarantine.join(damaged.file_name().unwrap());
-    fs::rename(&damaged, &moved).unwrap();
+    for _ in 0..2 {
+        let mut issues = Vec::new();
+        assert_eq!(
+            recover_retained(root.path(), &retained, Uuid::nil(), &[], &mut issues).unwrap(),
+            1
+        );
+        assert_eq!(
+            issues,
+            [pp_api::SandboxRecordIssue {
+                sandbox_id: id,
+                instance_id: None,
+                problem: pp_api::SandboxRecordProblem::UnreadableRecord,
+                disk_mib: Some(1),
+            }]
+        );
+        assert_eq!(fs::read(damaged.join(MARKER)).unwrap(), b"corrupt");
+        assert_eq!(fs::read(&disk).unwrap(), DISK);
+        assert_eq!(fs::read(good_archive.join("disk")).unwrap(), DISK);
+    }
+}
+
+fn kept_jail(driver: &Firecracker, sandbox: Uuid) -> (Uuid, PathBuf) {
+    let instance = Uuid::new_v4();
+    let jail = driver.instances().join(instance.to_string());
+    let disk = jail.join("root").join(rootfs::UPPER);
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, DISK).unwrap();
+    fs::write(jail.join("vm.json"), b"corrupt").unwrap();
+    write_json(&jail.join(record_recovery::OWNER), &sandbox).unwrap();
+    (instance, disk)
+}
+
+#[test]
+fn a_kept_disk_is_never_reported_missing_or_released() {
+    let root = tempfile::tempdir().unwrap();
+    let mut driver = fixture_driver(root.path());
+    let sandbox = Uuid::new_v4();
+    let (instance, disk) = kept_jail(&driver, sandbox);
+    driver.sandbox_record_issues =
+        record_recovery::scan_jails(&driver.instances(), root.path()).unwrap();
+    assert_eq!(driver.sandbox_record_issues.len(), 1);
+    assert_eq!(driver.sandbox_record_issues[0].sandbox_id, sandbox);
+    assert_eq!(driver.sandbox_record_issues[0].instance_id, Some(instance));
     assert_eq!(
-        recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
-        1
+        driver.hosted_lease_status(sandbox).unwrap(),
+        crate::LeaseStatus::Quarantined { expired: false }
     );
-    assert_eq!(fs::read(moved.join(MARKER)).unwrap(), b"corrupt");
-    assert_eq!(fs::read(good_archive.join("disk")).unwrap(), DISK);
+    assert!(!driver.release_hosted_disk(sandbox).unwrap());
+    assert!(!driver.confirm_hosted_disk_missing(sandbox).unwrap());
+    assert!(driver.delete(sandbox).is_err());
+    assert_eq!(fs::read(disk).unwrap(), DISK);
+}
+
+#[test]
+fn a_kept_disk_with_a_known_owner_does_not_stop_other_restores() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    let sandbox = Uuid::new_v4();
+    let (_, disk) = kept_jail(&driver, sandbox);
+    let jail = disk.parent().unwrap().parent().unwrap();
+    fs::write(jail.join(MARKER), b"corrupt").unwrap();
+    assert!(driver.confirm_hosted_disk_missing(sandbox).is_err());
+    assert!(driver.confirm_hosted_disk_missing(Uuid::new_v4()).unwrap());
+    // Without any record of its owner, this disk could belong to anyone.
+    fs::remove_file(jail.join(record_recovery::OWNER)).unwrap();
+    assert!(driver.confirm_hosted_disk_missing(Uuid::new_v4()).is_err());
+}
+
+#[test]
+fn only_a_failed_pool_cleanup_is_offered_for_another_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    let (pool, directory) = insert_vm(&driver, true, false);
+    assert!(driver.unused_pool_vms().unwrap().is_empty());
+    fs::remove_dir(&directory).unwrap();
+    fs::write(&directory, b"").unwrap();
+    assert!(driver.delete(pool).is_err());
+    let (sandbox, blocked) = insert_vm(&driver, false, false);
+    fs::remove_dir(&blocked).unwrap();
+    fs::write(&blocked, b"").unwrap();
+    assert!(driver.delete(sandbox).is_err());
+    assert_eq!(driver.unused_pool_vms().unwrap(), [pool]);
+    fs::remove_file(directory.with_extension("deleting")).unwrap();
+    driver.delete(pool).unwrap();
+    assert!(driver.unused_pool_vms().unwrap().is_empty());
 }
 
 #[test]
