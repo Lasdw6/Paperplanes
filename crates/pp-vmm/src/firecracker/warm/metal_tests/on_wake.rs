@@ -38,7 +38,7 @@ fn on_wake_runs_after_memory_and_disk_wakes() {
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     vmm.set_on_wake(id, shell(RECORD, 10_000, 5_000)).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.sandbox_power(id).unwrap().on_wake.is_none());
     assert!(vmm.wake(id, false).unwrap());
     // The first request sees what the command did.
@@ -54,7 +54,7 @@ fn on_wake_runs_after_memory_and_disk_wakes() {
 
     let short = pp_profile::SleepPolicy {
         max_sleep_seconds: NonZeroU32::MIN,
-        ..sleep_policy()
+        ..background_sleep_policy()
     };
     sleep_when_ready(&vmm, id, short);
     thread::sleep(Duration::from_millis(1_500));
@@ -65,7 +65,7 @@ fn on_wake_runs_after_memory_and_disk_wakes() {
 
     // A sandbox without a command keeps no result from an earlier one.
     vmm.set_on_wake(id, None).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.wake(id, false).unwrap());
     assert!(vmm.sandbox_power(id).unwrap().on_wake.is_none());
     assert_eq!(wakes(&vmm, id), "memory 1\ndisk 2\n");
@@ -82,7 +82,7 @@ fn on_wake_limits_the_wait_and_reports_failures() {
 
     vmm.set_on_wake(id, shell("sleep 6; echo done", 20_000, 500))
         .unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.wake(id, false).unwrap());
     let woke = Instant::now();
     assert_eq!(exec(&vmm, id, "echo served"), "served\n");
@@ -92,14 +92,20 @@ fn on_wake_limits_the_wait_and_reports_failures() {
     // The command is a running command, so the sandbox stays awake.
     assert!(vmm.sandbox_activity(id).unwrap().guest_operations > 0);
     assert!(matches!(
-        vmm.park(id, sleep_policy(), None, crate::create_clock_us(), None),
+        vmm.park(
+            id,
+            background_sleep_policy(),
+            None,
+            crate::create_clock_us(),
+            None
+        ),
         Err(VmmError::SleepBusy)
     ));
     assert_eq!(finished(&vmm, id).stdout, "done\n");
 
     vmm.set_on_wake(id, shell("echo broken >&2; exit 3", 5_000, 5_000))
         .unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.wake(id, false).unwrap());
     let failed = finished(&vmm, id);
     assert_eq!(
@@ -108,7 +114,7 @@ fn on_wake_limits_the_wait_and_reports_failures() {
     );
 
     vmm.set_on_wake(id, shell("sleep 60", 1_000, 0)).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.wake(id, false).unwrap());
     assert_eq!(finished(&vmm, id).status, OnWakeStatus::TimedOut);
 
@@ -118,7 +124,7 @@ fn on_wake_limits_the_wait_and_reports_failures() {
         wait_ms: 5_000,
     };
     vmm.set_on_wake(id, Some(missing)).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.wake(id, false).unwrap());
     assert_eq!(finished(&vmm, id).status, OnWakeStatus::Failed);
     exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
@@ -137,7 +143,7 @@ fn on_wake_runs_at_most_once_when_the_node_dies() {
         let _reaper = vmm.start_exit_reaper().unwrap();
         setup_sleep_guest(&vmm, id);
         vmm.set_on_wake(id, shell(RECORD, 10_000, 5_000)).unwrap();
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         vmm.wake(id, false).unwrap();
         thread::sleep(Duration::from_secs(20));
         panic!("fault was not reached");
@@ -173,7 +179,7 @@ fn on_wake_runs_at_most_once_when_the_node_dies() {
         let _reaper = vmm.start_exit_reaper().unwrap();
         // The next wake runs it as usual.
         vmm.set_on_wake(id, shell(RECORD, 10_000, 5_000)).unwrap();
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         assert!(vmm.wake(id, false).unwrap());
         assert_eq!(wakes(&vmm, id), "memory 1\n".repeat(ran + 1), "{point}");
         vmm.delete(id).unwrap();

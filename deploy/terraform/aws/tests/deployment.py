@@ -437,6 +437,25 @@ def check_public_certificate():
         assert not commands.certificate_exists("us-east-2", arn)
 
 
+def check_s3_gateway_price():
+    def price(*endpoints):
+        return commands.costs({"variables": {"deployment": {"value": {
+            "name": "fixture", "account_id": "123456789012", "region": "us-east-2",
+            "endpoint": {"mode": "private", "hostname": "runtime.example.test"}}}},
+            "resource_changes": [{"mode": "managed", "type": kind, "address": f"module.host.{kind}.fixture[{index}]",
+                                  "change": {"actions": ["create"], "after": after}}
+                                 for index, (kind, after) in enumerate(
+                                     [("aws_nat_gateway", {}), *(("aws_vpc_endpoint", endpoint) for endpoint in endpoints)])]},
+        )["monthly_base_estimate_usd"]["on_demand"]
+
+    s3 = {"vpc_endpoint_type": "Gateway", "service_name": "com.amazonaws.us-east-2.s3"}
+    assert price() > 0 and price(s3) == price()
+    for other in ({**s3, "vpc_endpoint_type": "Interface"}, {**s3, "service_name": "com.amazonaws.us-east-2.dynamodb"},
+                  {**s3, "service_name": "com.amazonaws.us-west-2.s3"}, {"vpc_endpoint_type": "Gateway"}, {}):
+        assert price(other) is None, other
+        assert price(s3, other) is None, other
+
+
 def check_native_locking(case):
     deployment = deepcopy(case)
     deployment["state"].pop("dynamodb_table")
@@ -502,6 +521,7 @@ if __name__ == "__main__":
                                   "elasticloadbalancing:AddTags"):
                     assert tags["aws:ResourceTag/PaperplanesDeployment"] == public["name"]
     check_private_zone()
+    check_s3_gateway_price()
     check_public_certificate()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))

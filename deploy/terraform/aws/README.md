@@ -4,12 +4,11 @@ For automated deployments, use the [versioned Terraform contract for Pilot](PILO
 
 ## Release notes
 
-Upgrading an existing standalone deployment to the module with hardware-scaled
-capacity changes the runtime host's EC2 user data. Terraform replaces the
-instance because `user_data_replace_on_change` is enabled. Its sandbox EBS
-volume is set to delete on termination. Review the replacement in the saved
-plan and back up any sandbox data you need before applying. Guided setup uses
-immutable module pins for existing installations.
+EC2 user data sets up a server at first boot. Terraform keeps the running server
+when the module or most first-boot settings change. Changing manual sandbox
+internet or moving to or from the managed switch requires replacement. Review
+a replacement plan before applying it. Applying the plan deletes the server's
+sandbox EBS volume and every sandbox on it.
 
 Follow the [AWS hosted runtime guide](../../../docs/aws-hosted.md) from account
 setup through enrollment and sandbox creation. The [root configuration](root)
