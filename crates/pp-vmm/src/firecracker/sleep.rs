@@ -5097,7 +5097,12 @@ impl Firecracker {
                 _ => self.give_up_save(vm, &mut journal).map_err(driver_error)?,
             }
         }
-        if journal.phase == Phase::Asleep && crate::unix_millis()? >= journal.asleep_until_ms {
+        // A sandbox that is only in the backup storage still has to come back. Its
+        // return leaves expired memory out and brings only the disk.
+        if journal.phase == Phase::Asleep
+            && journal.away.is_none()
+            && crate::unix_millis()? >= journal.asleep_until_ms
+        {
             self.fail_sleep(vm, &mut journal, RemoveCheckpoint::Authorized)
                 .map_err(driver_error)?;
         }
