@@ -216,6 +216,11 @@ impl Firecracker {
         if retained {
             self.verify_no_placement_jail(id)?;
         }
+        // An expired order cannot begin a launch. A durable intent would
+        // make another request look like an interrupted launch.
+        if crate::unix_millis()? >= order.lease.expires_at_ms {
+            return Ok(PlacementPreparation::Stopped);
+        }
         write_json(
             &path,
             &Launch {
@@ -230,9 +235,6 @@ impl Firecracker {
         .map_err(driver_error)?;
         #[cfg(test)]
         pause_placement_test(id, "intent");
-        if crate::unix_millis()? >= order.lease.expires_at_ms {
-            return Ok(PlacementPreparation::Stopped);
-        }
         Ok(PlacementPreparation::New)
     }
 
