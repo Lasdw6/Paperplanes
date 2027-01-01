@@ -267,7 +267,19 @@ fn a_slow_save_of_another_sandbox_delays_a_large_one_only_for_a_while() {
         .lock()
         .unwrap()
         .failed(3088, Some(20), now);
+    let saved = |own_limit, seconds| {
+        node.sleep_writer.lock().unwrap().saved(
+            own_limit,
+            100,
+            1040,
+            Duration::from_secs(seconds),
+            1.0,
+            Instant::now(),
+        );
+    };
     for _ in 0..3 {
+        // A sandbox that may only write 80 MiB/s does not show what the disk can do.
+        saved(80, 13);
         let (result, _) = automatic(&node, id);
         assert!(
             has_refusal(&result, IdleSleepRefusal::DiskSlow),
@@ -276,14 +288,7 @@ fn a_slow_save_of_another_sandbox_delays_a_large_one_only_for_a_while() {
         assert_clean_after_refusal(&node, id, &vm);
     }
     // A large save of another sandbox at full speed ends it early.
-    node.sleep_writer.lock().unwrap().saved(
-        100,
-        100,
-        1040,
-        Duration::from_secs(11),
-        1.0,
-        Instant::now(),
-    );
+    saved(100, 11);
     let (result, capture) = automatic(&node, id);
     result.unwrap();
     assert_eq!(capture, Some(Capture::Copy));

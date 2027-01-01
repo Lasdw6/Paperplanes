@@ -434,6 +434,7 @@ which capture starts. A save on a slower disk can use all the time that the leas
 and the 120 second pause limit leave. After a repeat sleep runs out of time, that
 VM uses full captures until a sleep succeeds or 15 minutes pass. A save that ran
 out of time also lowers the expected speed, to what it wrote in that time or less.
+That lasts 15 minutes, or until a large save shows that the disk is faster again.
 
 Until a save has been measured, the runtime assumes 125 MiB/s. That can make it
 refuse every automatic sleep of a large guest. If you configured a higher limit for

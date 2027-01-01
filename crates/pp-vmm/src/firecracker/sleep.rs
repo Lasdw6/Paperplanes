@@ -55,6 +55,12 @@ struct SaveRate {
     image_mib: u64,
 }
 
+impl SaveRate {
+    fn is_recent(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) <= SAVE_RATE_MAX_AGE
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct SaveRates {
     recent: VecDeque<SaveRate>,
@@ -118,21 +124,25 @@ impl SaveRates {
         at: Instant,
     ) {
         let speed = Self::speed(mib, elapsed, sequential);
-        if Self::shows_volume(own_limit, volume_limit, Some(speed)) {
-            self.record(mib, elapsed, sequential, at);
+        if !Self::shows_volume(own_limit, volume_limit, Some(speed)) {
+            return;
         }
-        // A large save at almost full speed shows that a slow time is over.
-        let full = u64::from(volume_limit).min(INITIAL_SAVE_MIB_PER_SEC);
-        if mib >= MIN_SAVE_SAMPLE_MIB && speed >= full * 3 / 4 {
-            self.failure = None;
+        self.record(mib, elapsed, sequential, at);
+        // A large save at a normal speed ends a slow time. Saves by copy only look
+        // at the failure, so it keeps the speed that the volume has shown.
+        let normal = u64::from(volume_limit).min(INITIAL_SAVE_MIB_PER_SEC);
+        if mib >= MIN_SAVE_SAMPLE_MIB
+            && speed >= normal * 3 / 4
+            && let Some(failure) = &mut self.failure
+        {
+            failure.mib_per_sec = failure.mib_per_sec.max(speed);
         }
     }
 
     // What to expect once recent slow saves are forgotten. None if there are none.
     fn after_slow_time(&self, now: Instant) -> Option<Self> {
         let keep = |sample: &SaveRate| {
-            sample.mib_per_sec >= INITIAL_SAVE_MIB_PER_SEC
-                || now.saturating_duration_since(sample.at) > SAVE_RATE_MAX_AGE
+            sample.mib_per_sec >= INITIAL_SAVE_MIB_PER_SEC || !sample.is_recent(now)
         };
         if self.recent.iter().chain(&self.failure).all(keep) {
             return None;
@@ -163,12 +173,13 @@ impl SaveRates {
     }
 
     // The slowest of the last large saves, however long ago. A save that ran out
-    // of time counts until a later large one succeeds.
-    fn slowest_large(&self) -> u64 {
+    // of time counts only while it is recent, or until a later large one succeeds.
+    fn slowest_large(&self, now: Instant) -> u64 {
         let last = self.large.back().map(|sample| sample.at);
+        let failure = self.failure.iter();
         self.large
             .iter()
-            .chain(self.failure.iter().filter(|sample| last < Some(sample.at)))
+            .chain(failure.filter(|sample| sample.is_recent(now) && last < Some(sample.at)))
             .map(|sample| sample.mib_per_sec)
             .min()
             .unwrap_or(u64::MAX)
@@ -178,7 +189,7 @@ impl SaveRates {
     // ever raises it, and never above what a real save has shown.
     fn unknown_rate(&self, now: Instant) -> u64 {
         self.measured(now)
-            .map_or(0, |speed| speed.min(self.slowest_large()))
+            .map_or(0, |speed| speed.min(self.slowest_large(now)))
             .max(INITIAL_SAVE_MIB_PER_SEC)
     }
 
@@ -188,7 +199,7 @@ impl SaveRates {
     // the measurement would prove nothing.
     fn worth_measuring(&self, limit: Option<NonZeroU32>, image_mib: u64, now: Instant) -> bool {
         limit.is_some_and(|limit| u64::from(limit.get()) > INITIAL_SAVE_MIB_PER_SEC)
-            && self.slowest_large() > INITIAL_SAVE_MIB_PER_SEC
+            && self.slowest_large(now) > INITIAL_SAVE_MIB_PER_SEC
             && self.rate(image_mib, now) >= INITIAL_SAVE_MIB_PER_SEC
             && self
                 .measuring_since
@@ -196,8 +207,7 @@ impl SaveRates {
     }
 
     pub(super) fn rate(&self, image_mib: u64, now: Instant) -> u64 {
-        let fresh =
-            |sample: &&SaveRate| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE;
+        let fresh = |sample: &&SaveRate| sample.is_recent(now);
         let recent = self.recent.iter().filter(fresh);
         let largest = recent
             .clone()
@@ -223,7 +233,7 @@ impl SaveRates {
     fn slowed(&self, limit: u32, now: Instant) -> u32 {
         self.failure
             .as_ref()
-            .filter(|sample| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE)
+            .filter(|sample| sample.is_recent(now))
             .map_or(limit, |sample| {
                 limit.min(sample.mib_per_sec.try_into().unwrap_or(u32::MAX))
             })
@@ -246,7 +256,7 @@ impl SaveRates {
         self.recent
             .iter()
             .chain(&self.failure)
-            .filter(|sample| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE)
+            .filter(|sample| sample.is_recent(now))
             .map(|sample| limit / sample.mib_per_sec as f64)
             .fold(1.0, f64::max)
     }
@@ -5771,8 +5781,46 @@ mod tests {
         rates.saved(100, 100, 300, 3 * second, 1.0, now);
         rates.saved(100, 100, 1040, 20 * second, 1.0, now);
         assert_eq!(rates.slowed(100, now), 20);
-        rates.saved(100, 100, 1040, 11 * second, 1.0, now);
+        rates.saved(100, 100, 1040, 10 * second, 1.0, now);
         assert_eq!(rates.slowed(100, now), 100);
+    }
+
+    #[test]
+    fn only_a_save_that_shows_the_volume_ends_a_slow_time() {
+        let now = Instant::now();
+        let took = |speed: u64| Duration::from_millis(1040 * 1000 / speed);
+        let mut rates = SaveRates::default();
+        rates.failed(3088, Some(20), now);
+        // At the limit of its own sandbox, on a volume that should do 500 MiB/s.
+        rates.saved(100, 500, 1040, took(100), 1.0, now);
+        assert_eq!((rates.slowed(500, now), rates.rate(3088, now)), (20, 20));
+        // The volume itself does 100 MiB/s, so nobody may count on 500 yet.
+        rates.saved(500, 500, 1040, took(100), 1.0, now);
+        assert_eq!((rates.slowed(500, now), rates.rate(3088, now)), (100, 100));
+        rates.saved(500, 500, 1040, took(400), 1.0, now);
+        assert_eq!(rates.slowed(500, now), 400);
+    }
+
+    #[test]
+    fn a_save_that_ran_out_of_time_is_forgotten_as_predicted() {
+        let now = Instant::now();
+        let passed = now + SAVE_RATE_MAX_AGE + Duration::from_secs(1);
+        let mut rates = SaveRates {
+            measured: Some((now, 500)),
+            ..SaveRates::default()
+        };
+        rates.failed(3088, Some(20), now);
+        assert!(idle_abort_budget(3088, 500, &rates, now) > IDLE_ABORT_LIMIT);
+        let later = rates.after_slow_time(now).unwrap();
+        let predicted = idle_abort_budget(3088, 500, &later, now);
+        assert!(predicted <= IDLE_ABORT_LIMIT);
+        // Once the time has passed, the real plan is the predicted one.
+        assert_eq!(idle_abort_budget(3088, 500, &rates, passed), predicted);
+        // Without a measurement, the disk may be measured again.
+        rates.measured = None;
+        let known = NonZeroU32::new(500);
+        assert!(!rates.worth_measuring(known, 3088, now));
+        assert!(rates.worth_measuring(known, 3088, passed));
     }
 
     #[test]
@@ -5984,21 +6032,17 @@ mod tests {
         let now = Instant::now();
         let known = NonZeroU32::new(500);
         let later = now + 2 * DISK_SPEED_MAX_AGE;
-        let mut slow = SaveRates::default();
-        slow.record(1_650, Duration::from_secs(15), 1.0, now);
-        let mut failed = SaveRates::default();
-        failed.failed(1_650, Some(40), now);
-        for mut rates in [slow, failed] {
-            assert!(!rates.worth_measuring(known, 1_650, later));
-            rates.measured = Some((later, 500));
-            assert_eq!(rates.rate(1_650, later), 125);
-            // The last eight large saves decide.
-            for _ in 0..SAVE_RATE_SAMPLES {
-                rates.record(1_650, Duration::from_secs(4), 1.0, later);
-            }
-            assert!(rates.worth_measuring(known, 1_650, later));
-            assert_eq!(rates.rate(4_000, later), 412);
+        let mut rates = SaveRates::default();
+        rates.record(1_650, Duration::from_secs(15), 1.0, now);
+        assert!(!rates.worth_measuring(known, 1_650, later));
+        rates.measured = Some((later, 500));
+        assert_eq!(rates.rate(1_650, later), 125);
+        // The last eight large saves decide.
+        for _ in 0..SAVE_RATE_SAMPLES {
+            rates.record(1_650, Duration::from_secs(4), 1.0, later);
         }
+        assert!(rates.worth_measuring(known, 1_650, later));
+        assert_eq!(rates.rate(4_000, later), 412);
     }
 
     #[test]
