@@ -178,6 +178,12 @@ def usd(value):
     return None if value is None else float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
+def free_s3_gateway(endpoint, region):
+    # Other endpoints can have an hourly price, so they stay unknown.
+    return (endpoint.get("vpc_endpoint_type") == "Gateway"
+            and endpoint.get("service_name") == f"com.amazonaws.{region}.s3")
+
+
 def costs(plan):
     deployment = plan["variables"]["deployment"]["value"]
     rates = PRICES["regions"].get(deployment["region"], {})
@@ -250,7 +256,7 @@ def costs(plan):
         elif kind in by_type:
             price = rate(*by_type[kind])
             add(address, kind, actions, price, price)
-        elif kind in NO_BASE_CHARGE:
+        elif kind in NO_BASE_CHARGE or kind == "aws_vpc_endpoint" and free_s3_gateway(change["after"], deployment["region"]):
             add(address, kind, actions, Decimal(0), Decimal(0))
         else:
             add(address, kind, actions, None, None)
