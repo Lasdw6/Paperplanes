@@ -255,6 +255,44 @@ fn without_the_switch_a_large_clone_is_still_refused() {
     node.delete(id).unwrap();
 }
 
+// A save of another sandbox ran out of time a moment ago.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_slow_save_of_another_sandbox_delays_a_large_one_only_for_a_while() {
+    let fixture = Fixture::from_env();
+    let node = fixture_node(&fixture, 100, true);
+    let (id, vm) = sandbox(&node, 3072, true);
+    let now = Instant::now();
+    node.sleep_writer
+        .lock()
+        .unwrap()
+        .failed(3088, Some(20), now);
+    for _ in 0..3 {
+        let (result, _) = automatic(&node, id);
+        assert!(
+            has_refusal(&result, IdleSleepRefusal::DiskSlow),
+            "{result:?}"
+        );
+        assert_clean_after_refusal(&node, id, &vm);
+    }
+    // A large save of another sandbox at full speed ends it early.
+    node.sleep_writer.lock().unwrap().saved(
+        100,
+        100,
+        1040,
+        Duration::from_secs(11),
+        1.0,
+        Instant::now(),
+    );
+    let (result, capture) = automatic(&node, id);
+    result.unwrap();
+    assert_eq!(capture, Some(Capture::Copy));
+    assert!(node.wake(id, false).unwrap());
+    check_memory(&node, id);
+    drop(vm);
+    node.delete(id).unwrap();
+}
+
 // Sends a request at a given place of the copy and returns how long it waits
 // until the guest answers.
 fn wait_of_a_request(node: &Firecracker, id: Uuid, phase: &'static str, from: u64) -> Duration {

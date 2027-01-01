@@ -48,14 +48,14 @@ const SAVE_RATE_SAMPLES: usize = 8;
 const DISK_SPEED_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 pub(super) const SLEEP_OPERATION_WAIT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SaveRate {
     at: Instant,
     mib_per_sec: u64,
     image_mib: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SaveRates {
     recent: VecDeque<SaveRate>,
     // Kept apart, so that small saves never push out a slow large one.
@@ -108,7 +108,7 @@ impl SaveRates {
         own_limit >= volume_limit || speed.is_some_and(|speed| speed < u64::from(own_limit) * 3 / 4)
     }
 
-    fn saved(
+    pub(super) fn saved(
         &mut self,
         own_limit: u32,
         volume_limit: u32,
@@ -121,6 +121,26 @@ impl SaveRates {
         if Self::shows_volume(own_limit, volume_limit, Some(speed)) {
             self.record(mib, elapsed, sequential, at);
         }
+        // A large save at almost full speed shows that a slow time is over.
+        let full = u64::from(volume_limit).min(INITIAL_SAVE_MIB_PER_SEC);
+        if mib >= MIN_SAVE_SAMPLE_MIB && speed >= full * 3 / 4 {
+            self.failure = None;
+        }
+    }
+
+    // What to expect once recent slow saves are forgotten. None if there are none.
+    fn after_slow_time(&self, now: Instant) -> Option<Self> {
+        let keep = |sample: &SaveRate| {
+            sample.mib_per_sec >= INITIAL_SAVE_MIB_PER_SEC
+                || now.saturating_duration_since(sample.at) > SAVE_RATE_MAX_AGE
+        };
+        if self.recent.iter().chain(&self.failure).all(keep) {
+            return None;
+        }
+        let mut later = self.clone();
+        later.recent.retain(keep);
+        later.failure = later.failure.filter(keep);
+        Some(later)
     }
 
     fn ran_out_of_time(
@@ -246,7 +266,7 @@ impl SaveRates {
     }
 
     // `reached` is the speed at which a save wrote until it ran out of time.
-    fn failed(&mut self, image_mib: u64, reached: Option<u64>, now: Instant) {
+    pub(super) fn failed(&mut self, image_mib: u64, reached: Option<u64>, now: Instant) {
         let rate = self.rate(image_mib, now).min(INITIAL_SAVE_MIB_PER_SEC) / 2;
         let rate = reached.map_or(rate, |reached| reached.min(rate)).max(1);
         self.failure = Some(SaveRate {
@@ -3393,21 +3413,35 @@ impl Firecracker {
                 pause: limit.copy_time(work, (0, 0)) + reads + CAPTURE_HEADROOM,
             })
         };
-        let plan_capture = |rates: &mut SaveRates| {
+        let too_slow = |error: &VmmError| {
+            matches!(
+                error,
+                VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow)
+            )
+        };
+        let plan_capture = |rates: &SaveRates| {
             plan_capture(rates).or_else(|error| {
-                if !matches!(
-                    error,
-                    VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow)
-                ) {
-                    return Err(error);
-                }
-                if self.sleep_copies_memory
+                if too_slow(&error)
+                    && self.sleep_copies_memory
                     && let Some(copy) = plan_copy(rates)
                 {
                     let lease = current_lease()?;
                     return choose_plan(vec![copy], true, |pause| check_lease(lease, pause));
                 }
-                self.measure_disk(rates, image_mib, peak);
+                Err(error)
+            })
+        };
+        let plan_capture = |rates: &mut SaveRates| {
+            plan_capture(rates).or_else(|error| {
+                if automatic.is_some()
+                    && let Some(later) = rates.after_slow_time(Instant::now())
+                    && plan_capture(&later).is_ok()
+                {
+                    return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSlow));
+                }
+                if too_slow(&error) {
+                    self.measure_disk(rates, image_mib, peak);
+                }
                 Err(error)
             })
         };
@@ -3933,9 +3967,9 @@ impl Firecracker {
             committed_lease = Some(lease_guard);
             Ok(())
         })();
-        let capture_failed = |error| {
+        let capture_failed = |error: VmmError| {
             if automatic.is_some() {
-                tracing::warn!("automatic sleep failed after pausing");
+                tracing::warn!(sandbox = %id, %error, "automatic sleep failed after pausing");
                 VmmError::IdleSleepRefused(IdleSleepRefusal::CaptureFailed)
             } else {
                 error
@@ -5719,6 +5753,26 @@ mod tests {
         assert_eq!(rates.rate(1200, later), 125);
         rates.record(500, Duration::from_secs(50), 1.0, later);
         assert_eq!(rates.rate(6144, later), 10);
+    }
+
+    #[test]
+    fn a_slow_time_passes_or_ends_with_a_fast_large_save() {
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut rates = SaveRates::default();
+        assert!(rates.after_slow_time(now).is_none());
+        rates.failed(3088, Some(20), now);
+        assert_eq!(rates.slowed(100, now), 20);
+        let later = rates.after_slow_time(now).unwrap();
+        assert_eq!((later.slowed(100, now), later.rate(3088, now)), (100, 125));
+        let passed = now + SAVE_RATE_MAX_AGE + second;
+        assert!(rates.after_slow_time(passed).is_none());
+        // Small saves, and large ones far below the limit, do not end it.
+        rates.saved(100, 100, 300, 3 * second, 1.0, now);
+        rates.saved(100, 100, 1040, 20 * second, 1.0, now);
+        assert_eq!(rates.slowed(100, now), 20);
+        rates.saved(100, 100, 1040, 11 * second, 1.0, now);
+        assert_eq!(rates.slowed(100, now), 100);
     }
 
     #[test]

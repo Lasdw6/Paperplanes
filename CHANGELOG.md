@@ -62,6 +62,10 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- An idle sandbox no longer stays awake for up to an hour because the save of another one
+  was slow. The server expects a slow disk for 15 minutes after such a save, or until a
+  large save is fast again. Sandboxes refused during that time are tried again about every
+  minute, and the counters show them as `disk_slow`.
 
 ## v0.1.0-alpha.28
 
