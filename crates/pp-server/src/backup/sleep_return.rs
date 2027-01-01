@@ -220,6 +220,15 @@ impl BackupService {
             // Removes unfinished files before anybody can begin again.
             drop(opened);
             match ended {
+                Ok(_) => running.service.record_sleep_storage(id, Ok(())),
+                Err(Failure::Storage(_)) => {
+                    running
+                        .service
+                        .record_sleep_storage(id, Err(BackupError::Unavailable));
+                }
+                Err(Failure::Local) => {}
+            }
+            match ended {
                 Ok(memory) => tracing::info!(
                     sandbox = %id,
                     memory,

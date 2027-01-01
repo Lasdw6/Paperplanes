@@ -501,8 +501,8 @@ struct Recovery {
     operations: RecoveryCheck<pp_api::BackupHealthStatus>,
     coordination: Option<Result<BackupCoordination, BackupError>>,
     coordination_failures: u32,
-    /// Copies of sleeping sandboxes that the storage did not take, in a row.
-    sleep_failures: u32,
+    /// Sleeping sandboxes that the storage did not take or give back, and how often in a row.
+    sleep_failures: HashMap<Uuid, u32>,
     busy: Option<(Instant, Instant)>,
 }
 
@@ -912,7 +912,10 @@ impl BackupService {
         if !self.policy.captures_enabled() && check.status != pp_api::BackupHealthStatus::Failed {
             check.status = pp_api::BackupHealthStatus::Off;
         }
-        let storage_failures = recovery.coordination_failures.max(recovery.sleep_failures);
+        let sleep_failures = recovery.sleep_failures.values().copied().max();
+        let storage_failures = sleep_failures
+            .unwrap_or_default()
+            .max(recovery.coordination_failures);
         if resume_failed || incremental_mismatch || storage_failures > 0 {
             check.status = pp_api::BackupHealthStatus::Failed;
             check.degraded = true;
@@ -989,16 +992,38 @@ impl BackupService {
 
     /// A copy can also end because the sandbox woke, or because its own files are damaged.
     /// Anything else is a storage that does not work, or something wrong in it.
-    fn record_sleep_storage(&self, result: Result<(), BackupError>) {
+    fn record_sleep_storage(&self, sandbox: Uuid, result: Result<(), BackupError>) {
         let mut recovery = self
             .recovery
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match result {
-            Ok(()) => recovery.sleep_failures = 0,
+            Ok(()) => drop(recovery.sleep_failures.remove(&sandbox)),
             Err(BackupError::Busy | BackupError::Capture) => {}
-            Err(_) => recovery.sleep_failures = recovery.sleep_failures.saturating_add(1),
+            Err(_) => {
+                let failures = recovery.sleep_failures.entry(sandbox).or_default();
+                *failures = failures.saturating_add(1);
+            }
         }
+    }
+
+    /// A sandbox that is gone, or that runs again, has no more trouble with the storage,
+    /// unless old copies of it are not marked yet.
+    fn forget_sleep_failures(
+        &self,
+        vmm: &dyn Vmm,
+        unmarked: &[(Uuid, Vec<pp_vmm::SleepCopyNote>)],
+    ) {
+        let Ok(power) = vmm.power_inventory() else {
+            return;
+        };
+        let mut recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        recovery.sleep_failures.retain(|id, _| {
+            power.sleeping.contains_key(id) || unmarked.iter().any(|(sandbox, _)| sandbox == id)
+        });
     }
 
     fn record_missed_final_capture(&self) {
@@ -2749,14 +2774,16 @@ mod tests {
             assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
 
             // A copy of a sleeping sandbox.
-            service.record_sleep_storage(Err(BackupError::Unavailable));
+            let [one, other] = [Uuid::new_v4(), Uuid::new_v4()];
+            service.record_sleep_storage(one, Err(BackupError::Unavailable));
             service.record(Ok(()), RecoveryErrorClass::Backup);
+            service.record_sleep_storage(other, Ok(()));
             assert_eq!(check().status, BackupHealthStatus::Failed);
-            service.record_sleep_storage(Ok(()));
+            service.record_sleep_storage(one, Ok(()));
             assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
             // It woke, or its own files are damaged. The storage is fine.
-            service.record_sleep_storage(Err(BackupError::Busy));
-            service.record_sleep_storage(Err(BackupError::Capture));
+            service.record_sleep_storage(one, Err(BackupError::Busy));
+            service.record_sleep_storage(one, Err(BackupError::Capture));
             assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
         }
         let wire = serde_json::to_value(BackupHealthStatus::Off).unwrap();

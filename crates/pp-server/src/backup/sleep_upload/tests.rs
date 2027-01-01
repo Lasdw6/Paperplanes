@@ -831,7 +831,9 @@ async fn a_storage_that_does_not_take_copies_shows_in_the_health() {
     let server = Server::new(Sleep::new()).await;
     let fail = || {
         let failed = Err(BackupError::Unavailable);
-        server.service.record_sleep_storage(failed);
+        server
+            .service
+            .record_sleep_storage(server.source.id, failed);
         assert_eq!(status(&server), BackupHealthStatus::Failed);
     };
     fail();

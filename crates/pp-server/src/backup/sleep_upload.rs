@@ -110,7 +110,7 @@ impl BackupService {
             let _permit = permit;
             let started = Instant::now();
             let copied = service.upload_sleep(image, request, notes);
-            service.record_sleep_storage(copied.as_ref().map(|_| ()).map_err(|error| *error));
+            service.record_sleep_storage(id, copied.as_ref().map(|_| ()).map_err(|error| *error));
             match copied {
                 Ok(record) => tracing::info!(
                     sandbox = %id,
@@ -146,7 +146,7 @@ impl BackupService {
             let _permit = permit;
             let started = Instant::now();
             let released = release(&service, &*vmm);
-            service.record_sleep_storage(released);
+            service.record_sleep_storage(id, released);
             match released {
                 Ok(()) => tracing::info!(
                     sandbox = %id,
@@ -283,6 +283,7 @@ impl BackupService {
         let ended = vmm
             .ended_sleep_copies()
             .map_err(|_| BackupError::Unavailable)?;
+        self.forget_sleep_failures(vmm, &ended);
         let mut failed = Vec::new();
         for (sandbox, notes) in ended {
             // One bad mark must not hold up the others, but a storage that is away does.
@@ -304,7 +305,7 @@ impl BackupService {
                 // Also for a copy that was not finished: its record may still arrive.
                 Handle::current().block_on(store.mark_sleep_used(&folder, &used))
             });
-            self.record_sleep_storage(marked);
+            self.record_sleep_storage(sandbox, marked);
             if let Err(error) = marked {
                 failed.push(error);
                 continue;

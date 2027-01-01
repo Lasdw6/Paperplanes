@@ -802,3 +802,67 @@ fn a_stage_survives_a_restart() {
         assert_eq!(serde_json::from_str::<AwayStage>(&text).unwrap(), stage);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_that_cannot_come_back_shows_in_the_health() {
+    let degraded = |server: &Server| server.service.status(false).1.check.degraded;
+    // The storage lost a block of the only copy.
+    let server = left(Sleep::new()).await;
+    let block = server.keys("chunks/").pop().unwrap();
+    let block = format!("test/{block}");
+    let stored = server
+        .bucket
+        .lock()
+        .unwrap()
+        .objects
+        .remove(&block)
+        .unwrap();
+    for failures in 1..3 {
+        assert!(matches!(
+            server.bring_back().await,
+            Err(VmmError::SleepReturn(ReturnFailure::Damaged))
+        ));
+        assert!(degraded(&server));
+        let check = server.service.status(false).1.check;
+        assert_eq!(check.consecutive_failures, failures);
+    }
+    // It still sleeps, so nothing else ends the failure.
+    server.ask(Request::SettleSleepCopies).await;
+    server.service.record_sleep_storage(Uuid::new_v4(), Ok(()));
+    assert!(degraded(&server));
+    server.bucket.lock().unwrap().objects.insert(block, stored);
+    server.bring_back().await.unwrap();
+    assert!(!degraded(&server));
+
+    // Another server has it, or the storage does not answer.
+    let server = left(Sleep::new()).await;
+    server.bucket.lock().unwrap().deny = Some(("GET", "chunks/"));
+    server.bring_back().await.unwrap_err();
+    assert!(degraded(&server));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_sandbox_does_not_hide_the_failure_of_another() {
+    let server = left_with_files(Sleep::new()).await;
+    let block = server.keys("chunks/").pop().unwrap();
+    server.remove(&block);
+    server.ask_to_leave().await;
+    let degraded = || server.service.status(false).1.check.degraded;
+    assert!(degraded());
+    // The copy of another one succeeds.
+    let other = Uuid::new_v4();
+    server.service.record_sleep_storage(other, Ok(()));
+    assert!(degraded());
+    server
+        .service
+        .record_sleep_storage(server.source.id, Ok(()));
+    assert!(!degraded());
+
+    // The other one failed and was then deleted.
+    server
+        .service
+        .record_sleep_storage(other, Err(BackupError::Unavailable));
+    assert!(degraded());
+    server.ask(Request::SettleSleepCopies).await;
+    assert!(!degraded());
+}
