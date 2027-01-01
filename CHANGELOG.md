@@ -59,6 +59,10 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- Upgrades work with many sleeping sandboxes. Before, more than about 7 GiB of images and
+  saved memory was refused. The saved data is now read once instead of three times, before
+  anything stops. The time for it follows the disk's read limit, up to 90 minutes. If that is
+  still not enough, the message says how much is saved and what to do.
 
 ## v0.1.0-alpha.28
 

@@ -3,6 +3,7 @@
 
 import errno
 import fcntl
+import functools
 import hashlib
 import http.client
 import json
@@ -59,6 +60,7 @@ PILOT_CONFIG = Path("/etc/pilot/pilot.toml")
 PILOT_ENROLLMENT = Path("/etc/pilot/hosted-enrollment.json")
 PILOT_SOCKET = Path("/run/pilot/admin.sock")
 SYSTEMD = Path("/etc/systemd/system")
+SERVICE_LIMIT = Path("/run/systemd/system/paperplanes-host-ops.service.d/sleepers.conf")
 PROTOCOL = 2
 TERMINAL = {"succeeded", "failed", "rolled_back", "cancelled", "recovery_required"}
 TAGS = re.compile(r"v[0-9][A-Za-z0-9.-]{0,78}")
@@ -844,7 +846,8 @@ def sleep_blocker(ids, reason, *, online=True):
     details = ", ".join(bounded_reason(value, 64) for value in sorted(ids)[:4])
     remaining = max(0, len(ids) - 4)
     suffix = f" and {remaining} more" if remaining else ""
-    guidance = " Wake or delete them before upgrading." if online else ""
+    # Waking alone is not enough: an upgrade waits for running sandboxes.
+    guidance = (" Delete them, or wake them and let them finish. Then start the upgrade again." if online else "")
     return f"{len(ids)} sleeping sandboxes ({details}{suffix}): {reason}.{guidance}"
 
 
@@ -877,17 +880,54 @@ def sleep_read_bytes(sleepers):
     return memory, images
 
 
+@functools.cache
+def sleep_read_rate():
+    """Bytes per second to plan with: a quarter of what the node may read from the sandbox disk, and never more than
+    one thread can surely hash. Without a limit, count with 125 MiB/s, the slowest gp3 volume. Kept for this process,
+    because the node stops later."""
+    limit = 125
+    try:
+        pid = int(run("systemctl", "show", "-P", "MainPID", NODE, capture_output=True, text=True, timeout=15).stdout)
+        settings = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        name = b"PP_NODE_DISK_READ_MIB_PER_SEC="
+        limit = next((int(line[len(name):]) for line in settings if line.startswith(name)), limit)
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Planning with {limit} MiB/s, the node's read limit is unknown: {error}", file=sys.stderr)
+    return min(max(1, limit) * (1 << 20) // 4, MAX_SLEEP_READ_RATE)
+
+
 def sleep_read_seconds(sleepers):
-    # Budget serial reads of memory, device state and base images at 32 MiB/s.
-    return -(-sum(sleep_read_bytes(sleepers)) // SLEEP_READ_RATE)
+    return -(-sum(sleep_read_bytes(sleepers)) // sleep_read_rate())
 
 
 # Leave ten minutes of the service's 30-minute TimeoutStartSec for the
 # catalog backup, migration rehearsal, service start and readiness probes.
+# The time to read what is saved is added to both.
 SLEEP_CHECK_BUDGET = 20 * 60
+SERVICE_RESERVE = 10 * 60
 SLEEP_CHECK_OVERHEAD = 64
-SLEEP_READ_RATE = 32 << 20
+# The longest planned read of everything that is saved.
+MAX_SLEEP_READ = 90 * 60
+# One thread reads and hashes. This is a cautious guess until it is measured on a small server.
+MAX_SLEEP_READ_RATE = 100 << 20
+# Comparing sizes, times and owners reads no contents. The server may be down meanwhile.
+SLEEP_METADATA_TIMEOUT = 60
 MAX_DRAIN_PROBE_FAILURES = 3
+
+
+def set_service_limit(seconds):
+    """Changes how long this run may take, counted from its start. A drop-in also holds after systemd reloads its
+    units, which an upgrade does itself. Time asked for with sd_notify would be lost then."""
+    SERVICE_LIMIT.parent.mkdir(parents=True, exist_ok=True)
+    SERVICE_LIMIT.write_text(f"[Service]\nTimeoutStartSec={int(seconds)}s\n")
+    run("systemctl", "daemon-reload")
+
+
+def reset_service_limit():
+    """Removes a limit that an earlier run left. Not at the end of that run: its normal time may be over by then."""
+    if SERVICE_LIMIT.exists():
+        SERVICE_LIMIT.unlink()
+        run("systemctl", "daemon-reload")
 
 
 def sleep_check_timeout(sleepers):
@@ -900,14 +940,14 @@ class SleepTickBudgetExhausted(SleepCutoverBlocked):
         self.excess_seconds = excess_seconds
 
 
-def check_sleep_budget(sleepers, started, *, passes):
-    # A fresh tick reserves the full setup allowance. Once the tick is
-    # underway, its elapsed time already includes some of that work.
-    required = SLEEP_CHECK_OVERHEAD // 2 + passes * sleep_check_timeout(sleepers)
-    if SLEEP_CHECK_OVERHEAD + 4 * sleep_check_timeout(sleepers) > SLEEP_CHECK_BUDGET:
+def check_sleep_budget(sleepers, started, *, reading):
+    """Whether the work that is left fits. `reading` is the one full read, before anything stops. Its time is added to
+    the service's limit."""
+    read = sleep_check_timeout(sleepers)
+    if read > MAX_SLEEP_READ:
         memory, images = sleep_read_bytes(sleepers)
         saved = sum(entry["verify_bytes"] > 0 for entry in sleepers.values())
-        limit = ((SLEEP_CHECK_BUDGET - SLEEP_CHECK_OVERHEAD) // 4 - 60) * SLEEP_READ_RATE
+        limit = (MAX_SLEEP_READ - 60) * sleep_read_rate()
 
         def gib(size):  # rounded up, so that a total just above the limit never looks equal to it
             return f"{-(-size * 10 // (1 << 30)) / 10:.1f} GiB"
@@ -917,9 +957,14 @@ def check_sleep_budget(sleepers, started, *, passes):
             f"Too much saved data to check during an upgrade: {gib(memory + images)}, the limit is {gib(limit)}. "
             f"Sleeping sandboxes with saved memory: {saved} ({gib(memory)}). Their images: {gib(images)}. "
             "Delete some of these sandboxes, or wake them and let them finish. Then start the upgrade again.")
-    excess = time.monotonic() - started + required - SLEEP_CHECK_BUDGET
+    # A fresh tick reserves the full setup allowance. Once the tick is
+    # underway, its elapsed time already includes some of that work.
+    left = SLEEP_CHECK_BUDGET + read - (time.monotonic() - started)
+    excess = SLEEP_CHECK_OVERHEAD // 2 + (read if reading else 0) - left
     if excess > 0:
         raise SleepTickBudgetExhausted(excess)
+    if reading:
+        set_service_limit(SLEEP_CHECK_BUDGET + read + SERVICE_RESERVE)
 
 
 class ConfirmedSleeperDamage(ValueError):
@@ -939,7 +984,7 @@ def check_sleep_cohort(*, verify_data, sleepers=None, binary=None, rollback=Fals
     try:
         output = run(binary or BIN / "paperplanes", "check-sleep-cutover", sandbox_path(),
                      "--firecracker", BIN / "firecracker", *args, capture_output=True, text=True,
-                     timeout=sleep_check_timeout(sleepers or {}))
+                     timeout=sleep_check_timeout(sleepers or {}) if verify_data else SLEEP_METADATA_TIMEOUT)
     except (OSError, SandboxMountUnavailable, subprocess.TimeoutExpired) as error:
         raise RetainedStorageUnavailable(str(error)) from error
     except subprocess.CalledProcessError as error:
@@ -1057,7 +1102,7 @@ def plan_sleep_cutover(work, release, hold_supported, ids, reported_sleep):
             raise SleepTransition("the validated sleep inventory changed")
         if any(str(entry["guest_protocol"]) != release.guest_protocol for entry in sleepers.values()):
             raise ValueError("the sleeper guest protocol differs from the release")
-        require_usable_checkpoint_deadlines(sleepers, seconds=45 + 4 * sleep_read_seconds(sleepers))
+        require_usable_checkpoint_deadlines(sleepers, seconds=45 + sleep_read_seconds(sleepers))
         return sleepers
     except (SleepTransition, DrainProbeFailed, RetainedStorageUnavailable):
         raise
@@ -1066,8 +1111,10 @@ def plan_sleep_cutover(work, release, hold_supported, ids, reported_sleep):
 
 
 def check_candidate_sleepers(work, sleepers, *, verify_data):
+    """`verify_data` reads everything once, with the new program. That proves that the contents match their checksums
+    and that the new program can read them. The installed one only reports the facts of the same files."""
     try:
-        installed = check_sleep_cohort(verify_data=verify_data, sleepers=sleepers)
+        installed = check_sleep_cohort(verify_data=False, sleepers=sleepers)
         if installed != sleepers:
             raise SleepTransition("the installed sleep inventory changed")
         candidate = check_sleep_cohort(verify_data=verify_data, sleepers=sleepers, binary=work / "paperplanes")
@@ -1641,7 +1688,10 @@ def check_held_storage(work, release, *, committing=False, rollback=False, quara
     remaining = {id: proof for id, proof in sleepers.items() if id not in isolated}
     if sleepers:
         try:
-            current = check_sleep_cohort(verify_data=True, sleepers=remaining, rollback=rollback)
+            # The contents were read before the stop. The same inode, size and times prove that nobody wrote to the files
+            # since then. Reading everything here would only keep the server down. A wake checks the memory and VM state
+            # again, but not the image and not the writable disk.
+            current = check_sleep_cohort(verify_data=False, sleepers=remaining, rollback=rollback)
         except (RetainedStorageUnavailable, SleepTransition, ValueError) as error:
             detail = str(error)
             for instance, expected in remaining.items():
@@ -1773,9 +1823,8 @@ def apply(work, releases, baseline, progress, expired, planned_sleepers, started
             return False
         if sleepers:
             try:
-                check_sleep_budget(sleepers, started, passes=2)
-                require_usable_checkpoint_deadlines(
-                    sleepers, seconds=45 + 2 * sleep_read_seconds(sleepers), online=False)
+                check_sleep_budget(sleepers, started, reading=False)
+                require_usable_checkpoint_deadlines(sleepers, seconds=45, online=False)
             except SleepTransition as error:
                 print(f"Runtime cutover is waiting: {error}", file=sys.stderr)
                 start_runtime()
@@ -2212,7 +2261,7 @@ def execute(request, *, accepted_deadline=None):
                     raise DrainProbeFailed(summarize_archive_blockers(archive_errors), counts)
                 if planned_sleepers and not any(counts.values()):
                     try:
-                        check_sleep_budget(planned_sleepers, started, passes=4)
+                        check_sleep_budget(planned_sleepers, started, reading=True)
                     except SleepTickBudgetExhausted:
                         defer_sleep_verification("Preparation and drain checks used this tick.")
                         return
@@ -2248,7 +2297,7 @@ def execute(request, *, accepted_deadline=None):
             finish("failed", "spot_interruption")
             return
         if planned_sleepers:
-            check_sleep_budget(planned_sleepers, started, passes=2)
+            check_sleep_budget(planned_sleepers, started, reading=False)
         progress("applying")
         if apply(work, releases, json.loads(prepared.read_text()), progress, expired, planned_sleepers, started):
             finish("succeeded", "verified", await_pilot=True)
@@ -2482,6 +2531,7 @@ def resume_retained_recovery(operation):
 
 
 def poll_inbox():
+    reset_service_limit()
     legacy = STATE / "active.json"
     active = STATE / "active-v2.json"
     accepted_deadline = None
