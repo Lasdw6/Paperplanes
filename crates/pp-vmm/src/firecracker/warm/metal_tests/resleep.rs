@@ -7,7 +7,7 @@ use crate::firecracker::sleep::{
     image_bytes_for_test, image_pieces_for_test, keep_sleep_base_for_test,
     write_format_one_for_test,
 };
-use crate::firecracker::sleep::{BEFORE_ENDING_SAVES, BEFORE_PAUSE_TEST};
+use crate::firecracker::sleep::{BEFORE_ENDING_SAVES, BEFORE_PAUSE_TEST, FIRECRACKER_SYNCS};
 use pp_api::power::{IdleSleepRefusal, SleepState};
 use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKey};
 
@@ -1243,7 +1243,8 @@ fn a_save_that_runs_out_of_time_lowers_the_speed_to_what_it_wrote() {
 
 // Boots the listed sandboxes. The node process then dies while the last one, with
 // 1 GiB of memory and open internet access, is saving all of it at 25 MiB/s.
-fn die_in_a_save(fixture: &Fixture, ids: &str) -> ! {
+// It dies while Firecracker saves, or else while the node writes out what was saved.
+fn die_in_a_save(fixture: &Fixture, ids: &str, in_firecracker: bool) -> ! {
     let ids: Vec<Uuid> = ids.split(',').map(|id| id.parse().unwrap()).collect();
     let node = sleep_enabled_fixture(fixture);
     let (_, mut config) = profile_and_config(&node);
@@ -1268,12 +1269,17 @@ fn die_in_a_save(fixture: &Fixture, ids: &str) -> ! {
         .unwrap();
     assert_ne!(internet_limit(&vm), expected_internet_limit(&node));
     limit_vm_disk(fixture, ids[1], 25);
+    FIRECRACKER_SYNCS.with(|sync| sync.set(in_firecracker));
     thread::scope(|scope| {
         scope.spawn(|| {
             wait_for(|| {
                 fs::metadata(vm.root().join("sleep-memory"))
                     .is_ok_and(|image| image.blocks() * 512 > 32 * MIB)
             });
+            if !in_firecracker {
+                // Writing it out takes 40 seconds.
+                thread::sleep(Duration::from_secs(5));
+            }
             std::process::exit(72);
         });
         while let Err(error) = node.sleep(ids[1], background_sleep_policy()) {
@@ -1320,7 +1326,7 @@ fn a_guest_that_is_still_saving_when_the_node_restarts_keeps_its_memory() {
     const CASE: &str = "a_guest_that_is_still_saving_when_the_node_restarts_keeps_its_memory";
     let fixture = Fixture::from_env();
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     for ending in ["finished", "deleted", "delete failed"] {
         let [other, id] = restart_in_a_save(CASE, &fixture);
@@ -1399,7 +1405,7 @@ fn a_save_that_ends_while_the_node_starts_leaves_a_running_guest() {
     const CASE: &str = "a_save_that_ends_while_the_node_starts_leaves_a_running_guest";
     let fixture = Fixture::from_env();
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     let [other, id] = restart_in_a_save(CASE, &fixture);
     let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&fixture.sandbox).unwrap());
@@ -1429,6 +1435,33 @@ fn a_save_that_ends_while_the_node_starts_leaves_a_running_guest() {
     assert!(!vm.root().join("sleep-memory").exists());
     exec(&node, id, "grep -qx again /dev/shm/second");
     exec(&node, id, MARKER);
+    drop(vm);
+    node.delete(id).unwrap();
+    node.delete(other).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_guest_runs_on_at_once_if_the_node_dies_while_it_writes_out_a_save() {
+    const CASE: &str = "a_guest_runs_on_at_once_if_the_node_dies_while_it_writes_out_a_save";
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids, false);
+    }
+    let [other, id] = restart_in_a_save(CASE, &fixture);
+    let node = sleep_enabled_fixture(&fixture);
+    let vm = node.machine(id).unwrap();
+    assert!(!vm.finishing_save.load(Ordering::Acquire));
+    assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
+    assert!(!vm.root().join("sleep-memory").exists());
+    let check = || {
+        exec(&node, id, "grep -qx again /dev/shm/second");
+        exec(&node, id, MARKER);
+    };
+    check();
+    limit_vm_disk(&fixture, id, 1000);
+    assert_eq!(sleep_and_wake(&node, id), Some(Capture::Full));
+    check();
     drop(vm);
     node.delete(id).unwrap();
     node.delete(other).unwrap();
@@ -1521,7 +1554,7 @@ fn a_guest_that_died_in_a_save_keeps_its_disk_when_nothing_can_be_written() {
         panic!("the node was not stopped");
     }
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     for situation in ["write error", "full disk", "dies while the node starts"] {
         let [other, id] = restart_in_a_save(CASE, &fixture);
@@ -1574,7 +1607,7 @@ fn a_save_given_up_on_a_full_disk_can_be_deleted() {
     use crate::firecracker::sleep::FAIL_RECOVERY_WRITE;
     let fixture = Fixture::from_env();
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     let [other, id] = restart_in_a_save(CASE, &fixture);
     let node = sleep_enabled_fixture(&fixture);
@@ -1628,7 +1661,7 @@ fn give_up_on_a_busy_disk(case: &str, delete_at_once: bool) {
     }
     let fixture = Fixture::from_env();
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -1898,7 +1931,7 @@ fn a_full_disk_does_not_stop_the_start_after_an_interrupted_save() {
         panic!("the node was not stopped");
     }
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     // The save has ended, or it goes on. Or its space is already taken again, and
     // the sandbox waits for some, unless its owner deletes it.
@@ -1980,7 +2013,7 @@ fn a_probe_that_fails_once_does_not_cost_a_guest_its_memory() {
     use crate::firecracker::sleep::FAIL_SAVE_PROBES;
     let fixture = Fixture::from_env();
     if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
-        die_in_a_save(&fixture, &ids);
+        die_in_a_save(&fixture, &ids, true);
     }
     let [other, id] = restart_in_a_save(CASE, &fixture);
     FAIL_SAVE_PROBES.store(2, Ordering::Release);

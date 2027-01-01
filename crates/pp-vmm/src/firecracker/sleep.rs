@@ -1063,6 +1063,8 @@ thread_local! {
     pub(super) static FAIL_SLEEP_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SLOW_SLEEP_VERIFY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     pub(super) static FAIL_SLEEP_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Keeps Firecracker in a save for as long as a disk that cannot keep up.
+    pub(super) static FIRECRACKER_SYNCS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LOSE_SLEEP_SAVE_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static LAST_CAPTURE: std::cell::Cell<Option<Capture>> = const { std::cell::Cell::new(None) };
     pub(super) static LAST_SAVE_TIMEOUT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
@@ -1690,6 +1692,9 @@ impl Machine {
         };
         let journal = read_journal(&self.directory)?.ok_or(io::ErrorKind::InvalidData)?;
         let state_only = matches!(call, CheckpointCall::SaveState(_));
+        let sync = false;
+        #[cfg(test)]
+        let sync = sync || FIRECRACKER_SYNCS.with(std::cell::Cell::get);
         let (method, path, body) = match (call, journal.phase) {
             (CheckpointCall::Pause, Phase::Capturing) => {
                 ("PATCH", "/vm", json!({"state":"Paused"}))
@@ -1702,7 +1707,7 @@ impl Machine {
                     "snapshot_path":format!("/{SLEEP_VMSTATE}"),
                     "mem_file_path":format!("/{SLEEP_MEMORY}"),
                     // Firecracker would hand all memory to the disk in one piece.
-                    "sync_snapshot_files":false,
+                    "sync_snapshot_files":sync,
                 }),
             ),
             // Firecracker writes and syncs the state before it opens the memory
