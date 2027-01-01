@@ -33,6 +33,8 @@
 - The servers clear the lock of a cleanup that stopped in the middle after about 30
   minutes, once the storage proves that it refuses the deletes of that cleanup. Before,
   such a lock stopped every backup until somebody cleared it by hand.
+- An empty folder that somebody made by hand in the backup storage, such as `sleep/`, no
+  longer stops every cleanup. Any other unknown file there still does.
 - The last backup of a deleted sandbox is no longer lost if it cannot be stored at once.
   The server keeps a copy of the disk and tries again, also after a restart. Backups and
   restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
@@ -110,6 +112,10 @@
   because its setup script or a setting for the first boot has changed. Those changes reach
   new servers only. Changing manual sandbox internet or moving to or from the
   managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
+- Sandboxes run on Firecracker 1.19.0. AMX is available again on Intel processors
+  that have it, and keeps its data after a prepared start, a wake and a restore.
+  Guest clocks no longer jump or run backwards after a wake.
+- Install fresh; servers with Firecracker 1.14.1 are not upgraded.
 
 ## v0.1.0-alpha.28
 

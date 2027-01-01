@@ -1,6 +1,5 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
-mod amx;
 mod backup;
 mod capacity;
 mod census;
@@ -140,7 +139,7 @@ static CLOSED_WARM_EGRESS: pp_profile::Egress = pp_profile::Egress {
     mode: pp_profile::EgressMode::DenyByDefault,
     allowlist: Vec::new(),
 };
-const FIRECRACKER_VERSION: &str = "v1.14.1";
+const FIRECRACKER_VERSION: &str = "v1.19.0";
 const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
 const VM_STATE: &str = "vmstate";
@@ -247,6 +246,8 @@ struct Machine {
     idle_sleep_cancelled: Mutex<u64>,
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
+    /// As the sleep journal says.
+    away: Mutex<Option<crate::AwayStage>>,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
     anonymous_sleep_memory: AtomicBool,
     // The unlinked image this process woke from. Only a copy of it is ever
@@ -774,6 +775,7 @@ impl Firecracker {
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
+                away: Mutex::new(None),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),
@@ -1046,6 +1048,7 @@ impl Firecracker {
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
+            away: Mutex::new(None),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),
@@ -1905,6 +1908,7 @@ impl Vmm for Firecracker {
         let mut inventory = crate::PowerInventory {
             awake: Vec::new(),
             sleeping: BTreeMap::new(),
+            away: BTreeMap::new(),
         };
         for (&id, vm) in machines.iter() {
             if vm.internal.load(Ordering::Acquire) || vm.exited.load(Ordering::Acquire) {
@@ -1913,6 +1917,9 @@ impl Vmm for Firecracker {
             match vm.sleep_state() {
                 Some(state) => {
                     inventory.sleeping.insert(id, state);
+                    if let Some(stage) = *vm.away.lock().map_err(lock_error)? {
+                        inventory.away.insert(id, stage);
+                    }
                 }
                 None => inventory.awake.push(id),
             }
@@ -3203,7 +3210,6 @@ impl Machine {
         logical_cpus: u64,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
-        self.hide_amx(check)?;
         let config = &self.record.config;
         let digest = config.image.rootfs_sha256.as_deref();
         let access = if digest.is_some() { "ro" } else { "rw" };
@@ -3941,7 +3947,7 @@ fn clear_jailer_devices(root: &File) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    for name in [c"kvm", c"urandom", c"userfaultfd"] {
+    for name in [c"kvm", c"urandom", c"userfaultfd", c"nitro_enclaves"] {
         unlink_at(&dev, name)?;
     }
     match open_child_directory(&dev, c"net") {
@@ -5086,6 +5092,7 @@ mod tests {
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
+            away: Mutex::new(None),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),

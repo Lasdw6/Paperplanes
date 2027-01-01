@@ -10,8 +10,7 @@ Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
 needs agent protocol 7 and must report sleep support in its health reply. The
 activity report checks for a VMGenID driver on either the ACPI or platform
-bus. Firecracker 1.14.1 uses an older ACPI hardware ID. The pinned Linux
-6.1.155 guest bound its platform driver in the local KVM fixture. Wake
+bus. Firecracker 1.16.0 changed the ACPI hardware ID of this device. Wake
 requires the guest's reseed confirmation regardless of that binding.
 
 ```json
@@ -142,11 +141,12 @@ other sleeps, and sleeps you ask for, work as before.
 - If the copy cannot finish within the longest allowed pause of two minutes, or before
   the lease needs the time, the sandbox stays awake. For the next 15 minutes the node
   expects the lower speed.
-- It works only with the released Firecracker 1.14.1 for x86-64, which the node checks
+- It works only with the released Firecracker 1.19.0 for x86-64, which the node checks
   by its content. It does not cover sandboxes with more than 3 GiB, unless they started
   from a warm template or woke from sleep.
-- The saved files have the usual format. Turn the setting off and restart the node to
-  stop using it. Sandboxes that are asleep stay asleep.
+- The saved files have the usual format, so sandboxes that are asleep can wake without
+  this setting. Turn it off and restart the node to go back. A runtime with another
+  Firecracker version cannot load their memory.
 
 ### Many sandboxes at once
 
@@ -218,6 +218,8 @@ server is busy, the reply is a retryable 503.
 | --- | --- |
 | 409 `sandbox_in_use` | A command or other work kept the sandbox awake. Try again later. |
 | 409 `sleep_unavailable` | Sleep is off for this sandbox, or it has too much memory to save quickly enough. |
+| 409 `conflict` | The sandbox cannot wake here: a part of its disk is missing or damaged in the backup storage, or another server woke it. Trying again does not help. |
+| 503 `backup_unavailable` | The backup storage with the files of this sandbox did not answer. Nothing is lost. Try again later. |
 
 A command or upload that arrives during a sleep wins: it ends the sleep, or wakes
 the sandbox if the sleep was already done. On the standalone API, a repeated sleep
@@ -493,15 +495,16 @@ These guests use a full capture:
 - woken guests on a filesystem without reflinks
 - woken guests for which a full capture is estimated to be faster
 
-The 3 GiB limit works around Firecracker 1.14.1. On x86 a larger guest has two
-memory slots. If the first slot ends with untouched pages, a partial save
-writes the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
-([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)).
+The 3 GiB limit worked around a fault in Firecracker 1.14.1. On x86 a larger guest
+has two memory slots. If the first slot ended with untouched pages, a partial save
+wrote the second slot at the wrong offsets. Firecracker fixed this in 1.14.2
+([#5705](https://github.com/firecracker-microvm/firecracker/pull/5705)). The limit
+stays until larger guests are tested without it.
 
 #### The first sleep of a clone
 
 A sandbox started from a warm template saves all its memory on its first sleep, and
-not only what differs from the template. Firecracker 1.14.1 finds the pages to save
+not only what differs from the template. Firecracker finds the pages to save
 by asking the kernel which ones are in memory. All clones share one template file and
 its cached pages, so nearly every page counts, whether the sandbox changed it or not.
 Two ways around that were rejected:

@@ -488,8 +488,8 @@ copy counts, not only when it needs the space.
 A sandbox in the bucket does not count toward <code>retained_disk_limit_mib</code>. It
 counts again before a wake downloads anything. If the limit has no room for it by then,
 the wake fails like on a full server, and the sandbox stays asleep. Delete a sandbox or
-raise the limit, then wake it again. After a wake that failed, it can take about ten
-minutes until the sandbox no longer counts.
+raise the limit, then wake it again. After a wake that failed, it can take a few seconds
+until the sandbox no longer counts.
 
 A wake goes in this order:
 

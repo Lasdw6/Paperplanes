@@ -948,6 +948,7 @@ impl Store {
         {
             return Err(StoreError::SandboxMissing(id));
         }
+        hosted::forget_disk_in_storage(&tx, id)?;
         tx.execute(
             "INSERT OR IGNORE INTO backup_retirements
              (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)

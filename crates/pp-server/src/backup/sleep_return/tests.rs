@@ -34,6 +34,13 @@ impl Server {
         self.copy_ended().await;
     }
 
+    fn restart_with(&mut self, copies: bool, release: bool) {
+        let mut service = service(self.service.store().unwrap().clone());
+        let policy = &mut Arc::get_mut(&mut service).unwrap().policy;
+        (policy.sleep_copies, policy.sleep_release) = (copies, release);
+        self.service = service;
+    }
+
     async fn copy_ended(&self) {
         let turn = self.service.sleep_copy.acquire();
         let turn = tokio::time::timeout(Duration::from_secs(20), turn);
@@ -62,6 +69,12 @@ impl Server {
         tokio::time::timeout(Duration::from_secs(20), ended)
             .await
             .unwrap();
+    }
+
+    /// What the runtime is told about the sandbox.
+    fn reported(&self) -> Option<AwayStage> {
+        let inventory = self.service.power_inventory(&*self.vmm).unwrap();
+        inventory.away.get(&self.source.id).copied()
     }
 
     fn copy(&self) -> CopyFolder {
@@ -231,14 +244,34 @@ async fn nothing_leaves_without_its_own_switch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_began_is_finished_after_the_switches_were_turned_off() {
+    for copies in [true, false] {
+        for stage in [Leaving, Away] {
+            let mut server = if stage == Away {
+                left_with_files(Sleep::new()).await
+            } else {
+                let server = copied(Sleep::new()).await;
+                // After its registration, nothing more arrives.
+                server.bucket.lock().unwrap().gone_after = Some((1, false));
+                server.ask_to_leave().await;
+                server.bucket.lock().unwrap().come_back();
+                clear_registrations(&server).await;
+                server
+            };
+            assert_eq!(server.vmm.sleep.stage(), Some(stage));
+            server.restart_with(copies, false);
+            server.ask_to_leave().await;
+            let now = server.vmm.sleep.stage();
+            assert_eq!(now, Some(Removed), "{copies} {stage:?}");
+            server.bring_back().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sleep_still_comes_back_and_its_copy_goes_after_both_switches_were_turned_off() {
     let mut server = left(Sleep::new()).await;
-    // Like a restart with the new settings.
-    let mut off = service(server.service.store().unwrap().clone());
-    let policy = &mut Arc::get_mut(&mut off).unwrap().policy;
-    (policy.sleep_copies, policy.sleep_release) = (false, false);
-    server.service = off;
-
+    server.restart_with(false, false);
     server.bring_back().await.unwrap();
     let sleep = &server.vmm.sleep;
     assert_eq!(sleep.stage(), None);
@@ -443,6 +476,25 @@ async fn a_missing_or_damaged_disk_never_starts() {
             assert_eq!(server.vmm.sleep.stage(), Some(Removed));
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_disk_comes_from_the_record_that_was_checked() {
+    let server = left(Sleep::new()).await;
+    let record = server.copy().key(CopyFile::Record);
+    let mut other: serde_json::Value = serde_json::from_slice(&server.object(&record)).unwrap();
+    // Valid too, but without one block of the disk.
+    other["disk"]["chunks"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let other = serde_json::to_vec(&other).unwrap();
+    server.bucket.lock().unwrap().changes_after_get = Some((format!("test/{record}"), other));
+    server.bring_back().await.unwrap();
+    assert!(server.bucket.lock().unwrap().changes_after_get.is_none());
+    let sleep = &server.vmm.sleep;
+    assert!(sleep.arrived().disk == sleep.disk());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -703,20 +755,43 @@ async fn files_stay_here_while_the_sandbox_comes_back() {
     server.ask_to_leave().await;
     assert_eq!(server.vmm.sleep.stage(), Some(Removed));
 
-    // The same goes for the answer that its room is free, whatever the switch says now.
-    server.service = service(server.service.store().unwrap().clone());
-    assert!(!server.service.policy.sleep_release);
-    for (progress, answer) in [
-        (Progress::Running, SleepCopied::NotNow),
-        (failed(), SleepCopied::InStorage),
-    ] {
+    // The same goes for the answer that its room is free.
+    for (progress, away) in [(Progress::Running, None), (failed(), Some(Removed))] {
         server.service.sleep_returns().insert(id, progress);
-        let reply = server.ask_for_copy().await;
-        assert!(
-            matches!(&reply, Reply::SleepCopy(copied) if *copied == answer),
-            "{reply:?}"
-        );
+        assert_eq!(server.reported(), away);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_that_comes_back_during_a_look_is_not_reported_as_gone() {
+    let server = left(Sleep::new()).await;
+    assert_eq!(server.reported(), Some(Removed));
+    let sleep = Arc::clone(&server.vmm.sleep);
+    sleep.returns_during_a_look.store(true, Ordering::Release);
+    server.ask_to_bring_back().await;
+    // The node reads that the files are gone. Before it answers, they are back.
+    let (service, vmm) = (Arc::clone(&server.service), Arc::clone(&server.vmm));
+    let found = tokio::task::spawn_blocking(move || service.power_inventory(&*vmm));
+    assert!(found.await.unwrap().unwrap().away.is_empty());
+    assert!(sleep.has_arrived());
+    server.returns_ended().await;
+    assert_eq!(server.reported(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_stay_here_if_the_checked_record_names_a_block_that_is_gone() {
+    let server = left_with_files(Sleep::new()).await;
+    let record = server.copy().key(CopyFile::Record);
+    let mut other: serde_json::Value = serde_json::from_slice(&server.object(&record)).unwrap();
+    let chunks = other["disk"]["chunks"].as_array_mut().unwrap();
+    let gone = chunks.pop().unwrap()["sha256"].as_str().unwrap().to_owned();
+    server.remove(&s3::chunk_name(&gone));
+    // A second read would find a valid record that does not need that block.
+    let other = serde_json::to_vec(&other).unwrap();
+    server.bucket.lock().unwrap().changes_after_get = Some((format!("test/{record}"), other));
+    server.ask_to_leave().await;
+    assert!(server.bucket.lock().unwrap().changes_after_get.is_none());
+    assert_eq!(server.vmm.sleep.stage(), Some(Away));
 }
 
 #[test]

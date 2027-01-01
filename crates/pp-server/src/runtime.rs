@@ -1414,7 +1414,7 @@ impl Runtime {
     pub(crate) fn wakes_from_storage(&self) -> Result<bool, RuntimeError> {
         // After a start, sandboxes in the storage are known before the backup settings.
         Ok(self.understands_sleep()
-            && (self.backup_policy().hosted || self.read_store()?.disks_in_storage()?))
+            && (self.backup_policy().hosted || !self.read_store()?.disks_in_storage()?.is_empty()))
     }
 
     /// Whether the node can be asked for the power state now.
@@ -1511,6 +1511,7 @@ impl Runtime {
         let NodeReply::Inventory {
             machines,
             sleeping,
+            away,
             wake_reserve_slots,
             ..
         } = self.backend.call(NodeRequest::Inventory)?
@@ -1518,11 +1519,14 @@ impl Runtime {
             return Err(VmmError::Driver("unexpected power inventory response".into()).into());
         };
         let asleep = sleeping.values().filter(|state| is_parked(**state)).count();
+        let in_storage = sleeping.iter().filter(|(id, state)| {
+            is_parked(**state) && away.get(id) == Some(&pp_vmm::AwayStage::Removed)
+        });
         Ok(pp_api::power::PowerCapacity {
             active: machines.len() + sleeping.len() - asleep,
             asleep,
             wake_reserve: asleep.min(wake_reserve_slots.unwrap_or_default() as usize),
-            in_storage: asleep.min(self.read_store()?.count_disks_in_storage()?),
+            in_storage: in_storage.count(),
         })
     }
 

@@ -3,6 +3,7 @@ use pp_api::hosted::{
     Attempt, ContinuationGrant, CreateOutcome, RejectionReason, Sandbox as HostedSandbox, Target,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashSet;
 
 pub enum HostedAdmission {
     Launch,
@@ -827,6 +828,7 @@ impl Store {
             "UPDATE sandboxes SET deleted = 1 WHERE account_id = ?1 AND id = ?2 AND ready = 1",
             params![self.account_id, id],
         )?;
+        forget_disk_in_storage(&tx, id)?;
         tx.execute(
             "DELETE FROM hosted_mutations WHERE account_id=?1 AND host_id=?2 AND purpose IN ('disk-release','disk-backup-confirmed','disk-backup-final','disk-backup-undecided') AND resource_id=?3",
             params![mutation.account_id, mutation.host_id, id.to_string()],
@@ -1177,22 +1179,12 @@ fn hosted_admission_status(
 const IN_STORAGE: &str = "disk-in-storage";
 
 impl Store {
-    pub fn disks_in_storage(&self) -> Result<bool, StoreError> {
+    /// Without stopped sandboxes. Those never get their disk back.
+    pub fn disks_in_storage(&self) -> Result<HashSet<Uuid>, StoreError> {
         Ok(self
             .db
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM hosted_enrollment e JOIN hosted_mutations m
-                     ON m.account_id=e.account_id AND m.host_id=e.host_id AND m.purpose=?1)",
-            )?
-            .query_row([IN_STORAGE], |row| row.get(0))?)
-    }
-
-    /// Sandboxes that were not stopped and have their disk only in the backup storage.
-    pub fn count_disks_in_storage(&self) -> Result<usize, StoreError> {
-        Ok(self
-            .db
-            .prepare_cached(
-                "SELECT count(*) FROM hosted_enrollment e
+                "SELECT a.sandbox_id FROM hosted_enrollment e
                  JOIN hosted_mutations m
                      ON m.account_id=e.account_id AND m.host_id=e.host_id AND m.purpose=?2
                  JOIN hosted_attempts a
@@ -1200,9 +1192,8 @@ impl Store {
                  JOIN sandboxes s ON s.account_id=a.runtime_account_id AND s.id=a.sandbox_id
                  WHERE s.deleted=0 AND s.dead=0",
             )?
-            .query_row(params![self.account_id, IN_STORAGE], |row| {
-                row.get::<_, u32>(0)
-            })? as usize)
+            .query_map(params![self.account_id, IN_STORAGE], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn disk_in_storage(&self, id: Uuid) -> Result<bool, StoreError> {
@@ -1245,17 +1236,9 @@ impl Store {
         Ok(true)
     }
 
-    /// A sandbox that runs has its disk here, whatever was noted. A stopped one never
-    /// gets it back.
-    pub fn count_disks_not_in_storage(&self, asleep: &[Uuid]) -> Result<usize, StoreError> {
-        let asleep: Vec<_> = asleep.iter().map(|id| id.simple().to_string()).collect();
-        Ok(self.db.execute(
-            "DELETE FROM hosted_mutations WHERE purpose=?1 AND resource_id NOT IN (
-                 SELECT lower(hex(s.id)) FROM sandboxes s
-                 WHERE s.account_id=?2 AND s.deleted=0
-                     AND (s.dead=1 OR lower(hex(s.id)) IN (SELECT value FROM json_each(?3))))",
-            params![IN_STORAGE, self.account_id, serde_json::to_string(&asleep)?],
-        )?)
+    /// The disk is here, so it counts, whatever the limit says.
+    pub fn count_disk_here(&self, id: Uuid) -> Result<(), StoreError> {
+        forget_disk_in_storage(&self.db, id)
     }
 }
 

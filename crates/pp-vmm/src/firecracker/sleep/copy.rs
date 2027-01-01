@@ -22,9 +22,9 @@ const PRESENT_OR_SWAPPED: u64 = 3 << 62;
 // Above this, Firecracker gives an x86 guest a second region. The kernel can join
 // the two, which hides their order.
 const ONE_REGION: u64 = 3072 * MIB;
-// Firecracker 1.14.1 for x86-64, as released. The copy relies on how this binary
+// Firecracker 1.19.0 for x86-64, as released. The copy relies on how this binary
 // saves its state, so a different build with the same version does not count.
-const FIRECRACKER: &str = "ef68f03e2dcaa4c07347a4b11989bedb350c982e62da7a3f74bc40f4f840e0ce";
+const FIRECRACKER: &str = "2f356bb4eeb6b2a2d7985825f68d88025a15d61b3018143c641c692de9da7c7a";
 
 struct Region {
     address: u64,

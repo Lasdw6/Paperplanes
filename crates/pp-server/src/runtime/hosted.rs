@@ -179,6 +179,11 @@ const EMPTY_BUDGET: wire::Budget = wire::Budget {
 };
 
 impl Runtime {
+    #[cfg(test)]
+    pub(crate) fn limit_hosted_disk(&self, mib: u32) {
+        self.hosted_disk_limit_mib.store(mib, Ordering::Release);
+    }
+
     pub(crate) fn hosted_capacity(
         &self,
         enrollment: &HostedEnrollment,

@@ -164,8 +164,16 @@ impl BackupService {
         Ok(())
     }
 
-    pub(super) fn is_returning(&self, sandbox: Uuid) -> bool {
-        is_running(&self.sleep_returns(), sandbox)
+    /// A sandbox that is coming back has taken its room here again, so it does not count as
+    /// away. No way back begins or ends while this looks.
+    pub(crate) fn power_inventory(
+        &self,
+        vmm: &dyn Vmm,
+    ) -> Result<pp_vmm::PowerInventory, VmmError> {
+        let returns = self.sleep_returns();
+        let mut inventory = vmm.power_inventory()?;
+        inventory.away.retain(|id, _| !is_running(&returns, *id));
+        Ok(inventory)
     }
 
     /// Ends once the sandbox can wake from files on this server. Until then it reports
@@ -190,20 +198,21 @@ impl BackupService {
         let Ok(slot) = Arc::clone(&self.sleep_return_slots).try_acquire_owned() else {
             return Err(VmmError::SleepBusy);
         };
-        // First the room, then the claim.
-        let Some(opened) = vmm.open_sleep_return(id)? else {
-            return Ok(());
-        };
         if returns.len() >= MAX_KEPT {
             returns.retain(|_, progress| matches!(progress, Progress::Running));
         }
         returns.insert(id, Progress::Running);
         drop(returns);
-        let running = Running {
+        let mut running = Running {
             service: Arc::clone(self),
             id,
-            ended: Err(Failure::Local),
+            ended: Ok(()),
         };
+        // First the room, then the claim. Others need not wait while spares make room.
+        let Some(opened) = vmm.open_sleep_return(id)? else {
+            return Ok(());
+        };
+        running.ended = Err(Failure::Local);
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let started = Instant::now();
@@ -254,11 +263,8 @@ impl BackupService {
             back.keep_local()?;
             return Ok(back.memory_bytes().is_some());
         }
-        let digest = handle.block_on(store.sleep_record_digest(&folder))?;
-        let record = handle
-            .block_on(store.sleep_record(&folder))?
-            .ok_or(ReturnFailure::Damaged)?;
-        if digest != away.record_sha256 || record.disk.disk != *back.layout() {
+        let record = handle.block_on(store.released_record(&folder, &away.record_sha256))?;
+        if record.disk.disk != *back.layout() {
             return Err(ReturnFailure::Damaged.into());
         }
         let memory = record

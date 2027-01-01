@@ -79,6 +79,8 @@ pub(crate) struct IdleSleepFixture {
     disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
     waking: Mutex<std::collections::HashSet<Uuid>>,
     pub(crate) sleep_reply: Mutex<Option<NodeReply>>,
+    /// Why the files of the sandbox do not come back from the storage.
+    pub(crate) not_back: Mutex<Option<pp_vmm::ReturnFailure>>,
     pub(crate) wake_gate: Mutex<Option<IdleSleepGate>>,
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -105,8 +107,10 @@ pub(crate) struct IdleSleepFixture {
     /// Copies that were asked for, and the answers to them in turn.
     pub(crate) copies: Mutex<Vec<backup::CopySleep>>,
     pub(crate) copy_answers: Mutex<std::collections::VecDeque<backup::Reply>>,
-    /// Runs once after the node decided on such an answer, and before it is sent.
-    pub(crate) before_copy_answer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Sleepers that count only in the storage.
+    pub(crate) away: Mutex<BTreeMap<Uuid, pp_vmm::AwayStage>>,
+    /// Runs once after the node listed its sleepers, and before it answers.
+    pub(crate) before_inventory: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) settled: AtomicUsize,
 }
 
@@ -623,7 +627,16 @@ impl Vmm for TestVmm {
                 awake.retain(|id| !sleeping.contains_key(id) && !retired.contains(id));
                 sleeping
             });
-        Ok(pp_vmm::PowerInventory { awake, sleeping })
+        let away = self.idle_sleep.as_ref().map(|fixture| {
+            let mut away = fixture.away.lock().unwrap().clone();
+            away.retain(|id, _| sleeping.contains_key(id));
+            away
+        });
+        Ok(pp_vmm::PowerInventory {
+            awake,
+            sleeping,
+            away: away.unwrap_or_default(),
+        })
     }
 
     fn wake(&self, id: Uuid, allow_memory_loss: bool) -> Result<bool, VmmError> {
@@ -639,6 +652,9 @@ impl Vmm for TestVmm {
                 .is_ok()
             {
                 return Err(VmmError::SleepBusy);
+            }
+            if let Some(failure) = *fixture.not_back.lock().unwrap() {
+                return Err(VmmError::SleepReturn(failure));
             }
             if fixture.full.load(Ordering::Acquire) {
                 return Err(VmmError::HostCapacity {
@@ -668,6 +684,7 @@ impl Vmm for TestVmm {
                 if fixture.parked.lock().unwrap().remove(&id).is_some() {
                     self.driver.resume(id)?;
                 }
+                fixture.away.lock().unwrap().remove(&id);
                 fixture.lost_memory.lock().unwrap().remove(&id);
                 fixture.waking.lock().unwrap().remove(&id);
                 Ok(())
@@ -1116,10 +1133,6 @@ async fn idle_fixture_node(
         }) => {
             control.copies.lock().unwrap().push(*copy);
             let answer = control.copy_answers.lock().unwrap().pop_front();
-            let before = control.before_copy_answer.lock().unwrap().take();
-            if let Some(before) = before {
-                tokio::task::spawn_blocking(before).await.unwrap();
-            }
             return reply(NodeReply::Backup(answer.unwrap()));
         }
         Ok(NodeRequest::Backup {
@@ -1215,6 +1228,10 @@ async fn idle_fixture_node(
                 let mut inventory = envelope.message;
                 if let NodeReply::Inventory { backup, .. } = &mut inventory {
                     *backup = Some((policy, BackupHealth::default()));
+                }
+                let before = control.before_inventory.lock().unwrap().take();
+                if let Some(before) = before {
+                    tokio::task::spawn_blocking(before).await.unwrap();
                 }
                 return reply(inventory);
             }

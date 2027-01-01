@@ -98,7 +98,7 @@ runtime indicates no optional capabilities.
 | `sandbox_sleep_wake` | The server reports which sandboxes sleep and accepts wake orders, also with sleep off. |
 | `sandbox_sleep_enabled` | Sleep is on: the server also accepts sleep orders and sleep policies. |
 | `sandbox_type_sleep` | Sleep is on, and sandbox types can have a sleep policy. |
-| `sandbox_sleep_storage` | The server has a backup bucket and can [wake sandboxes from it](state-backup.md#waking-from-the-bucket), also if it no longer moves any there. `power.in_storage` in the capacity report says how many of `asleep` are only there. It is left out if there are none. |
+| `sandbox_sleep_storage` | The server has a backup bucket and can [wake sandboxes from it](state-backup.md#waking-from-the-bucket), also if it no longer moves any there. `power.in_storage` in the capacity report says how many of `asleep` are only there. If it is missing, the number is unknown. |
 
 With sleep off, a sleep order or sleep policy is refused with 409 `sleep_unavailable`.
 

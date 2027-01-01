@@ -468,6 +468,29 @@ async fn a_file_that_this_version_does_not_understand_stops_the_whole_run() {
 }
 
 #[tokio::test]
+async fn a_folder_made_by_hand_does_not_stop_the_cleanup() {
+    for folder_name in [SLEEP, CHUNKS, MANIFESTS, DELETIONS, EXPIRATIONS] {
+        let fixture = Fixture::new().await;
+        fixture.copy(folder(1), 5, &whole(&[CopyFile::Used]), None);
+        fixture.put(folder_name, Vec::new(), None);
+        fixture.clean().await;
+        assert!(fixture.keys().contains(&folder_name.to_owned()));
+        assert!(!fixture.keys().contains(&folder(1).key(CopyFile::State)));
+
+        // Anything else there is still unknown.
+        for (name, data) in [
+            (folder_name.to_owned(), vec![1]),
+            (format!("{folder_name}new/"), Vec::new()),
+        ] {
+            let fixture = Fixture::new().await;
+            fixture.put(&name, data, None);
+            let preview = fixture.store.preview_gc(NOW, policy()).await;
+            assert!(preview.is_err(), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_only_copy_without_its_record_or_an_unknown_layout_stops_the_run() {
     let fixture = Fixture::new().await;
     fixture.copy(

@@ -96,7 +96,8 @@ impl Firecracker {
         // The note outlives the journal entry, so that the copy can be marked as used.
         note_claim(&vm, away.copy, parked_at_ms, away.claim)?;
         journal.away = Some(away.clone());
-        journal.save(&vm.directory).map_err(driver_error)
+        journal.save(&vm.directory).map_err(driver_error)?;
+        vm.follow(&journal)
     }
 
     /// The storage confirmed that it has the only copy.
@@ -119,7 +120,8 @@ impl Firecracker {
             return Err(VmmError::SleepBusy);
         };
         away.stage = AwayStage::Away;
-        journal.save(&vm.directory).map_err(driver_error)
+        journal.save(&vm.directory).map_err(driver_error)?;
+        vm.follow(&journal)
     }
 
     /// The room counts as free only once the journal says that the files are gone.
@@ -151,7 +153,7 @@ impl Firecracker {
         checkpoint_test_fault("left_files_removed");
         journal.save(&vm.directory).map_err(driver_error)?;
         *vm.verified_sleep_image.lock().map_err(lock_error)? = None;
-        vm.reserve_files(&journal);
+        vm.follow(&journal)?;
         self.warm.capacity_released();
         Ok(())
     }
@@ -242,22 +244,33 @@ impl Firecracker {
         })))
     }
 
+    /// Idle spares go first, as for any other wake.
     fn reserve_space(&self, mib: u64) -> Result<SnapshotSpace, VmmError> {
-        let machines = self.machines()?;
-        self.check_disk(&machines, mib)?;
-        self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
-        Ok(SnapshotSpace {
-            reserved: Arc::clone(&self.snapshot_disk_mib),
-            mib,
-        })
+        self.warm.prioritize(
+            self,
+            CreateCheck::default(),
+            crate::firecracker::warm::CapacityRequest::Return { disk: mib },
+            |_, _| {
+                let machines = self.machines()?;
+                self.check_disk(&machines, mib)?;
+                self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
+                Ok(SnapshotSpace {
+                    reserved: Arc::clone(&self.snapshot_disk_mib),
+                    mib,
+                })
+            },
+        )
     }
 }
 
 impl Machine {
-    fn reserve_files(&self, journal: &Journal) {
+    /// After every change of `away` in the journal.
+    fn follow(&self, journal: &Journal) -> Result<(), VmmError> {
         let (disk, image) = reserved_mib(&self.record, journal);
         self.reserved_disk_mib.store(disk, Ordering::Release);
         self.sleep_image_mib.store(image, Ordering::Release);
+        *self.away.lock().map_err(lock_error)? = journal.away.as_ref().map(|away| away.stage);
+        Ok(())
     }
 }
 
@@ -320,9 +333,10 @@ impl Return {
         checkpoint_test_fault("arrived_files");
         journal.away = None;
         journal.save(&self.vm.directory).map_err(driver_error)?;
+        #[cfg(test)]
+        checkpoint_test_fault("arrived_saved");
         // Counted twice until the download gives back its room.
-        self.vm.reserve_files(&journal);
-        Ok(())
+        self.vm.follow(&journal)
     }
 
     fn install(&self, name: &str, target: &str) -> Result<(), VmmError> {
@@ -383,7 +397,6 @@ impl SleepReturn for Return {
             _ => None,
         };
         let drive = crate::firecracker::rootfs::writable_drive(self.layout.base_sha256.is_some());
-        let lost = arrived.is_none();
         self.commit(|journal| {
             // Until the journal is saved, the sandbox counts as away. A crash in between
             // downloads everything again with the same claim.
@@ -402,6 +415,9 @@ impl SleepReturn for Return {
                 });
                 journal.digests = Some(digests);
             } else {
+                // Here they still count as away. Later they could belong to a newer sleep.
+                discard_files(self.vm.root(), RemoveCheckpoint::Authorized)
+                    .map_err(driver_error)?;
                 journal.forget_memory();
             }
             for directory in [self.vm.root(), &self.vm.directory] {
@@ -410,11 +426,7 @@ impl SleepReturn for Return {
                     .map_err(driver_error)?;
             }
             Ok(())
-        })?;
-        if lost && let Err(error) = discard_files(self.vm.root(), RemoveCheckpoint::Authorized) {
-            tracing::warn!(sandbox = %self.vm.record.id, %error, "could not remove memory that is not used any more");
-        }
-        Ok(())
+        })
     }
 }
 
