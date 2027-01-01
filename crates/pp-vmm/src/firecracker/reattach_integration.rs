@@ -3,12 +3,20 @@ use super::{
     network::{HostNetwork, Network, NetworkPool},
     recover_networks,
     socket::probe_firecracker_peer,
-    startup_inventory,
     upgrade_handoff::Survivor,
 };
 use crate::{MachineConfig, Vmm};
 use std::{collections::HashSet, fs, os::unix::net::UnixListener, sync::Arc, time::Duration};
 use uuid::Uuid;
+
+fn startup_inventory(
+    instances: &std::path::Path,
+    cgroups: &std::path::Path,
+    cohort: Option<&[Survivor]>,
+    rebooted: bool,
+) -> std::io::Result<(super::AttachedInstances, Vec<Uuid>)> {
+    super::startup_inventory(instances, cgroups, cohort, rebooted, &HashSet::new())
+}
 
 #[test]
 fn populated_survivor_requires_a_valid_jail() {
@@ -233,6 +241,7 @@ fn startup_fences_hosted_compute_after_the_watchdog_dies() {
             retained.path(),
             Uuid::new_v4(),
             &departed,
+            &mut Vec::new(),
         )
         .unwrap(),
         32
