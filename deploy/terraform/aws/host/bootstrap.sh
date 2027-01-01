@@ -10,12 +10,24 @@ source /usr/local/lib/paperplanes/durable_files.sh
 # shellcheck source=deploy/terraform/aws/host/ebs-device.sh
 source /usr/local/lib/paperplanes/ebs-device.sh
 
-# Ubuntu's own updates can hold the package lock right after the first boot.
+# Apt waits for dpkg locks itself. Retry its separate package archive lock here.
 install_packages() {
-    if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "$@"; then
-        echo "Could not install $* during host bootstrap. If another program held the package lock for 10 minutes, apt names it above." >&2
-        exit 1
-    fi
+    local deadline=$((SECONDS + 600)) output remaining
+    while :; do
+        remaining=$((deadline - SECONDS))
+        if output="$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get \
+            -o DPkg::Lock::Timeout="$((remaining > 0 ? remaining : 0))" install -y --no-install-recommends "$@" 2>&1)"; then
+            [[ -z "$output" ]] || printf '%s\n' "$output"
+            return 0
+        fi
+        remaining=$((deadline - SECONDS))
+        if [[ "$output" != *"E: Could not get lock /var/cache/apt/archives/lock. It is held by process "* ]] ||
+            (( remaining <= 0 )); then
+            printf '%s\n' "$output" "Could not install the packages." >&2
+            return 1
+        fi
+        sleep "$((remaining < 3 ? remaining : 3))"
+    done
 }
 
 # Use the signed Ubuntu archives over HTTPS in both guest egress modes.

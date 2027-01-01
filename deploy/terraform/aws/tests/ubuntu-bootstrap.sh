@@ -183,3 +183,4 @@ if PATH="/fixture/bad-download:$PATH" bash -c 'source /usr/local/lib/paperplanes
     exit 1
 fi
 echo "Ubuntu 24.04 Spot bootstrap and archive verification passed."
+python3 "$host_dir/../tests/package-locks.py" "$host_dir"

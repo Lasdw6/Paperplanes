@@ -8,22 +8,34 @@ usage() {
     echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--sleep-enabled] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
-# Ubuntu's own updates can hold the package locks, above all right after the first
-# boot. apt can wait for the lock of an install, but not for the one of an update.
+# Share one deadline across the index, package archive and dpkg locks.
 install_packages() {
-    local deadline=$((SECONDS + 600)) output
-    until output="$(LC_ALL=C apt-get update -qq 2>&1)"; do
-        if [[ "$output" != *"Could not get lock"* ]] || ((SECONDS >= deadline)); then
+    local deadline=$((SECONDS + 600)) output remaining
+    until output="$(LC_ALL=C apt-get update -qq -o APT::Update::Error-Mode=any 2>&1)"; do
+        remaining=$((deadline - SECONDS))
+        if [[ "$output" != *"E: Could not get lock /var/lib/apt/lists/lock. It is held by process "* ]] ||
+            (( remaining <= 0 )); then
             printf '%s\n' "$output" "Could not update the package index." >&2
             return 1
         fi
-        sleep 3
+        sleep "$((remaining < 3 ? remaining : 3))"
     done
-    [[ -z "$output" ]] || printf '%s\n' "$output" >&2
-    if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "$@"; then
-        echo "Could not install the packages. If another program held the package lock for 10 minutes, apt names it above. Run the installer again once it is done." >&2
-        return 1
-    fi
+    [[ -z "$output" ]] || printf '%s\n' "$output"
+    while :; do
+        remaining=$((deadline - SECONDS))
+        if output="$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get \
+            -o DPkg::Lock::Timeout="$((remaining > 0 ? remaining : 0))" install -y --no-install-recommends "$@" 2>&1)"; then
+            [[ -z "$output" ]] || printf '%s\n' "$output"
+            return 0
+        fi
+        remaining=$((deadline - SECONDS))
+        if [[ "$output" != *"E: Could not get lock /var/cache/apt/archives/lock. It is held by process "* ]] ||
+            (( remaining <= 0 )); then
+            printf '%s\n' "$output" "Could not install the packages." >&2
+            return 1
+        fi
+        sleep "$((remaining < 3 ? remaining : 3))"
+    done
 }
 
 install_storage_dropins() {

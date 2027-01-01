@@ -63,8 +63,9 @@
   after a restart. Setup changed the `agent` sandbox type after the server had stored it,
   and the server refuses a changed type. Setup now writes it before the first start, also
   for servers with the switch for sandbox internet.
-- AWS bootstrap and this release's installer wait up to 10 minutes for the package
-  install lock. This release's installer also waits for the package index lock.
+- AWS bootstrap and this release's installer wait for the package install and
+  archive locks. The installer also waits for the package index lock. Each
+  allows up to 10 minutes total for these locks.
 - The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
   because its setup script or a setting for the first boot has changed. Those changes reach
   new servers only. Changing manual sandbox internet or moving to or from the
