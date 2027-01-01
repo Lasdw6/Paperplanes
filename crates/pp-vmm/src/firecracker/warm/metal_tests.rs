@@ -9,6 +9,7 @@ mod reboot;
 mod record_recovery;
 mod resleep;
 mod start_request;
+mod write_sizes;
 
 use super::*;
 use crate::firecracker::{

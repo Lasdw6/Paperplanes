@@ -1701,6 +1701,8 @@ impl Machine {
                     "snapshot_type":if partial { "Diff" } else { "Full" },
                     "snapshot_path":format!("/{SLEEP_VMSTATE}"),
                     "mem_file_path":format!("/{SLEEP_MEMORY}"),
+                    // Firecracker would hand all memory to the disk in one piece.
+                    "sync_snapshot_files":false,
                 }),
             ),
             // Firecracker writes and syncs the state before it opens the memory
@@ -2217,13 +2219,27 @@ impl Machine {
         };
         // The copy has already saved both.
         if capture != Capture::Copy {
-            self.checkpoint_api(
-                CheckpointCall::Save {
-                    timeout,
-                    partial: capture != Capture::Full,
-                },
-                CreateCheck::default(),
-            )?;
+            let started = Instant::now();
+            let save = || {
+                self.checkpoint_api(
+                    CheckpointCall::Save {
+                        timeout,
+                        partial: capture != Capture::Full,
+                    },
+                    CreateCheck::default(),
+                )
+            };
+            if capture == Capture::OnBase {
+                write_out::without_flush_on_close(memory, save)?;
+            } else {
+                save()?;
+            }
+            write_out::write_out(memory, || {
+                if started.elapsed() > timeout {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            })?;
         }
         #[cfg(test)]
         if let Some(barrier) = PAUSE_SAVE_TEST.with(|slot| slot.borrow_mut().take()) {

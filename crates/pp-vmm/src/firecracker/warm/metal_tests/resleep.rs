@@ -1073,7 +1073,7 @@ fn limit_vm_disk(fixture: &Fixture, id: Uuid, mib_per_sec: u64) {
     limit_device(device, &cgroup_root().join(id.to_string()), mib_per_sec);
 }
 
-fn limit_device(device: u64, cgroup: &Path, mib_per_sec: u64) {
+pub(super) fn limit_device(device: u64, cgroup: &Path, mib_per_sec: u64) {
     let bytes = mib_per_sec * MIB;
     let limit = format!(
         "{}:{} rbps={bytes} wbps={bytes} riops=3000 wiops=3000",
