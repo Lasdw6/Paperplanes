@@ -32,7 +32,7 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_MIB_PER_SECOND</code> | Export target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
 | <code>PP_BACKUP_RESTORE_MIB_PER_SECOND</code> | Restore target in MiB/s. Defaults to 64. The node caps this at one quarter of its sustained disk budget, including lower configured physical limits. |
 | <code>PP_BACKUP_FULL_VERIFY_SECONDS</code> | Age of a sandbox's last full scan at which its next export scans the disk again. Defaults to 3600 seconds. Zero makes every export a full scan. |
-| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. To turn automatic backups off, also set <code>PP_BACKUP_ON_PAUSE</code> and <code>PP_BACKUP_ON_STOP</code> to false. Sleeping sandboxes are then not backed up either. The scheduler checks every five seconds and services one eligible sandbox per check. |
+| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. To turn automatic backups off, also set <code>PP_BACKUP_ON_PAUSE</code> and <code>PP_BACKUP_ON_STOP</code> to false. Then sleeping sandboxes are not backed up either, and an expired sandbox gets no last backup. A backup that someone asks for still works. The scheduler checks every five seconds and services one eligible sandbox per check. |
 | <code>PP_BACKUP_COORDINATION_STALE_SECONDS</code> | Positive age in seconds at which a transfer or GC registration degrades backup health. Defaults to 21600 (six hours), three times the two-hour export I/O deadline, allowing headroom for slow storage and maintenance. |
 | <code>PP_BACKUP_ON_PAUSE</code> | Defaults to true on sandboxes with a supported pause operation. |
 | <code>PP_BACKUP_ON_STOP</code> | Defaults to true. Attempts a best-effort capture before explicit deletion and captures after hosted lease expiry when the retained disk is available. Explicit customer deletion ends retention protection for the sandbox's snapshots. |
@@ -419,11 +419,13 @@ to remove it:
 | <code>released.json</code> without <code>claim.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
 | The sandbox was deleted | Removed at the next run |
 | The sandbox expired | Memory is removed at the next run, the record after the retention period |
+| The sandbox expired on a server with backups off | Removed at the next run |
 | No <code>record.json</code>, and nothing was added for 24 hours | Removed. A server gives up a copy after six hours and starts a new one |
 | Any other copy | Kept |
 
 A kept record also protects its disk blocks in <code>chunks/</code>. They become
-unreferenced when the record is gone, so a later run removes them. Copies do not
+unreferenced when the record is gone, so a later run removes them. Copies are not
+backups: no list of backups has them, and nobody can restore from them. They do not
 count toward the limits on removing more than half of the backups. A file with an
 unknown name, version, or field stops the whole run before it removes anything.
 Totals have a <code>sleep_objects</code> field only if there are copies.

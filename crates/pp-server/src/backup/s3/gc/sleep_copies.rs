@@ -114,9 +114,12 @@ pub(super) fn removals<'a>(
         };
         let removal = match ended.reason(sandbox, generation) {
             Some(CleanupReason::Expired)
-                if copy.record.is_some() && !retired.contains(sandbox, generation) =>
+                if copy.record.is_some()
+                    && !retired.contains(sandbox, generation)
+                    && !ended.without_backups.contains(&(sandbox, generation)) =>
             {
-                // The files of an expired sandbox are kept as long as its backups.
+                // The files of an expired sandbox are kept as long as its backups. Without
+                // backups they were only needed for the sleep.
                 let objects: Vec<_> = copy
                     .files
                     .iter()

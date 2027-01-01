@@ -78,8 +78,12 @@ pub(crate) struct Policy {
 impl Policy {
     /// Retention is always set, so it does not say that the owner wants backups.
     pub(crate) fn backs_up_sleepers(&self) -> bool {
-        self.retention_days.is_some()
-            && (self.schedule_seconds.is_some() || self.on_pause || self.on_stop)
+        self.retention_days.is_some() && self.captures_enabled()
+    }
+
+    /// Whether backups are made without someone asking for them.
+    pub(crate) fn captures_enabled(&self) -> bool {
+        self.schedule_seconds.is_some() || self.on_pause || self.on_stop
     }
 }
 
@@ -931,7 +935,7 @@ impl BackupService {
                 account,
                 placement,
                 expired_at_ms,
-            } => self.mark_retired(&account, &placement, Some(expired_at_ms)),
+            } => self.mark_expired(&account, &placement, expired_at_ms),
             Request::Get { id, hosted } => self
                 .check_source(hosted.as_ref())
                 .and_then(|source| self.lookup(id, source).map(Reply::Snapshot)),
@@ -950,6 +954,22 @@ impl BackupService {
     ) -> Result<Reply, BackupError> {
         self.check_account(Some(account))?;
         Handle::current().block_on(self.store()?.mark_retired(placement, expires))?;
+        Ok(Reply::Deleted)
+    }
+
+    /// The disk is gone by now, and no last backup is owed any more.
+    fn mark_expired(
+        &self,
+        account: &str,
+        placement: &Placement,
+        expired_at_ms: u64,
+    ) -> Result<Reply, BackupError> {
+        if self.policy.captures_enabled() {
+            return self.mark_retired(account, placement, Some(expired_at_ms));
+        }
+        self.check_account(Some(account))?;
+        let store = self.store()?;
+        Handle::current().block_on(store.mark_expired_without_backups(placement, expired_at_ms))?;
         Ok(Reply::Deleted)
     }
 
@@ -1332,7 +1352,16 @@ impl BackupService {
             .iter()
             .find(|job| {
                 job.source.id == id
-                    && (job.status == BackupStatus::Pending || job.status == BackupStatus::Failed)
+                    && match job.status {
+                        BackupStatus::Pending => true,
+                        // With backups off nothing repeats a failed one, unless it was
+                        // the last backup of a stopped sandbox.
+                        BackupStatus::Failed => {
+                            self.policy.captures_enabled()
+                                || job.source.state == pp_api::SandboxState::Dead
+                        }
+                        BackupStatus::Complete => false,
+                    }
             })
             .cloned();
         // A probe must be able to find a completed stopped capture whose
@@ -2396,6 +2425,59 @@ mod tests {
             },
             chunks: Vec::new(),
             uploaded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn a_failed_backup_keeps_a_disk_only_if_it_will_be_repeated() {
+        use pp_api::SandboxState;
+        let on = Policy {
+            on_pause: true,
+            ..Policy::default()
+        };
+        for (policy, state, status, kept) in [
+            (
+                Policy::default(),
+                SandboxState::Running,
+                BackupStatus::Failed,
+                false,
+            ),
+            (
+                Policy::default(),
+                SandboxState::Running,
+                BackupStatus::Pending,
+                true,
+            ),
+            (
+                Policy::default(),
+                SandboxState::Dead,
+                BackupStatus::Failed,
+                true,
+            ),
+            (on, SandboxState::Running, BackupStatus::Failed, true),
+            (on, SandboxState::Running, BackupStatus::Complete, false),
+        ] {
+            let service = BackupService::new(
+                None,
+                policy,
+                MIB,
+                MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            let mut backup = manifest();
+            backup.source.state = state;
+            let id = backup.source.id;
+            let job = StateSnapshot {
+                status,
+                ..backup.summary()
+            };
+            service.jobs().push_back(job);
+            assert_eq!(
+                service.disk_capture_for_release(id, false).is_some(),
+                kept,
+                "{state:?} {status:?}"
+            );
         }
     }
 

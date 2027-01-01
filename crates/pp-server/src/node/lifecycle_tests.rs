@@ -5912,6 +5912,60 @@ async fn a_live_capture_does_not_create_a_final_backup_obligation_when_on_stop_i
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_backups_off_an_expired_sandbox_gets_no_last_backup() {
+    for schedule_seconds in [None, std::num::NonZeroU32::new(300)] {
+        let fixture = IdleTestRuntime::with_support(
+            Some(backup::Policy {
+                hosted: true,
+                schedule_seconds,
+                ..Default::default()
+            }),
+            false,
+            FixtureSleepSupport::Disabled,
+        )
+        .await;
+        let target = create_idle_hosted(&fixture).await;
+        let id = target.sandbox_id;
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let account = target.account_id.clone();
+        // Someone asked for this one.
+        spawn_blocking(move || runtime.capture_scoped(id, Some(account)))
+            .await
+            .unwrap()
+            .unwrap();
+        for snapshot in fixture.control.snapshots.lock().unwrap().values_mut() {
+            snapshot.status = pp_api::BackupStatus::Complete;
+            snapshot.source.state = SandboxState::Running;
+        }
+        fixture.control.retired.lock().unwrap().insert(id);
+        *fixture.control.operations.lock().unwrap() = Some(Vec::new());
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || {
+            runtime.enable_hosted_disk_release().unwrap();
+            runtime.reconcile_node().unwrap();
+            for _ in 0..2 {
+                runtime.release_finished_hosted_disks().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let backups = fixture.control.events.lock().unwrap().len();
+        let operations = fixture.control.operations.lock().unwrap().take().unwrap();
+        let releases = operations
+            .iter()
+            .filter(|operation| *operation == "release_hosted_disk")
+            .count();
+        // The disk may go at once, or only after one more backup.
+        let expected = if schedule_seconds.is_none() {
+            (1, 3)
+        } else {
+            (2, 0)
+        };
+        assert_eq!((backups, releases), expected, "{operations:?}");
+    }
+}
+
 async fn stopped_disk_with_owed_backup() -> (IdleTestRuntime, hosted::Target, Sandbox) {
     let fixture = IdleTestRuntime::with_support(
         Some(backup::Policy {
