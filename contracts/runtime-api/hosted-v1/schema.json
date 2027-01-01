@@ -915,22 +915,11 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
         },
         "give_up": {
-          "type": "boolean"
-        },
-        "sandbox_id": {
-          "type": "string",
-          "format": "uuid"
-        }
-      },
-      "dependentSchemas": {
-        "sandbox_id": {
-          "required": [
-            "give_up"
-          ],
-          "properties": {
-            "give_up": {
-              "const": true
-            }
+          "type": "array",
+          "maxItems": 1000,
+          "items": {
+            "type": "string",
+            "format": "uuid"
           }
         }
       },
@@ -941,7 +930,8 @@
       "required": [
         "waiting",
         "given_up",
-        "sandbox_ids"
+        "sandbox_ids",
+        "lost_sandbox_ids"
       ],
       "properties": {
         "waiting": {
@@ -953,6 +943,13 @@
           "minimum": 0
         },
         "sandbox_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "lost_sandbox_ids": {
           "type": "array",
           "items": {
             "type": "string",

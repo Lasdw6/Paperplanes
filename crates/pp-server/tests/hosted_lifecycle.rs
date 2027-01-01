@@ -93,7 +93,7 @@ async fn last_backups_are_listed_and_given_up_only_with_administration_credentia
                 "backup" => {
                     seen.lock().unwrap().push(message["request"].clone());
                     json!({"result": "backup", "value": {"kind": "final_backups", "value":
-                        {"waiting": 1, "given_up": 0, "sandbox_ids": [uuid::Uuid::nil()]}}})
+                        {"waiting": 1, "given_up": 0, "sandbox_ids": [uuid::Uuid::nil()], "lost_sandbox_ids": []}}})
                 }
                 "describe" => json!({"result": "capabilities", "value": {
                     "pause": false, "snapshots": false, "vmm_version": "fixture", "cpu_model": "fixture"}}),
@@ -120,14 +120,14 @@ async fn last_backups_are_listed_and_given_up_only_with_administration_credentia
         body
     };
     for (body, sent) in [
-        (host.clone(), json!({"operation": "final_backups"})),
         (
-            with(json!({"give_up": true})),
-            json!({"operation": "final_backups", "give_up": "all"}),
+            host.clone(),
+            json!({"operation": "final_backups", "account": "acme"}),
         ),
         (
-            with(json!({"give_up": true, "sandbox_id": uuid::Uuid::nil()})),
-            json!({"operation": "final_backups", "give_up": {"sandbox": uuid::Uuid::nil()}}),
+            with(json!({"give_up": [uuid::Uuid::nil()]})),
+            json!({"operation": "final_backups", "account": "acme",
+                "give_up": {"sandboxes": [uuid::Uuid::nil()]}}),
         ),
     ] {
         let reply = request(&app, "POST", url, MANAGEMENT, body).await;
@@ -142,17 +142,22 @@ async fn last_backups_are_listed_and_given_up_only_with_administration_credentia
     for (token, body, status) in [
         (
             DELETE,
-            with(json!({"give_up": true})),
+            with(json!({"give_up": [uuid::Uuid::nil()]})),
             StatusCode::FORBIDDEN,
         ),
         (
             MANAGEMENT,
-            json!({"account_id": "acme", "host_id": "other", "give_up": true}),
+            json!({"account_id": "acme", "host_id": "other", "give_up": [uuid::Uuid::nil()]}),
             StatusCode::FORBIDDEN,
         ),
         (
             MANAGEMENT,
-            with(json!({"sandbox_id": uuid::Uuid::nil()})),
+            with(json!({"give_up": "all"})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            MANAGEMENT,
+            with(json!({"give_up": vec![uuid::Uuid::nil(); 1001]})),
             StatusCode::BAD_REQUEST,
         ),
     ] {

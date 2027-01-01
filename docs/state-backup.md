@@ -193,11 +193,19 @@ failed with <code>given_up</code> and counted in <code>final_backups_lost</code>
 that were stored before stay. If backups are turned off on the server, only
 <code>all</code> works and the loss is written to the log only.
 
+The command also names the sandboxes whose last backup was lost or given up in the last
+seven days.
+
 The same over the local management API is
 <code>POST /hosted/v1/final-backups</code> with <code>account_id</code> and
-<code>host_id</code>. Add <code>"give_up": true</code> to give up all, and
-<code>sandbox_id</code> for only one. The answer has <code>waiting</code>,
-<code>given_up</code> and <code>sandbox_ids</code>.
+<code>host_id</code>. To give up last backups, name their sandboxes in
+<code>give_up</code>, up to 1,000 IDs. There is no way to give up all at once here. The
+answer has <code>waiting</code>, <code>given_up</code>, <code>sandbox_ids</code> and
+<code>lost_sandbox_ids</code>. It only knows the sandboxes of this account, and it needs
+backups to be on.
+
+If the account of the backup storage has changed, a last backup of the old account is not
+uploaded. Its disk stays on the server, and the command still shows it.
 
 After an upgrade, hosts with automatic disk release enabled continue to
 process their existing retained disks. With disk release off, recorded
