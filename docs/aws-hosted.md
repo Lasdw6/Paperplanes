@@ -132,12 +132,20 @@ Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=100
 Environment=PP_NODE_DISK_WRITE_IOPS=2400
 ```
 
-For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true`. Then run
+For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true` under `[Service]`.
+To save large sandbox memory in small steps during automatic sleep, add
+`Environment=PP_NODE_SLEEP_COPY_MEMORY=true`. Then run
 `systemctl daemon-reload && systemctl restart paperplanes-node paperplanes-server`.
 
-To get a new server with the current settings instead, drain the old one and ask for the
-replacement with `terraform plan -replace=module.host.aws_instance.host`. That deletes the
-old server and its sandboxes.
+To replace the server, drain it and save a plan.
+
+```bash
+terraform plan -var-file=deployment.tfvars.json \
+  -replace=module.host.aws_instance.host -out=replace.tfplan
+```
+
+Review the plan before running `terraform apply replace.tfplan`. Applying it
+deletes the old server and its sandboxes.
 
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 

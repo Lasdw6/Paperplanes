@@ -176,6 +176,10 @@ def check_pilot_plan(root, manifest, case):
         assert resources["aws_acm_certificate"]["domain_name"] == deployment["endpoint"]["hostname"]
         assert "aws_acm_certificate_validation" in resources and "aws_lb_listener" in resources
     handoff = plan["output_changes"]["handoff"]["after"]
+    assert "runtime" not in handoff["host"] and "pilot" not in handoff["host"]
+    for release in ("runtime", "pilot"):
+        for key, value in deployment[release].items():
+            assert handoff["requested_releases"][release][key] == value
     assert handoff["schema_version"] == 1
     assert handoff["endpoint"]["mode"] == case
     assert handoff["enrollment"]["profile_revision"] == deployment["profile_revision"]
