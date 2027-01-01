@@ -499,6 +499,72 @@ fn damaged_archive_does_not_hide_a_healthy_disk() {
     }
 }
 
+fn kept_jail(driver: &Firecracker, sandbox: Uuid) -> (Uuid, PathBuf) {
+    let instance = Uuid::new_v4();
+    let jail = driver.instances().join(instance.to_string());
+    let disk = jail.join("root").join(rootfs::UPPER);
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, DISK).unwrap();
+    fs::write(jail.join("vm.json"), b"corrupt").unwrap();
+    write_json(&jail.join(record_recovery::OWNER), &sandbox).unwrap();
+    (instance, disk)
+}
+
+#[test]
+fn a_kept_disk_is_never_reported_missing_or_released() {
+    let root = tempfile::tempdir().unwrap();
+    let mut driver = fixture_driver(root.path());
+    let sandbox = Uuid::new_v4();
+    let (instance, disk) = kept_jail(&driver, sandbox);
+    driver.sandbox_record_issues =
+        record_recovery::scan_jails(&driver.instances(), root.path()).unwrap();
+    assert_eq!(driver.sandbox_record_issues.len(), 1);
+    assert_eq!(driver.sandbox_record_issues[0].sandbox_id, sandbox);
+    assert_eq!(driver.sandbox_record_issues[0].instance_id, Some(instance));
+    assert_eq!(
+        driver.hosted_lease_status(sandbox).unwrap(),
+        crate::LeaseStatus::Quarantined { expired: false }
+    );
+    assert!(!driver.release_hosted_disk(sandbox).unwrap());
+    assert!(!driver.confirm_hosted_disk_missing(sandbox).unwrap());
+    assert!(driver.delete(sandbox).is_err());
+    assert_eq!(fs::read(disk).unwrap(), DISK);
+}
+
+#[test]
+fn a_kept_disk_with_a_known_owner_does_not_stop_other_restores() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    let sandbox = Uuid::new_v4();
+    let (_, disk) = kept_jail(&driver, sandbox);
+    let jail = disk.parent().unwrap().parent().unwrap();
+    fs::write(jail.join(MARKER), b"corrupt").unwrap();
+    assert!(driver.confirm_hosted_disk_missing(sandbox).is_err());
+    assert!(driver.confirm_hosted_disk_missing(Uuid::new_v4()).unwrap());
+    // Without any record of its owner, this disk could belong to anyone.
+    fs::remove_file(jail.join(record_recovery::OWNER)).unwrap();
+    assert!(driver.confirm_hosted_disk_missing(Uuid::new_v4()).is_err());
+}
+
+#[test]
+fn only_a_failed_pool_cleanup_is_offered_for_another_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let driver = fixture_driver(root.path());
+    let (pool, directory) = insert_vm(&driver, true, false);
+    assert!(driver.unused_pool_vms().unwrap().is_empty());
+    fs::remove_dir(&directory).unwrap();
+    fs::write(&directory, b"").unwrap();
+    assert!(driver.delete(pool).is_err());
+    let (sandbox, blocked) = insert_vm(&driver, false, false);
+    fs::remove_dir(&blocked).unwrap();
+    fs::write(&blocked, b"").unwrap();
+    assert!(driver.delete(sandbox).is_err());
+    assert_eq!(driver.unused_pool_vms().unwrap(), [pool]);
+    fs::remove_file(directory.with_extension("deleting")).unwrap();
+    driver.delete(pool).unwrap();
+    assert!(driver.unused_pool_vms().unwrap().is_empty());
+}
+
 #[test]
 fn deleting_retained_disk_keeps_the_staged_backup_readable() {
     use std::io::{Read, Seek, Write};

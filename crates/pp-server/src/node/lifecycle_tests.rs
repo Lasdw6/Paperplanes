@@ -201,6 +201,7 @@ struct TestVmm {
     capacity_resource: Option<&'static str>,
     type_capacity: Option<hosted::Resources>,
     fail_delete: Option<Uuid>,
+    unused_pool_vm: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     image_unchecked: Arc<AtomicBool>,
@@ -236,6 +237,7 @@ impl TestVmm {
             image_damaged: Arc::default(),
             placement_steps: None,
             fail_delete: None,
+            unused_pool_vm: None,
             delete_gate: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
@@ -911,6 +913,10 @@ impl Vmm for TestVmm {
 
     fn warm_pool_health(&self) -> BTreeMap<String, RecoveryCheck<WarmPoolStatus>> {
         self.warm_pools.lock().unwrap().clone()
+    }
+
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self.unused_pool_vm.into_iter().collect())
     }
 
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
@@ -2703,6 +2709,34 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
         };
         runtime.delete(replacement.id).unwrap();
     }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_vm_whose_cleanup_failed_is_removed_without_a_catalog_record() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let [pool, unknown] = [(); 2].map(|()| Uuid::new_v4());
+    for id in [pool, unknown] {
+        fs::create_dir(artifacts.path().join(id.to_string())).unwrap();
+    }
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.unused_pool_vm = Some(pool);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let runtime = Runtime::new(
+            Store::in_memory("unused-pool-vm").unwrap(),
+            &[],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        runtime.reconcile_node().unwrap();
+        assert!(!artifacts.path().join(pool.to_string()).exists());
+        assert!(artifacts.path().join(unknown.to_string()).exists());
+        assert_eq!(runtime.recovery_health().missing_sandbox_records, 1);
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 

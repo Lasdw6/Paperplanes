@@ -2138,7 +2138,14 @@ impl Vmm for Firecracker {
     }
 
     fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
-        self.retained_status(id)
+        match self.retained_status(id) {
+            // Startup stopped this sandbox and kept its files. Missing would say
+            // that its disk is gone.
+            Ok(LeaseStatus::Missing) | Err(_) if self.has_record_issue(id) => {
+                Ok(LeaseStatus::Quarantined { expired: false })
+            }
+            status => status,
+        }
     }
 
     fn confirm_hosted_disk_missing(&self, id: Uuid) -> Result<bool, VmmError> {
@@ -2153,6 +2160,9 @@ impl Vmm for Firecracker {
     }
 
     fn release_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
+        if self.has_record_issue(id) {
+            return Ok(false);
+        }
         self.release_retained_hosted_disk(id)
     }
 
@@ -2446,6 +2456,21 @@ impl Vmm for Firecracker {
             .collect();
         jails.retain(|id| !tracked.contains(id));
         Ok(jails)
+    }
+
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
+        // An adopted VM is registered under the ID of its sandbox instead.
+        Ok(self
+            .machines()?
+            .iter()
+            .filter(|(id, vm)| {
+                **id == vm.record.id
+                    && vm.record.owner == Some(MachineOwner::Internal)
+                    && vm.removing.load(Ordering::Acquire)
+                    && !vm.internal.load(Ordering::Acquire)
+            })
+            .map(|(id, _)| *id)
+            .collect())
     }
 
     fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {

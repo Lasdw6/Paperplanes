@@ -668,7 +668,12 @@ fn verify_no_untracked_jail(id: Uuid, instances: &Path, tracked: &HashSet<Uuid>)
         if tracked.contains(&physical) {
             continue;
         }
-        if physical == id || hosted_lease_sandbox(&jail)?.is_none_or(|sandbox| sandbox == id) {
+        let owner = match hosted_lease_sandbox(&jail) {
+            Ok(Some(sandbox)) => Some(sandbox),
+            // One damaged lease record must not stop restores of other sandboxes.
+            _ => record_recovery::owner(&jail, physical),
+        };
+        if physical == id || owner.is_none_or(|sandbox| sandbox == id) {
             return Err(io::Error::other(format!(
                 "untracked jail may contain hosted disk: {}",
                 jail.display()

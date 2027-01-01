@@ -19,9 +19,7 @@ pub(super) fn scan_jails(instances: &Path, cgroups: &Path) -> io::Result<Vec<San
         if error.kind() == io::ErrorKind::NotFound && disk_mib == Some(0) && !populated {
             continue;
         }
-        let sandbox_id = read_record::<Uuid>(&jail.join(OWNER))
-            .ok()
-            .filter(|id| !id.is_nil())
+        let sandbox_id = owner(&jail, instance_id)
             .or_else(|| retained::jail_retention_owner(&jail).ok().flatten())
             .unwrap_or(instance_id);
         // Without a record, we cannot verify the VM or safely bring its links
@@ -33,6 +31,18 @@ pub(super) fn scan_jails(instances: &Path, cgroups: &Path) -> io::Result<Vec<San
         issues.push(report(sandbox_id, Some(instance_id), disk_mib, &error));
     }
     Ok(issues)
+}
+
+/// The sandbox that a jail names outside its lease record.
+pub(super) fn owner(jail: &Path, instance_id: Uuid) -> Option<Uuid> {
+    match read_record::<MachineRecord>(&jail.join("vm.json")) {
+        Ok(record) if record.id == instance_id => match record.owner {
+            Some(MachineOwner::Sandbox(id)) => Some(id),
+            _ => None,
+        },
+        _ => read_record(&jail.join(OWNER)).ok(),
+    }
+    .filter(|id| !id.is_nil())
 }
 
 pub(super) fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {

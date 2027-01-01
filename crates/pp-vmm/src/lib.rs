@@ -838,6 +838,11 @@ pub trait Vmm: Send + Sync {
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
     }
+    /// Pool and template VMs whose cleanup failed. No sandbox ever used them, so
+    /// they have no catalog record and removing them again is safe.
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(Vec::new())
+    }
     /// Whether the volume with the sandboxes has its usual reserve free, and `mib` more.
     fn has_free_disk(&self, _mib: u64) -> Result<bool, VmmError> {
         Ok(true)

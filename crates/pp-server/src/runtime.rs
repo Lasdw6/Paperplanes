@@ -550,6 +550,7 @@ impl Runtime {
             sleeping,
             untracked_jails,
             sandbox_record_issues,
+            unused_pool_vms,
             reattached_paused,
             warm_pools,
             backup,
@@ -599,7 +600,7 @@ impl Runtime {
         let orphans: Vec<_> = orphan_ids.iter().map(|&id| (id, ())).collect();
         let missing_catalog = std::sync::atomic::AtomicUsize::new(0);
         let orphan_error = self.reconcile_batch(&orphans, |id, ()| {
-            if self.reconcile_orphan(id)? {
+            if self.reconcile_orphan(id, unused_pool_vms.contains(&id))? {
                 missing_catalog.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(())
@@ -743,13 +744,19 @@ impl Runtime {
         Ok(())
     }
 
-    fn reconcile_orphan(&self, id: Uuid) -> Result<bool, RuntimeError> {
+    fn reconcile_orphan(&self, id: Uuid, unused_pool_vm: bool) -> Result<bool, RuntimeError> {
         let lock = self.sandbox_lock(id, "reconcile_orphan")?;
         let Ok(_guard) = lock.try_lock() else {
             return Ok(false);
         };
         let store = self.read_store()?;
         let Some((sandbox, ready)) = store.reservation_result(id)? else {
+            if unused_pool_vm {
+                drop(store);
+                self.backend.delete(id)?;
+                tracing::warn!(vm = %id, "removed a pool VM after its first cleanup failed");
+                return Ok(false);
+            }
             if let Ok(mut errors) = self.reconciliation_errors.lock()
                 && should_log_reconciliation_error(&mut errors, id, Instant::now())
             {
