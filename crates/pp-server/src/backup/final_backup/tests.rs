@@ -255,6 +255,8 @@ impl Server {
         tokio::time::timeout(Duration::from_secs(20), stored)
             .await
             .unwrap();
+        // A backup stops waiting just before its files are removed, under the same lock.
+        drop(self.service.change_final_files());
     }
 
     fn counts(&self) -> (u32, u32) {

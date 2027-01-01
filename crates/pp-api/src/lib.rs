@@ -134,6 +134,21 @@ pub enum HealthStatus {
     UpgradeRecoveryDegraded,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxRecordProblem {
+    MissingRecord,
+    UnreadableRecord,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SandboxRecordIssue {
+    pub sandbox_id: Uuid,
+    pub instance_id: Option<Uuid>,
+    pub problem: SandboxRecordProblem,
+    pub disk_mib: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct RecoveryHealth {
     /// A reconciliation, warm-pool, backup, or reattachment check is degraded.
@@ -142,6 +157,12 @@ pub struct RecoveryHealth {
     /// Reattached guests still paused in the hypervisor but running in the catalog.
     #[serde(default)]
     pub unexpected_paused_sandboxes: usize,
+    /// Local disks kept because their sandbox records are missing.
+    #[serde(default, skip_serializing_if = "record_count_is_zero")]
+    pub missing_sandbox_records: usize,
+    /// Local disks or jails kept because their sandbox records are unreadable.
+    #[serde(default, skip_serializing_if = "record_count_is_zero")]
+    pub unreadable_sandbox_records: usize,
     /// Most recent warm-pool health reported by the node, keyed by profile ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
@@ -150,6 +171,10 @@ pub struct RecoveryHealth {
     pub backup: Option<BackupHealth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_sleep: Option<power::IdleSleepHealth>,
+}
+
+fn record_count_is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

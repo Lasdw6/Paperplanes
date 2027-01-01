@@ -201,6 +201,7 @@ struct TestVmm {
     capacity_resource: Option<&'static str>,
     type_capacity: Option<hosted::Resources>,
     fail_delete: Option<Uuid>,
+    unused_pool_vm: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     image_unchecked: Arc<AtomicBool>,
@@ -236,6 +237,7 @@ impl TestVmm {
             image_damaged: Arc::default(),
             placement_steps: None,
             fail_delete: None,
+            unused_pool_vm: None,
             delete_gate: None,
             fail_template_cleanup: None,
             template: Mutex::new(None),
@@ -913,6 +915,10 @@ impl Vmm for TestVmm {
         self.warm_pools.lock().unwrap().clone()
     }
 
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
+        Ok(self.unused_pool_vm.into_iter().collect())
+    }
+
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         let live = self.inventory()?;
         Ok(fs::read_dir(&self.artifacts)
@@ -1237,13 +1243,38 @@ async fn recovery_health_reports_failure_streaks_without_changing_liveness() {
     // Run the usual maintenance entry point explicitly to control when each
     // health snapshot is taken.
     let state = thread::spawn(move || {
-        crate::runtime_state(
-            Store::in_memory("recovery-health").unwrap(),
-            &[],
-            Some(client(address)),
-            NonZeroU32::MIN,
-        )
-        .unwrap()
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut store = Store::in_memory("recovery-health").unwrap();
+        store
+            .register_catalog(
+                std::slice::from_ref(&profile),
+                &Node {
+                    id: REMOTE_NODE.into(),
+                    state: ApiNodeState::Ready,
+                    protocol_version: NODE_PROTOCOL_VERSION.into(),
+                },
+            )
+            .unwrap();
+        let sandbox = Sandbox {
+            id: orphan,
+            template_id: profile.id.clone(),
+            profile_id: profile.id,
+            node_id: REMOTE_NODE.into(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 1, 1)
+            .unwrap();
+        store
+            .write_reservations([pp_store::ReservationWrite::Ready(orphan)])
+            .unwrap()
+            .results[0]
+            .as_ref()
+            .unwrap();
+        store.mark_sandbox_deleted(orphan).unwrap();
+        crate::runtime_state(store, &[], Some(client(address)), NonZeroU32::MIN).unwrap()
     })
     .join()
     .unwrap();
@@ -2520,8 +2551,10 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
                 .unwrap(),
             NodeReply::Ok
         ));
-        let orphan_jail = artifacts.path().join(Uuid::new_v4().to_string());
+        let orphan_disk_id = Uuid::new_v4();
+        let orphan_jail = artifacts.path().join(orphan_disk_id.to_string());
         fs::create_dir(&orphan_jail).unwrap();
+        fs::write(orphan_jail.join("disk"), b"kept").unwrap();
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
             NodeReply::Inventory { machines, .. } if machines == vec![orphan]
@@ -2530,9 +2563,17 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
             NodeReply::Inventory { machines, untracked_jails, .. }
-                if machines.is_empty() && untracked_jails.is_empty()
+                if machines == vec![orphan] && untracked_jails.contains(&orphan_disk_id)
         ));
-        assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
+        let health = runtime.recovery_health();
+        assert_eq!(health.missing_sandbox_records, 2);
+        assert!(health.degraded);
+        assert_eq!(fs::read(orphan_jail.join("disk")).unwrap(), b"kept");
+        // Exercise the next reservation after explicitly cleaning up the test artifacts.
+        client.call(NodeRequest::Delete { id: orphan }).unwrap();
+        client
+            .call(NodeRequest::Delete { id: orphan_disk_id })
+            .unwrap();
         let Ok(CreateOutcome::Ready(replacement, _)) =
             runtime.create(&request, None, Instant::now(), Instant::now())
         else {
@@ -2668,6 +2709,34 @@ async fn failed_warm_template_cleanup_keeps_the_public_reservation_until_it_is_r
         };
         runtime.delete(replacement.id).unwrap();
     }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_vm_whose_cleanup_failed_is_removed_without_a_catalog_record() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let [pool, unknown] = [(); 2].map(|()| Uuid::new_v4());
+    for id in [pool, unknown] {
+        fs::create_dir(artifacts.path().join(id.to_string())).unwrap();
+    }
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.unused_pool_vm = Some(pool);
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let runtime = Runtime::new(
+            Store::in_memory("unused-pool-vm").unwrap(),
+            &[],
+            Some(client(address)),
+            NonZeroU32::MIN,
+        )
+        .unwrap();
+        runtime.reconcile_node().unwrap();
+        assert!(!artifacts.path().join(pool.to_string()).exists());
+        assert!(artifacts.path().join(unknown.to_string()).exists());
+        assert_eq!(runtime.recovery_health().missing_sandbox_records, 1);
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 
