@@ -157,7 +157,8 @@ fn fence_startup_devices(devices: &BTreeSet<String>) -> io::Result<()> {
 pub(super) fn host_lock_held() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
-        "another node holds the host network lock",
+        "another node holds the host network lock, or a command left over from the \
+         previous start still does. The service tries again by itself",
     )
 }
 

@@ -236,7 +236,7 @@ if [[ -n "$node_binary" ]]; then
         echo busy-lock >"$fixture/phase"
         systemctl restart "$unit"
         wait_for_file "$fixture/node.log"
-        grep -q 'another node holds the host network lock' "$fixture/node.log"
+        grep -q 'another node holds the host network lock, or a command left over from the previous start' "$fixture/node.log"
         net ip -j link show dev "$first_link" | python3 -c 'import json,sys; assert "UP" in json.load(sys.stdin)[0]["flags"]'
     ) 9<"$fixture/host-lock"
 
