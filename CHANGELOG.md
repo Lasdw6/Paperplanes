@@ -63,10 +63,10 @@
   after a restart. Setup changed the `agent` sandbox type after the server had stored it,
   and the server refuses a changed type. Setup now writes it before the first start, also
   for servers with the switch for sandbox internet.
-- **Upgrade note for the AWS Terraform module:** the setup script has changed, so Terraform
-  replaces a server that an earlier version of the module made, and deletes its sandboxes.
-  Before you apply, close the server to new sandboxes and delete the ones that are left, or
-  stay on your module version.
+- The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
+  because its setup script or a setting for the first boot has changed. Those changes reach
+  new servers only. See [the AWS guide](docs/aws-hosted.md) for how to change a setting on an
+  existing server.
 
 ## v0.1.0-alpha.28
 

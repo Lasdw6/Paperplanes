@@ -30,8 +30,8 @@ locals {
     var.deployment.sleep_copy_memory ? ["PP_NODE_SLEEP_COPY_MEMORY=true"] : [],
     var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : [],
   ) }
-  # A change to these bytes replaces the servers of existing deployments. Add new
-  # content only behind a setting that is off by default.
+  # Only the first boot uses this. A change reaches new servers only, so keep a way
+  # to make the same change on a running one.
   # The outer gzip compresses shell text directly and avoids nested base64.
   cloud_init = { for key, server in local.servers : key => base64gzip("#cloud-config\n${yamlencode({
     write_files = concat([
@@ -190,7 +190,6 @@ resource "aws_instance" "host" {
   associate_public_ip_address = false
   disable_api_termination     = false
   ebs_optimized               = true
-  user_data_replace_on_change = true
 
   dynamic "cpu_options" {
     for_each = var.deployment.virtualization == "nested" ? [true] : []
@@ -253,6 +252,8 @@ resource "aws_instance" "host" {
   user_data_base64 = local.cloud_init["main"]
 
   lifecycle {
+    # A server uses this only at its first boot. A later change must not replace it and delete its sandboxes.
+    ignore_changes = [user_data_base64]
     precondition {
       condition     = local.create_vpc ? true : data.aws_subnet.existing_host[0].vpc_id == local.vpc_id
       error_message = "The host subnet must be in the selected VPC."
