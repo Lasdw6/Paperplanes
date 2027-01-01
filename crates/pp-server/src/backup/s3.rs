@@ -1177,6 +1177,9 @@ impl S3 {
             while let Some(page) = pages.next().await {
                 let page = page.map_err(|_| BackupError::Unavailable)?;
                 for object in page.contents() {
+                    if self.empty_folder(object, kind) {
+                        continue;
+                    }
                     let (sandbox, generation, tail) = object
                         .key()
                         .and_then(|key| self.parse_placement(kind, key))

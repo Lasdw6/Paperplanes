@@ -27,6 +27,8 @@
 - The servers clear the lock of a cleanup that stopped in the middle after about 30
   minutes, once the storage proves that it refuses the deletes of that cleanup. Before,
   such a lock stopped every backup until somebody cleared it by hand.
+- An empty folder that somebody made by hand in the backup storage, such as `sleep/`, no
+  longer stops every cleanup. Any other unknown file there still does.
 - The last backup of a deleted sandbox is no longer lost if it cannot be stored at once.
   The server keeps a copy of the disk and tries again, also after a restart. Backups and
   restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
