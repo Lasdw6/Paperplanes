@@ -185,9 +185,9 @@ On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `GET /v0/sandboxes/{id}/power` or `/activity`. Authorized hosted lifecycle
 clients can use the equivalent management endpoints under
 `/hosted/v1/sandboxes`. Hosted inventory and capacity support the
-`power=1` query option, and `GET /hosted/v1/features` reports
-`sandbox_sleep_wake` when sleep is on. If you turn sleep off, sandboxes that
-already sleep can still wake. The sandbox lifecycle
+`power=1` query option. `GET /hosted/v1/features` reports
+`sandbox_sleep_enabled` when sleep is on. If you turn sleep off, sandboxes that
+already sleep still show as asleep and can still wake. The sandbox lifecycle
 stays `running`. Hosted lifecycle clients can update a
 profile's stored policy with `PUT /hosted/v1/sleep-policy`.
 

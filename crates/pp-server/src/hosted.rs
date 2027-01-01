@@ -125,6 +125,7 @@ enum HostedFailureCode {
     Capacity,
     ImageNotInstalled,
     Conflict,
+    SleepUnavailable,
     LifecycleBusy,
     CreateQueueFull,
     CreateQueueTimeout,
@@ -140,6 +141,7 @@ impl HostedFailureCode {
             Self::Capacity => "capacity",
             Self::ImageNotInstalled => "image_not_installed",
             Self::Conflict => "conflict",
+            Self::SleepUnavailable => "sleep_unavailable",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::CreateQueueFull => "create_queue_full",
             Self::CreateQueueTimeout => "create_queue_timeout",
@@ -182,6 +184,18 @@ impl HostedFailure {
             "sandbox not found",
         )
     }
+}
+
+/// A sleep order or policy that this server cannot carry out. Asking again changes nothing.
+fn sleep_failure(error: HttpError) -> HostedFailure {
+    if *error.code() == ErrorCode::NotImplemented {
+        return HostedFailure::new(
+            StatusCode::CONFLICT,
+            HostedFailureCode::SleepUnavailable,
+            error.api_error().message,
+        );
+    }
+    error.into()
 }
 
 impl IntoResponse for HostedFailure {
@@ -664,7 +678,7 @@ async fn features(
     }
     let placements = state.placements;
     let include_placement = query_flag(query.as_deref(), "placement=1");
-    let (supported, boot_id, placement) = state
+    let ((understood, offered), boot_id, placement) = state
         .app
         .run(move |runtime| {
             let boot_id = placements.then(|| runtime.placement_boot_id()).flatten();
@@ -681,15 +695,22 @@ async fn features(
                 }
                 None => None,
             };
-            Ok((runtime.offers_sleep(), boot_id, placement))
+            let sleep = (runtime.understands_sleep(), runtime.offers_sleep());
+            Ok((sleep, boot_id, placement))
         })
         .await?;
     let mut capabilities = vec!["backup_self_test", "sandbox_types"];
-    if supported {
+    // What this version understands. Sleeping sandboxes stay visible and can wake with
+    // sleep off.
+    if understood {
         capabilities.insert(1, "sandbox_sleep_wake");
         capabilities.push("sandbox_on_wake");
-        capabilities.push("sandbox_type_sleep");
         capabilities.push("sandbox_cannot_sleep");
+    }
+    // What the configuration allows: orders, policies and types that make them sleep.
+    if offered {
+        capabilities.push("sandbox_type_sleep");
+        capabilities.push("sandbox_sleep_enabled");
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
@@ -741,7 +762,8 @@ async fn set_sleep_policy(
                 )?;
                 Ok(request.policy)
             })
-            .await?,
+            .await
+            .map_err(sleep_failure)?,
     ))
 }
 
@@ -766,7 +788,8 @@ async fn sleep(
                 power.on_wake = None;
                 Ok(power)
             })
-            .await?,
+            .await
+            .map_err(sleep_failure)?,
     ))
 }
 
@@ -877,7 +900,7 @@ async fn capacity(
             let capacity = runtime.hosted_capacity(&state.enrollment, &profile_id)?;
             let power = load_opt_in_power(
                 include_power,
-                || runtime.sleep_enabled(),
+                || runtime.reports_power(),
                 || runtime.power_capacity(),
             )?;
             Ok((capacity, power, image))
@@ -962,7 +985,7 @@ async fn list(
                             {
                                 item["disk_released"] = true.into();
                             }
-                            if include_power && runtime.sleep_enabled() {
+                            if include_power && runtime.reports_power() {
                                 match runtime.power(*id) {
                                     Ok(mut power) => {
                                         if !include_on_wake {

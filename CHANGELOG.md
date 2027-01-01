@@ -21,9 +21,12 @@
 - A hosted wake order no longer fails with `conflict` when it arrives during the short
   backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
   is still busy, it answers `lifecycle_busy` with `Retry-After`.
-- The list of supported features depends only on the server's configuration and
-  version. Before, a server with sleep off listed sleep for as long as one sandbox was
-  asleep. Sandboxes that already sleep can still wake.
+- The list of supported features depends only on the server's version and
+  configuration. Before, a server with sleep off listed sleep for as long as one
+  sandbox was asleep. Now `sandbox_sleep_wake` is always listed: sleeping sandboxes
+  stay visible and can wake, also with sleep off. The new `sandbox_sleep_enabled` says
+  whether sleep is on. With sleep off, a hosted sleep order is refused with 409
+  `sleep_unavailable`.
 - The log says why a requested sleep was refused: CPU or disk use, a background
   process or an open connection.
 - An idle sandbox falls asleep by itself with the default sleep settings. Its image counted

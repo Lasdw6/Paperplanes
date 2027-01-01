@@ -37,9 +37,11 @@ struct DeleteGate {
 }
 
 #[derive(Clone, Copy, Default)]
-enum FixtureSleepSupport {
+pub(crate) enum FixtureSleepSupport {
     #[default]
     Enabled,
+    /// Turned off, but sandboxes that already sleep still count and can wake.
+    Off,
     Disabled,
     Legacy,
 }
@@ -47,6 +49,9 @@ enum FixtureSleepSupport {
 #[derive(Default)]
 pub(crate) struct IdleSleepFixture {
     sleep_support: FixtureSleepSupport,
+    /// The next sleep still happens before the switch is turned off.
+    pub(crate) before_off: AtomicBool,
+    pub(crate) reports_capacity: AtomicBool,
     pub(crate) operations: Mutex<Option<Vec<String>>>,
     upload_busy: AtomicBool,
     reported_upload_busy: AtomicUsize,
@@ -979,9 +984,20 @@ async fn idle_fixture_node(
     let reply = |message| Json(Envelope::new(message)).into_response();
     match request.map(|request| request.message) {
         Ok(NodeRequest::Sleep { .. }) => {
+            if matches!(control.sleep_support, FixtureSleepSupport::Off)
+                && !control.before_off.swap(false, Ordering::AcqRel)
+            {
+                return reply(NodeReply::SleepUnavailable);
+            }
             if let Some(message) = control.sleep_reply.lock().unwrap().take() {
                 return reply(message);
             }
+        }
+        Ok(NodeRequest::SleepSupported)
+            if matches!(control.sleep_support, FixtureSleepSupport::Off) =>
+        {
+            let asleep = !control.parked.lock().unwrap().is_empty();
+            return reply(NodeReply::SleepSupported(asleep));
         }
         Ok(NodeRequest::BeginIdleSleep | NodeRequest::SleepSupported)
             if !matches!(control.sleep_support, FixtureSleepSupport::Enabled) =>
@@ -1143,6 +1159,22 @@ async fn idle_fixture_node(
             {
                 return reply(NodeReply::Backup(backup::Reply::Snapshot(snapshot)));
             }
+        }
+        Ok(NodeRequest::AdmissionCapacity { .. })
+            if control.reports_capacity.load(Ordering::Acquire) =>
+        {
+            let capacity = hosted::Resources {
+                slots: 4,
+                cpu_millis: 4000,
+                memory_bytes: 1 << 40,
+                disk_bytes: 1 << 40,
+            };
+            return reply(NodeReply::AdmissionCapacity(Some(
+                hosted::AdmissionCapacity {
+                    headroom: capacity.clone(),
+                    capacity,
+                },
+            )));
         }
         Ok(NodeRequest::Inventory) => {
             if control.inventory_unavailable.load(Ordering::Acquire) {
@@ -3200,7 +3232,7 @@ impl IdleTestRuntime {
         Self::with_support(policy, retry_support, FixtureSleepSupport::Enabled).await
     }
 
-    async fn with_support(
+    pub(crate) async fn with_support(
         policy: Option<backup::Policy>,
         retry_support: bool,
         sleep_support: FixtureSleepSupport,
