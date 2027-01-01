@@ -17,8 +17,8 @@ use checks::{Checked, Publication};
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
-    BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, RecoveryCheck,
-    RecoveryErrorClass, Sandbox, StateSnapshot, StateSnapshots,
+    BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, FinalBackups,
+    RecoveryCheck, RecoveryErrorClass, Sandbox, StateSnapshot, StateSnapshots,
 };
 use pp_profile::Guest;
 use pp_vmm::{CreateCheck, DiskLayout, Vmm, VmmError};
@@ -37,7 +37,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -264,6 +264,11 @@ pub(crate) enum Request {
     CopySleep(Box<CopySleep>),
     /// Tells the storage which copies are not needed, because the sandbox ran again.
     SettleSleepCopies,
+    /// Shows the last backups of deleted sandboxes that are not stored yet.
+    FinalBackups {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        give_up: Option<GiveUp>,
+    },
     MarkDeleted {
         account: String,
         placement: Placement,
@@ -283,6 +288,14 @@ pub(crate) enum Request {
         #[serde(default)]
         hosted: Option<HostedSource>,
     },
+}
+
+/// Last backups that nobody wants to wait for any longer.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GiveUp {
+    All,
+    Sandbox(Uuid),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -334,6 +347,7 @@ pub(crate) enum Reply {
     List(StateSnapshots),
     Checked(bool),
     SleepCopy(SleepCopied),
+    FinalBackups(FinalBackups),
     Deleted,
     CaptureBusy,
     Error(BackupError),
@@ -538,10 +552,41 @@ pub struct BackupService {
     coordination_stale_seconds: NonZeroU32,
     stopping: AtomicBool,
     finals: Mutex<final_backup::Finals>,
+    /// Held for writing while kept disks are given up, so that no record comes back.
+    final_files: RwLock<()>,
     /// Held by the thread that uploads final backups.
     final_worker: Mutex<()>,
+    final_upload: Mutex<()>,
     /// The storage accepts old requests, so there is nothing to ask before this.
     next_proof: Mutex<Option<Instant>>,
+}
+
+/// Backups were turned off while last backups waited. Only their disks can be counted then.
+pub(crate) fn final_disks_without_backups(vmm: &dyn Vmm, give_up: Option<GiveUp>) -> Reply {
+    if let Some(GiveUp::Sandbox(_)) = give_up {
+        return Reply::Error(BackupError::Disabled);
+    }
+    let discard = give_up.is_some();
+    match vmm.final_disks(discard) {
+        Ok(count) => {
+            if discard && count > 0 {
+                tracing::error!(
+                    count,
+                    "final backups given up, and backups are off, so health cannot show it"
+                );
+            }
+            let (waiting, given_up) = if discard { (0, count) } else { (count, 0) };
+            Reply::FinalBackups(FinalBackups {
+                waiting,
+                given_up,
+                sandbox_ids: Vec::new(),
+            })
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not read the disks of final backups");
+            Reply::Error(BackupError::Capture)
+        }
+    }
 }
 
 impl BackupService {
@@ -610,7 +655,7 @@ impl BackupService {
                     )
                 }
             };
-        let mut service = Self::new(
+        let service = Self::new(
             store,
             policy,
             rate,
@@ -618,11 +663,16 @@ impl BackupService {
             full_verify,
             stale_seconds,
         );
-        service.checks_dir = Some(state_dir.join("backup-checks"));
-        if let Err(error) = service.find_final_backups() {
+        Some(service.start(state_dir))
+    }
+
+    /// Goes on with what an earlier process left, and repeats it every minute.
+    fn start(mut self, state_dir: &Path) -> Arc<Self> {
+        self.checks_dir = Some(state_dir.join("backup-checks"));
+        if let Err(error) = self.find_final_backups() {
             tracing::error!(%error, "could not look for final backups that are not stored yet");
         }
-        let service = Arc::new(service);
+        let service = Arc::new(self);
         if service.store.is_none() {
             service.record(
                 Err(BackupError::Unavailable),
@@ -650,7 +700,7 @@ impl BackupService {
                 }
             });
         }
-        Some(service)
+        service
     }
 
     fn new(
@@ -684,7 +734,9 @@ impl BackupService {
             coordination_stale_seconds,
             stopping: AtomicBool::new(false),
             finals: Mutex::default(),
+            final_files: RwLock::default(),
             final_worker: Mutex::default(),
+            final_upload: Mutex::default(),
             next_proof: Mutex::default(),
         }
     }
@@ -968,6 +1020,9 @@ impl BackupService {
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),
+            Request::FinalBackups { give_up } => self
+                .list_final_backups(vmm, give_up)
+                .map(Reply::FinalBackups),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)
             }
@@ -1139,7 +1194,7 @@ impl BackupService {
                     job.status = BackupStatus::Failed;
                     job.error = Some(error);
                 }
-                jobs.truncate(128);
+                service.shorten(&mut jobs);
             } else {
                 jobs.retain(|job| {
                     job.id != id
@@ -1418,10 +1473,23 @@ impl BackupService {
         placement: Option<&CapturePlacement>,
         reuse_unchanged: bool,
     ) -> Result<Instant, BackupError> {
+        self.complete_capture_while(&|| Ok(()), file, manifest, base, placement, reuse_unchanged)
+    }
+
+    /// Asks `may_go_on` before each block. It can wait, or end the upload.
+    fn complete_capture_while(
+        &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
+        file: &mut File,
+        manifest: &mut Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+        reuse_unchanged: bool,
+    ) -> Result<Instant, BackupError> {
         let attempt = manifest.id;
         let at = manifest.captured_at_ms;
         if reuse_unchanged {
-            let checked = self.confirm_unchanged(file, manifest, base, placement);
+            let checked = self.confirm_unchanged(may_go_on, file, manifest, base, placement);
             if let Ok(Some((canonical, verified_at, verified_at_ms))) = checked {
                 self.save_check(attempt, &canonical, at, verified_at_ms)?;
                 *manifest = canonical;
@@ -1437,7 +1505,7 @@ impl BackupService {
         if let Some(dir) = &self.checks_dir {
             Checked::clear(dir, manifest.source.id)?;
         }
-        let verified_at = self.upload(file, manifest, base, placement)?;
+        let verified_at = self.upload(may_go_on, file, manifest, base, placement)?;
         let verified_at_ms = pp_vmm::unix_millis()
             .unwrap_or(at)
             .saturating_sub(verified_at.elapsed().as_millis() as u64);
@@ -1463,6 +1531,7 @@ impl BackupService {
 
     fn confirm_unchanged(
         &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
         file: &mut File,
         request: &Manifest,
         base: Option<&Base>,
@@ -1520,6 +1589,7 @@ impl BackupService {
         let mut next_data_offset = 0;
         for index in 0..request.disk.bytes.div_ceil(CHUNK) {
             io.check()?;
+            may_go_on()?;
             let old = chunks.next_if(|chunk| chunk.index == index);
             if changes
                 .as_ref()
@@ -1634,6 +1704,7 @@ impl BackupService {
 
     fn upload(
         &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
         file: &mut File,
         manifest: &mut Manifest,
         base: Option<&Base>,
@@ -1675,7 +1746,7 @@ impl BackupService {
             manifest,
             reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
             self.rate,
-            &|| Ok(()),
+            may_go_on,
         ).and_then(|scanned_bytes| {
             if reuse.is_none()
                 && let Some((base, changed)) = &changes

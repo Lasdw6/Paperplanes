@@ -102,6 +102,7 @@ fn management_router(state: HostedState) -> Router {
             get(types::list_types).put(types::put_type),
         )
         .route("/hosted/v1/backup-self-test", post(hosted_backup_self_test))
+        .route("/hosted/v1/final-backups", post(final_backups))
         .route("/hosted/v1/snapshots/capture", post(capture_snapshot))
         .route("/hosted/v1/snapshots/list", post(list_snapshots))
         .route("/hosted/v1/snapshots/get", post(get_snapshot))
@@ -516,6 +517,29 @@ impl SnapshotQuery {
             host_id: None,
         })
     }
+}
+
+async fn final_backups(
+    State(state): State<HostedState>,
+    headers: HeaderMap,
+    input: Payload<wire::FinalBackupsRequest>,
+) -> HostedResponse<pp_api::FinalBackups> {
+    use crate::backup::GiveUp;
+    let request = payload(&state.lifecycle, &headers, input)?;
+    if !state.enrollment.owns(&request.account_id, &request.host_id) {
+        return Err(HostedFailure::denied());
+    }
+    let give_up = match (request.give_up, request.sandbox_id) {
+        (false, None) => None,
+        (true, None) => Some(GiveUp::All),
+        (true, Some(id)) => Some(GiveUp::Sandbox(id)),
+        (false, Some(_)) => return Err(HostedFailure::invalid()),
+    };
+    let finals = state
+        .app
+        .backup(move |runtime| runtime.final_backups(give_up))
+        .await?;
+    Ok(Json(finals))
 }
 
 async fn capture_snapshot(

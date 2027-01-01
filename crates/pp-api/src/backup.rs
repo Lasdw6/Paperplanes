@@ -26,6 +26,18 @@ pub enum BackupError {
     /// An interrupted cleanup may still delete a disk block of this backup. The next
     /// backups try again. See `deletes_settle_at_ms`.
     UnfinishedCleanup,
+    /// Somebody decided not to wait for this backup any longer.
+    GivenUp,
+}
+
+/// The last backups of deleted sandboxes that are not stored yet.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FinalBackups {
+    pub waiting: u32,
+    /// Recorded as lost by this request.
+    pub given_up: u32,
+    /// The sandboxes that are still waiting.
+    pub sandbox_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

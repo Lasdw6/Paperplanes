@@ -107,6 +107,20 @@ enum Command {
         #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u32).range(1..))]
         max_run_seconds: u32,
     },
+    /// Show the last backups of deleted sandboxes that this server could not store yet.
+    #[cfg(target_os = "linux")]
+    FinalBackups {
+        /// Stop waiting: delete the kept disks and show the backups as lost. Takes `all` or
+        /// the ID of one sandbox.
+        #[arg(long, value_name = "all|SANDBOX_ID")]
+        give_up: Option<String>,
+        #[arg(long, default_value = "/run/paperplanes-node.sock")]
+        node_socket: PathBuf,
+        #[arg(long, default_value = "0")]
+        node_uid: u32,
+        #[arg(long, default_value = "/etc/paperplanes/node.token")]
+        node_token_file: PathBuf,
+    },
     /// Record a confirmed standalone sandbox deletion for backup retention.
     BackupMarkDeleted {
         #[arg(long)]
@@ -652,6 +666,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 use std::io::Write as _;
                 io::stdout().flush()?;
                 std::process::exit(status);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Command::FinalBackups {
+            give_up,
+            node_socket,
+            node_uid,
+            node_token_file,
+        } => {
+            let give_up = give_up
+                .map(|which| match which.as_str() {
+                    "all" => Ok(pp_server::GiveUp::All),
+                    id => id.parse().map(pp_server::GiveUp::Sandbox),
+                })
+                .transpose()?;
+            let node =
+                NodeClient::new(node_socket, node_uid, fs::read_to_string(node_token_file)?)?;
+            let finals = tokio::task::spawn_blocking(move || node.final_backups(give_up)).await??;
+            if give_up.is_some() {
+                println!("{} last backups given up", finals.given_up);
+            }
+            println!("{} last backups not stored yet", finals.waiting);
+            for id in finals.sandbox_ids {
+                println!("{id}");
             }
         }
         Command::BackupMarkDeleted {

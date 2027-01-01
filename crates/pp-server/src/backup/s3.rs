@@ -2610,7 +2610,9 @@ pub(super) mod tests {
             let mut repeat = manifest();
             repeat.source = first.source.clone();
             repeat.captured_at_ms = first.captured_at_ms + 1;
-            service.upload(&mut disk, &mut repeat, None, None).unwrap();
+            service
+                .upload(&|| Ok(()), &mut disk, &mut repeat, None, None)
+                .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
@@ -2767,7 +2769,7 @@ pub(super) mod tests {
                 snapshot.source.id = sandbox;
                 snapshot.disk.bytes = source.metadata().unwrap().len();
                 let verified_at = service
-                    .upload(&mut disk, &mut snapshot, base, None)
+                    .upload(&|| Ok(()), &mut disk, &mut snapshot, base, None)
                     .unwrap();
 
                 let handle = tokio::runtime::Handle::current();

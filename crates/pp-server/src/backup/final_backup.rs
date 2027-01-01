@@ -2,10 +2,11 @@
 //!
 //! The delete removes the sandbox's disk, so the copy that was made for this backup is the
 //! last one. It stays in a file until the backup is stored, also over a restart. Nothing
-//! else waits for it: neither the delete nor the backups of other sandboxes.
+//! else waits for it: neither the delete nor the backups and restores of other sandboxes.
 
 use super::{checks::write_record, *};
 use pp_api::SandboxState;
+use pp_vmm::FINAL_DISK_PREFIX;
 use std::fs;
 
 pub(super) const DIRECTORY: &str = "final";
@@ -14,8 +15,15 @@ pub(super) const LOST_DIRECTORY: &str = "lost";
 const SHOW_LOST_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LAST_RETRY: Duration = Duration::from_secs(10 * 60);
-/// Every try reads the whole disk again before it knows that it still has to wait.
-const WAIT_FOR_CLEANUP: Duration = Duration::from_secs(60 * 60);
+/// Every try reads the whole disk again before it knows that it still has to wait. So it
+/// waits until a cleanup has ended, and this long if the storage does not say so.
+const WAIT_FOR_CLEANUP: Duration = Duration::from_secs(24 * 60 * 60);
+/// Between two uploads, so that a cleanup finds its turn too.
+const GAP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
+const WAIT: Duration = Duration::from_millis(200);
+/// The server must still have room for another sandbox of the default size.
+const DEFAULT_SANDBOX_MIB: u64 = 4096;
+const LONGEST_LIST_OF_JOBS: usize = 128;
 
 /// Saved before the delete can go on.
 #[derive(Deserialize, Serialize)]
@@ -42,7 +50,13 @@ pub(super) struct Finals {
     lost: HashMap<Uuid, u64>,
 }
 
+/// The cleanups that did not finish: how many, and when their last deletes are settled.
+type Unfinished = (u32, Option<u64>);
+
 struct Waiting {
+    sandbox: Uuid,
+    /// The cleanups of which one may still delete a block of this backup.
+    refused_for: Option<Unfinished>,
     /// The sandbox was stopped, so its disk cannot have changed since.
     stopped: Option<(Uuid, Option<NonZeroU64>)>,
     next: Instant,
@@ -54,6 +68,8 @@ struct Waiting {
 impl Waiting {
     fn new(kept: &Kept, sent: bool) -> Self {
         Self {
+            sandbox: kept.manifest.source.id,
+            refused_for: None,
             stopped: stopped(&kept.manifest, kept.placement.as_ref()),
             next: Instant::now(),
             tries: 0,
@@ -114,6 +130,17 @@ impl BackupService {
         self.finals().waiting.contains_key(&id)
     }
 
+    /// Drops the oldest jobs, but none whose disk is kept.
+    pub(super) fn shorten(&self, jobs: &mut VecDeque<StateSnapshot>) {
+        let finals = self.finals();
+        let mut left = LONGEST_LIST_OF_JOBS;
+        jobs.retain(|job| {
+            let fits = left > 0;
+            left = left.saturating_sub(1);
+            fits || finals.waiting.contains_key(&job.id)
+        });
+    }
+
     /// Copies the disk and answers. The upload needs its turn, the copy does not.
     pub(super) fn capture_final(
         self: &Arc<Self>,
@@ -165,26 +192,46 @@ impl BackupService {
         let mut summary = manifest.summary();
         summary.status = BackupStatus::Pending;
         summary.uploaded_bytes = None;
-        if options.remember {
-            self.record_accepted(&summary, manifest.account_id.is_some())?;
+        match vmm.has_free_disk(DEFAULT_SANDBOX_MIB) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::error!(%sandbox, "no room to keep the disk for the final backup");
+                self.final_backup_lost(&summary, BackupError::Capture);
+                return Err(BackupError::Capture);
+            }
+            // Better too many copies than a lost one.
+            Err(error) => tracing::warn!(%error, "could not read the free disk room"),
+        }
+        if options.remember
+            && let Err(error) = self.record_accepted(&summary, manifest.account_id.is_some())
+        {
+            // The record of the kept disk says the same.
+            tracing::warn!(%sandbox, ?error, "could not record that the final backup was accepted");
         }
         let kept = Kept {
-            disk: disk.file.path().with_file_name(format!("final-{id}")),
+            disk: disk
+                .file
+                .path()
+                .with_file_name(format!("{FINAL_DISK_PREFIX}{id}")),
             manifest,
             placement,
             reuse_unchanged: options.reuse_unchanged,
         };
+        let service = Arc::clone(self);
+        let files = self.final_files();
         let saved = self.keep(&kept, disk.file.path(), disk.file.as_file());
         self.jobs().push_front(summary.clone());
-        let service = Arc::clone(self);
+        if saved.is_ok() {
+            self.finals().waiting.insert(id, Waiting::new(&kept, false));
+        }
+        drop(files);
         if let Err(error) = saved {
             tracing::error!(%sandbox, %error, "could not keep the disk for the final backup; there is only one try");
             tokio::task::spawn_blocking(move || {
-                let ended = service.upload_final(kept, disk.file.as_file_mut());
+                let ended = service.upload_final(kept, disk.file.as_file_mut(), false);
                 service.final_backup_ended(id, ended, true);
             });
         } else {
-            self.finals().waiting.insert(id, Waiting::new(&kept, false));
             tokio::task::spawn_blocking(move || service.upload_finals());
         }
         Ok(Reply::Snapshot(summary))
@@ -239,7 +286,8 @@ impl BackupService {
                 Err(error) => {
                     tracing::error!(name, %error, "could not read the record of a final backup; its disk stays");
                     let now = pp_vmm::unix_millis().unwrap_or(u64::MAX);
-                    self.finals().lost.insert(Uuid::new_v4(), now);
+                    let id = name.parse().unwrap_or_else(|_| Uuid::new_v4());
+                    self.finals().lost.insert(id, now);
                     continue;
                 }
             };
@@ -273,21 +321,60 @@ impl BackupService {
         let Ok(_worker) = self.final_worker.try_lock() else {
             return;
         };
-        while !self.stopping.load(Ordering::Acquire) {
-            let now = Instant::now();
-            let due = {
-                let finals = self.finals();
-                let due = finals
-                    .waiting
-                    .iter()
-                    .filter(|(_, waiting)| waiting.next <= now);
-                due.min_by_key(|(_, waiting)| waiting.next)
-                    .map(|(id, waiting)| (*id, waiting.sent))
-            };
-            let Some((id, sent)) = due else {
+        while self.due_final().is_some() {
+            if !self.wait_for_others() {
                 return;
-            };
-            self.try_final(id, sent);
+            }
+            // It could have been given up in the meantime.
+            if let Some((id, sent)) = self.due_final() {
+                self.try_final(id, sent);
+                self.pause_finals();
+            }
+        }
+    }
+
+    fn due_final(&self) -> Option<(Uuid, bool)> {
+        let unfinished = self.unfinished_cleanups();
+        let now = Instant::now();
+        let finals = self.finals();
+        let due = finals.waiting.iter().filter(|(_, waiting)| {
+            let ended = waiting.refused_for.is_some() && unfinished.is_some();
+            waiting.next <= now || ended && waiting.refused_for != unfinished
+        });
+        due.min_by_key(|(_, waiting)| waiting.next)
+            .map(|(id, waiting)| (*id, waiting.sent))
+    }
+
+    /// From the last successful look at the storage.
+    fn unfinished_cleanups(&self) -> Option<Unfinished> {
+        let recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match &recovery.coordination {
+            Some(Ok(seen)) => Some((seen.unfinished_cleanups, seen.deletes_settle_at_ms)),
+            _ => None,
+        }
+    }
+
+    /// Other backups and restores never ask for a turn that a final backup has. It waits
+    /// for them instead. Returns false if this process stops.
+    fn wait_for_others(&self) -> bool {
+        while !self.stopping.load(Ordering::Acquire) {
+            if self.transfer.available_permits() != 0 {
+                return true;
+            }
+            thread::sleep(WAIT);
+        }
+        false
+    }
+
+    fn pause_finals(&self) {
+        let until = Instant::now() + GAP;
+        while !self.stopping.load(Ordering::Acquire)
+            && let Some(left) = until.checked_duration_since(Instant::now())
+        {
+            thread::sleep(left.min(WAIT));
         }
     }
 
@@ -298,6 +385,12 @@ impl BackupService {
         });
         let (mut kept, mut file) = match kept {
             Ok(kept) => kept,
+            // A crash during `rename_final` leaves two records of one disk. The other one
+            // has been stored, or this one was given up.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.drop_final(id);
+                return;
+            }
             Err(error) => {
                 tracing::error!(snapshot = %id, %error, "could not read the disk of a final backup");
                 self.final_backup_ended(id, Err(BackupError::Capture), false);
@@ -326,13 +419,104 @@ impl BackupService {
                 }
             }
         }
-        let ended = self.upload_final(kept, &mut file);
+        let ended = self.upload_final(kept, &mut file, true);
         if matches!(ended, Ok(()) | Err(BackupError::Limit))
             && let Ok(kept) = self.load_final(&id.to_string())
         {
             self.forget_final(&kept);
         }
         self.final_backup_ended(id, ended, ended == Err(BackupError::Limit));
+    }
+
+    fn drop_final(&self, id: Uuid) {
+        let _files = self.final_files();
+        if self.finals().waiting.remove(&id).is_none() {
+            return;
+        }
+        tracing::info!(snapshot = %id, "the disk of this final backup is gone");
+        if let Some(dir) = self.finals_dir()
+            && let Err(error) = fs::remove_file(dir.join(id.to_string()))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(snapshot = %id, %error, "could not remove the record of a final backup");
+        }
+        self.jobs().retain(|job| job.id != id);
+        self.forget_accepted(id);
+    }
+
+    fn final_files(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.final_files
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// What is waiting, after the last backups in `give_up` were recorded as lost.
+    pub(super) fn list_final_backups(
+        &self,
+        vmm: &dyn Vmm,
+        give_up: Option<GiveUp>,
+    ) -> Result<FinalBackups, BackupError> {
+        let given_up = match give_up {
+            Some(which) => self.give_up_finals(vmm, which)?,
+            None => 0,
+        };
+        let mut sandbox_ids: Vec<_> = {
+            let finals = self.finals();
+            finals
+                .waiting
+                .values()
+                .map(|final_| final_.sandbox)
+                .collect()
+        };
+        sandbox_ids.sort_unstable();
+        Ok(FinalBackups {
+            waiting: sandbox_ids.len() as u32,
+            given_up,
+            sandbox_ids,
+        })
+    }
+
+    fn give_up_finals(&self, vmm: &dyn Vmm, which: GiveUp) -> Result<u32, BackupError> {
+        let _files = self
+            .final_files
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let chosen: Vec<_> = {
+            let finals = self.finals();
+            let chosen = finals.waiting.iter().filter(|(_, waiting)| match which {
+                GiveUp::All => true,
+                GiveUp::Sandbox(id) => waiting.sandbox == id,
+            });
+            chosen.map(|(id, _)| *id).collect()
+        };
+        for id in &chosen {
+            // The loss is recorded first. An upload that is running ends at its next block.
+            let kept = self.load_final(&id.to_string());
+            let job = self.jobs().iter().find(|job| job.id == *id).cloned();
+            let summary = job.or_else(|| Some(kept.as_ref().ok()?.manifest.summary()));
+            self.finals().waiting.remove(id);
+            if let Some(summary) = summary {
+                self.final_backup_lost(&summary, BackupError::GivenUp);
+            }
+            match kept {
+                Ok(kept) => self.forget_final(&kept),
+                Err(error) => {
+                    tracing::warn!(snapshot = %id, %error, "could not read the record of a final backup that was given up");
+                }
+            }
+            self.forget_accepted(*id);
+        }
+        let mut given_up = chosen.len() as u32;
+        if which == GiveUp::All {
+            // Also what nobody can read any more.
+            given_up += vmm.final_disks(true).map_err(|_| BackupError::Capture)?;
+            if let Some(dir) = self.finals_dir() {
+                for name in records(&dir).map_err(|_| BackupError::Capture)? {
+                    fs::remove_file(dir.join(name)).map_err(|_| BackupError::Capture)?;
+                }
+            }
+        }
+        Ok(given_up)
     }
 
     fn final_backup_stored(&self, manifest: &Manifest) -> Result<bool, BackupError> {
@@ -347,8 +531,13 @@ impl BackupService {
     fn rename_final(&self, kept: &mut Kept) -> io::Result<Uuid> {
         let dir = self.finals_dir().ok_or(io::ErrorKind::NotFound)?;
         let (old, new) = (kept.manifest.id, Uuid::new_v4());
+        let _files = self.final_files();
+        if !self.keeps_final(old) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         kept.manifest.id = new;
-        // A crash in between leaves two records of one disk, and at worst two backups.
+        // A crash in between leaves two records of one disk. The one that is stored first
+        // takes the disk with it, and then `try_final` forgets the other.
         write_record(&dir, &new.to_string(), kept)?;
         fs::remove_file(dir.join(old.to_string()))?;
         let mut finals = self.finals();
@@ -363,15 +552,31 @@ impl BackupService {
         Ok(new)
     }
 
-    fn upload_final(&self, kept: Kept, file: &mut File) -> Result<(), BackupError> {
-        let Ok(_turn) = Handle::current().block_on(Arc::clone(&self.transfer).acquire_owned())
-        else {
-            return Err(BackupError::Busy);
-        };
+    /// `waits`: it can be given up, and there is another try.
+    fn upload_final(&self, kept: Kept, file: &mut File, waits: bool) -> Result<(), BackupError> {
+        let _one_at_a_time = self
+            .final_upload
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut manifest = kept.manifest;
+        let (id, deadline) = (manifest.id, Instant::now() + MAX_TRANSFER);
+        let may_go_on = || loop {
+            if self.stopping.load(Ordering::Acquire)
+                || Instant::now() >= deadline
+                || waits && !self.keeps_final(id)
+            {
+                return Err(BackupError::Busy);
+            }
+            if self.transfer.available_permits() != 0 {
+                return Ok(());
+            }
+            thread::sleep(WAIT);
+        };
+        may_go_on()?;
         let base = self.bases().take(manifest.source.id);
         let placement = kept.placement.as_ref();
-        self.complete_capture(
+        self.complete_capture_while(
+            &may_go_on,
             file,
             &mut manifest,
             base.as_ref(),
@@ -383,8 +588,15 @@ impl BackupService {
 
     /// `over`: there is no next try.
     fn final_backup_ended(&self, id: Uuid, ended: Result<(), BackupError>, over: bool) {
+        let unfinished = self.unfinished_cleanups();
         match ended {
             Ok(()) => {
+                // It was given up just before.
+                if self.finals().lost.remove(&id).is_some()
+                    && let Some(dir) = self.lost_dir()
+                {
+                    let _ = fs::remove_file(dir.join(id.to_string()));
+                }
                 self.finals().waiting.remove(&id);
                 self.jobs().retain(|job| job.id != id);
                 self.forget_accepted(id);
@@ -407,6 +619,8 @@ impl BackupService {
                     BackupError::UnfinishedCleanup => WAIT_FOR_CLEANUP,
                     _ => (FIRST_RETRY * (1 << waiting.tries.min(4))).min(LAST_RETRY),
                 };
+                waiting.refused_for = (error == BackupError::UnfinishedCleanup)
+                    .then(|| unfinished.unwrap_or_default());
                 waiting.next = Instant::now() + pause;
                 waiting.tries += 1;
                 // These two come before the backup is published.

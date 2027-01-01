@@ -40,6 +40,20 @@ impl S3 {
         self.all_exist(self.chunks_of(backup)).await.unwrap()
     }
 
+    /// A cleanup that wanted to delete this file, whose server died, and whose lock an
+    /// operator cleared.
+    pub(in crate::backup) async fn lose_cleanup(&self, key: &str) {
+        let batch = Batch {
+            keys: vec![format!("{}{key}", self.prefix)],
+            first: false,
+        };
+        let guard = self
+            .acquire_with_deadline(true, None, None, None, None, Some(&batch))
+            .await
+            .unwrap();
+        self.clear_holder(guard.id, true, |_| Ok(())).await.unwrap();
+    }
+
     /// A cleanup dies with its lock while S3 has its delete of this block.
     pub(in crate::backup) async fn lose_cleanup_of(
         &self,

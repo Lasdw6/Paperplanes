@@ -265,11 +265,13 @@ impl From<RuntimeError> for HttpError {
                     ErrorCode::SnapshotInvalid,
                     "snapshot or sandbox disk is incompatible, corrupt, or outside the supported limits",
                 ),
-                BackupError::Unavailable | BackupError::Capture => Self::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    ErrorCode::BackupUnavailable,
-                    "state backup operation failed",
-                ),
+                BackupError::Unavailable | BackupError::Capture | BackupError::GivenUp => {
+                    Self::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        ErrorCode::BackupUnavailable,
+                        "state backup operation failed",
+                    )
+                }
                 BackupError::UnfinishedCleanup => Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     ErrorCode::BackupUnavailable,

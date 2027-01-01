@@ -72,6 +72,101 @@ async fn backup_self_test_is_local_and_requires_administration_credentials() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn last_backups_are_listed_and_given_up_only_with_administration_credentials() {
+    use axum::{Json, routing::post};
+    use std::{
+        os::unix::fs::MetadataExt,
+        sync::{Arc, Mutex},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&asked);
+    let node = Router::new().route(
+        "/node",
+        post(move |Json(frame): Json<Value>| async move {
+            let message = &frame["message"];
+            let value = match message["operation"].as_str().unwrap() {
+                "backup" => {
+                    seen.lock().unwrap().push(message["request"].clone());
+                    json!({"result": "backup", "value": {"kind": "final_backups", "value":
+                        {"waiting": 1, "given_up": 0, "sandbox_ids": [uuid::Uuid::nil()]}}})
+                }
+                "describe" => json!({"result": "capabilities", "value": {
+                    "pause": false, "snapshots": false, "vmm_version": "fixture", "cpu_model": "fixture"}}),
+                "inventory" => {
+                    json!({"result": "inventory", "value": {"machines": [], "untracked_jails": []}})
+                }
+                _ => json!({"result": "error", "value": "not part of this test"}),
+            };
+            Json(json!({"node_protocol_version": frame["node_protocol_version"], "message": value}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let store = open_store(&dir.path().join("runtime.sqlite")).await;
+    let app = open_stop_capture_fixture(&path, uid, store, false)
+        .await
+        .unwrap();
+    asked.lock().unwrap().clear();
+    let url = "/hosted/v1/final-backups";
+    let host = json!({"account_id": "acme", "host_id": "host-1"});
+    let with = |more: Value| {
+        let mut body = host.clone();
+        let more = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(more);
+        body
+    };
+    for (body, sent) in [
+        (host.clone(), json!({"operation": "final_backups"})),
+        (
+            with(json!({"give_up": true})),
+            json!({"operation": "final_backups", "give_up": "all"}),
+        ),
+        (
+            with(json!({"give_up": true, "sandbox_id": uuid::Uuid::nil()})),
+            json!({"operation": "final_backups", "give_up": {"sandbox": uuid::Uuid::nil()}}),
+        ),
+    ] {
+        let reply = request(&app, "POST", url, MANAGEMENT, body).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+        let finals: pp_api::FinalBackups = serde_json::from_slice(&body).unwrap();
+        assert_eq!((finals.waiting, finals.sandbox_ids.len()), (1, 1));
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert!(asked.contains(&sent), "{asked:?}");
+    }
+    // Nothing that is refused reaches the node.
+    for (token, body, status) in [
+        (
+            DELETE,
+            with(json!({"give_up": true})),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            MANAGEMENT,
+            json!({"account_id": "acme", "host_id": "other", "give_up": true}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            MANAGEMENT,
+            with(json!({"sandbox_id": uuid::Uuid::nil()})),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let reply = request(&app, "POST", url, token, body).await;
+        assert_eq!(reply.status(), status);
+    }
+    let asked = asked.lock().unwrap();
+    let gives_up = |request: &Value| request.get("give_up").is_some();
+    assert!(!asked.iter().any(gives_up), "{asked:?}");
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn hosted_create_persists_generation_one_and_the_machine_boot() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");

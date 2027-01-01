@@ -158,10 +158,40 @@ through completion and check the sandbox inventory if a response is lost.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
-| Customer delete | The delete does not wait for the upload. The server copies the disk first and keeps that copy until the backup is stored, also over a restart. It tries again after 1 to 10 minutes, or every hour while the backup waits for an unfinished cleanup. Backup health shows these as <code>final_backups_waiting</code>. If the disk cannot be copied, for example because the server has no room, the delete goes on without a backup. The list of backups then shows a failed one, and backup health counts it in <code>final_backups_lost</code> for seven days. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
+| Customer delete | The delete does not wait for the upload. The server copies the disk first and keeps that copy until the backup is stored, also over a restart. It tries again after 1 to 10 minutes, or when an unfinished cleanup that the backup waits for has ended. Backups and restores of other sandboxes go first. Backup health shows these as <code>final_backups_waiting</code>. If the disk cannot be copied, or if that would leave less room than one more sandbox with a 4 GiB disk needs, the delete goes on without a backup. The list of backups then shows a failed one, and backup health counts it in <code>final_backups_lost</code> for seven days. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
 | Hosted stop, lease or lifetime expiry | The node stops the VM on time. The runtime keeps undecided disks until the first sweep that can read backup policy. If stop backups are off at that sweep, nothing is owed. An already recorded final backup stays owed until upload is confirmed. A busy worker can be retried on the next sweep. A failed or unconfirmed attempt increases the retry delay up to five minutes. Success or a policy change resets the delay. |
 | Failed create | Cleans up the unpublished sandbox. No final backup is required. |
 | Drain and upgrade | Retains admission fences. During the cutover hold, an expired sleeper stays parked and automatic disk cleanup waits. The runtime records the undecided disk for the sweep after the hold. |
+
+### Last backups that are not stored yet
+
+If the backup storage cannot be reached, the disks of deleted sandboxes stay on the
+server. A server is not empty while it has some, so it cannot be given back. They
+are listed as <code>final_backup_waiting</code>, with their number. To see them on the
+server, run:
+
+```bash
+sudo paperplanes final-backups
+```
+
+Fix the access to the storage, and the server stores them by itself. If nobody needs
+them any more, give up one or all of them:
+
+```bash
+sudo paperplanes final-backups --give-up SANDBOX_ID
+sudo paperplanes final-backups --give-up all
+```
+
+**This deletes the last state of those sandboxes for good.** They are then shown as
+failed with <code>given_up</code> and counted in <code>final_backups_lost</code>. Backups
+that were stored before stay. If backups are turned off on the server, only
+<code>all</code> works and the loss is written to the log only.
+
+The same over the local management API is
+<code>POST /hosted/v1/final-backups</code> with <code>account_id</code> and
+<code>host_id</code>. Add <code>"give_up": true</code> to give up all, and
+<code>sandbox_id</code> for only one. The answer has <code>waiting</code>,
+<code>given_up</code> and <code>sandbox_ids</code>.
 
 After an upgrade, hosts with automatic disk release enabled continue to
 process their existing retained disks. With disk release off, recorded

@@ -895,6 +895,72 @@
       },
       "additionalProperties": false
     },
+    "FinalBackupsRequest": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "give_up": {
+          "type": "boolean"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "dependentSchemas": {
+        "sandbox_id": {
+          "required": [
+            "give_up"
+          ],
+          "properties": {
+            "give_up": {
+              "const": true
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FinalBackups": {
+      "type": "object",
+      "required": [
+        "waiting",
+        "given_up",
+        "sandbox_ids"
+      ],
+      "properties": {
+        "waiting": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "given_up": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sandbox_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      }
+    },
     "SetDrain": {
       "type": "object",
       "required": [

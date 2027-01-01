@@ -978,8 +978,10 @@ A schema-changing upgrade waits until retained disks are released. A required
 final backup that cannot finish can hold the disk indefinitely. Let the final
 backup finish and enable disk release. If the old bucket is unavailable, point
 backups at a working bucket and restart the runtime and node. The retained
-disk can be captured again before it is released. Deleting the sandbox gives
-up its final state. Disabling backups leaves any outstanding final backup
+disk can be captured again before it is released. If you delete the sandbox, its
+disk is released, and the server keeps a copy until the last backup is stored.
+[Give up that backup](state-backup.md#last-backups-that-are-not-stored-yet) if nobody
+needs it. Disabling backups leaves any outstanding final backup
 requirement in place. On a guided server provisioned through Pilot, disk
 release is enabled only when setup receives
 <code>PP_GUIDED_RELEASE_FINISHED_DISKS=1</code> or enrollment sets
@@ -1039,7 +1041,9 @@ active and does not satisfy `--enrollment-revoked`.
 On the runtime host, run `sudo paperplanes-uninstall --approved --enrollment-revoked`.
 If the installed release predates that command, run `sudo bash install/uninstall.sh
 --approved --enrollment-revoked` from a trusted checkout of this repository.
-The command refuses to proceed while sandbox jails exist.
+The command refuses to proceed while sandbox jails exist. It also stops and names the
+sandboxes if the [last backups](state-backup.md#last-backups-that-are-not-stored-yet)
+of deleted sandboxes are not stored yet. Add `--discard-last-backups` to delete those.
 
 Verify that `command -v pilot` and `command -v paperplanes` find no binary, that
 `systemctl list-unit-files 'paperplanes-*' 'pilot.service'` shows no installed

@@ -5,8 +5,12 @@ use super::{
     },
     *,
 };
+use pp_api::elastic::BlockReason;
 use pp_vmm::{DiskLayout, FakeVmm};
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::{
+    io::{Seek as _, SeekFrom, Write as _},
+    sync::atomic::AtomicU64,
+};
 
 const HALF_AN_HOUR_LATER: &str = "Wed, 21 Oct 2015 07:58:02 GMT";
 const A_DAY_LATER: &str = "Thu, 22 Oct 2015 07:28:02 GMT";
@@ -16,6 +20,9 @@ struct Machine {
     vm: FakeVmm,
     staging: PathBuf,
     disk: Mutex<Option<u8>>,
+    /// In blocks. Zero is a disk that is smaller than one block.
+    size: AtomicU64,
+    free_mib: AtomicU64,
 }
 
 impl Vmm for Machine {
@@ -52,15 +59,26 @@ impl Vmm for Machine {
     fn inventory(&self) -> Result<Vec<Uuid>, VmmError> {
         self.vm.inventory()
     }
+    fn has_free_disk(&self, mib: u64) -> Result<bool, VmmError> {
+        Ok(self.free_mib.load(Ordering::Acquire) >= mib)
+    }
+    fn final_disks(&self, discard: bool) -> Result<u32, VmmError> {
+        Ok(pp_vmm::final_disks_in(&self.staging, discard).unwrap())
+    }
     fn capture_disk(&self, _: Uuid) -> Result<(pp_vmm::BackupDisk, DiskLayout, u64), VmmError> {
         let byte = self.disk.lock().unwrap();
         let byte = byte.ok_or_else(|| VmmError::Driver("no room".into()))?;
+        let blocks = self.size.load(Ordering::Acquire);
         let layout = DiskLayout {
-            bytes: MIB,
+            bytes: if blocks == 0 { MIB } else { blocks * CHUNK },
             base_sha256: None,
         };
         let mut file = tempfile::NamedTempFile::new_in(&self.staging).unwrap();
         file.write_all(&block(byte)).unwrap();
+        for index in 1..blocks {
+            file.seek(SeekFrom::Start(index * CHUNK)).unwrap();
+            file.write_all(&block(byte + index as u8)).unwrap();
+        }
         file.as_file().set_len(layout.bytes).unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
         Ok((
@@ -91,15 +109,19 @@ impl Drop for Server {
     }
 }
 
-fn service(store: &S3, dir: &Path) -> Arc<BackupService> {
-    let mut service = BackupService::new(
+fn new_service(store: &S3, rate: u64, full_verify: Duration) -> BackupService {
+    BackupService::new(
         Some(store.clone()),
         Policy::default(),
-        1024 * MIB,
-        1024 * MIB,
-        DEFAULT_FULL_VERIFY,
+        rate,
+        rate,
+        full_verify,
         DEFAULT_COORDINATION_STALE_SECONDS,
-    );
+    )
+}
+
+fn service(store: &S3, dir: &Path) -> Arc<BackupService> {
+    let mut service = new_service(store, 1024 * MIB, DEFAULT_FULL_VERIFY);
     service.checks_dir = Some(dir.join("backup-checks"));
     service.find_final_backups().unwrap();
     Arc::new(service)
@@ -122,6 +144,8 @@ impl Server {
                 vm: FakeVmm::default(),
                 staging,
                 disk: Mutex::new(Some(7)),
+                size: AtomicU64::new(0),
+                free_mib: AtomicU64::new(DEFAULT_SANDBOX_MIB),
             }),
             source: manifest().source,
             dir,
@@ -141,8 +165,14 @@ impl Server {
     }
 
     async fn capture(&self) -> Reply {
-        let request = Request::Capture {
-            sandbox: self.source.clone(),
+        self.capture_of(self.source.id, true).await
+    }
+
+    async fn capture_of(&self, id: Uuid, last: bool) -> Reply {
+        let mut sandbox = self.source.clone();
+        sandbox.id = id;
+        self.call(Request::Capture {
+            sandbox,
             sandbox_type: None,
             guest: manifest().guest,
             report_busy: true,
@@ -151,8 +181,19 @@ impl Server {
             placement: None,
             reuse_unchanged: true,
             remember: true,
-            last: true,
-        };
+            last,
+        })
+        .await
+    }
+
+    async fn final_backups(&self, give_up: Option<GiveUp>) -> FinalBackups {
+        match self.call(Request::FinalBackups { give_up }).await {
+            Reply::FinalBackups(finals) => finals,
+            reply => panic!("{reply:?}"),
+        }
+    }
+
+    async fn call(&self, request: Request) -> Reply {
         let (service, vmm) = (Arc::clone(&self.service), Arc::clone(&self.vmm));
         tokio::task::spawn_blocking(move || service.call(&*vmm, request))
             .await
@@ -174,6 +215,18 @@ impl Server {
         .unwrap();
     }
 
+    /// Without any help from the test.
+    async fn all_stored(&self) {
+        let stored = async {
+            while self.counts().0 > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), stored)
+            .await
+            .unwrap();
+    }
+
     fn counts(&self) -> (u32, u32) {
         let (_, health) = self.service.status(false);
         (health.final_backups_waiting, health.final_backups_lost)
@@ -182,6 +235,14 @@ impl Server {
     fn files(&self) -> usize {
         let count = |dir: PathBuf| fs::read_dir(dir).map_or(0, Iterator::count);
         count(self.vmm.staging.clone()) + count(self.service.finals_dir().unwrap())
+    }
+
+    /// Names of the files in one folder of the bucket.
+    fn keys(&self, folder: &str) -> Vec<String> {
+        let bucket = self.bucket.lock().unwrap();
+        let folder = format!("/{folder}/");
+        let keys = bucket.objects.keys().filter(|key| key.contains(&folder));
+        keys.cloned().collect()
     }
 
     /// The backups of the sandbox in the bucket, if all of their blocks are there.
@@ -241,20 +302,31 @@ async fn the_last_backup_waits_for_a_dead_cleanup_and_survives_a_restart() {
             .next()
             .unwrap()
             .next;
-        assert!(waits > Instant::now() + Duration::from_secs(50 * 60));
+        assert!(waits > Instant::now() + Duration::from_secs(23 * 60 * 60));
         if restart {
             server.restart();
             assert_eq!(server.counts(), (1, 0));
             let blockers = server.service.retirement_blockers().unwrap();
-            assert!(!blockers.is_empty());
+            assert_eq!(blockers.count(BlockReason::FinalBackupWaiting), 1);
+            server.try_again().await;
         }
+        // It reads the disk again only after a cleanup has ended. After a start it may
+        // not know yet which cleanup it waits for, and asks once more.
+        let look = async |server: &Server| {
+            poll(server).await;
+            let service = Arc::clone(&server.service);
+            let due = tokio::task::spawn_blocking(move || service.upload_finals());
+            due.await.unwrap();
+            server.bucket.lock().unwrap().writes().len()
+        };
+        let asked = look(&server).await;
+        assert_eq!(look(&server).await, asked);
         let listed = server.service.jobs().front().cloned().unwrap();
         assert_eq!(listed.status, BackupStatus::Pending);
         assert_eq!(listed.source.id, server.source.id);
 
         server.bucket.lock().unwrap().storage_date = A_DAY_LATER;
-        poll(&server).await;
-        server.try_again().await;
+        look(&server).await;
         assert_eq!(server.counts(), (0, 0));
         assert_eq!(server.stored().await.len(), 1);
         assert_eq!(server.files(), 0);
@@ -403,4 +475,286 @@ async fn a_start_copes_with_what_a_crash_left() {
     server.restart();
     assert_eq!(server.counts(), (0, 1));
     assert!(server.service.jobs().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_backups_and_restores_go_first() {
+    let mut server = Server::new().await;
+    let mut slow = new_service(&server.store, 16 * MIB, DEFAULT_FULL_VERIFY);
+    slow.checks_dir = Some(server.dir.path().join("backup-checks"));
+    server.service = Arc::new(slow);
+    server.vmm.size.store(6, Ordering::Release);
+    for _ in 0..3 {
+        let reply = server.capture_of(Uuid::new_v4(), true).await;
+        assert!(matches!(reply, Reply::Snapshot(_)), "{reply:?}");
+    }
+    // In the middle of an upload, a running sandbox gets its backup at once.
+    let begun = async || {
+        while server.keys("chunks").is_empty() {
+            assert_ne!(server.service.transfer.available_permits(), 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), begun())
+        .await
+        .unwrap();
+    let turn = server.service.transfer.try_acquire().unwrap();
+    // One block can be on its way.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let chunks = server.keys("chunks").len();
+    assert!(chunks < 6, "{chunks}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(server.keys("chunks").len(), chunks);
+    assert_eq!(server.counts(), (3, 0));
+    drop(turn);
+    let reply = server.capture_of(server.source.id, false).await;
+    assert!(matches!(reply, Reply::Snapshot(_)), "{reply:?}");
+    server.all_stored().await;
+    assert_eq!(server.counts(), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn there_is_a_pause_after_each_last_backup() {
+    let server = Server::new().await;
+    let turn = server.service.transfer.try_acquire().unwrap();
+    for _ in 0..3 {
+        let reply = server.capture_of(Uuid::new_v4(), true).await;
+        assert!(matches!(reply, Reply::Snapshot(_)), "{reply:?}");
+    }
+    let began = Instant::now();
+    drop(turn);
+    server.all_stored().await;
+    assert_eq!(server.counts(), (0, 0));
+    assert!(began.elapsed() >= GAP * 2, "{:?}", began.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_is_kept_only_if_another_sandbox_still_fits() {
+    let default = &pp_profile::built_in_profiles().unwrap()[0].resources;
+    assert_eq!(u64::from(default.disk_mb.get()), DEFAULT_SANDBOX_MIB);
+    for (free, kept) in [(DEFAULT_SANDBOX_MIB, 1), (DEFAULT_SANDBOX_MIB - 1, 0)] {
+        let mut server = Server::new().await;
+        server.vmm.free_mib.store(free, Ordering::Release);
+        server.bucket.lock().unwrap().gone_after = Some((0, false));
+        let reply = server.delete().await;
+        // The delete goes on after this answer, as it does if the copy itself fails.
+        let refused = matches!(reply, Reply::Error(BackupError::Capture));
+        assert_eq!(refused, kept == 0, "{reply:?}");
+        server.try_again().await;
+        assert_eq!(server.counts(), (kept, 1 - kept));
+        assert_eq!(server.files(), 2 * kept as usize);
+        server.restart();
+        assert_eq!(server.counts(), (kept, 1 - kept));
+        let shown = server.service.jobs().front().cloned().unwrap();
+        assert_eq!(shown.source.id, server.source.id);
+        assert_eq!(shown.status == BackupStatus::Failed, kept == 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_backups_can_be_given_up_and_are_shown_as_lost() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    let mut ids: Vec<_> = (0..3).map(|_| Uuid::new_v4()).collect();
+    ids.sort_unstable();
+    for id in &ids {
+        server.capture_of(*id, true).await;
+    }
+    server.try_again().await;
+    let seen = server.final_backups(None).await;
+    assert_eq!((seen.waiting, seen.given_up), (3, 0));
+    assert_eq!(seen.sandbox_ids, ids);
+    let unknown = GiveUp::Sandbox(Uuid::new_v4());
+    assert_eq!(server.final_backups(Some(unknown)).await, seen);
+
+    let one = server.final_backups(Some(GiveUp::Sandbox(ids[1]))).await;
+    assert_eq!((one.waiting, one.given_up), (2, 1));
+    assert_eq!(one.sandbox_ids, [ids[0], ids[2]]);
+    assert_eq!(server.files(), 4);
+    server.restart();
+    assert_eq!(server.counts(), (2, 1));
+    let lost = |server: &Server| -> Vec<_> {
+        let jobs = server.service.jobs();
+        let lost = jobs
+            .iter()
+            .filter(|job| job.error == Some(BackupError::GivenUp));
+        lost.map(|job| job.source.id).collect()
+    };
+    assert_eq!(lost(&server), [ids[1]]);
+
+    // Nobody can read this one any more, and it must not keep the server either.
+    let damaged = Uuid::new_v4();
+    let dir = server.service.finals_dir().unwrap();
+    fs::write(dir.join(damaged.to_string()), "{").unwrap();
+    let disk = server.vmm.staging.join(format!("final-{damaged}"));
+    fs::write(disk, "disk").unwrap();
+    let all = server.final_backups(Some(GiveUp::All)).await;
+    assert_eq!((all.waiting, all.given_up), (0, 3));
+    assert_eq!(server.files(), 0);
+    let blockers = server.service.retirement_blockers().unwrap();
+    assert!(blockers.is_empty(), "{blockers:?}");
+    server.restart();
+    assert_eq!(server.counts(), (0, 3));
+    assert_eq!(lost(&server).len(), 3);
+    server.bucket.lock().unwrap().come_back();
+    server.try_again().await;
+    assert!(server.stored().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_up_ends_an_upload_that_is_running() {
+    let mut server = Server::new().await;
+    let mut slow = new_service(&server.store, 8 * MIB, DEFAULT_FULL_VERIFY);
+    slow.checks_dir = Some(server.dir.path().join("backup-checks"));
+    server.service = Arc::new(slow);
+    server.vmm.size.store(8, Ordering::Release);
+    server.delete().await;
+    while server.keys("chunks").is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let all = server.final_backups(Some(GiveUp::All)).await;
+    assert_eq!((all.waiting, all.given_up), (0, 1));
+    let began = Instant::now();
+    server.try_again().await;
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(server.counts(), (0, 1));
+    assert_eq!(server.files(), 0);
+    assert!(server.keys("manifests").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_is_stored_after_all_is_not_shown_as_lost() {
+    let server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let id = server.service.jobs()[0].id;
+    server.final_backups(Some(GiveUp::All)).await;
+    assert_eq!(server.counts(), (0, 1));
+    server.service.final_backup_ended(id, Ok(()), false);
+    assert_eq!(server.counts(), (0, 0));
+    assert_eq!(
+        fs::read_dir(server.service.lost_dir().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_records_of_one_disk_end_with_one_backup() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    // A crash during `rename_final`.
+    let dir = server.service.finals_dir().unwrap();
+    let old = records(&dir).unwrap().pop().unwrap();
+    let mut kept = server.service.load_final(&old).unwrap();
+    kept.manifest.id = Uuid::new_v4();
+    write_record(&dir, &kept.manifest.id.to_string(), &kept).unwrap();
+    server.restart();
+    assert_eq!(server.counts(), (2, 0));
+    server.bucket.lock().unwrap().come_back();
+    server.try_again().await;
+    assert_eq!(server.counts(), (0, 0));
+    assert_eq!(server.files(), 0);
+    assert!(server.service.jobs().is_empty());
+    assert_eq!(server.stored().await.len(), 1);
+    assert!(server.service.retirement_blockers().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_cannot_be_recorded_as_accepted_is_still_kept() {
+    let server = Server::new().await;
+    let checks = server.dir.path().join("backup-checks");
+    fs::create_dir(&checks).unwrap();
+    fs::write(checks.join("accepted"), "").unwrap();
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    let reply = server.delete().await;
+    assert!(matches!(reply, Reply::Snapshot(_)), "{reply:?}");
+    assert_eq!(server.counts(), (1, 0));
+    server.bucket.lock().unwrap().come_back();
+    server.try_again().await;
+    assert_eq!(server.stored().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_process_finds_and_stores_what_was_kept() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    server.service.stop();
+    server.bucket.lock().unwrap().come_back();
+    let started = new_service(&server.store, 1024 * MIB, DEFAULT_FULL_VERIFY);
+    server.service = started.start(server.dir.path());
+    server.all_stored().await;
+    assert_eq!(server.stored().await.len(), 1);
+    assert_eq!(server.files(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_disk_is_no_backup_while_a_cleanup_may_still_delete_its_blocks() {
+    for interrupted in [false, true] {
+        let mut server = Server::new().await;
+        // Every check asks the storage again.
+        let mut service = new_service(&server.store, 1024 * MIB, Duration::ZERO);
+        service.checks_dir = Some(server.dir.path().join("backup-checks"));
+        server.service = Arc::new(service);
+        server.source.state = SandboxState::Dead;
+        server.capture_of(server.source.id, true).await;
+        server.all_stored().await;
+        assert_eq!(server.stored().await.len(), 1);
+        if interrupted {
+            let key = format!("chunks/{}", checksum(&block(7)));
+            server.store.lose_cleanup(&key).await;
+        }
+        server.capture_of(server.source.id, true).await;
+        server.try_again().await;
+        assert_eq!(server.counts(), (u32::from(interrupted), 0));
+        assert_eq!(server.stored().await.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_list_of_jobs_keeps_what_is_waiting() {
+    let server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let waiting = server.service.jobs()[0].id;
+    let mut jobs = server.service.jobs();
+    for _ in 0..200 {
+        let mut job = jobs.back().unwrap().clone();
+        job.id = Uuid::new_v4();
+        jobs.push_front(job);
+    }
+    server.service.shorten(&mut jobs);
+    assert_eq!(jobs.len(), 129);
+    assert_eq!(jobs.back().unwrap().id, waiting);
+}
+
+#[test]
+fn kept_disks_can_be_removed_after_backups_were_turned_off() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["final-1", "final-2", "other"] {
+        fs::write(dir.path().join(name), "disk").unwrap();
+    }
+    let vmm = Machine {
+        vm: FakeVmm::default(),
+        staging: dir.path().to_owned(),
+        disk: Mutex::default(),
+        size: AtomicU64::new(0),
+        free_mib: AtomicU64::new(0),
+    };
+    for (give_up, expected) in [(None, (2, 0)), (Some(GiveUp::All), (0, 2)), (None, (0, 0))] {
+        let Reply::FinalBackups(seen) = final_disks_without_backups(&vmm, give_up) else {
+            panic!("no answer");
+        };
+        assert_eq!((seen.waiting, seen.given_up), expected);
+    }
+    let one = final_disks_without_backups(&vmm, Some(GiveUp::Sandbox(Uuid::nil())));
+    assert!(matches!(one, Reply::Error(BackupError::Disabled)));
+    assert!(dir.path().join("other").exists());
 }

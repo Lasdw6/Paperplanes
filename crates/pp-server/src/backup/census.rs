@@ -13,7 +13,7 @@ impl BackupService {
         let pending = self
             .jobs()
             .iter()
-            .filter(|job| job.status == BackupStatus::Pending)
+            .filter(|job| job.status == BackupStatus::Pending && !self.keeps_final(job.id))
             .count();
         let (busy, deleting) = {
             let access = self
@@ -25,13 +25,13 @@ impl BackupService {
                 access.deleting.len(),
             )
         };
-        let pending = pending.max(self.final_backups().0 as usize);
         let interrupted = self.live_publications()?;
         blockers.add(
             BlockReason::BackupUnfinished,
             u32::try_from(pending.max(accepted).max(usize::from(busy)) + interrupted)
                 .unwrap_or(u32::MAX),
         );
+        blockers.add(BlockReason::FinalBackupWaiting, self.final_backups().0);
         blockers.add(
             BlockReason::Deleting,
             u32::try_from(deleting).unwrap_or(u32::MAX),

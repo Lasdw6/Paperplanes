@@ -1378,6 +1378,7 @@ components:
       - corrupt
       - limit
       - unfinished_cleanup
+      - given_up
     BackupHealth:
       allOf:
       - $ref: '#/components/schemas/RecoveryCheck_BackupStatus'

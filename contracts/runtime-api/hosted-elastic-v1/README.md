@@ -94,6 +94,7 @@ An empty receipt says that nothing is left on the server. It names no sandbox an
 | `local_disk` | A disk or snapshot kept on this server. |
 | `expired_disk` | The disk of a sandbox whose lease has ended. |
 | `backup_unfinished` | A backup that is running, one that a restart interrupted and that is not settled yet, or a retention marker that was not delivered. |
+| `final_backup_waiting` | The last backup of a deleted sandbox that is not in the backup storage yet. Show it as "N last backups not stored yet". It ends when the backup is stored, or when somebody gives it up with `POST /hosted/v1/final-backups`. |
 | `lease_active` | A lease that has not ended, or a lease change in progress. |
 | `access_active` | An access grant that still works, or an open connection. |
 | `unclassified` | Anything the runtime does not recognise, any sandbox on record that the node cannot find, and other work in progress on the node, such as a wake. |

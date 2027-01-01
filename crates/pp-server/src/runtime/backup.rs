@@ -211,6 +211,16 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn final_backups(
+        &self,
+        give_up: Option<crate::backup::GiveUp>,
+    ) -> Result<pp_api::FinalBackups, RuntimeError> {
+        match self.backup_call(Request::FinalBackups { give_up })? {
+            Reply::FinalBackups(finals) => Ok(finals),
+            _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
+        }
+    }
+
     pub(crate) fn capture_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
         self.capture_scoped(id, None)
     }

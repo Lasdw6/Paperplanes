@@ -295,6 +295,20 @@ pub struct SetDrain {
     pub draining: bool,
 }
 
+/// Asks for the last backups of deleted sandboxes that are not stored yet.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalBackupsRequest {
+    pub account_id: String,
+    pub host_id: String,
+    /// Stop waiting for them. Their disks are deleted, and they are shown as lost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub give_up: bool,
+    /// Give up only the backup of this sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainState {

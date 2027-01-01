@@ -114,6 +114,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             manifest.chunks.clear();
             service
                 .upload(
+                    &|| Ok(()),
                     disk.file.as_file_mut(),
                     &mut manifest,
                     None,

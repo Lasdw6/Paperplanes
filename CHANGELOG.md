@@ -22,8 +22,13 @@
   minutes, once the storage proves that it refuses the deletes of that cleanup. Before,
   such a lock stopped every backup until somebody cleared it by hand.
 - The last backup of a deleted sandbox is no longer lost if it cannot be stored at once.
-  The server keeps a copy of the disk and tries again, also after a restart. Backup
-  health shows `final_backups_waiting` and `final_backups_lost`.
+  The server keeps a copy of the disk and tries again, also after a restart. Backups and
+  restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
+  `final_backups_lost`. No copy is kept if there would be no room for another sandbox.
+- `paperplanes final-backups` shows the last backups that are not stored yet and can give
+  them up. So can `POST /hosted/v1/final-backups`. A server with such backups is not
+  empty and says `final_backup_waiting`. The uninstaller stops and names them, unless it
+  gets `--discard-last-backups`.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

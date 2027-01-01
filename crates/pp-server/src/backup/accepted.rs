@@ -90,7 +90,8 @@ impl BackupService {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if !self.settle_accepted(record) {
+            // Counted as a final backup.
+            if !self.keeps_final(record.snapshot.id) && !self.settle_accepted(record) {
                 unsettled += 1;
             }
         }
@@ -128,7 +129,7 @@ impl BackupService {
                 snapshot.error = Some(BackupError::Capture);
                 let mut jobs = self.jobs();
                 jobs.push_front(snapshot);
-                jobs.truncate(128);
+                self.shorten(&mut jobs);
             }
             Err(_) => return false,
         }
