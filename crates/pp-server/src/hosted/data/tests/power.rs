@@ -175,14 +175,26 @@ impl Client {
 
 /// The wake order that a control plane sends for the owner.
 async fn order_wake(host: HostedState, target: wire::Target) -> Answer {
+    let body = json!({"target":target,"allow_memory_loss":true});
+    order(host, "wake", "lifecycle", body).await
+}
+
+/// The delete order that a control plane sends for the owner.
+async fn order_delete(host: HostedState, target: wire::Target, budget_ms: u64) -> Answer {
+    let body = json!({
+        "target": target, "operation_id": "delete-1", "originating_key_id": "key-1",
+        "budget": {"deadline_ms": now_ms().unwrap() + budget_ms, "remaining_ms": budget_ms},
+    });
+    order(host, "delete", "delete", body).await
+}
+
+async fn order(host: HostedState, action: &str, credential: &str, body: Value) -> Answer {
     let request = Request::builder()
         .method("POST")
-        .uri("/hosted/v1/sandboxes/wake")
-        .header(header::AUTHORIZATION, "Bearer lifecycle")
+        .uri(format!("/hosted/v1/sandboxes/{action}"))
+        .header(header::AUTHORIZATION, format!("Bearer {credential}"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({"target":target,"allow_memory_loss":true}).to_string(),
-        ))
+        .body(Body::from(body.to_string()))
         .unwrap();
     let response = management_router(host).oneshot(request).await.unwrap();
     let (parts, body) = response.into_parts();
@@ -234,6 +246,66 @@ async fn a_wake_order_waits_for_the_backup_after_an_automatic_sleep() {
     let answer = order_wake(client.host.clone(), client.target.clone()).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert!(!control.parked.lock().unwrap().contains_key(&id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_order_is_refused_clearly_until_it_is_accepted() {
+    use std::sync::atomic::Ordering;
+
+    let client = Client::with_backups(Some(crate::backup::Policy {
+        retention_days: std::num::NonZeroU16::new(7),
+        hosted: true,
+        ..Default::default()
+    }))
+    .await;
+    let id = client.target.sandbox_id;
+    let control = &client.fixture.control;
+    let runtime = &client.fixture.state.runtime;
+    let delete = |budget_ms| order_delete(client.host.clone(), client.target.clone(), budget_ms);
+    let exists = || {
+        let store = runtime.read_store().unwrap();
+        store.hosted_record(&client.target).unwrap().is_some()
+    };
+
+    // During the backup after an automatic sleep nothing is deleted, and the answer
+    // comes before the caller stops listening.
+    let (started, release) = control.hold_backup();
+    let sleep = client.fixture.run(client.fixture.claim().await);
+    tokio::time::timeout(Duration::from_secs(2), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(4), delete(4_000))
+        .await
+        .expect("the answer came after the deadline of the order");
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body["code"], "lifecycle_busy");
+    let message = answer.body["message"].as_str().unwrap();
+    assert!(message.starts_with("the sandbox is busy"), "{message}");
+    assert!(answer.headers.contains_key(header::RETRY_AFTER));
+    assert!(exists());
+    release.send(()).unwrap();
+    sleep.await.unwrap();
+
+    // From here on the server has accepted the delete. It never again says that the
+    // order was not carried out, also when the sandbox is busy before the next try.
+    control.delete_busy.store(true, Ordering::Release);
+    let answer = delete(10_000).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body["code"], "service_unavailable");
+    let lock = runtime.sandbox_lock(id, "test").unwrap();
+    let guard = lock.lock().unwrap();
+    let answer =
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(delete(400)));
+    drop(guard);
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+    assert_eq!(answer.body["code"], "conflict");
+
+    control.delete_busy.store(false, Ordering::Release);
+    let answer = delete(10_000).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body["state"], "absent");
+    assert_eq!(answer.body["operation_id"], "delete-1");
 }
 
 fn check_wake(answer: &Answer, boot: u64, started_from_disk: bool, lost_before: bool) {

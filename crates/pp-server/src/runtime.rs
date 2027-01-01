@@ -55,7 +55,7 @@ pub enum RuntimeError {
     #[error("sandbox wake capacity exhausted")]
     WakeCapacity,
     #[error("the sandbox is busy with a backup or a sleep")]
-    WakeBusy,
+    HostedBusy,
     #[error("the sandbox node runs an older release")]
     NodeOutdated,
     #[error("the server is still checking its sandbox image after a start")]
@@ -787,7 +787,11 @@ impl Runtime {
         Ok(())
     }
 
-    fn sandbox_lock(&self, id: Uuid, caller: &'static str) -> Result<Arc<Mutex<()>>, RuntimeError> {
+    pub(crate) fn sandbox_lock(
+        &self,
+        id: Uuid,
+        caller: &'static str,
+    ) -> Result<Arc<Mutex<()>>, RuntimeError> {
         let started = Instant::now();
         let mut locks = self
             .sandbox_locks
@@ -1275,7 +1279,7 @@ impl Runtime {
                     reason = "sandbox_busy",
                     "wake order refused; the caller can try again"
                 );
-                Err(RuntimeError::WakeBusy)
+                Err(RuntimeError::HostedBusy)
             }
             result => result,
         }

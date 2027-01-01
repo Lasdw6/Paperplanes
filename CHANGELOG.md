@@ -12,6 +12,10 @@
 - A restore that never finished, and that the control plane then moved to another
   server, no longer counts toward this server's sandbox limit. Its disk still counts
   until the sandbox is deleted. Before, its place stayed taken, also after a restart.
+- A hosted delete that cannot start yet, because the sandbox is being backed up or put
+  to sleep, answers `lifecycle_busy` with `Retry-After` instead of `conflict`. The
+  sandbox still exists, and the delete can be ordered again. The answer now comes
+  before the deadline of the request.
 
 ## v0.1.0-alpha.28
 

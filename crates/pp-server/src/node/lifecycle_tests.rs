@@ -61,7 +61,7 @@ pub(crate) struct IdleSleepFixture {
     capture_error: AtomicBool,
     probe_unknown: AtomicBool,
     probe_active: AtomicBool,
-    delete_busy: AtomicBool,
+    pub(crate) delete_busy: AtomicBool,
     inventory_unavailable: AtomicBool,
     stopped: AtomicBool,
     probes: Mutex<Vec<Uuid>>,
