@@ -20,6 +20,8 @@ import { version } from './version.js';
 
 const defaultUrl = 'https://api.paperplanes.sh/v1';
 const reconcileMs = 30_000;
+// The server can hold a delete for up to about 30 seconds while it saves the sandbox's files.
+const cleanupMs = 45_000;
 const help = `ppr [--json] <command>
 
   login [--key-stdin] [--delete] [--base-url URL]
@@ -498,7 +500,7 @@ async function run(values: CreateFlags & { cwd?: string; env?: string[]; timeout
   let cleanupError: unknown;
   if (deletion && sandboxId) {
     try {
-      await deleteSandbox(deletion, sandboxId, AbortSignal.timeout(reconcileMs));
+      await deleteSandbox(deletion, sandboxId, AbortSignal.timeout(cleanupMs));
     } catch (error) {
       cleanupError = error;
       errorOutput(error, { sandboxId, cleanupFailed: true, cleanupCommand: 'ppr rm ' + sandboxId });
