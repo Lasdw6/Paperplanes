@@ -242,14 +242,22 @@ impl Firecracker {
         })))
     }
 
+    /// Idle spares go first, as for any other wake.
     fn reserve_space(&self, mib: u64) -> Result<SnapshotSpace, VmmError> {
-        let machines = self.machines()?;
-        self.check_disk(&machines, mib)?;
-        self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
-        Ok(SnapshotSpace {
-            reserved: Arc::clone(&self.snapshot_disk_mib),
-            mib,
-        })
+        self.warm.prioritize(
+            self,
+            CreateCheck::default(),
+            crate::firecracker::warm::CapacityRequest::Return { disk: mib },
+            |_, _| {
+                let machines = self.machines()?;
+                self.check_disk(&machines, mib)?;
+                self.snapshot_disk_mib.fetch_add(mib, Ordering::AcqRel);
+                Ok(SnapshotSpace {
+                    reserved: Arc::clone(&self.snapshot_disk_mib),
+                    mib,
+                })
+            },
+        )
     }
 }
 

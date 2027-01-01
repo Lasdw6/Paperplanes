@@ -190,6 +190,21 @@ async fn until_it_has_left_its_own_files_are_backed_up() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_that_leaves_during_its_last_backup_is_backed_up_from_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = away(dir.path()).await;
+    let mut leaving = server.vmm.sleep.away().unwrap();
+    leaving.stage = AwayStage::Leaving;
+    server.vmm.sleep.set_away(leaving);
+    let sleep = &server.vmm.sleep;
+    sleep.leaves_during_capture.store(true, Ordering::Release);
+    let last = capture(&server, SandboxState::Running, true).await;
+    assert_eq!(ended(&server, last).await.status, BackupStatus::Complete);
+    assert_eq!(backups(&server).await.len(), 1);
+    assert_eq!(server.service.status(false).1.final_backups_lost, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_last_backup_keeps_the_copy_until_it_is_stored() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = away(dir.path()).await;

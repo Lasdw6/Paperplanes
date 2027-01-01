@@ -182,6 +182,10 @@ pub(super) enum CapacityRequest<'a> {
         template: bool,
     },
     Wake(&'a Machine),
+    /// A wake that first brings the files back.
+    Return {
+        disk: u64,
+    },
     Snapshot {
         disk: u64,
         internal: bool,
@@ -275,7 +279,7 @@ impl CapacityRequest<'_> {
                     )
                     .is_ok());
             }
-            Self::Snapshot { disk, .. } => disk,
+            Self::Snapshot { disk, .. } | Self::Return { disk } => disk,
         };
         let (total, free) = super::disk_budget_mib(&vmm.jails, vmm.limits.disk_reserve_mib)
             .map_err(driver_error)?;
@@ -735,7 +739,7 @@ impl WarmStarts {
                 Recovery::Full => return Err(error),
                 Recovery::Wait(id) => {
                     let timeout = match request {
-                        CapacityRequest::Wake(_) => {
+                        CapacityRequest::Wake(_) | CapacityRequest::Return { .. } => {
                             // Wakes have few slots, so none waits for a
                             // template. The build starts again later.
                             let background = self.background.lock().map_err(lock_error)?;
