@@ -26,10 +26,10 @@
   restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
   `final_backups_lost`. No copy is kept if there would be no room for another sandbox.
 - `paperplanes final-backups` shows the last backups that are not stored yet, names the
-  sandboxes whose last backup was lost, and can give up waiting ones. So can
-  `POST /hosted/v1/final-backups`, for the sandboxes that the request names. A server with
-  such backups is not empty and says `final_backup_waiting`. The uninstaller stops and
-  names them, unless it gets `--discard-last-backups`.
+  sandboxes whose last backup was lost, and can give up waiting ones.
+  `POST /hosted/v1/final-backups` only shows them. A server with such backups is not empty
+  and says `final_backup_waiting`. The uninstaller stops and names them, unless it gets
+  `--discard-last-backups`.
 - Sleeping hosted sandboxes can wake from the backup storage, also without usable files on
   their server. Every part is checked before the sandbox starts, and only one server can
   wake it. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
