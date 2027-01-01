@@ -160,7 +160,11 @@ pub(super) fn removals<'a>(
 
 impl S3 {
     /// "Create folder" on the S3 website stores an empty object with the name of the folder.
-    pub(in crate::backup::s3) fn empty_folder(&self, listed: &aws_sdk_s3::types::Object, folder: &str) -> bool {
+    pub(in crate::backup::s3) fn empty_folder(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+        folder: &str,
+    ) -> bool {
         let name = listed.key().and_then(|key| key.strip_prefix(&self.prefix));
         name == Some(folder) && listed.size() == Some(0)
     }
