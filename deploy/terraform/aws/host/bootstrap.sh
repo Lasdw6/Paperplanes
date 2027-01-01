@@ -122,6 +122,20 @@ case "$guest_egress" in
             echo 'Sandbox internet requires a runtime release that supports internet profiles.' >&2
             exit 1
         fi
+        # Verify the bundled image before the installer can save profiles or start the runtime.
+        release_url="https://github.com/Lasdw6/Paperplanes/releases/download/$runtime_tag"
+        curl -fsSL --retry 3 --proto '=https' "$release_url/SHA256SUMS" -o "$stage/SHA256SUMS"
+        if ! printf '%s  %s\n' "$runtime_sha" "$stage/SHA256SUMS" | sha256sum --check --strict --status; then
+            echo 'The runtime release checksums do not match the pinned digest.' >&2
+            exit 1
+        fi
+        if ! curl -fsSL --retry 3 --proto '=https' "$release_url/guest-protocol" -o "$stage/guest-protocol" ||
+            ! awk '$2 == "guest-protocol" {print; n++} END {if (n != 1) exit 1}' "$stage/SHA256SUMS" |
+                (cd "$stage" && sha256sum --check --strict --status -) ||
+            ! [[ $(<"$stage/guest-protocol") =~ ^([7-9]|[1-9][0-9]+)$ ]]; then
+            echo 'Sandbox internet requires a verified guest image that supports public DNS.' >&2
+            exit 1
+        fi
         ;;
     *) echo 'Unknown sandbox egress mode.' >&2; exit 1 ;;
 esac
@@ -174,13 +188,6 @@ fi
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
     --max-sandboxes "$slots" --profiles-dir "$profile_dir"
-if [[ "$guest_egress" = internet ]]; then
-    image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
-    if ! [[ "$image_protocol" =~ ^[0-9]+$ ]] || (( image_protocol < 7 )); then
-        echo 'Sandbox internet requires a guest image that supports public DNS.' >&2
-        exit 1
-    fi
-fi
 paperplanes server --help | grep -F -- --hosted-config >/dev/null
 durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 durable_remove /etc/nginx/sites-enabled/default

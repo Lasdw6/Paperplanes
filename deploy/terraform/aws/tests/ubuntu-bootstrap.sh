@@ -58,10 +58,16 @@ tar -C /fixture -czf /fixture/pilot.tar.gz pilot-linux-x86_64
 cat > /fixture/bin/curl <<'EOF'
 #!/bin/bash
 for arg; do
-    if [[ "$arg" == https://github.com/Lasdw6/paperplanes-pilot/releases/download/* ]]; then
-        cp /fixture/pilot.tar.gz "${!#}"
-        exit
-    fi
+    case "$arg" in
+        https://github.com/Lasdw6/paperplanes-pilot/releases/download/*)
+            cp /fixture/pilot.tar.gz "${!#}"
+            exit
+            ;;
+        https://github.com/Lasdw6/Paperplanes/releases/download/*)
+            cp "/fixture/release/${arg##*/}" "${!#}"
+            exit
+            ;;
+    esac
 done
 exec /usr/bin/curl "$@"
 EOF
@@ -82,10 +88,9 @@ test -s /etc/systemd/system/paperplanes-node.service.d/20-fd-budget.conf
 printf 'runtime installer ran\n' >> "$FIXTURE_LOG"
 # The real installer starts the API, which stores the profiles as they are now.
 while [[ "$1" != --profiles-dir ]]; do shift; done
-rm -rf /fixture/stored
-cp -R "$2" /fixture/stored
+if [[ ! -e /fixture/stored ]]; then cp -R "$2" /fixture/stored; fi
 mkdir -p /var/lib/paperplanes/assets
-echo 7 > /var/lib/paperplanes/assets/agent-rootfs.pp-guest
+cp /fixture/release/guest-protocol /var/lib/paperplanes/assets/agent-rootfs.pp-guest
 cat > /fixture/bin/paperplanes <<'BINARY'
 #!/bin/bash
 [[ "$*" == "server --help" ]]
@@ -97,8 +102,15 @@ fi
 EOF
 chmod +x /fixture/bin/*
 pilot_digest=$(sha256sum /fixture/pilot.tar.gz | cut -d ' ' -f 1)
+mkdir -p /fixture/release
+publish_protocol() {
+    printf '%s\n' "$1" > /fixture/release/guest-protocol
+    (cd /fixture/release && sha256sum guest-protocol > SHA256SUMS)
+}
+publish_protocol 7
+runtime_digest=$(sha256sum /fixture/release/SHA256SUMS | cut -d ' ' -f 1)
 cat > /etc/paperplanes-bootstrap.json <<EOF
-{"spot_log_group":"/paperplanes/bootstrap-fixture/spot","sandbox_gib":128,"max_sandboxes":1,"runtime":{"tag":"v0.0.1","commit":"fixture-commit","checksums_sha256":"fixture"},"pilot":{"tag":"v0.0.1","archive_sha256":"$pilot_digest"}}
+{"spot_log_group":"/paperplanes/bootstrap-fixture/spot","sandbox_gib":128,"max_sandboxes":1,"runtime":{"tag":"v0.0.1","commit":"fixture-commit","checksums_sha256":"$runtime_digest"},"pilot":{"tag":"v0.0.1","archive_sha256":"$pilot_digest"}}
 EOF
 bash "$host_dir/bootstrap.sh"
 test -f /fixture/apt-egress-pending
@@ -114,6 +126,7 @@ agent="$FIXTURE_REPO/profiles/agent.json"
 pin='.admission.max_per_node = 3 | .start.pool_size = 2'
 internet='.egress = {"mode":"internet","allowlist":[]}'
 check_profiles() { # NAME CHANGES_TO_THE_CONFIG EXPECTED_CHANGES_TO_THE_PROFILE
+    rm -rf /fixture/stored
     jq "$2" <<< "$bootstrap_config" > /etc/paperplanes-bootstrap.json
     bash "$host_dir/bootstrap.sh"
     diff <(jq -S "$3" "$agent") <(jq -S . /fixture/stored/agent.json)
@@ -125,6 +138,39 @@ check_profiles 'pinned capacity' '.max_sandboxes = 3 | .pin_agent_capacity = tru
 check_profiles internet '.guest_egress = "internet"' "$internet"
 check_profiles 'internet and pinned capacity' \
     '.guest_egress = "internet" | .max_sandboxes = 3 | .pin_agent_capacity = true' "$internet | $pin"
+# A retry after a refused internet image must be able to save the default profile.
+rm -rf /fixture/stored
+rm -f /var/lib/paperplanes-bootstrap/ready
+expect_refusal() {
+    local installs
+    installs=$(grep -cx 'runtime installer ran' "$FIXTURE_LOG")
+    if bash "$host_dir/bootstrap.sh" > /fixture/refusal.log 2>&1; then
+        echo "Bootstrap accepted $1." >&2
+        exit 1
+    fi
+    grep -F "$2" /fixture/refusal.log
+    [[ ! -e /fixture/stored && ! -e /var/lib/paperplanes-bootstrap/ready ]]
+    [[ $(grep -cx 'runtime installer ran' "$FIXTURE_LOG") == "$installs" ]]
+}
+publish_protocol 6
+runtime_digest=$(sha256sum /fixture/release/SHA256SUMS | cut -d ' ' -f 1)
+jq --arg digest "$runtime_digest" '.guest_egress = "internet" | .runtime.checksums_sha256 = $digest' \
+    <<< "$bootstrap_config" > /etc/paperplanes-bootstrap.json
+expect_refusal 'an incompatible guest image' 'supports public DNS'
+jq 'del(.guest_egress)' /etc/paperplanes-bootstrap.json > /fixture/default-config.json
+cp /fixture/default-config.json /etc/paperplanes-bootstrap.json
+bash "$host_dir/bootstrap.sh"
+diff <(jq -S . "$agent") <(jq -S . /fixture/stored/agent.json)
+test -f /var/lib/paperplanes-bootstrap/ready
+echo 'Bootstrap retried with the default profile after refusing an incompatible guest image.'
+
+rm -rf /fixture/stored
+rm -f /var/lib/paperplanes-bootstrap/ready
+jq '.guest_egress = "internet"' <<< "$bootstrap_config" > /etc/paperplanes-bootstrap.json
+expect_refusal 'an altered checksum list' 'release checksums do not match'
+publish_protocol 7
+printf '8\n' > /fixture/release/guest-protocol
+expect_refusal 'an altered protocol marker' 'supports public DNS'
 # Check that an altered archive is rejected before unzip or installation.
 mkdir -p /fixture/bad-download
 cat > /fixture/bad-download/curl <<'EOF'
