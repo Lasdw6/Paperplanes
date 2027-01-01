@@ -611,7 +611,9 @@ mod tests {
         let boot = crate::machine_boot_id().unwrap();
         if std::env::var_os("PP_ADDITIONAL_RETAINED_CUTOVER_HOLD").is_some() {
             assert!(crate::retained_cutover_held());
-            let recovered = super::super::recover(&instances, &host::cgroup_root(), boot).unwrap();
+            let recovered =
+                super::super::recover(&instances, &host::cgroup_root(), boot, &HashSet::new())
+                    .unwrap();
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].1.id, sandbox);
             assert_eq!(recovered[0].1.phase, Phase::Asleep);
