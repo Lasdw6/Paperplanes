@@ -1012,7 +1012,7 @@ mod tests {
         };
         let first = admit(&mut store, 1).unwrap();
         assert!(admit(&mut store, 1).is_none());
-        assert!(!store.disks_in_storage().unwrap());
+        assert!(store.disks_in_storage().unwrap().is_empty());
         // Nothing to take, so the limit does not matter.
         assert!(store.take_disk_from_storage(first, 0).unwrap());
         assert_eq!(disk_mib(&store), 1);
@@ -1023,7 +1023,7 @@ mod tests {
         }
         drop(store);
         let mut store = Store::open(&path, "local").unwrap();
-        assert!(store.disks_in_storage().unwrap());
+        assert_eq!(store.disks_in_storage().unwrap(), [first].into());
         assert!(store.disk_in_storage(first).unwrap());
         let second = admit(&mut store, 1).unwrap();
         assert!(!store.disk_in_storage(second).unwrap());
@@ -1038,15 +1038,15 @@ mod tests {
             assert_eq!(disk_mib(&store), 2);
         }
 
-        // One that runs is counted, whatever was noted.
+        // One that is here counts, whatever the limit says.
         store.set_disk_in_storage(first).unwrap();
         store.set_disk_in_storage(second).unwrap();
-        assert_eq!(store.count_disks_not_in_storage(&[first]).unwrap(), 1);
-        assert!(store.disk_in_storage(first).unwrap());
+        store.count_disk_here(second).unwrap();
+        assert_eq!(store.disks_in_storage().unwrap(), [first].into());
         assert_eq!(disk_mib(&store), 1);
         // A stopped one never needs its disk here again.
         store.mark_sandbox_dead(first).unwrap();
-        assert_eq!(store.count_disks_not_in_storage(&[]).unwrap(), 0);
+        assert!(store.disks_in_storage().unwrap().is_empty());
         assert_eq!(disk_mib(&store), 1);
         store.mark_sandbox_dead(second).unwrap();
         store.set_disk_in_storage(second).unwrap();

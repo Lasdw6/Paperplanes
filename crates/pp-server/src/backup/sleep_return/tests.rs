@@ -64,6 +64,12 @@ impl Server {
             .unwrap();
     }
 
+    /// What the runtime is told about the sandbox.
+    fn reported(&self) -> Option<AwayStage> {
+        let inventory = self.service.power_inventory(&*self.vmm).unwrap();
+        inventory.away.get(&self.source.id).copied()
+    }
+
     fn copy(&self) -> CopyFolder {
         self.folder(self.vmm.sleep.noted()[0].copy)
     }
@@ -699,20 +705,27 @@ async fn files_stay_here_while_the_sandbox_comes_back() {
     server.ask_to_leave().await;
     assert_eq!(server.vmm.sleep.stage(), Some(Removed));
 
-    // The same goes for the answer that its room is free, whatever the switch says now.
-    server.service = service(server.service.store().unwrap().clone());
-    assert!(!server.service.policy.sleep_release);
-    for (progress, answer) in [
-        (Progress::Running, SleepCopied::NotNow),
-        (failed(), SleepCopied::InStorage),
-    ] {
+    // The same goes for the answer that its room is free.
+    for (progress, away) in [(Progress::Running, None), (failed(), Some(Removed))] {
         server.service.sleep_returns().insert(id, progress);
-        let reply = server.ask_for_copy().await;
-        assert!(
-            matches!(&reply, Reply::SleepCopy(copied) if *copied == answer),
-            "{reply:?}"
-        );
+        assert_eq!(server.reported(), away);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_that_comes_back_during_a_look_is_not_reported_as_gone() {
+    let server = left(Sleep::new()).await;
+    assert_eq!(server.reported(), Some(Removed));
+    let sleep = Arc::clone(&server.vmm.sleep);
+    sleep.returns_during_a_look.store(true, Ordering::Release);
+    server.ask_to_bring_back().await;
+    // The node reads that the files are gone. Before it answers, they are back.
+    let (service, vmm) = (Arc::clone(&server.service), Arc::clone(&server.vmm));
+    let found = tokio::task::spawn_blocking(move || service.power_inventory(&*vmm));
+    assert!(found.await.unwrap().unwrap().away.is_empty());
+    assert!(sleep.has_arrived());
+    server.returns_ended().await;
+    assert_eq!(server.reported(), None);
 }
 
 #[test]

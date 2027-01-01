@@ -4795,6 +4795,7 @@ impl Firecracker {
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(reserved),
                 sleep_image_mib: AtomicU64::new(image),
+                away: Mutex::new(journal.away.as_ref().map(|away| away.stage)),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),

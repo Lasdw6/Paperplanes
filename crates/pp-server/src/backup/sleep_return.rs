@@ -164,8 +164,16 @@ impl BackupService {
         Ok(())
     }
 
-    pub(super) fn is_returning(&self, sandbox: Uuid) -> bool {
-        is_running(&self.sleep_returns(), sandbox)
+    /// A sandbox that is coming back has taken its room here again, so it does not count as
+    /// away. No way back begins or ends while this looks.
+    pub(crate) fn power_inventory(
+        &self,
+        vmm: &dyn Vmm,
+    ) -> Result<pp_vmm::PowerInventory, VmmError> {
+        let returns = self.sleep_returns();
+        let mut inventory = vmm.power_inventory()?;
+        inventory.away.retain(|id, _| !is_running(&returns, *id));
+        Ok(inventory)
     }
 
     /// Ends once the sandbox can wake from files on this server. Until then it reports

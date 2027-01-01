@@ -36,8 +36,6 @@ pub(crate) struct CopySleep {
 pub(crate) enum SleepCopied {
     /// S3 has a complete copy of this sleep.
     Done,
-    /// Only S3 has this sleep, and it takes no room on this server.
-    InStorage,
     /// The copy is being made or checked. Ask again later.
     Started,
     /// The sandbox does not sleep this sleep now, or this server could not wake it.
@@ -61,15 +59,7 @@ impl BackupService {
         match vmm.sleep_away(id) {
             Ok(None) => {}
             Ok(Some(away)) => {
-                if away.stage == AwayStage::Removed {
-                    // A wake that is downloading now has taken the room again.
-                    return Ok(if self.is_returning(id) {
-                        SleepCopied::NotNow
-                    } else {
-                        SleepCopied::InStorage
-                    });
-                }
-                if !self.policy.sleep_release {
+                if away.stage == AwayStage::Removed || !self.policy.sleep_release {
                     return Ok(SleepCopied::Done);
                 }
                 return Ok(

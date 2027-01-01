@@ -42,7 +42,7 @@ fn hosted(format: u32) -> Sleeper {
     });
     write_json(&sleeper.vm.directory.join("retain.json"), &record).unwrap();
     fs::write(disk(&sleeper), LOCAL).unwrap();
-    sleeper.vm.reserve_files(&sleeper.journal);
+    sleeper.vm.follow(&sleeper.journal).unwrap();
     sleeper
 }
 
@@ -656,4 +656,29 @@ fn a_crash_while_files_are_removed_loses_no_room_and_no_sandbox() {
         assert_returned(&sleeper);
         assert_eq!(room(&sleeper.vm), counted);
     }
+}
+
+#[test]
+fn the_inventory_says_where_the_files_are() {
+    let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
+    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    sleeper.vm.set_sleep_state(Some(SleepState::Asleep));
+    let stage = || {
+        let inventory = node.power_inventory().unwrap();
+        assert!(inventory.sleeping.contains_key(&id));
+        inventory.away.get(&id).copied()
+    };
+    assert_eq!(stage(), None);
+    let away = away(&sleeper);
+    node.leave(id, PARKED, &away).unwrap();
+    assert_eq!(stage(), Some(AwayStage::Leaving));
+    node.confirm_left(id, away.copy).unwrap();
+    assert_eq!(stage(), Some(AwayStage::Away));
+    node.remove_left(id, away.copy).unwrap();
+    assert_eq!(stage(), Some(AwayStage::Removed));
+    let arriving = open(&sleeper).unwrap();
+    download(&*arriving);
+    assert_eq!(stage(), Some(AwayStage::Removed));
+    arriving.finish(Some(STATE)).unwrap();
+    assert_eq!(stage(), None);
 }

@@ -2227,6 +2227,7 @@ mod tests {
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
+            away: Mutex::new(None),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),

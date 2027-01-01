@@ -47,6 +47,7 @@ async fn node_reply(node: Arc<Node>, request: Value) -> Json<Value> {
         "inventory" => NodeReply::Inventory {
             machines: Vec::new(),
             sleeping: Default::default(),
+            away: Default::default(),
             wake_reserve_slots: None,
             untracked_jails: Vec::new(),
             reattached_paused: Vec::new(),
