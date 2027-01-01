@@ -1409,6 +1409,14 @@ impl Runtime {
         matches!(self.backend, Backend::Node(_))
     }
 
+    /// Whether sandboxes can wake from the backup storage here, and the capacity report
+    /// says how many are there. Does not depend on the switch that sends them there.
+    pub(crate) fn wakes_from_storage(&self) -> Result<bool, RuntimeError> {
+        // After a start, sandboxes in the storage are known before the backup settings.
+        Ok(self.understands_sleep()
+            && (self.backup_policy().hosted || self.read_store()?.disks_in_storage()?))
+    }
+
     /// Whether the node can be asked for the power state now.
     pub(crate) fn reports_power(&self) -> bool {
         self.understands_sleep() && self.check_sleep_support(Duration::from_secs(2)).is_ok()

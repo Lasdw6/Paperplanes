@@ -702,7 +702,7 @@ async fn features(
     }
     let placements = state.placements;
     let include_placement = query_flag(query.as_deref(), "placement=1");
-    let ((understood, offered, to_storage), boot_id, placement) = state
+    let ((understood, offered, from_storage), boot_id, placement) = state
         .app
         .run(move |runtime| {
             let boot_id = placements.then(|| runtime.placement_boot_id()).flatten();
@@ -722,7 +722,7 @@ async fn features(
             let sleep = (
                 runtime.understands_sleep(),
                 runtime.offers_sleep(),
-                runtime.backup_policy().sleep_release,
+                runtime.wakes_from_storage()?,
             );
             Ok((sleep, boot_id, placement))
         })
@@ -740,7 +740,7 @@ async fn features(
         capabilities.push("sandbox_type_sleep");
         capabilities.push("sandbox_sleep_enabled");
     }
-    if to_storage {
+    if from_storage {
         capabilities.push("sandbox_sleep_storage");
     }
     if boot_id.is_some() {

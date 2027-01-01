@@ -131,7 +131,7 @@ impl Runtime {
 
     pub(crate) fn tick_sleep_copies(&self) -> Result<(), RuntimeError> {
         let policy = self.backup_policy();
-        if !policy.sleep_copies || !policy.hosted {
+        if !policy.hosted {
             return Ok(());
         }
         self.storage.require_available()?;
@@ -139,12 +139,21 @@ impl Runtime {
             return Ok(());
         }
         let now = Instant::now();
-        let mut candidates = self.read_store()?.backup_candidates(true)?;
+        // Also after the switch was turned off: copies that are left still have to go once
+        // their sandbox ran, and a sandbox that runs always counts toward the disk limit.
         self.settle_sleep_copies(now)?;
+        let in_storage = self.read_store()?.disks_in_storage()?;
+        if !policy.sleep_copies && !in_storage {
+            return Ok(());
+        }
+        let mut candidates = self.read_store()?.backup_candidates(true)?;
         let parked = self.parked_ids()?;
-        if self.read_store()?.disks_in_storage()? {
+        if in_storage {
             let parked: Vec<_> = parked.iter().copied().collect();
             self.store()?.count_disks_not_in_storage(&parked)?;
+        }
+        if !policy.sleep_copies {
+            return Ok(());
         }
         candidates.retain(|id, _| parked.contains(id));
         let unknown: Vec<_> = {

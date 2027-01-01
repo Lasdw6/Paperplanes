@@ -96,7 +96,7 @@ pub(crate) struct IdleSleepFixture {
     preparing: Mutex<std::collections::HashSet<Uuid>>,
     completed: std::sync::Condvar,
     pub(crate) events: Mutex<Vec<(Uuid, &'static str)>>,
-    backup_policy: Mutex<Option<backup::Policy>>,
+    pub(crate) backup_policy: Mutex<Option<backup::Policy>>,
     fail_begin: AtomicBool,
     fail_after_commit: AtomicBool,
     /// Runs once after the node kept a sleeping placement, before its answer.

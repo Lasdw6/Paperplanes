@@ -585,20 +585,34 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_capacity_report_says_how_many_sleepers_take_no_room() {
-    use std::sync::atomic::Ordering;
-
-    let policy = crate::backup::Policy {
+    // With the switch off, some can still be there from before. Without a policy the
+    // server has just started and does not know its backup settings yet.
+    let off = crate::backup::Policy {
         hosted: true,
-        sleep_copies: true,
-        sleep_release: true,
         ..Default::default()
     };
-    let client = Client::with_runtime(IdleTestRuntime::new(Some(policy), false).await).await;
+    let on = crate::backup::Policy {
+        sleep_copies: true,
+        sleep_release: true,
+        ..off
+    };
+    for policy in [Some(on), Some(off), None] {
+        reports_sleepers_in_storage(policy).await;
+    }
+}
+
+async fn reports_sleepers_in_storage(policy: Option<crate::backup::Policy>) {
+    use std::sync::atomic::Ordering;
+
+    let client = Client::with_runtime(IdleTestRuntime::new(policy, false).await).await;
     let control = &client.fixture.control;
     control.reports_capacity.store(true, Ordering::Release);
-    let features = ask(&client.host, "features").await;
-    let listed = features["capabilities"].as_array().unwrap();
-    assert!(listed.contains(&json!("sandbox_sleep_storage")));
+    let feature = async || {
+        let features = ask(&client.host, "features").await;
+        let listed = features["capabilities"].as_array().unwrap();
+        listed.contains(&json!("sandbox_sleep_storage"))
+    };
+    assert_eq!(feature().await, policy.is_some());
 
     client.sleep(1).await;
     let capacity = ask(&client.host, "capacity?power=1").await;
@@ -610,6 +624,7 @@ async fn the_capacity_report_says_how_many_sleepers_take_no_room() {
     let capacity = ask(&client.host, "capacity?power=1").await;
     assert_eq!(capacity["power"]["asleep"], 1, "{capacity}");
     assert_eq!(capacity["power"]["in_storage"], 1, "{capacity}");
+    assert!(feature().await);
 
     check_wake(&client.send("wake").await.unwrap(), 1, false, false);
     let capacity = ask(&client.host, "capacity?power=1").await;

@@ -434,7 +434,7 @@ The server keeps its own files and wakes sandboxes from them, unless you also tu
 rate, pauses while a backup or restore runs, and ends when the sandbox wakes. Failed
 copies are in the log and are tried again. They do not change backup health. If you
 turn copies off later, the server makes no new ones. Each sandbox's last copy stays in
-the bucket until that sandbox is deleted or expires. Saved memory can contain passwords and
+the bucket until that sandbox runs again, is deleted or expires. Saved memory can contain passwords and
 keys, and anyone who can read the bucket can read it.
 
 **Before you turn this on,** give the cleanup role the rights on
@@ -508,8 +508,8 @@ after a server reboot, cannot start again from the disk of its server. It stays 
 Restore its last backup instead.
 
 Keep the bucket settings of a server for as long as it has sandboxes there. If you turn
-this off, sandboxes that are already in the bucket still wake from it, and no others
-are moved. Do not install an older version while sandboxes are in the bucket: it does
+this or the copies off, sandboxes that are already in the bucket still wake from it, and
+no others are moved. Do not install an older version while sandboxes are in the bucket: it does
 not know that their files on the server are out of date or removed.
 
 Use an S3-compatible endpoint that implements conditional PUT and DELETE

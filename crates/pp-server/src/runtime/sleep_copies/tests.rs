@@ -116,23 +116,48 @@ async fn a_busy_server_is_asked_again_and_a_restore_goes_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nothing_is_asked_for_while_the_switch_is_off() {
-    for policy in [
-        policy(false),
-        Policy {
-            hosted: false,
-            ..policy(true)
-        },
-    ] {
+async fn nothing_is_copied_while_the_switch_is_off() {
+    let no_bucket = Policy {
+        hosted: false,
+        ..policy(true)
+    };
+    // Copies from before are still finished.
+    for (policy, settled) in [(policy(false), 1), (no_bucket, 0)] {
         let fixture = IdleTestRuntime::new(Some(policy), false).await;
         let id = create_idle_hosted_attempt(&fixture, "a".into())
             .await
             .sandbox_id;
         fixture.control.parked.lock().unwrap().insert(id, 1);
-        tick(&fixture).await;
+        for _ in 0..2 {
+            tick(&fixture).await;
+        }
         assert_eq!(asked(&fixture), []);
-        assert_eq!(fixture.control.settled.load(Ordering::Acquire), 0);
+        assert_eq!(fixture.control.settled.load(Ordering::Acquire), settled);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_in_the_storage_still_wakes_after_the_switch_was_turned_off() {
+    let (fixture, id) = sleeper().await;
+    let whole = disk_mib(&fixture);
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    let _ = asked(&fixture);
+    let runtime = &fixture.state.runtime;
+    *fixture.control.backup_policy.lock().unwrap() = Some(policy(false));
+    runtime.update_backup_policy(Some(policy(false)));
+    pass(&fixture, LAST_RETRY);
+    tick(&fixture).await;
+    assert_eq!(asked(&fixture), []);
+    assert_eq!(disk_mib(&fixture), 0);
+    wake(&fixture, id).await.unwrap();
+    assert_eq!(disk_mib(&fixture), whole);
+
+    // Whatever was noted, a sandbox that runs counts.
+    runtime.store().unwrap().set_disk_in_storage(id).unwrap();
+    assert_eq!(disk_mib(&fixture), 0);
+    tick(&fixture).await;
+    assert_eq!(disk_mib(&fixture), whole);
 }
 
 /// A server with one sandbox that has slept for long.

@@ -231,6 +231,29 @@ async fn nothing_leaves_without_its_own_switch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sleep_still_comes_back_and_its_copy_goes_after_both_switches_were_turned_off() {
+    let mut server = left(Sleep::new()).await;
+    // Like a restart with the new settings.
+    let mut off = service(server.service.store().unwrap().clone());
+    let policy = &mut Arc::get_mut(&mut off).unwrap().policy;
+    (policy.sleep_copies, policy.sleep_release) = (false, false);
+    server.service = off;
+
+    server.bring_back().await.unwrap();
+    let sleep = &server.vmm.sleep;
+    assert_eq!(sleep.stage(), None);
+    assert!(sleep.arrived().disk == sleep.disk());
+    assert!(sleep.arrived().memory.is_some());
+    sleep.awake.store(true, Ordering::Release);
+    server.ask(Request::SettleSleepCopies).await;
+    for _ in 0..2 {
+        let store = server.service.store().unwrap();
+        store.gc(NOW, 7, true).await.unwrap();
+    }
+    assert_eq!(server.keys("sleep/"), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_stops_while_a_sleep_leaves_never_forgets_it() {
     // Every write of a release can be the last, and S3 can have stored it or not.
     let mut cases = JoinSet::new();
