@@ -262,7 +262,17 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             wire::CreateOutcome::Pending { .. }
         ));
         drop(busy);
-        let first = run(claims.clone());
+        // The first order on a server waits for the check of its image, and says so
+        // after a few seconds. The same order is then sent again.
+        let checked_by = Instant::now() + Duration::from_secs(120);
+        let first = loop {
+            match run(claims.clone()) {
+                wire::CreateOutcome::Pending { .. } if Instant::now() < checked_by => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                outcome => break outcome,
+            }
+        };
         assert!(
             matches!(&first, wire::CreateOutcome::Ready { sandbox, .. }
             if sandbox.target == target && sandbox.revision == 9),
