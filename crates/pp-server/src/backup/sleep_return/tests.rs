@@ -728,6 +728,22 @@ async fn a_disk_that_comes_back_during_a_look_is_not_reported_as_gone() {
     assert_eq!(server.reported(), None);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn files_stay_here_if_the_checked_record_names_a_block_that_is_gone() {
+    let server = left_with_files(Sleep::new()).await;
+    let record = server.copy().key(CopyFile::Record);
+    let mut other: serde_json::Value = serde_json::from_slice(&server.object(&record)).unwrap();
+    let chunks = other["disk"]["chunks"].as_array_mut().unwrap();
+    let gone = chunks.pop().unwrap()["sha256"].as_str().unwrap().to_owned();
+    server.remove(&s3::chunk_name(&gone));
+    // A second read would find a valid record that does not need that block.
+    let other = serde_json::to_vec(&other).unwrap();
+    server.bucket.lock().unwrap().changes_after_get = Some((format!("test/{record}"), other));
+    server.ask_to_leave().await;
+    assert!(server.bucket.lock().unwrap().changes_after_get.is_none());
+    assert_eq!(server.vmm.sleep.stage(), Some(Away));
+}
+
 #[test]
 fn a_stage_survives_a_restart() {
     for stage in [Leaving, Away, Removed] {

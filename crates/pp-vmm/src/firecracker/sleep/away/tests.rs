@@ -682,3 +682,66 @@ fn the_inventory_says_where_the_files_are() {
     arriving.finish(Some(STATE)).unwrap();
     assert_eq!(stage(), None);
 }
+
+/// The last backup needs only the disk.
+#[test]
+#[ignore = "requires a reflink XFS mount at PP_BACKUP_TEST_XFS_DIR"]
+fn the_disk_can_be_read_without_a_readable_journal() {
+    for ended in [false, true] {
+        let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
+        let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+        let bytes = u64::from(sleeper.vm.record.config.resources.disk_mb.get()) * MIB;
+        let file = File::options().write(true).open(disk(&sleeper)).unwrap();
+        file.set_len(bytes).unwrap();
+        fs::create_dir_all(&node.snapshots).unwrap();
+        write_json(
+            &sleeper.vm.directory.join("vm.json"),
+            &serde_json::to_value(&sleeper.vm.record).unwrap(),
+        )
+        .unwrap();
+        fs::write(sleeper.vm.directory.join(JOURNAL), b"{").unwrap();
+        if ended {
+            fs::create_dir_all(&node.retained_dir).unwrap();
+            let retained = node.retained_dir.join(id.to_string());
+            fs::rename(&sleeper.vm.directory, retained).unwrap();
+            node.machines().unwrap().remove(&id);
+        }
+        assert!(node.away(id).is_err(), "{ended}");
+        let (copy, layout, _) = node.capture_backup_disk(id).unwrap();
+        assert_eq!(layout.bytes, bytes);
+        let mut start = [0; LOCAL.len()];
+        copy.file.as_file().read_exact_at(&mut start, 0).unwrap();
+        assert_eq!(start, LOCAL);
+    }
+}
+
+/// A spare that waits for the next create.
+fn idle_spare(sleeper: &Sleeper, mib: u64) -> Uuid {
+    let directory = sleeper.node.instances().join("spare");
+    fs::create_dir_all(directory.join("root")).unwrap();
+    let process = crate::firecracker::Process::new(Command::new("true").spawn().unwrap()).unwrap();
+    let mut spare = crate::firecracker::tests::test_machine_with_process(&directory, process);
+    spare.internal.store(true, Ordering::Release);
+    spare.idle_warm.store(true, Ordering::Release);
+    spare.warm_profile = Some("agent".into());
+    spare.record.config.resources.disk_mb = u32::try_from(mib).unwrap().try_into().unwrap();
+    spare.reserved_disk_mib.store(mib, Ordering::Release);
+    let id = spare.record.id;
+    sleeper.node.machines().unwrap().insert(id, Arc::new(spare));
+    id
+}
+
+#[test]
+fn a_spare_gives_its_room_to_a_sandbox_that_comes_back() {
+    let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
+    let node = &sleeper.node;
+    let budget = crate::firecracker::disk_budget_mib(&node.jails, node.limits.disk_reserve_mib);
+    // It took the room that the sleeper gave back, and all other room.
+    let spare = idle_spare(&sleeper, budget.unwrap().0);
+    let arriving = open(&sleeper).unwrap();
+    assert!(!node.machines().unwrap().contains_key(&spare));
+    download(&*arriving);
+    arriving.finish(Some(STATE)).unwrap();
+    drop(arriving);
+    assert_returned(&sleeper);
+}

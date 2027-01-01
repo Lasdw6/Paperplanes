@@ -198,20 +198,21 @@ impl BackupService {
         let Ok(slot) = Arc::clone(&self.sleep_return_slots).try_acquire_owned() else {
             return Err(VmmError::SleepBusy);
         };
-        // First the room, then the claim.
-        let Some(opened) = vmm.open_sleep_return(id)? else {
-            return Ok(());
-        };
         if returns.len() >= MAX_KEPT {
             returns.retain(|_, progress| matches!(progress, Progress::Running));
         }
         returns.insert(id, Progress::Running);
         drop(returns);
-        let running = Running {
+        let mut running = Running {
             service: Arc::clone(self),
             id,
-            ended: Err(Failure::Local),
+            ended: Ok(()),
         };
+        // First the room, then the claim. Others need not wait while spares make room.
+        let Some(opened) = vmm.open_sleep_return(id)? else {
+            return Ok(());
+        };
+        running.ended = Err(Failure::Local);
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let started = Instant::now();
