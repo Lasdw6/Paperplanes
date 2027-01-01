@@ -1,0 +1,627 @@
+use super::*;
+use crate::backup::{
+    Chunk, checksum,
+    s3::{
+        gc_fault_tests::{
+            Fault, MemoryBucket, NOW, Write, bucket, pause_after_reading_manifests, policy,
+        },
+        recovery_tests::create_bucket,
+    },
+    sleep_copy::fixtures::{self, *},
+    tests::manifest,
+};
+use serde_json::json;
+use std::sync::Mutex;
+
+// The bucket says that an object is eight days old unless a test says otherwise.
+const HOURS_AGO: &str = "2015-10-29T01:28:00.000Z";
+const A_YEAR_AGO: &str = "2014-10-29T07:28:00.000Z";
+const TWO_DAYS_AGO: &str = "2015-10-27T07:28:00.000Z";
+
+struct Fixture {
+    store: S3,
+    state: Arc<Mutex<MemoryBucket>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let (mut store, state, server) =
+            bucket(Write::Other, Fault::RefuseFor(Duration::ZERO)).await;
+        store.account = Some(ACCOUNT.into());
+        state.lock().unwrap().objects.clear();
+        store.announce_sleep_copies().await.unwrap();
+        Self {
+            store,
+            state,
+            server,
+        }
+    }
+
+    fn put(&self, key: &str, data: Vec<u8>, at: Option<&'static str>) {
+        let key = format!("{}{key}", self.store.prefix);
+        let mut state = self.state.lock().unwrap();
+        state.list_dates.remove(&key);
+        if let Some(at) = at {
+            state.list_dates.insert(key.clone(), at);
+        }
+        state.put(key, data);
+    }
+
+    /// Stores a copy with one disk block that nothing else uses, and returns the block.
+    fn copy(
+        &self,
+        folder: CopyFolder,
+        parked_at_ms: u64,
+        files: &[CopyFile],
+        at: Option<&'static str>,
+    ) -> String {
+        let block = folder.copy.as_bytes().to_vec();
+        let digest = checksum(&block);
+        for &file in files {
+            let data = match file {
+                CopyFile::Record => {
+                    let mut record = fixtures::record();
+                    record.copy = folder.copy;
+                    record.generation = folder.generation;
+                    record.parked_at_ms = parked_at_ms;
+                    record.disk.source.id = folder.sandbox;
+                    record.disk.chunks = vec![Chunk {
+                        index: 0,
+                        sha256: digest.clone(),
+                    }];
+                    record.encode(&folder, ACCOUNT).unwrap()
+                }
+                CopyFile::Pack(_) => PACK.to_vec(),
+                CopyFile::State => STATE.to_vec(),
+                mark => {
+                    let data = match mark {
+                        CopyFile::Released => RELEASED,
+                        CopyFile::Claim => CLAIMED,
+                        _ => USED,
+                    };
+                    let mut mark: serde_json::Value = serde_json::from_slice(data).unwrap();
+                    mark["copy"] = json!(folder.copy);
+                    serde_json::to_vec(&mark).unwrap()
+                }
+            };
+            self.put(&folder.key(file), data, at);
+        }
+        let block_key = format!("{CHUNKS}{digest}");
+        // Like a server, reuses a block that is already there.
+        if !self.keys().contains(&block_key) {
+            self.put(&block_key, block, at);
+        }
+        block_key
+    }
+
+    fn retire(&self, kind: &str, folder: CopyFolder, at: Option<&'static str>) {
+        let mut key = format!("{kind}{}/{}", folder.sandbox, folder.generation);
+        if kind == EXPIRATIONS {
+            key.push_str("/1");
+        }
+        self.put(&key, Vec::new(), at);
+    }
+
+    /// Everything but the cleaner's own records.
+    fn keys(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .objects
+            .keys()
+            .filter_map(|key| key.strip_prefix(&self.store.prefix))
+            .filter(|key| !key.starts_with("maintenance/") && *key != COORDINATION)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn clean(&self) -> CleanupResult {
+        let preview = self.store.preview_gc(NOW, policy()).await.unwrap();
+        assert_eq!(preview.safety_stop, None);
+        let result = self
+            .store
+            .apply_gc(NOW, preview, CleanupTiming::default())
+            .await;
+        assert_eq!(result.status, CleanupStatus::Complete);
+        result
+    }
+}
+
+const WHOLE: [CopyFile; 3] = [CopyFile::Pack(0), CopyFile::State, CopyFile::Record];
+
+fn folder(copy: u128) -> CopyFolder {
+    CopyFolder {
+        copy: Uuid::from_u128(copy),
+        ..fixtures::folder()
+    }
+}
+
+fn whole(marks: &[CopyFile]) -> Vec<CopyFile> {
+    WHOLE.iter().chain(marks).copied().collect()
+}
+
+fn keys(folder: CopyFolder, files: &[CopyFile]) -> Vec<String> {
+    let mut keys: Vec<_> = files.iter().map(|&file| folder.key(file)).collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn a_sleeping_sandbox_is_kept_however_old_its_copy_is() {
+    let fixture = Fixture::new().await;
+    for (copy, marks) in [
+        (1, &[][..]),
+        (2, &[CopyFile::Released][..]),
+        // The server may have died in the middle of waking it.
+        (3, &[CopyFile::Released, CopyFile::Claim][..]),
+    ] {
+        let mut sandbox = folder(copy);
+        sandbox.sandbox = Uuid::from_u128(copy);
+        fixture.copy(sandbox, 5, &whole(marks), Some(A_YEAR_AGO));
+    }
+    let orphan = format!("{CHUNKS}{}", "a".repeat(64));
+    fixture.put(&orphan, vec![1], Some(A_YEAR_AGO));
+    let mut before = fixture.keys();
+    let result = fixture.clean().await;
+    assert_eq!(result.deleted.chunks, 1);
+    assert_eq!(result.deleted.sleep_objects, 0);
+    before.retain(|key| *key != orphan);
+    assert_eq!(fixture.keys(), before);
+}
+
+#[tokio::test]
+async fn a_copy_goes_once_its_sandbox_ran_again_and_its_disk_blocks_follow() {
+    use CopyFile::{Claim, Released, Used};
+    for (name, marks, newer) in [
+        ("woken on the server", &[Used][..], None),
+        ("woken from S3", &[Released, Claim, Used][..], None),
+        ("slept again", &[][..], Some(&[][..])),
+        (
+            "slept again after S3",
+            &[Released, Claim][..],
+            Some(&[Released][..]),
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        let old = folder(1);
+        let block = fixture.copy(old, 5, &whole(marks), Some(HOURS_AGO));
+        let mut kept = Vec::new();
+        if let Some(marks) = newer {
+            let files = whole(marks);
+            kept.push(fixture.copy(folder(2), 6, &files, None));
+            kept.extend(keys(folder(2), &files));
+        }
+        let result = fixture.clean().await;
+        assert_eq!(result.deleted.sleep_objects, 3 + marks.len() as u64);
+        assert_eq!(
+            result.by_reason.retention_schedule.sleep_objects, result.deleted.sleep_objects,
+            "{name}"
+        );
+        assert_eq!(result.deleted.chunks, 0, "{name}");
+        // The block is too young for the next run. It goes after its day.
+        fixture.clean().await;
+        assert!(fixture.keys().contains(&block), "{name}");
+        fixture
+            .state
+            .lock()
+            .unwrap()
+            .list_dates
+            .insert(format!("{}{block}", fixture.store.prefix), TWO_DAYS_AGO);
+        assert_eq!(fixture.clean().await.deleted.chunks, 1, "{name}");
+        kept.sort();
+        assert_eq!(fixture.keys(), kept, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn only_later_sleeps_of_the_same_sandbox_and_generation_replace_a_copy() {
+    let fixture = Fixture::new().await;
+    let mut other_sandbox = folder(2);
+    other_sandbox.sandbox = Uuid::from_u128(9);
+    let mut other_generation = folder(3);
+    other_generation.generation = 4.try_into().unwrap();
+    fixture.copy(folder(1), 5, &WHOLE, None);
+    fixture.copy(other_sandbox, 6, &WHOLE, None);
+    fixture.copy(other_generation, 7, &WHOLE, None);
+    // Copied twice because the server lost its note. Either may be the one it uses.
+    fixture.copy(folder(4), 5, &WHOLE, None);
+    // Not finished, so it replaces nothing.
+    fixture.copy(folder(5), 8, &WHOLE[..2], Some(HOURS_AGO));
+    let before = fixture.keys();
+    assert_eq!(fixture.clean().await.deleted, CleanupTotals::default());
+    assert_eq!(fixture.keys(), before);
+
+    // Once one of the two was used, the other is from the same old sleep.
+    fixture.copy(folder(4), 5, &[CopyFile::Used], None);
+    let result = fixture.clean().await;
+    assert_eq!(result.deleted.sleep_objects, 7);
+}
+
+#[tokio::test]
+async fn the_only_copy_survives_contradicting_files() {
+    let fixture = Fixture::new().await;
+    fixture.copy(
+        folder(1),
+        5,
+        &whole(&[CopyFile::Released, CopyFile::Used]),
+        None,
+    );
+    fixture.copy(folder(2), 6, &whole(&[CopyFile::Used]), Some(HOURS_AGO));
+    fixture.clean().await;
+    for key in keys(folder(1), &whole(&[CopyFile::Released, CopyFile::Used])) {
+        assert!(fixture.keys().contains(&key));
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_copy_goes_after_a_day() {
+    let fixture = Fixture::new().await;
+    let (young, old) = (folder(1), folder(2));
+    fixture.copy(young, 5, &WHOLE[..2], Some(TWO_DAYS_AGO));
+    // It was still being written a few hours ago.
+    fixture.copy(young, 5, &[CopyFile::Pack(1)], Some(HOURS_AGO));
+    fixture.copy(old, 5, &WHOLE[..2], Some(TWO_DAYS_AGO));
+    assert_eq!(fixture.clean().await.deleted.sleep_objects, 2);
+    let left = fixture.keys();
+    assert!(
+        keys(young, &WHOLE[..2])
+            .iter()
+            .all(|key| left.contains(key))
+    );
+    assert!(!left.iter().any(|key| key.contains(&old.copy.to_string())));
+}
+
+#[tokio::test]
+async fn a_deleted_sandbox_loses_its_copies_at_the_next_run_but_not_its_backups() {
+    let fixture = Fixture::new().await;
+    fixture.copy(folder(1), 5, &whole(&[CopyFile::Released]), Some(HOURS_AGO));
+    fixture.copy(folder(2), 6, &WHOLE[..2], Some(HOURS_AGO));
+    let mut backup = manifest();
+    backup.account_id = Some(ACCOUNT.into());
+    backup.source.id = SANDBOX;
+    let backup = (
+        format!("{MANIFESTS}{SANDBOX}/{}.json", backup.id),
+        serde_json::to_vec(&backup).unwrap(),
+    );
+    fixture.put(&backup.0, backup.1, None);
+    fixture.retire(DELETIONS, folder(1), Some(HOURS_AGO));
+    let result = fixture.clean().await;
+    assert_eq!(result.by_reason.deleted.sleep_objects, 6);
+    assert_eq!(result.deleted.snapshots, 0);
+    let left = fixture.keys();
+    assert!(left.contains(&backup.0));
+    assert!(!left.iter().any(|key| key.starts_with(SLEEP)));
+}
+
+#[tokio::test]
+async fn an_expired_sandbox_loses_its_memory_first_and_its_files_with_its_backups() {
+    let fixture = Fixture::new().await;
+    let files = whole(&[CopyFile::Released]);
+    let block = fixture.copy(folder(1), 5, &files, Some(A_YEAR_AGO));
+    fixture.retire(EXPIRATIONS, folder(1), Some(HOURS_AGO));
+    let result = fixture.clean().await;
+    assert_eq!(result.by_reason.expired.sleep_objects, 2);
+    let files = [block.clone()]
+        .into_iter()
+        .chain(keys(folder(1), &files[2..]));
+    assert!(files.clone().all(|key| fixture.keys().contains(&key)));
+    assert_eq!(fixture.clean().await.deleted, CleanupTotals::default());
+
+    fixture.retire(EXPIRATIONS, folder(1), None);
+    assert_eq!(
+        fixture.clean().await.by_reason.expired.sleep_objects,
+        2,
+        "the record and its mark"
+    );
+    fixture.clean().await;
+    assert!(!files.clone().any(|key| fixture.keys().contains(&key)));
+}
+
+#[tokio::test]
+async fn a_later_sleep_takes_back_an_expiry() {
+    let fixture = Fixture::new().await;
+    fixture.copy(folder(1), 5, &WHOLE, Some(HOURS_AGO));
+    fixture.retire(EXPIRATIONS, folder(1), Some(A_YEAR_AGO));
+    let before = fixture.keys();
+    assert_eq!(fixture.clean().await.deleted, CleanupTotals::default());
+    assert_eq!(fixture.keys(), before);
+}
+
+#[tokio::test]
+async fn a_file_that_this_version_does_not_understand_stops_the_whole_run() {
+    let next_version = |data: &[u8]| {
+        let mut file: serde_json::Value = serde_json::from_slice(data).unwrap();
+        file["version"] = json!(2);
+        serde_json::to_vec(&file).unwrap()
+    };
+    let base = fixtures::folder();
+    for (file, data) in [
+        (base.key(CopyFile::Record), b"{".to_vec()),
+        (base.key(CopyFile::Record), next_version(RECORD)),
+        (base.key(CopyFile::Released), next_version(RELEASED)),
+        (base.key(CopyFile::Claim), next_version(CLAIMED)),
+        (base.key(CopyFile::Used), next_version(USED)),
+        (
+            base.key(CopyFile::Used).replace("used", "moved"),
+            b"{}".to_vec(),
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        // Both could go, if the run went on.
+        fixture.copy(folder(1), 5, &whole(&[CopyFile::Used]), None);
+        fixture.put(&format!("{CHUNKS}{}", "a".repeat(64)), vec![1], None);
+        let preview = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+        assert_eq!(preview.totals.sleep_objects, 4);
+        fixture.put(&file, data, None);
+        let before = fixture.keys();
+        assert!(
+            fixture.store.preview_gc(NOW, policy()).await.is_err(),
+            "{file}"
+        );
+        let result = fixture
+            .store
+            .apply_gc(NOW, preview, CleanupTiming::default())
+            .await;
+        assert_eq!(result.status, CleanupStatus::StorageError, "{file}");
+        assert_eq!(fixture.keys(), before, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn an_only_copy_without_its_record_or_an_unknown_layout_stops_the_run() {
+    let fixture = Fixture::new().await;
+    fixture.copy(
+        folder(1),
+        5,
+        &[CopyFile::State, CopyFile::Released],
+        Some(A_YEAR_AGO),
+    );
+    assert!(fixture.store.preview_gc(NOW, policy()).await.is_err());
+
+    let fixture = Fixture::new().await;
+    fixture
+        .store
+        .update_coordination::<BackupError>(|state| {
+            state.extra.insert("sleep_copies".into(), json!(2));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(fixture.store.preview_gc(NOW, policy()).await.is_err());
+    assert!(fixture.store.announce_sleep_copies().await.is_err());
+}
+
+#[tokio::test]
+async fn an_interrupted_cleanup_can_always_be_finished() {
+    use CopyFile::{Claim, Released, Used};
+    for (marks, newer) in [
+        (&[Used][..], false),
+        (&[Released, Claim, Used][..], false),
+        (&[Released, Claim][..], true),
+        (&[][..], true),
+    ] {
+        let fixture = Fixture::new().await;
+        // Too young to go without a reason.
+        fixture.copy(folder(1), 5, &whole(marks), Some(HOURS_AGO));
+        if newer {
+            fixture.copy(folder(2), 6, &WHOLE, None);
+        }
+        let preview = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+        let objects: Vec<_> = preview.objects.iter().map(|entry| &entry.object).collect();
+        let stored = fixture.state.lock().unwrap().objects.clone();
+        let last_step = objects.last().unwrap().delete_step();
+        for step in 1..=last_step {
+            let current: Vec<_> = objects
+                .iter()
+                .filter(|object| object.delete_step() == step)
+                .collect();
+            // Requests of one step run at the same time, so any of them can be the last.
+            for done in 1..1_u32 << current.len() {
+                let mut left = stored.clone();
+                for object in objects.iter().filter(|object| object.delete_step() < step) {
+                    left.remove(&object.key);
+                }
+                for (index, object) in current.iter().enumerate() {
+                    if done & (1 << index) != 0 {
+                        left.remove(&object.key);
+                    }
+                }
+                fixture.state.lock().unwrap().objects = left;
+                fixture.clean().await;
+                let left = fixture.keys();
+                let old = folder(1).copy.to_string();
+                assert!(!left.iter().any(|key| key.contains(&old)), "{left:?}");
+                assert_eq!(
+                    left.iter().filter(|key| key.starts_with(SLEEP)).count(),
+                    if newer { 3 } else { 0 }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_appears_after_the_preview_keeps_the_copy_for_the_next_run() {
+    let fixture = Fixture::new().await;
+    let files = whole(&[CopyFile::Used]);
+    fixture.copy(folder(1), 5, &files, None);
+    let preview = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+    fixture.copy(folder(1), 5, &[CopyFile::Pack(1)], None);
+    let result = fixture
+        .store
+        .apply_gc(NOW, preview, CleanupTiming::default())
+        .await;
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.sleep_objects, 0);
+    assert_eq!(result.skipped.sleep_objects, 4);
+    assert!(result.more_remaining);
+    assert_eq!(fixture.clean().await.deleted.sleep_objects, 5);
+}
+
+#[tokio::test]
+async fn sleeping_sandboxes_do_not_count_for_the_limit_on_backups() {
+    let fixture = Fixture::new().await;
+    for copy in 1..=20 {
+        fixture.copy(folder(copy), 5, &whole(&[CopyFile::Used]), None);
+    }
+    assert_eq!(fixture.clean().await.deleted.sleep_objects, 80);
+
+    // Much sleeping data must not hide that most of the backups would go.
+    let fixture = Fixture::new().await;
+    fixture.copy(folder(1), 5, &WHOLE, None);
+    fixture.put(
+        &format!("{CHUNKS}{}", checksum(folder(1).copy.as_bytes())),
+        vec![0; 1 << 20],
+        None,
+    );
+    for id in 1..=3 {
+        let mut backup = manifest();
+        backup.id = Uuid::from_u128(id);
+        backup.account_id = Some(ACCOUNT.into());
+        backup.source.id = SANDBOX;
+        backup.captured_at_ms = id as u64;
+        fixture.put(
+            &format!("{MANIFESTS}{SANDBOX}/{}.json", backup.id),
+            serde_json::to_vec(&backup).unwrap(),
+            None,
+        );
+    }
+    let preview = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+    assert_eq!(preview.totals.sleep_objects, 0);
+    assert!(preview.safety_stop.is_some());
+}
+
+#[tokio::test]
+async fn nothing_changes_for_a_bucket_without_sleeping_sandboxes() {
+    let fixture = Fixture::new().await;
+    // No server has announced copies, so this can only be someone else's file.
+    fixture.state.lock().unwrap().objects.clear();
+    fixture.put("sleep/other", vec![1], None);
+    fixture.put(&format!("{CHUNKS}{}", "a".repeat(64)), vec![1], None);
+    let preview = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+    let totals = serde_json::to_value(preview.totals).unwrap();
+    assert_eq!(
+        totals,
+        json!({"snapshots": 0, "chunks": 1, "self_test_objects": 0, "bytes": 1})
+    );
+    assert_eq!(preview.stored.bytes, 1);
+    fixture.clean().await;
+    assert_eq!(fixture.keys(), ["sleep/other"]);
+}
+
+#[tokio::test]
+async fn a_first_copy_during_a_cleanup_protects_the_disk_blocks_that_it_reuses() {
+    let fixture = Fixture::new().await;
+    fixture.state.lock().unwrap().objects.clear();
+    // From now on the bucket has a history, so a cleaner can keep an old list.
+    fixture.clean().await;
+    // An old block without a reference, which the preview wants to remove.
+    let block = folder(1).copy.as_bytes().to_vec();
+    let block_key = format!("{CHUNKS}{}", checksum(&block));
+    fixture.put(&block_key, block, None);
+    let (pause, apply) = pause_after_reading_manifests(&fixture.store, &fixture.state).await;
+    fixture.store.announce_sleep_copies().await.unwrap();
+    let transfer = fixture.store.transfer().await.unwrap();
+    fixture.copy(folder(1), 5, &WHOLE, None);
+    transfer.release().await.unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted, CleanupTotals::default());
+    assert!(fixture.keys().contains(&block_key));
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn minio_state_backup_round_trip_cleans_up_sleeping_sandboxes() {
+    let mut store = create_bucket().await;
+    store.account = Some(ACCOUNT.into());
+    store.announce_sleep_copies().await.unwrap();
+    store.announce_sleep_copies().await.unwrap();
+    let put = async |key: String, data: &[u8]| {
+        let key = format!("{}{key}", store.prefix);
+        let created = store.put(&key, data.to_vec(), "application/octet-stream");
+        assert!(created.await.unwrap());
+    };
+    // One sandbox woke from S3. The other one sleeps and uses the same disk block.
+    let block = b"disk".to_vec();
+    let digest = checksum(&block);
+    put(format!("{CHUNKS}{digest}"), &block).await;
+    let mut sleeping = folder(2);
+    sleeping.sandbox = Uuid::from_u128(2);
+    for (folder, marks) in [
+        (
+            folder(1),
+            &[CopyFile::Released, CopyFile::Claim, CopyFile::Used][..],
+        ),
+        (sleeping, &[CopyFile::Released][..]),
+    ] {
+        put(folder.key(CopyFile::Pack(0)), PACK).await;
+        put(folder.key(CopyFile::State), STATE).await;
+        let mut record = fixtures::record();
+        record.copy = folder.copy;
+        record.disk.source.id = folder.sandbox;
+        record.disk.chunks = vec![Chunk {
+            index: 0,
+            sha256: digest.clone(),
+        }];
+        put(
+            folder.key(CopyFile::Record),
+            &record.encode(&folder, ACCOUNT).unwrap(),
+        )
+        .await;
+        for mark in marks {
+            let data = match mark {
+                CopyFile::Released => RELEASED,
+                CopyFile::Claim => CLAIMED,
+                _ => USED,
+            };
+            let mut data: serde_json::Value = serde_json::from_slice(data).unwrap();
+            data["copy"] = json!(folder.copy);
+            put(folder.key(*mark), &serde_json::to_vec(&data).unwrap()).await;
+        }
+    }
+    let left = async || {
+        let objects = store
+            .client
+            .list_objects_v2()
+            .bucket(&store.bucket)
+            .prefix(&store.prefix)
+            .send()
+            .await
+            .unwrap();
+        let keys = objects.contents().iter().filter_map(|object| object.key());
+        keys.filter_map(|key| key.strip_prefix(&store.prefix))
+            .filter(|key| key.starts_with(SLEEP) || key.starts_with(CHUNKS))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let clean = async |now| {
+        let preview = store.preview_gc(now, policy()).await.unwrap();
+        let result = store.apply_gc(now, preview, CleanupTiming::default());
+        let result = result.await;
+        assert_eq!(result.status, CleanupStatus::Complete);
+        result.deleted
+    };
+    let now = store.cleanup_now().await.unwrap() + 30 * ORPHAN_GRACE_MS;
+    let deleted = clean(now).await;
+    assert_eq!((deleted.sleep_objects, deleted.chunks), (6, 0));
+    let mut expected = keys(sleeping, &whole(&[CopyFile::Released]));
+    expected.insert(0, format!("{CHUNKS}{digest}"));
+    assert_eq!(left().await, expected);
+
+    let deletion = Placement {
+        sandbox_id: sleeping.sandbox,
+        generation: sleeping.generation,
+    };
+    store.mark_retired(&deletion, None).await.unwrap();
+    assert_eq!(clean(now).await.sleep_objects, 4);
+    assert_eq!(clean(now).await.chunks, 1);
+    assert_eq!(left().await, Vec::<String>::new());
+}

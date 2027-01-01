@@ -389,6 +389,32 @@ lock and reports exit status 6. If forced termination leaves an
 unconfirmed lock, use the fenced recovery procedure below before replaying
 the preview.
 
+### Copies of sleeping sandboxes
+
+A bucket can also hold copies of sleeping sandboxes, in
+<code>sleep/&lt;sandbox&gt;/&lt;generation&gt;/&lt;copy&gt;/</code>. Servers do not
+make such copies yet. Before its first copy, a server sets
+<code>sleep_copies</code> in <code>coordination.json</code>. Without it, cleanup
+neither lists this folder nor reports it.
+
+A copy can be the only one of a sandbox, so its age alone is never a reason
+to remove it:
+
+| Copy | Cleanup |
+| --- | --- |
+| The sandbox ran again, or has a finished copy of a later sleep | Removed at the next run |
+| <code>released.json</code> without <code>claim.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
+| The sandbox was deleted | Removed at the next run |
+| The sandbox expired | Memory is removed at the next run, the record after the retention period |
+| No <code>record.json</code>, and nothing was added for 24 hours | Removed |
+| Any other copy | Kept |
+
+A kept record also protects its disk blocks in <code>chunks/</code>. They become
+unreferenced when the record is gone, so a later run removes them. Copies do not
+count toward the limits on removing more than half of the backups. A file with an
+unknown name, version, or field stops the whole run before it removes anything.
+Totals have a <code>sleep_objects</code> field only if there are copies.
+
 Use an S3-compatible endpoint that implements conditional PUT and DELETE
 atomically. Keep current-key object lifecycle rules disabled and upgrade
 every server and maintenance binary sharing the bucket before applying
@@ -419,7 +445,8 @@ namespace.
 | <code>maintenance/cleanup-chunks-v1.json</code> | <code>s3:PutObject</code>, <code>s3:DeleteObject</code> |
 
 Grant <code>s3:GetObject</code> and <code>s3:DeleteObject</code> on eligible state data in
-<code>manifests/</code> and <code>chunks/</code>. For each host using
+<code>manifests/</code> and <code>chunks/</code>, and in <code>sleep/</code> if
+servers keep sleeping sandboxes there. For each host using
 backup self-test, also grant <code>s3:GetObject</code> and <code>s3:DeleteObject</code> on
 <code>self-test/&lt;host-id&gt;/manifest.json</code>,
 <code>self-test/&lt;host-id&gt;/chunk</code>, and
