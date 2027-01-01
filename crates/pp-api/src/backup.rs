@@ -46,6 +46,7 @@ pub enum BackupError {
 pub struct FinalBackups {
     pub waiting: u32,
     /// Recorded as lost by this request.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub given_up: u32,
     /// The sandboxes that are still waiting.
     pub sandbox_ids: Vec<Uuid>,

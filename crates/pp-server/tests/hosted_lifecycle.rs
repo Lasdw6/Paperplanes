@@ -72,7 +72,7 @@ async fn backup_self_test_is_local_and_requires_administration_credentials() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn last_backups_are_listed_and_given_up_only_with_administration_credentials() {
+async fn last_backups_are_only_listed_and_only_with_administration_credentials() {
     use axum::{Json, routing::post};
     use std::{
         os::unix::fs::MetadataExt,
@@ -93,7 +93,7 @@ async fn last_backups_are_listed_and_given_up_only_with_administration_credentia
                 "backup" => {
                     seen.lock().unwrap().push(message["request"].clone());
                     json!({"result": "backup", "value": {"kind": "final_backups", "value":
-                        {"waiting": 1, "given_up": 0, "sandbox_ids": [uuid::Uuid::nil()], "lost_sandbox_ids": []}}})
+                        {"waiting": 1, "sandbox_ids": [uuid::Uuid::nil()], "lost_sandbox_ids": []}}})
                 }
                 "describe" => json!({"result": "capabilities", "value": {
                     "pause": false, "snapshots": false, "vmm_version": "fixture", "cpu_model": "fixture"}}),
@@ -119,45 +119,29 @@ async fn last_backups_are_listed_and_given_up_only_with_administration_credentia
         body.as_object_mut().unwrap().extend(more);
         body
     };
-    for (body, sent) in [
-        (
-            host.clone(),
-            json!({"operation": "final_backups", "account": "acme"}),
-        ),
-        (
-            with(json!({"give_up": [uuid::Uuid::nil()]})),
-            json!({"operation": "final_backups", "account": "acme",
-                "give_up": {"sandboxes": [uuid::Uuid::nil()]}}),
-        ),
-    ] {
-        let reply = request(&app, "POST", url, MANAGEMENT, body).await;
-        assert_eq!(reply.status(), StatusCode::OK);
-        let body = to_bytes(reply.into_body(), 4096).await.unwrap();
-        let finals: pp_api::FinalBackups = serde_json::from_slice(&body).unwrap();
-        assert_eq!((finals.waiting, finals.sandbox_ids.len()), (1, 1));
-        let asked = std::mem::take(&mut *asked.lock().unwrap());
-        assert!(asked.contains(&sent), "{asked:?}");
-    }
-    // Nothing that is refused reaches the node.
+    let reply = request(&app, "POST", url, MANAGEMENT, host.clone()).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"waiting": 1, "sandbox_ids": [uuid::Uuid::nil()], "lost_sandbox_ids": []})
+    );
+    let sent = json!({"operation": "final_backups",
+        "owner": {"account": "acme", "host": "host-1"}});
+    let first = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(first.contains(&sent), "{first:?}");
+    // Giving up is only possible on the server itself. Nothing that is refused reaches the
+    // node.
     for (token, body, status) in [
+        (DELETE, host.clone(), StatusCode::FORBIDDEN),
         (
-            DELETE,
+            MANAGEMENT,
+            json!({"account_id": "acme", "host_id": "other"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            MANAGEMENT,
             with(json!({"give_up": [uuid::Uuid::nil()]})),
-            StatusCode::FORBIDDEN,
-        ),
-        (
-            MANAGEMENT,
-            json!({"account_id": "acme", "host_id": "other", "give_up": [uuid::Uuid::nil()]}),
-            StatusCode::FORBIDDEN,
-        ),
-        (
-            MANAGEMENT,
-            with(json!({"give_up": "all"})),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            MANAGEMENT,
-            with(json!({"give_up": vec![uuid::Uuid::nil(); 1001]})),
             StatusCode::BAD_REQUEST,
         ),
     ] {
@@ -165,8 +149,8 @@ async fn last_backups_are_listed_and_given_up_only_with_administration_credentia
         assert_eq!(reply.status(), status);
     }
     let asked = asked.lock().unwrap();
-    let gives_up = |request: &Value| request.get("give_up").is_some();
-    assert!(!asked.iter().any(gives_up), "{asked:?}");
+    let finals = |request: &Value| request["operation"] == "final_backups";
+    assert!(!asked.iter().any(finals), "{asked:?}");
     server.abort();
 }
 

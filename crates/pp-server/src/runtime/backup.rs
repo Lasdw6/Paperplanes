@@ -215,11 +215,16 @@ impl Runtime {
     pub(crate) fn final_backups(
         &self,
         account: String,
-        give_up: Vec<Uuid>,
+        host: String,
     ) -> Result<pp_api::FinalBackups, RuntimeError> {
-        let give_up = (!give_up.is_empty()).then_some(crate::backup::GiveUp::Sandboxes(give_up));
-        let account = Some(account);
-        match self.backup_call(Request::FinalBackups { account, give_up })? {
+        let request = Request::FinalBackups {
+            owner: Some(crate::backup::Owner {
+                account: Some(account),
+                host: Some(host),
+            }),
+            give_up: None,
+        };
+        match self.backup_call(request)? {
             Reply::FinalBackups(finals) => Ok(finals),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }

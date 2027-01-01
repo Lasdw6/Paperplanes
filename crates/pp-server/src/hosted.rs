@@ -528,12 +528,9 @@ async fn final_backups(
     if !state.enrollment.owns(&request.account_id, &request.host_id) {
         return Err(HostedFailure::denied());
     }
-    if request.give_up.len() > wire::MAX_GIVEN_UP {
-        return Err(HostedFailure::invalid());
-    }
     let finals = state
         .app
-        .backup(move |runtime| runtime.final_backups(request.account_id, request.give_up))
+        .backup(move |runtime| runtime.final_backups(request.account_id, request.host_id))
         .await?;
     Ok(Json(finals))
 }
