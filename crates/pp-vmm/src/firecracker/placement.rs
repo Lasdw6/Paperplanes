@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PlacementLease, PlacementPreparation};
+use crate::{PlacementFailure, PlacementLease, PlacementPreparation};
 
 const SOURCE_SUFFIX: &str = "placement-source";
 
@@ -8,6 +8,8 @@ struct Launch {
     generation: u64,
     boot_id: Uuid,
     ready_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<PlacementFailure>,
     #[serde(default)]
     fenced: bool,
     #[serde(default)]
@@ -105,6 +107,7 @@ impl Firecracker {
                 generation,
                 boot_id: self.boot_id,
                 ready_at_ms: None,
+                failure: None,
                 fenced: true,
                 retryable: false,
                 delete_after_us: None,
@@ -186,11 +189,18 @@ impl Firecracker {
                 // An interrupted launch never starts twice. Fence any remaining
                 // compute and keep a recoverable disk before returning the result.
                 self.complete_placement(id, false)?;
-                return Ok(PlacementPreparation::Stopped);
+                return Ok(saved
+                    .failure
+                    .map_or(PlacementPreparation::Stopped, PlacementPreparation::Failed));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(driver_error(error)),
+        }
+        // A fresh or retryable order that already expired has no launch to
+        // recover. Earlier branches preserve fences and settle spent launches.
+        if crate::unix_millis()? >= order.lease.expires_at_ms {
+            return Ok(PlacementPreparation::Stopped);
         }
         let safe = if retained {
             matches!(self.retained_status(id)?, crate::LeaseStatus::Retired {
@@ -216,12 +226,16 @@ impl Firecracker {
         if retained {
             self.verify_no_placement_jail(id)?;
         }
+        if crate::unix_millis()? >= order.lease.expires_at_ms {
+            return Ok(PlacementPreparation::Stopped);
+        }
         write_json(
             &path,
             &Launch {
                 generation: order.generation,
                 boot_id: order.boot_id,
                 ready_at_ms: None,
+                failure: None,
                 fenced: false,
                 retryable: false,
                 delete_after_us: None,
@@ -230,10 +244,32 @@ impl Firecracker {
         .map_err(driver_error)?;
         #[cfg(test)]
         pause_placement_test(id, "intent");
-        if crate::unix_millis()? >= order.lease.expires_at_ms {
-            return Ok(PlacementPreparation::Stopped);
-        }
         Ok(PlacementPreparation::New)
+    }
+
+    pub(super) fn record_placement_failure(
+        &self,
+        id: Uuid,
+        generation: u64,
+        failure: PlacementFailure,
+    ) -> Result<(), VmmError> {
+        let path = self.placement_path(id);
+        let mut launch: Launch = read_json(&path).map_err(driver_error)?;
+        if launch.generation != generation
+            || launch.fenced
+            || launch.retryable
+            || launch.ready_at_ms.is_some()
+            || launch.failure.is_some()
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "record a placement failure",
+            });
+        }
+        // A retry must know the outcome even if the reply or disk settlement
+        // is interrupted. Replay still has to finish settlement before replying.
+        launch.failure = Some(failure);
+        write_json(&path, &launch).map_err(driver_error)
     }
 
     // The node uses this only for an explicit pre-launch refusal while its
@@ -248,6 +284,7 @@ impl Firecracker {
         if saved.generation != generation
             || saved.fenced
             || saved.ready_at_ms.is_some()
+            || saved.failure.is_some()
             || self.machines()?.contains_key(&id)
         {
             return Err(VmmError::InvalidState {
@@ -356,6 +393,12 @@ impl Firecracker {
         pause_placement_test(id, "guest_ready");
         let path = self.placement_path(id);
         let mut launch: Launch = read_json(&path).map_err(driver_error)?;
+        if launch.fenced || launch.failure.is_some() {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "publish placement readiness",
+            });
+        }
         let ready = crate::unix_millis()?;
         launch.ready_at_ms = Some(ready);
         write_json(&path, &launch).map_err(driver_error)?;
@@ -575,6 +618,7 @@ mod tests {
             generation: 2,
             boot_id: boot,
             ready_at_ms: None,
+            failure: None,
             fenced: true,
             retryable: false,
             delete_after_us: None,

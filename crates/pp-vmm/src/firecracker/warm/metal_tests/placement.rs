@@ -273,3 +273,108 @@ fn placement_retires_a_lower_generation_after_a_diskless_failure() {
             .is_err()
     );
 }
+
+#[test]
+#[ignore = "requires an isolated root-owned XFS fixture"]
+fn expired_placement_leaves_no_new_intent_after_restart() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let fresh = Uuid::new_v4();
+    let retry_id = Uuid::new_v4();
+    let mut expired = order(&vmm, fresh, 2);
+    expired.lease.expires_at_ms = crate::unix_millis().unwrap();
+    let mut retry = order(&vmm, retry_id, 2);
+    retry.lease.expires_at_ms = crate::unix_millis().unwrap() + 2_000;
+
+    assert!(matches!(
+        vmm.prepare_placement(fresh, expired, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert!(!vmm.placement_path(fresh).exists());
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::New
+    ));
+    vmm.retry_placement(retry_id, retry.generation).unwrap();
+    let retry_record = fs::read(vmm.placement_path(retry_id)).unwrap();
+    wait_for(|| crate::unix_millis().unwrap() >= retry.lease.expires_at_ms);
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert_eq!(
+        fs::read(vmm.placement_path(retry_id)).unwrap(),
+        retry_record
+    );
+    drop(vmm);
+
+    let vmm = fixture.open();
+    assert!(!vmm.placement_path(fresh).exists());
+    assert!(matches!(
+        vmm.prepare_placement(fresh, expired, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert!(!vmm.placement_path(fresh).exists());
+    assert!(matches!(
+        vmm.prepare_placement(retry_id, retry, false).unwrap(),
+        PlacementPreparation::Stopped
+    ));
+    assert_eq!(
+        fs::read(vmm.placement_path(retry_id)).unwrap(),
+        retry_record
+    );
+    for id in [fresh, retry_id] {
+        assert!(matches!(
+            vmm.prepare_placement(id, order(&vmm, id, 2), false)
+                .unwrap(),
+            PlacementPreparation::New
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated root-owned XFS fixture"]
+fn terminal_placement_failures_survive_node_restart_with_their_snapshot_ids() {
+    use crate::PlacementFailure;
+
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let attempts = [
+        (
+            Uuid::new_v4(),
+            PlacementFailure::NewerSnapshot(Uuid::new_v4()),
+        ),
+        (
+            Uuid::new_v4(),
+            PlacementFailure::UnreadableSnapshot(Uuid::new_v4()),
+        ),
+    ]
+    .map(|(id, failure)| (id, order(&vmm, id, 2), failure));
+    for (id, lease, _) in attempts {
+        assert!(matches!(
+            vmm.prepare_placement(id, lease, false).unwrap(),
+            PlacementPreparation::New
+        ));
+    }
+    // The first reply is lost after disk settlement. The second node stops
+    // after persisting the failure, while settlement still needs to be replayed.
+    let [
+        (first, first_order, first_failure),
+        (second, second_order, second_failure),
+    ] = attempts;
+    vmm.fail_placement(first, first_order.generation, first_failure)
+        .unwrap();
+    vmm.record_placement_failure(second, second_order.generation, second_failure)
+        .unwrap();
+    drop(vmm);
+
+    for _ in 0..2 {
+        let node = fixture.open();
+        for (id, lease, failure) in attempts {
+            assert!(
+                matches!(node.prepare_placement(id, lease, false).unwrap(), PlacementPreparation::Failed(saved) if saved == failure)
+            );
+            assert!(node.confirm_hosted_disk_missing(id).unwrap());
+        }
+    }
+}

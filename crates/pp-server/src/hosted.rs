@@ -391,8 +391,9 @@ fn create_answers_only_have_reasons_that_the_schema_lists() {
         "snapshot_incompatible",
         "snapshot_damaged",
         "snapshot_limit_exceeded",
+        "restore_disk_size_mismatch",
     ] {
-        let failed = &schema["$defs"]["Failed"]["properties"]["reason"];
+        let failed = &schema["$defs"]["Failed"]["properties"]["reason"]["oneOf"][0];
         let (reason, text) = failure_details(saved);
         assert!(!text.is_empty());
         assert!(listed(failed, reason), "{saved}: {reason}");

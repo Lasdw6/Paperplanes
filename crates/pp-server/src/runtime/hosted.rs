@@ -638,20 +638,25 @@ impl Runtime {
             started => {
                 let disk_size_mismatch =
                     switches_revision && matches!(&started, Ok(NodeReply::RestoreDiskSizeMismatch));
-                let reason = if Instant::now() >= deadline {
+                let image_unusable = matches!(
+                    &started,
+                    Ok(NodeReply::ImageUnusable) | Err(RuntimeError::ImageUnusable)
+                );
+                let reason = if image_unusable {
+                    "image_unusable"
+                } else if Instant::now() >= deadline {
                     "deadline_exceeded"
                 } else {
                     match &started {
                         Ok(NodeReply::RestoreDiskSizeMismatch) => "restore_disk_size_mismatch",
                         Ok(NodeReply::Backup(crate::backup::Reply::Error(error)))
                         | Err(RuntimeError::Backup(error)) => error.restore_reason(),
-                        Err(RuntimeError::ImageUnusable) => "image_unusable",
                         _ => "readiness_failed",
                     }
                 };
                 let error = started.err().map(|error| error.to_string());
                 tracing::warn!(sandbox = %id, reason, error, "hosted sandbox did not become ready");
-                if !disk_size_mismatch {
+                if !disk_size_mismatch && !image_unusable {
                     self.backend.delete(id)?;
                 }
                 return self

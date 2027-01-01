@@ -63,7 +63,8 @@
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
 - Failed warm template builds and interrupted restores retry with longer, staggered pauses.
-- Hosted start failures report a reason code and a short explanation.
+- Hosted start failures report a reason code and a short explanation. Retried moves keep the original failure.
+- An expired restore order leaves no launch record.
 
 ## v0.1.0-alpha.28
 

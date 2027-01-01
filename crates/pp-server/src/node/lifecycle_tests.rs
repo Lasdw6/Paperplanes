@@ -5406,7 +5406,7 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             let outcome = other("third").unwrap();
             assert!(
                 matches!(&outcome, hosted::CreateOutcome::Failed { reason, released_at: Some(_), .. }
-                    if reason == "readiness_failed"),
+                    if reason == "image_unusable"),
                 "{outcome:?}"
             );
         }
@@ -5468,8 +5468,8 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
         unchecked.store(false, Ordering::Release);
         damaged.store(true, Ordering::Release);
         steps.lock().unwrap().clear();
-        assert!(matches!(restore(10), Err(VmmError::Driver(_))));
-        assert!(!matches!(place(10), Ok(NodeReply::HostedReady { .. })));
+        assert!(matches!(restore(10), Ok(NodeReply::ImageUnusable)));
+        assert!(matches!(place(10), Ok(NodeReply::PlacementStopped { reason: Some(reason), .. }) if reason == "image_unusable"));
         assert_eq!(*steps.lock().unwrap(), ["prepare", "failed"]);
         damaged.store(false, Ordering::Release);
         assert!(matches!(
