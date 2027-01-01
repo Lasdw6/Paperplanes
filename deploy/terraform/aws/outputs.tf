@@ -37,8 +37,10 @@ output "handoff" {
       instance_type  = var.deployment.instance_type
       virtualization = var.deployment.virtualization
       purchase       = var.deployment.purchase
-      runtime        = var.deployment.runtime
-      pilot          = var.deployment.pilot
+    }
+    requested_releases = {
+      runtime = var.deployment.runtime
+      pilot   = var.deployment.pilot
     }
     endpoint = {
       mode            = var.deployment.endpoint.mode
