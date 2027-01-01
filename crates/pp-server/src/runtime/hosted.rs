@@ -456,6 +456,16 @@ impl Runtime {
             )?,
             None => false,
         };
+        let lease_deadline = store.elastic_lease_deadline()?;
+        // The lease starts when the sandbox is ready, by the create deadline at the latest.
+        let latest_expiry = placement.map_or_else(
+            || {
+                let creating = deadline.saturating_duration_since(Instant::now());
+                now.saturating_add(creating.as_millis() as u64)
+                    .saturating_add(u64::from(lease_seconds) * 1000)
+            },
+            |placement| placement.expires_at_ms(),
+        );
         let reject = || {
             use wire::RejectionReason::*;
             let reason = if Instant::now() >= deadline {
@@ -477,7 +487,8 @@ impl Runtime {
                     lease_seconds > 0 && lease_seconds <= policy.maximum_seconds,
                     |placement| placement.valid_lease(now, policy.maximum_seconds),
                 );
-                (!valid_lease).then_some(InvalidLease)
+                let funded = lease_deadline.is_none_or(|deadline| latest_expiry <= deadline);
+                (!(valid_lease && funded)).then_some(InvalidLease)
             };
             Ok(reason)
         };
@@ -1290,6 +1301,7 @@ impl Runtime {
             HostedReceipt::Missing => {}
         }
         let now = now_ms()?;
+        let lease_deadline = store.elastic_lease_deadline()?;
         let expires_at = request.expires_at.as_deref().and_then(parse_ms);
         let reason = if Instant::now() >= deadline {
             Some("deadline_exceeded")
@@ -1303,6 +1315,7 @@ impl Runtime {
                 expires_at <= now
                     || parse_ms(&record.sandbox.lease.maximum_expires_at)
                         .is_none_or(|maximum| expires_at > maximum)
+                    || lease_deadline.is_some_and(|deadline| expires_at > deadline)
             })
         {
             Some("invalid_lease")

@@ -1935,6 +1935,7 @@ pub(super) mod tests {
                     account: None,
                     placement: None,
                     reuse_unchanged: true,
+                    remember: false,
                 },
             )
         };

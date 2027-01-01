@@ -113,6 +113,28 @@ outstanding capture can release its disk without another backup. If the owning
 node confirms the disk is missing before a required capture can complete, the
 runtime records the loss of the final state and releases the retained disk quota.
 
+### Retiring a server
+
+A server can be closed to new sandboxes, checked and marked for retirement, so
+the machine can be removed without losing anything. This is off by default. Set
+`PP_HOSTED_ELASTIC=1` in the runtime service to turn it on. Use
+`PP_HOSTED_LEASE_DEADLINE`, for example `2027-01-01T18:00:00Z`, if no lease on
+the server may end after a certain time.
+
+Closing stops new sandboxes only. Sandboxes already on the server keep working
+and can sleep and wake. The runtime then signs a receipt that says the server is
+empty, or lists what is still there without naming a sandbox. Retirement needs an
+empty receipt and is permanent. The runtime never stops the machine itself.
+
+Turn the switch on after an upgrade has finished, not in the same step. It adds
+tables to the runtime database, and a rollback compares that database with the
+one from before the upgrade. Turning the switch off later does not remove them. A
+closed server stays closed and the lease deadline still applies. Turn the switch
+on again to reopen the server.
+
+The [hosted elastic contract](../contracts/runtime-api/hosted-elastic-v1/README.md)
+has the requests, the reasons that block retirement and signed examples.
+
 ## Drained upgrades
 
 The optional host operations executor upgrades an enrolled runtime after it

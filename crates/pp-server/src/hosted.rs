@@ -1,6 +1,9 @@
 mod data;
 mod types;
-pub use data::{DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers};
+pub use data::{
+    DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers,
+    hosted_routers_with_elastic,
+};
 
 use super::*;
 use axum::routing::put;
@@ -25,6 +28,8 @@ struct HostedState {
     lifecycle: RuntimeToken,
     customer_delete: RuntimeToken,
     placements: bool,
+    /// This process's ID when server retirement is switched on.
+    elastic: Option<Uuid>,
 }
 
 pub fn hosted_lifecycle(
@@ -82,6 +87,7 @@ fn lifecycle_state(
         lifecycle: credentials.lifecycle,
         customer_delete: credentials.customer_delete,
         placements: false,
+        elastic: None,
     })
 }
 
@@ -687,6 +693,9 @@ async fn features(
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
+    }
+    if state.elastic.is_some() {
+        capabilities.push(pp_api::elastic::CAPABILITY);
     }
     Ok(Json(Features {
         capabilities,

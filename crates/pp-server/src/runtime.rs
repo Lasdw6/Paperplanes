@@ -1,4 +1,5 @@
 pub(crate) mod backup;
+pub(crate) mod elastic;
 pub(crate) mod hosted;
 mod idle_sleep;
 pub(crate) mod placement;

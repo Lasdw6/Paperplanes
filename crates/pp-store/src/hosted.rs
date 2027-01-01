@@ -291,7 +291,10 @@ impl Store {
             None => match reserve(
                 &tx,
                 &self.account_id,
-                &mut AdmissionCounts::default(),
+                &mut AdmissionCounts {
+                    leased: true,
+                    ..AdmissionCounts::default()
+                },
                 reservation,
                 None,
                 if sandbox_type.is_some() {
@@ -305,6 +308,7 @@ impl Store {
                 Ok(Reservation::New) => None,
                 Err(StoreError::Capacity(_)) => Some(RejectionReason::Capacity),
                 Err(StoreError::TeardownFence(_)) => Some(RejectionReason::TeardownDraining),
+                Err(StoreError::HostedDraining) => Some(RejectionReason::Draining),
                 Err(error) => return Err(error),
                 Ok(Reservation::Existing(_)) => {
                     unreachable!("hosted attempts use a separate key space")

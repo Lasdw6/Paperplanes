@@ -733,6 +733,13 @@ pub trait Vmm: Send + Sync {
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
     }
+    /// Everything on this node that could hold customer data. A driver that
+    /// cannot check its storage must fail instead of reporting nothing.
+    fn retirement_census(&self) -> Result<pp_api::elastic::Blockers, VmmError> {
+        Err(VmmError::Driver(
+            "storage inventory is unavailable on this node".into(),
+        ))
+    }
     /// Maximum active operations supported by this sandbox's guest image.
     fn guest_concurrency_limit(&self, _id: Uuid) -> Result<NonZeroUsize, VmmError> {
         Ok(NonZeroUsize::MIN)

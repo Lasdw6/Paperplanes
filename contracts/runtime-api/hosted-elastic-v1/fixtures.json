@@ -1,0 +1,116 @@
+{
+  "note": "Test keys made for these examples. The private halves were not kept.",
+  "public_keys": {
+    "signer": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "u3RzWnCxyPeQEQae4DereNedR4BZ1sOaoFZbxMbYmrc",
+      "y": "4TgtGoPN9f-0xdjfZXg6PVyjR_X8WYomltCB7fd-mbE"
+    },
+    "runtime": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "Ak2hj2bXg7VjTwtneVYtCCmPPloj8vLtB5zT_zFm-dc",
+      "y": "ja4ueLzQ9SAlmYhbu6sa5Z_TCAg-UkwUvQWaK94wqK4"
+    }
+  },
+  "exact": [
+    {
+      "name": "open",
+      "schema": "OpenClaims",
+      "bytes": "{\"iss\":\"https://paperplanes.sh\",\"aud\":\"paperplanes-runtime-elastic\",\"iat\":1796320800,\"exp\":1796321100,\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"order\":{\"operation_id\":\"open-1\",\"epoch\":1}}"
+    },
+    {
+      "name": "close",
+      "schema": "CloseClaims",
+      "bytes": "{\"iss\":\"https://paperplanes.sh\",\"aud\":\"paperplanes-runtime-elastic\",\"iat\":1796320800,\"exp\":1796321100,\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"order\":{\"operation_id\":\"close-1\",\"epoch\":2}}"
+    },
+    {
+      "name": "retire",
+      "schema": "RetireClaims",
+      "bytes": "{\"iss\":\"https://paperplanes.sh\",\"aud\":\"paperplanes-runtime-elastic\",\"iat\":1796320800,\"exp\":1796321100,\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"order\":{\"operation_id\":\"retire-1\",\"epoch\":3,\"receipt\":{\"nonce\":\"bm9uY2UtZnJvbS10aGUtY2FsbGVy\",\"sequence\":8}}}"
+    },
+    {
+      "name": "inventory request",
+      "schema": "InventoryRequest",
+      "bytes": "{\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"epoch\":3,\"nonce\":\"bm9uY2UtZnJvbS10aGUtY2FsbGVy\",\"budget\":{\"deadline_ms\":1796320820000,\"remaining_ms\":20000}}"
+    },
+    {
+      "name": "empty receipt",
+      "schema": "Receipt",
+      "bytes": "{\"iss\":\"https://h1.sandboxes.example.net\",\"aud\":\"paperplanes-elastic-receipt\",\"iat\":1796320800,\"exp\":1796320860,\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"runtime_instance\":\"00000000-0000-4000-8000-000000000002\",\"node_instance\":\"00000000-0000-4000-8000-000000000003\",\"admission\":\"closed\",\"epoch\":3,\"nonce\":\"bm9uY2UtZnJvbS10aGUtY2FsbGVy\",\"sequence\":8,\"result\":\"empty\",\"blockers\":[]}"
+    },
+    {
+      "name": "receipt with blockers",
+      "schema": "Receipt",
+      "bytes": "{\"iss\":\"https://h1.sandboxes.example.net\",\"aud\":\"paperplanes-elastic-receipt\",\"iat\":1796320800,\"exp\":1796320860,\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"runtime_instance\":\"00000000-0000-4000-8000-000000000002\",\"node_instance\":\"00000000-0000-4000-8000-000000000003\",\"admission\":\"closed\",\"epoch\":3,\"nonce\":\"bm9uY2UtZnJvbS10aGUtY2FsbGVy\",\"sequence\":7,\"result\":\"not_empty\",\"blockers\":[{\"reason\":\"sleeping\",\"count\":1},{\"reason\":\"protected\",\"count\":1},{\"reason\":\"expired_disk\",\"count\":2},{\"reason\":\"lease_active\",\"count\":1},{\"reason\":\"access_active\",\"count\":1}]}"
+    },
+    {
+      "name": "receipt without a node",
+      "schema": "Receipt",
+      "bytes": "{\"iss\":\"https://h1.sandboxes.example.net\",\"aud\":\"paperplanes-elastic-receipt\",\"iat\":1796320800,\"exp\":1796320860,\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"runtime_instance\":\"00000000-0000-4000-8000-000000000002\",\"node_instance\":null,\"admission\":\"closed\",\"epoch\":3,\"nonce\":\"bm9uY2UtZnJvbS10aGUtY2FsbGVy\",\"sequence\":6,\"result\":\"not_empty\",\"blockers\":[{\"reason\":\"inventory_unavailable\",\"count\":1}]}"
+    },
+    {
+      "name": "applied",
+      "schema": "Outcome",
+      "bytes": "{\"result\":\"applied\",\"operation_id\":\"close-1\",\"state\":{\"admission\":\"closed\",\"epoch\":3,\"lease_deadline\":\"2026-12-04T20:00:00Z\"}}"
+    },
+    {
+      "name": "applied without a deadline",
+      "schema": "Outcome",
+      "bytes": "{\"result\":\"applied\",\"operation_id\":\"open-1\",\"state\":{\"admission\":\"open\",\"epoch\":2,\"lease_deadline\":null}}"
+    },
+    {
+      "name": "refused",
+      "schema": "Outcome",
+      "bytes": "{\"result\":\"refused\",\"operation_id\":\"retire-1\",\"reason\":\"not_empty\",\"blockers\":[{\"reason\":\"awake\",\"count\":1}]}"
+    },
+    {
+      "name": "refused without blockers",
+      "schema": "Outcome",
+      "bytes": "{\"result\":\"refused\",\"operation_id\":\"retire-1\",\"reason\":\"receipt_stale\",\"blockers\":[]}"
+    },
+    {
+      "name": "status",
+      "schema": "Status",
+      "bytes": "{\"account_id\":\"account-1\",\"host_id\":\"host-1\",\"boot_id\":\"00000000-0000-4000-8000-000000000001\",\"runtime_instance\":\"00000000-0000-4000-8000-000000000002\",\"state\":{\"admission\":\"closed\",\"epoch\":3,\"lease_deadline\":\"2026-12-04T20:00:00Z\"},\"disk_at_lease_end\":\"deleted\",\"receipt_issuer\":\"https://h1.sandboxes.example.net\",\"receipt_key\":{\"kid\":\"local-session\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"Ak2hj2bXg7VjTwtneVYtCCmPPloj8vLtB5zT_zFm-dc\",\"y\":\"ja4ueLzQ9SAlmYhbu6sa5Z_TCAg-UkwUvQWaK94wqK4\"}}}"
+    }
+  ],
+  "signed": [
+    {
+      "name": "open",
+      "typ": "pp-elastic-open+jwt",
+      "key": "signer",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLWVsYXN0aWMtb3Blbitqd3QiLCJraWQiOiJzaWduZXItMSJ9.eyJpc3MiOiJodHRwczovL3BhcGVycGxhbmVzLnNoIiwiYXVkIjoicGFwZXJwbGFuZXMtcnVudGltZS1lbGFzdGljIiwiaWF0IjoxNzk2MzIwODAwLCJleHAiOjE3OTYzMjExMDAsImFjY291bnRfaWQiOiJhY2NvdW50LTEiLCJob3N0X2lkIjoiaG9zdC0xIiwiYm9vdF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsIm9yZGVyIjp7Im9wZXJhdGlvbl9pZCI6Im9wZW4tMSIsImVwb2NoIjoxfX0.fzuqdq1JT7uJ2mbuEPGCMtF_7aCj-wtrG-zxlmPq2cVrH0l6yMMCl-xb2ccN39o8yV4BsrDKE7pVkmG6JAedZA",
+      "payload": "open"
+    },
+    {
+      "name": "close",
+      "typ": "pp-elastic-close+jwt",
+      "key": "signer",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLWVsYXN0aWMtY2xvc2Urand0Iiwia2lkIjoic2lnbmVyLTEifQ.eyJpc3MiOiJodHRwczovL3BhcGVycGxhbmVzLnNoIiwiYXVkIjoicGFwZXJwbGFuZXMtcnVudGltZS1lbGFzdGljIiwiaWF0IjoxNzk2MzIwODAwLCJleHAiOjE3OTYzMjExMDAsImFjY291bnRfaWQiOiJhY2NvdW50LTEiLCJob3N0X2lkIjoiaG9zdC0xIiwiYm9vdF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsIm9yZGVyIjp7Im9wZXJhdGlvbl9pZCI6ImNsb3NlLTEiLCJlcG9jaCI6Mn19.LUEHfpum1yPFi5I-IzIjFFO0hY2T7CWO0nO7WkVatJJ54ZQ0Ziaay-M64hHij3GwQZTsdTuTOKzV7pMwTT4usQ",
+      "payload": "close"
+    },
+    {
+      "name": "retire",
+      "typ": "pp-elastic-retire+jwt",
+      "key": "signer",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLWVsYXN0aWMtcmV0aXJlK2p3dCIsImtpZCI6InNpZ25lci0xIn0.eyJpc3MiOiJodHRwczovL3BhcGVycGxhbmVzLnNoIiwiYXVkIjoicGFwZXJwbGFuZXMtcnVudGltZS1lbGFzdGljIiwiaWF0IjoxNzk2MzIwODAwLCJleHAiOjE3OTYzMjExMDAsImFjY291bnRfaWQiOiJhY2NvdW50LTEiLCJob3N0X2lkIjoiaG9zdC0xIiwiYm9vdF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsIm9yZGVyIjp7Im9wZXJhdGlvbl9pZCI6InJldGlyZS0xIiwiZXBvY2giOjMsInJlY2VpcHQiOnsibm9uY2UiOiJibTl1WTJVdFpuSnZiUzEwYUdVdFkyRnNiR1Z5Iiwic2VxdWVuY2UiOjh9fX0.MvwbTHyM-ass0GYZ9VTOJ_KXDxEPAt54wCNoqW3j0gGsOLqMOc_zohj8h8pwjPIdleU_N9dMfJcB3cQ294F2kQ",
+      "payload": "retire"
+    },
+    {
+      "name": "empty receipt",
+      "typ": "pp-elastic-inventory+jwt",
+      "key": "runtime",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLWVsYXN0aWMtaW52ZW50b3J5K2p3dCIsImtpZCI6ImxvY2FsLXNlc3Npb24ifQ.eyJpc3MiOiJodHRwczovL2gxLnNhbmRib3hlcy5leGFtcGxlLm5ldCIsImF1ZCI6InBhcGVycGxhbmVzLWVsYXN0aWMtcmVjZWlwdCIsImlhdCI6MTc5NjMyMDgwMCwiZXhwIjoxNzk2MzIwODYwLCJhY2NvdW50X2lkIjoiYWNjb3VudC0xIiwiaG9zdF9pZCI6Imhvc3QtMSIsImJvb3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJydW50aW1lX2luc3RhbmNlIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwibm9kZV9pbnN0YW5jZSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyIsImFkbWlzc2lvbiI6ImNsb3NlZCIsImVwb2NoIjozLCJub25jZSI6ImJtOXVZMlV0Wm5KdmJTMTBhR1V0WTJGc2JHVnkiLCJzZXF1ZW5jZSI6OCwicmVzdWx0IjoiZW1wdHkiLCJibG9ja2VycyI6W119.3qyvHayF3YdQYNMrqn_PBasudg9OLj4mVUssgSDL6fHwil_LK8WRUhtGXM0mocEvgduHIDWLhNzXidF_tDGH0g",
+      "payload": "empty receipt"
+    },
+    {
+      "name": "receipt with blockers",
+      "typ": "pp-elastic-inventory+jwt",
+      "key": "runtime",
+      "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLWVsYXN0aWMtaW52ZW50b3J5K2p3dCIsImtpZCI6ImxvY2FsLXNlc3Npb24ifQ.eyJpc3MiOiJodHRwczovL2gxLnNhbmRib3hlcy5leGFtcGxlLm5ldCIsImF1ZCI6InBhcGVycGxhbmVzLWVsYXN0aWMtcmVjZWlwdCIsImlhdCI6MTc5NjMyMDgwMCwiZXhwIjoxNzk2MzIwODYwLCJhY2NvdW50X2lkIjoiYWNjb3VudC0xIiwiaG9zdF9pZCI6Imhvc3QtMSIsImJvb3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJydW50aW1lX2luc3RhbmNlIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwibm9kZV9pbnN0YW5jZSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyIsImFkbWlzc2lvbiI6ImNsb3NlZCIsImVwb2NoIjozLCJub25jZSI6ImJtOXVZMlV0Wm5KdmJTMTBhR1V0WTJGc2JHVnkiLCJzZXF1ZW5jZSI6NywicmVzdWx0Ijoibm90X2VtcHR5IiwiYmxvY2tlcnMiOlt7InJlYXNvbiI6InNsZWVwaW5nIiwiY291bnQiOjF9LHsicmVhc29uIjoicHJvdGVjdGVkIiwiY291bnQiOjF9LHsicmVhc29uIjoiZXhwaXJlZF9kaXNrIiwiY291bnQiOjJ9LHsicmVhc29uIjoibGVhc2VfYWN0aXZlIiwiY291bnQiOjF9LHsicmVhc29uIjoiYWNjZXNzX2FjdGl2ZSIsImNvdW50IjoxfV19.zLWBUopS-FThOYgBBgwJs3hNpxQBQtOyCNEtO7xmSMUVkU3MuelbpmnAnH3VKkVIhgaehwJavYF5dbkaApDDqw",
+      "payload": "receipt with blockers"
+    }
+  ]
+}

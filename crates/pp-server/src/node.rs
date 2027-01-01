@@ -29,6 +29,7 @@ use std::{
 use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 
+mod retirement;
 #[cfg(target_os = "linux")]
 mod transport;
 mod type_internet;
@@ -63,6 +64,13 @@ pub(crate) enum NodeRequest {
     Describe,
     PlacementBoot,
     Inventory,
+    RetirementCensus,
+    /// The same inventory, and refuse new work from then on if it is empty.
+    /// Not after `expires_at_us`, when the server may have been opened again.
+    RetirementLock {
+        expires_at_us: u64,
+    },
+    RetirementUnlock,
     Diagnostics,
     VerifyTypeApproval {
         approval: serde_json::Value,
@@ -279,6 +287,12 @@ pub(crate) enum NodeReply {
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup: Option<(backup::Policy, BackupHealth)>,
+    },
+    RetirementCensus {
+        boot_id: Uuid,
+        instance: Uuid,
+        backups: bool,
+        blockers: pp_api::elastic::Blockers,
     },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
@@ -732,7 +746,10 @@ struct NodeState {
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
+    retirement: Arc<retirement::RetirementGate>,
     capacity_probe: Arc<Semaphore>,
+    /// New for every node process.
+    instance: Uuid,
 }
 
 impl NodeState {
@@ -794,7 +811,9 @@ pub fn node_router_with_backup(
         creates: Arc::new(Mutex::new(CreateClaims::default())),
         auth,
         backup,
+        retirement: Arc::default(),
         capacity_probe: Arc::new(Semaphore::new(1)),
+        instance: Uuid::new_v4(),
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let state = state.clone();
@@ -930,6 +949,12 @@ async fn handle_node(
             return Ok(Json(Envelope::new(reply_for(reply))));
         }
     };
+    let work = match state.retirement.begin(&request) {
+        Ok(work) => work,
+        Err(retirement::Locked) => {
+            return Ok(Json(Envelope::new(retirement::refused(&request))));
+        }
+    };
     if let NodeRequest::Delete { id } | NodeRequest::DeletePlacement { id, .. } = request {
         let generation = match request {
             NodeRequest::DeletePlacement { generation, .. } => Some(generation),
@@ -951,6 +976,7 @@ async fn handle_node(
         };
         // The cleanup continues even if the API loses its connection while joining.
         let reply = tokio::spawn(async move {
+            let _work = work;
             if let Some(mut pending) = pending {
                 let _ = pending.wait_for(|finished| *finished).await;
             }
@@ -1071,6 +1097,7 @@ async fn handle_node(
         _ => None,
     };
     let reply = tokio::task::spawn_blocking(move || {
+        let _work = work;
         // The worker owns the permit even if the API drops the request.
         let _capacity_probe = capacity_probe;
         let _placement = placement;
@@ -1130,6 +1157,11 @@ async fn handle_node(
                     })
                 }
             }
+            NodeRequest::RetirementCensus => reply_for(state.retirement_census(None)),
+            NodeRequest::RetirementLock { expires_at_us } => {
+                reply_for(state.retirement_census(Some(expires_at_us)))
+            }
+            NodeRequest::RetirementUnlock => state.retirement_unlock(),
             NodeRequest::SupersedePlacement { id, generation } => reply_for(
                 vmm.retire_placement_through(id, generation)
                     .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
@@ -1416,6 +1448,11 @@ pub(crate) fn apply(
         }
         NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
+        NodeRequest::RetirementCensus
+        | NodeRequest::RetirementLock { .. }
+        | NodeRequest::RetirementUnlock => {
+            return Err(driver_error("storage inventory needs a node process"));
+        }
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
         NodeRequest::VerifyTypeApproval { approval } => {
             return Ok(NodeReply::TypeApprovalVerified(

@@ -6578,6 +6578,7 @@ fn fixture_disk_capture(id: Uuid) -> NodeRequest {
             account: None,
             placement: None,
             reuse_unchanged: false,
+            remember: false,
         },
     }
 }

@@ -71,6 +71,10 @@ impl PlacementStart {
         Ok(())
     }
 
+    pub(super) fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
     pub(super) fn valid_lease(&self, now: u64, maximum_seconds: u32) -> bool {
         now < self.expires_at_ms
             && self.expires_at_ms <= self.maximum_at_ms
