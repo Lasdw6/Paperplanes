@@ -2022,11 +2022,19 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/IdleSleepHealth'
+        missing_sandbox_records:
+          type: integer
+          description: Local disks kept because their sandbox records are missing.
+          minimum: 0
         reconciliation:
           $ref: '#/components/schemas/RecoveryCheck_ReconciliationStatus'
         unexpected_paused_sandboxes:
           type: integer
           description: Reattached guests still paused in the hypervisor but running in the catalog.
+          minimum: 0
+        unreadable_sandbox_records:
+          type: integer
+          description: Local disks or jails kept because their sandbox records are unreadable.
           minimum: 0
         warm_pools:
           type: object
