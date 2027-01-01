@@ -681,7 +681,7 @@ async fn features(
                 }
                 None => None,
             };
-            Ok((runtime.sleep_enabled(), boot_id, placement))
+            Ok((runtime.offers_sleep(), boot_id, placement))
         })
         .await?;
     let mut capabilities = vec!["backup_self_test", "sandbox_types"];
@@ -731,7 +731,7 @@ async fn set_sleep_policy(
         state
             .app
             .mutate(move |runtime| {
-                if !runtime.sleep_enabled() {
+                if !runtime.offers_sleep() {
                     return Err(pp_vmm::VmmError::SleepUnavailable.into());
                 }
                 runtime.set_hosted_baseline_sleep_policy(

@@ -26,19 +26,27 @@ struct NodeFixture {
     server: Mutex<Option<tokio::task::AbortHandle>>,
     power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
     restore_stopped: AtomicUsize,
+    /// Whether the node has sleep turned on. Without a value it does not answer.
+    sleep: Option<bool>,
 }
 
-async fn placement_fixture() -> (
+type PlacementFixture = (
     HostedRouters,
     jws::SessionSigner,
     Arc<NodeFixture>,
     tempfile::TempDir,
-) {
+);
+
+async fn placement_fixture() -> PlacementFixture {
+    placement_fixture_with(NodeFixture::default()).await
+}
+
+async fn placement_fixture_with(node: NodeFixture) -> PlacementFixture {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let uid = std::fs::metadata(&path).unwrap().uid();
-    let node = Arc::new(NodeFixture::default());
+    let node = Arc::new(node);
     let server = tokio::spawn({
         let node = Arc::clone(&node);
         async move {
@@ -56,7 +64,13 @@ async fn placement_fixture() -> (
                             untracked_jails: Vec::new(), reattached_paused: Vec::new(),
                             warm_pools: Default::default(), backup: None,
                         },
-                        "sleep_supported" => NodeReply::SleepSupported(false),
+                        "begin_idle_sleep" if node.sleep.is_some() => {
+                            NodeReply::SleepSupported(node.sleep == Some(true))
+                        }
+                        // Like the real node: a sleeping sandbox counts with sleep off.
+                        "sleep_supported" => NodeReply::SleepSupported(
+                            node.sleep.is_some_and(|on| on || node.power.lock().unwrap().is_some()),
+                        ),
                         "cancel_idle_sleep" => NodeReply::Ok,
                         "start_placement" => {
                             node.starts.fetch_add(1, Ordering::SeqCst);
@@ -245,6 +259,53 @@ pub(super) async fn signed(
 
 async fn features(app: &Router) -> Value {
     features_at(app, "/hosted/v1/features").await
+}
+
+#[tokio::test]
+async fn a_sleeping_sandbox_does_not_change_the_feature_list() {
+    for on in [false, true] {
+        let asleep = (Uuid::from_u128(7), pp_api::power::SleepState::Sleeping);
+        let (routers, _, node, _directory) = placement_fixture_with(NodeFixture {
+            sleep: Some(on),
+            power: Mutex::new(Some(asleep)),
+            ..Default::default()
+        })
+        .await;
+        let app = &routers.management;
+        let with_sleeper = features(app).await;
+        let listed = with_sleeper["capabilities"].as_array().unwrap();
+        for name in [
+            "sandbox_sleep_wake",
+            "sandbox_on_wake",
+            "sandbox_type_sleep",
+            "sandbox_cannot_sleep",
+        ] {
+            assert_eq!(listed.contains(&json!(name)), on, "{name}");
+        }
+        // The list is not an offer the server then refuses, and the other way round.
+        let policy = json!({
+            "account_id": "fixture", "host_id": "destination", "profile_id": "agent",
+            "policy": {"enabled": true, "idle_seconds": 60, "max_sleep_seconds": 3600},
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::put("/hosted/v1/sleep-policy")
+                    .header("authorization", "Bearer lifecycle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(policy.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        assert_eq!(status.is_success(), on, "{status}");
+        assert_ne!(status, StatusCode::BAD_REQUEST);
+        *node.power.lock().unwrap() = None;
+        // The server remembers the node's other answer for two seconds.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(features(app).await, with_sleeper);
+    }
 }
 
 async fn waits_for_confirmation(app: &Router) -> bool {

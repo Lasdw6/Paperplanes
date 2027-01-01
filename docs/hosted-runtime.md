@@ -88,7 +88,8 @@ hosted disks and create outcomes.
 
 Call `GET /hosted/v1/features` on the private management listener with the
 lifecycle credential. It lists `backup_self_test`, plus `sandbox_sleep_wake`
-when the node supports sleep. A 404 from an earlier runtime indicates no
+when sleep is on. The list depends on the server's configuration and version only.
+It does not change when a sandbox sleeps or wakes. A 404 from an earlier runtime indicates no
 optional capabilities.
 
 ### Finished sandbox disks

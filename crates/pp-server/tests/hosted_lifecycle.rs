@@ -1647,7 +1647,7 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
             async move {
                 let input = &frame["message"];
                 let result = match input["operation"].as_str().unwrap() {
-                    "begin_idle_sleep" => json!({"result":"sleep_supported","value":false}),
+                    "begin_idle_sleep" => json!({"result":"sleep_supported","value":true}),
                     "cancel_idle_sleep" => {
                         assert_eq!(input["wait"], true);
                         json!({"result":"ok"})

@@ -1389,6 +1389,14 @@ impl Runtime {
         }
     }
 
+    /// Whether this server puts sandboxes to sleep. Only its configuration and build
+    /// decide that, so the answer stays the same while sandboxes sleep and wake.
+    pub(crate) fn offers_sleep(&self) -> bool {
+        self.idle_sleep.ready()
+    }
+
+    /// Whether a sandbox can be asleep. Also true on a server with sleep off while it
+    /// still has a sleeping sandbox, which must stay visible and able to wake.
     pub(crate) fn sleep_enabled(&self) -> bool {
         self.check_sleep_support(Duration::from_secs(2))
             .unwrap_or(false)
