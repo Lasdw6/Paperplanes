@@ -10,7 +10,7 @@ use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
     fs, io,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
     sync::{atomic::AtomicUsize, mpsc},
     thread,
@@ -3494,6 +3494,35 @@ async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_sandbox_is_not_backed_up_when_every_backup_is_off() {
+    for (on_pause, on_stop) in [(false, false), (true, false), (false, true)] {
+        let fixture = IdleTestRuntime::new(
+            Some(backup::Policy {
+                on_pause,
+                on_stop,
+                // Always set, whatever else is on.
+                retention_days: NonZeroU16::new(7),
+                ..Default::default()
+            }),
+            false,
+        )
+        .await;
+        let id = fixture.create().await;
+        fixture.run(fixture.claim().await).await.unwrap();
+        assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.tick_backup())
+            .await
+            .unwrap()
+            .unwrap();
+        let events = fixture.control.events.lock().unwrap();
+        let backups = events.iter().filter(|event| **event == (id, "backup"));
+        let expected = usize::from(on_pause || on_stop);
+        assert_eq!(backups.count(), expected, "{on_pause} {on_stop}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_restore_goes_before_the_next_scheduled_backup() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {
@@ -4815,7 +4844,8 @@ async fn hosted_delete_reaches_node_when_final_backup_stays_busy_until_deadline(
 async fn idle_pause_and_snapshot_wait_for_parked_backup_and_wake_slots() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {
-            retention_days: std::num::NonZeroU16::new(7),
+            on_stop: true,
+            retention_days: NonZeroU16::new(7),
             ..Default::default()
         }),
         false,
@@ -5885,6 +5915,60 @@ async fn a_live_capture_does_not_create_a_final_backup_obligation_when_on_stop_i
             [(id, "backup"), (id, "delete")]
         );
         assert!(fixture.control.unconfirmed_backup.load(Ordering::Acquire));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_backups_off_an_expired_sandbox_gets_no_last_backup() {
+    for schedule_seconds in [None, std::num::NonZeroU32::new(300)] {
+        let fixture = IdleTestRuntime::with_support(
+            Some(backup::Policy {
+                hosted: true,
+                schedule_seconds,
+                ..Default::default()
+            }),
+            false,
+            FixtureSleepSupport::Disabled,
+        )
+        .await;
+        let target = create_idle_hosted(&fixture).await;
+        let id = target.sandbox_id;
+        let runtime = Arc::clone(&fixture.state.runtime);
+        let account = target.account_id.clone();
+        // Someone asked for this one.
+        spawn_blocking(move || runtime.capture_scoped(id, Some(account)))
+            .await
+            .unwrap()
+            .unwrap();
+        for snapshot in fixture.control.snapshots.lock().unwrap().values_mut() {
+            snapshot.status = pp_api::BackupStatus::Complete;
+            snapshot.source.state = SandboxState::Running;
+        }
+        fixture.control.retired.lock().unwrap().insert(id);
+        *fixture.control.operations.lock().unwrap() = Some(Vec::new());
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || {
+            runtime.enable_hosted_disk_release().unwrap();
+            runtime.reconcile_node().unwrap();
+            for _ in 0..2 {
+                runtime.release_finished_hosted_disks().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let backups = fixture.control.events.lock().unwrap().len();
+        let operations = fixture.control.operations.lock().unwrap().take().unwrap();
+        let releases = operations
+            .iter()
+            .filter(|operation| *operation == "release_hosted_disk")
+            .count();
+        // The disk may go at once, or only after one more backup.
+        let expected = if schedule_seconds.is_none() {
+            (1, 3)
+        } else {
+            (2, 0)
+        };
+        assert_eq!((backups, releases), expected, "{operations:?}");
     }
 }
 

@@ -354,7 +354,9 @@ If the host has no internet capacity left when the node restarts, a waking
 internet sandbox stays fenced with its memory. Each wake retry rebuilds and
 checks its firewall policy before the uplink opens.
 
-Each sleep is backed up once when backups are on. If the disk of a hosted
+Each sleep is backed up once when backups are on, even without a schedule. If
+<code>PP_BACKUP_INTERVAL_SECONDS</code> is 0 and <code>PP_BACKUP_ON_PAUSE</code> and
+<code>PP_BACKUP_ON_STOP</code> are both false, no sleep is backed up. If the disk of a hosted
 sandbox has not changed, the check confirms its last backup again instead of
 uploading a new one.
 

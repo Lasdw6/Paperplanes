@@ -1752,7 +1752,7 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "sleeping":captures.lock().unwrap().first().filter(|_| !stopped.load(Ordering::SeqCst))
                             .map(|saved| json!({saved["source"]["id"].as_str().unwrap():"asleep"})).unwrap_or(json!({})),
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":true,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "sleep" if disk_full.load(Ordering::SeqCst) => json!({
                         "result":"host_capacity", "value":{"limit":100,"current":100,"resource":"disk"}
@@ -1917,7 +1917,7 @@ async fn a_running_capture_leaves_the_final_backup_owed() {
                     "begin_idle_sleep" | "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":true,"on_stop":false,"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "hosted_lease_status" if phase == STOPPED => json!({"result":"lease_status","value":{"Retired":{"lease":null,"expired":true}}}),
                     "hosted_lease_status" => json!({"result":"lease_status","value":"Live"}),
@@ -2249,7 +2249,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                     "describe" => json!({"result":"capabilities","value":{"pause":false,"snapshots":false,"vmm_version":"fixture","cpu_model":"fixture"}}),
                     "begin_idle_sleep" | "sleep_supported" => json!({"result":"sleep_supported","value":false}),
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":!matches!(case, FailedRunningRelease | ArchiveAcrossRestart),"hosted":true}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":true,"on_stop":!matches!(case, FailedRunningRelease | ArchiveAcrossRestart),"hosted":true}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "hosted_lease_status" => match case {
                         OwnerlessJail | ArchiveAcrossRestart | QuarantinedSleeper if first_create.load(Ordering::SeqCst) => json!({"result":"lease_status","value":"Live"}),

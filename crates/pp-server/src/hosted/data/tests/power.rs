@@ -214,6 +214,7 @@ async fn order(host: HostedState, action: &str, credential: &str, body: Value) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wake_order_waits_for_the_backup_after_an_automatic_sleep() {
     let client = Client::with_backups(Some(crate::backup::Policy {
+        on_pause: true,
         retention_days: std::num::NonZeroU16::new(7),
         hosted: true,
         ..Default::default()
@@ -258,6 +259,7 @@ async fn a_delete_order_is_refused_clearly_until_it_is_accepted() {
     use std::sync::atomic::Ordering;
 
     let client = Client::with_backups(Some(crate::backup::Policy {
+        on_pause: true,
         retention_days: std::num::NonZeroU16::new(7),
         hosted: true,
         ..Default::default()

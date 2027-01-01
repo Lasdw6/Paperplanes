@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- With backups turned off, sleeping sandboxes are no longer backed up. Before, a server
+  with no schedule and with the backups on pause and on stop both off still backed up
+  every sandbox that fell asleep.
+- With backups turned off, an expired sandbox also gets no last backup, even if someone
+  asked for a backup of it before. The next cleanup removes its whole copy from the
+  sleep storage, not only the memory.
+- The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
+  deployment's region as free. Before, such a plan had no estimate. Any other VPC
+  endpoint still leaves the estimate unknown.
 - `GET /hosted/v1/capacity?image=1` also says whether the server is still checking its
   sandbox image after a start, or whether that check failed. Before, a server that was
   checking looked like a full one. A failed check is repeated after five minutes.

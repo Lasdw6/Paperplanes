@@ -1008,7 +1008,10 @@ impl Runtime {
         let stopped_capture = |snapshot: &pp_api::StateSnapshot| {
             snapshot.source.id == id && snapshot.source.state == SandboxState::Dead
         };
-        let owed = on_stop || final_capture || (release && disk != HostedDisk::Retained);
+        // With backups off, a backup that someone asked for does not lead to another one.
+        let owed = on_stop
+            || final_capture
+            || (release && policy.captures_enabled() && disk != HostedDisk::Retained);
         let captured = if let HostedDisk::Capture(Some(capture)) = disk {
             match self.get_hosted_capture(target, capture, deadline) {
                 Ok(Reply::Snapshot(snapshot))

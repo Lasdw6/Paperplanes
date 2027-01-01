@@ -49,6 +49,8 @@ const PLACEMENT_READS: usize = 16;
 const PINS: &str = "retention/pins/";
 const DELETIONS: &str = "retention/deleted/";
 const EXPIRATIONS: &str = "retention/expired/";
+/// Content of an expiry mark if the server makes no backups. Other marks are empty.
+const WITHOUT_BACKUPS: &[u8] = b"without-backups";
 const COORDINATION: &str = "coordination.json";
 const COORDINATION_LIMIT: usize = 64 * 1024;
 const COORDINATION_ATTEMPTS: usize = 8;
@@ -1101,6 +1103,26 @@ impl S3 {
         placement: &Placement,
         expired_at_ms: Option<u64>,
     ) -> Result<(), BackupError> {
+        self.put_retirement(placement, expired_at_ms, &[]).await
+    }
+
+    /// Lets the next cleanup remove the whole copy of a sandbox that was asleep. Backups
+    /// that were asked for are kept as long as after any other expiry.
+    pub(super) async fn mark_expired_without_backups(
+        &self,
+        placement: &Placement,
+        expired_at_ms: u64,
+    ) -> Result<(), BackupError> {
+        self.put_retirement(placement, Some(expired_at_ms), WITHOUT_BACKUPS)
+            .await
+    }
+
+    async fn put_retirement(
+        &self,
+        placement: &Placement,
+        expired_at_ms: Option<u64>,
+        content: &[u8],
+    ) -> Result<(), BackupError> {
         let key = match expired_at_ms {
             None => self.placement_key(DELETIONS, placement),
             Some(at) => format!("{}/{at}", self.placement_key(EXPIRATIONS, placement)),
@@ -1112,7 +1134,13 @@ impl S3 {
             guard.refresh_standalone_marker(&key).await
         } else {
             let put = self
-                .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
+                .conditional_put(
+                    &key,
+                    content.to_vec(),
+                    "application/octet-stream",
+                    None,
+                    None,
+                )
                 .await;
             guard.finish_mutation(put).map(|created| {
                 if created {
@@ -1165,7 +1193,7 @@ impl S3 {
 
     async fn retired_placements(&self, cutoff: i64) -> Result<Retired, BackupError> {
         let mut retired = Retired::default();
-        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64)>::new();
+        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64, bool)>::new();
         for kind in [DELETIONS, EXPIRATIONS] {
             let mut pages = self
                 .client
@@ -1211,25 +1239,31 @@ impl S3 {
                                 .filter(|time| *time > 0)
                                 .ok_or(BackupError::Corrupt)?;
                             let grace_start = at.max(published);
+                            // An old version writes an empty mark, and only lists them.
+                            let no_backups = object.size().is_some_and(|size| size > 0);
                             expiry_times
                                 .entry((sandbox, generation))
-                                .and_modify(|(grace, upload)| {
+                                .and_modify(|(grace, upload, without)| {
                                     *grace = (*grace).max(grace_start);
                                     *upload = (*upload).max(published);
+                                    // The marks can come from different settings.
+                                    *without &= no_backups;
                                 })
-                                .or_insert((grace_start, published));
+                                .or_insert((grace_start, published, no_backups));
                         }
                         _ => return Err(BackupError::Corrupt),
                     }
                 }
             }
         }
-        retired.expired = expiry_times
-            .into_iter()
-            .filter_map(|(placement, (grace, marker))| {
-                (grace <= cutoff).then_some((placement, marker))
-            })
-            .collect();
+        for (placement, (grace, marker, without_backups)) in expiry_times {
+            if grace <= cutoff {
+                retired.expired.insert(placement, marker);
+                if without_backups {
+                    retired.without_backups.insert(placement);
+                }
+            }
+        }
         Ok(retired)
     }
 
@@ -1636,6 +1670,8 @@ struct Retired {
     deleted: HashMap<Uuid, NonZeroU64>,
     standalone_deleted: HashMap<Uuid, i64>,
     expired: HashMap<(Uuid, NonZeroU64), i64>,
+    /// Expired on a server that makes no backups.
+    without_backups: HashSet<(Uuid, NonZeroU64)>,
 }
 
 impl Retired {

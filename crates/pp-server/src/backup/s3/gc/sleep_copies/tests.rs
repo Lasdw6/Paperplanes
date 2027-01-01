@@ -348,6 +348,75 @@ async fn an_expired_sandbox_loses_its_memory_first_and_its_files_with_its_backup
     assert!(!files.clone().any(|key| fixture.keys().contains(&key)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn without_backups_nothing_of_an_expired_sleep_is_left() {
+    use crate::backup::{BackupService, Placement, Policy};
+    let on = Policy {
+        on_stop: true,
+        ..Policy::default()
+    };
+    for (policies, kept) in [
+        (vec![Policy::default()], false),
+        (vec![on], true),
+        // Another mark says that there are backups.
+        (vec![Policy::default(), on], true),
+    ] {
+        let fixture = Fixture::new().await;
+        let files = whole(&[CopyFile::Released]);
+        let block = fixture.copy(folder(1), 5, &files, Some(A_YEAR_AGO));
+        let asleep = CopyFolder {
+            sandbox: Uuid::from_u128(2),
+            ..folder(2)
+        };
+        let other = fixture.copy(asleep, 5, &files, Some(A_YEAR_AGO));
+        for (at, policy) in (1..).zip(policies) {
+            let service = BackupService::new(
+                Some(fixture.store.clone()),
+                policy,
+                crate::backup::MIB,
+                crate::backup::MIB,
+                Duration::ZERO,
+                std::num::NonZero::new(u32::MAX).unwrap(),
+            );
+            let placement = Placement {
+                sandbox_id: folder(1).sandbox,
+                generation: folder(1).generation,
+            };
+            tokio::task::spawn_blocking(move || {
+                service.mark_expired(ACCOUNT, &placement, at).map(drop)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let mark = format!(
+                "{}{EXPIRATIONS}{}/{}/{at}",
+                fixture.store.prefix,
+                folder(1).sandbox,
+                folder(1).generation
+            );
+            let mut state = fixture.state.lock().unwrap();
+            assert!(state.objects.contains_key(&mark));
+            state.list_dates.insert(mark, HOURS_AGO);
+        }
+        for _ in 0..2 {
+            fixture.clean().await;
+        }
+        let left = fixture.keys();
+        assert_eq!(left.contains(&block), kept);
+        let record = folder(1).key(CopyFile::Record);
+        assert_eq!(left.contains(&record), kept);
+        let memory = [CopyFile::Pack(0), CopyFile::State];
+        assert!(
+            !keys(folder(1), &memory)
+                .iter()
+                .any(|key| left.contains(key))
+        );
+        // A sandbox that still sleeps keeps everything.
+        assert!(left.contains(&other));
+        assert!(keys(asleep, &files).iter().all(|key| left.contains(key)));
+    }
+}
+
 #[tokio::test]
 async fn a_later_sleep_takes_back_an_expiry() {
     let fixture = Fixture::new().await;
