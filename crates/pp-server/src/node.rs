@@ -280,6 +280,7 @@ pub(crate) enum NodeReply {
     },
     BootConfirmationRequired,
     SleepCheckpointIncompatible,
+    SleepReturn(pp_vmm::ReturnFailure),
     Inventory {
         machines: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -667,6 +668,7 @@ impl NodeClient {
             }),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::SleepCheckpointIncompatible => Err(VmmError::SleepCheckpointIncompatible),
+            NodeReply::SleepReturn(failure) => Err(VmmError::SleepReturn(failure)),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
             NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
             NodeReply::VmMissing(id) => Err(VmmError::NotFound(id)),
@@ -1204,7 +1206,7 @@ async fn handle_node(
                 NodeReply::PlacementFinalSnapshot(snapshot)
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
-                Some(backup) => backup.call(vmm, request),
+                Some(backup) => backup.call(&state.vmm, request),
                 None if let backup::Request::FinalBackups { give_up } = request => {
                     backup::final_disks_without_backups(vmm, give_up)
                 }
@@ -1291,6 +1293,12 @@ async fn handle_node(
                 check,
             ),
             request => {
+                if let NodeRequest::Wake { id, generation, .. } = &request
+                    && let Err(error) =
+                        bring_back(vmm, state.backup.as_ref(), *id, generation.unwrap_or(1))
+                {
+                    return reply_for(Err(error));
+                }
                 let mut reply = reply_for(apply(vmm, request, check));
                 if let NodeReply::Inventory { backup, .. } = &mut reply {
                     *backup = state
@@ -1305,6 +1313,23 @@ async fn handle_node(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(Envelope::new(reply)))
+}
+
+/// A sleep that is only in the backup storage has to come back before a wake.
+fn bring_back(
+    vmm: &dyn Vmm,
+    backup: Option<&Arc<BackupService>>,
+    id: Uuid,
+    generation: u64,
+) -> Result<(), VmmError> {
+    vmm.check_placement_guest(id, generation)?;
+    match backup {
+        Some(backup) => backup.bring_back(vmm, id),
+        None if vmm.sleep_away(id)?.is_some() => Err(VmmError::SleepReturn(
+            pp_vmm::ReturnFailure::StorageUnavailable,
+        )),
+        None => Ok(()),
+    }
 }
 
 fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
@@ -1323,6 +1348,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         },
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::SleepCheckpointIncompatible) => NodeReply::SleepCheckpointIncompatible,
+        Err(VmmError::SleepReturn(failure)) => NodeReply::SleepReturn(failure),
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
         Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,
         Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),

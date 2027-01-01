@@ -37,6 +37,7 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_ON_PAUSE</code> | Defaults to true on sandboxes with a supported pause operation. |
 | <code>PP_BACKUP_ON_STOP</code> | Defaults to true. Attempts a best-effort capture before explicit deletion and captures after hosted lease expiry when the retained disk is available. Explicit customer deletion ends retention protection for the sandbox's snapshots. |
 | <code>PP_BACKUP_SLEEP_COPIES</code> | Defaults to false. Copies hosted sandboxes that sleep for five minutes to the bucket, with their memory. See [Copies of sleeping sandboxes](#copies-of-sleeping-sandboxes). |
+| <code>PP_BACKUP_SLEEP_RELEASE</code> | Defaults to false. Needs <code>PP_BACKUP_SLEEP_COPIES</code>. Lets a finished copy replace the files on the server, so that the sandbox wakes from the bucket. See [Waking from the bucket](#waking-from-the-bucket). |
 
 The node uses the AWS SDK's default credential chain, including instance
 roles, shared profiles, and environment credentials. The API server and
@@ -428,11 +429,12 @@ them only with <code>PP_BACKUP_SLEEP_COPIES=true</code>. Before its first copy, 
 server sets <code>sleep_copies</code> in <code>coordination.json</code>. Without it,
 cleanup neither lists this folder nor reports it.
 
-The server keeps its own files and wakes sandboxes from them. Nothing reads the
-copies yet. A copy uses at most the restore rate, pauses while a backup or restore
-runs, and ends when the sandbox wakes. Failed copies are in the log and are tried
-again. They do not change backup health. If you turn this off, the last copy of a
-sandbox stays until that sandbox is deleted or expires. Saved memory can contain passwords and
+The server keeps its own files and wakes sandboxes from them, unless you also turn on
+[waking from the bucket](#waking-from-the-bucket). A copy uses at most the restore
+rate, pauses while a backup or restore runs, and ends when the sandbox wakes. Failed
+copies are in the log and are tried again. They do not change backup health. If you
+turn copies off later, the server makes no new ones. Each sandbox's last copy stays in
+the bucket until that sandbox is deleted or expires. Saved memory can contain passwords and
 keys, and anyone who can read the bucket can read it.
 
 **Before you turn this on,** give the cleanup role the rights on
@@ -457,6 +459,38 @@ unreferenced when the record is gone, so a later run removes them. Copies do not
 count toward the limits on removing more than half of the backups. A file with an
 unknown name, version, or field stops the whole run before it removes anything.
 Totals have a <code>sleep_objects</code> field only if there are copies.
+
+### Waking from the bucket
+
+With <code>PP_BACKUP_SLEEP_RELEASE=true</code>, a finished copy becomes the only one
+that counts. The server first checks the SHA-256 of every file of the copy in the
+bucket. From then on the sandbox wakes only from the bucket. In this version the old
+files also stay on the server's disk, so this saves no space yet.
+
+A wake goes in this order:
+
+1. The server reserves disk space for the whole sandbox. Without enough space the wake
+   fails and nothing changes.
+2. It claims the copy with a file that can be created only once. So two servers can
+   never wake the same sandbox.
+3. It downloads the disk and the memory next to the old files and checks every part.
+4. Only then do the new files replace the old ones, and the sandbox starts.
+
+A server that stops at any point repeats the wake with its own claim. Until the
+download is done, a wake answers that the sandbox is busy. After that:
+
+| Problem | What happens |
+| --- | --- |
+| The bucket does not answer | The download waits up to 60 seconds, then the wake fails with 503 <code>backup_unavailable</code>. Nothing is lost. Wake it again |
+| Saved memory is missing or damaged | The sandbox starts from its disk. The log says so |
+| A part of the disk is missing or damaged | The sandbox does not start. The wake fails with 409 and the log names the part |
+| Another server claimed the copy | The wake fails with 409 here |
+| The sandbox is deleted or expires | The download ends and its files are removed |
+
+Keep the bucket settings of a server for as long as it has sandboxes there. If you turn
+this off, sandboxes that are already in the bucket still wake from it, and no others
+are moved. Do not install an older version while sandboxes are in the bucket: it does
+not know that its local files are out of date.
 
 Use an S3-compatible endpoint that implements conditional PUT and DELETE
 atomically. Keep current-key object lifecycle rules disabled and upgrade

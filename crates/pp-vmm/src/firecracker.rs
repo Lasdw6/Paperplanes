@@ -1958,6 +1958,27 @@ impl Vmm for Firecracker {
         self.forget_sleep_notes(id, notes)
     }
 
+    fn leave_sleep(
+        &self,
+        id: Uuid,
+        parked_at_ms: u64,
+        away: &crate::SleepAway,
+    ) -> Result<(), VmmError> {
+        self.leave(id, parked_at_ms, away)
+    }
+
+    fn confirm_sleep_left(&self, id: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        self.confirm_left(id, copy)
+    }
+
+    fn sleep_away(&self, id: Uuid) -> Result<Option<crate::SleepAway>, VmmError> {
+        self.away(id)
+    }
+
+    fn open_sleep_return(&self, id: Uuid) -> Result<Option<Box<dyn crate::SleepReturn>>, VmmError> {
+        self.open_return(id)
+    }
+
     fn has_failed_backup_resume(&self) -> bool {
         self.machines
             .lock()

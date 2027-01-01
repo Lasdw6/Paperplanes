@@ -327,7 +327,24 @@ impl<F: FnMut(u64, &[u8]) -> Result<(), VmmError>> Pieces<F> {
     }
 }
 
-fn lifecycle(vm: &Machine) -> Result<MutexGuard<'_, ()>, VmmError> {
+/// The claim with which the sandbox may come back from this copy.
+pub(super) fn note_claim(
+    vm: &Machine,
+    copy: Uuid,
+    parked_at_ms: u64,
+    claim: Uuid,
+) -> Result<(), VmmError> {
+    let mut notes = read_notes(vm)?;
+    let note = notes
+        .copies
+        .iter_mut()
+        .find(|note| note.copy == copy && note.parked_at_ms == parked_at_ms && note.recorded)
+        .ok_or(VmmError::SleepBusy)?;
+    note.claim = Some(claim);
+    write_notes(vm, &notes)
+}
+
+pub(super) fn lifecycle(vm: &Machine) -> Result<MutexGuard<'_, ()>, VmmError> {
     let lifecycle = vm.lifecycle.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => VmmError::SleepBusy,
         TryLockError::Poisoned(error) => lock_error(error),
@@ -339,7 +356,7 @@ fn lifecycle(vm: &Machine) -> Result<MutexGuard<'_, ()>, VmmError> {
 }
 
 /// The journal, if the sandbox still sleeps since then.
-fn current_sleep(vm: &Machine, parked_at_ms: u64) -> Result<Option<Journal>, VmmError> {
+pub(super) fn current_sleep(vm: &Machine, parked_at_ms: u64) -> Result<Option<Journal>, VmmError> {
     if vm.removing.load(Ordering::Acquire) || !vm.releases_compute() {
         return Ok(None);
     }
@@ -364,11 +381,11 @@ fn write_notes(vm: &Machine, notes: &Notes) -> Result<(), VmmError> {
     write_json(&vm.directory.join(NOTES), notes).map_err(driver_error)
 }
 
-fn file_digest(mut file: impl Read) -> Result<String, VmmError> {
+pub(super) fn file_digest(mut file: impl Read) -> Result<String, VmmError> {
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash).map_err(driver_error)?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

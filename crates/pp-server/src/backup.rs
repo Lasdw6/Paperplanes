@@ -8,9 +8,8 @@ mod fence;
 mod final_backup;
 mod incremental;
 mod s3;
-// The wake from S3 uses the marks that nothing else writes.
-#[allow(dead_code)]
 mod sleep_copy;
+mod sleep_return;
 mod sleep_upload;
 
 use checks::{Checked, Publication};
@@ -74,6 +73,9 @@ pub(crate) struct Policy {
     /// Copy sleeping hosted sandboxes to the backup storage, with their memory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sleep_copies: bool,
+    /// Let the backup storage hold the only copy that counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleep_release: bool,
 }
 
 struct Config {
@@ -188,6 +190,9 @@ impl Config {
                 hosted: account.is_some(),
                 destination_revision: None,
                 sleep_copies: boolean("PP_BACKUP_SLEEP_COPIES", false)? && account.is_some(),
+                sleep_release: boolean("PP_BACKUP_SLEEP_RELEASE", false)?
+                    && boolean("PP_BACKUP_SLEEP_COPIES", false)?
+                    && account.is_some(),
                 retention_days: Some(
                     NonZeroU16::new(
                         number("PP_BACKUP_RETENTION_DAYS", 7)?
@@ -537,6 +542,9 @@ pub struct BackupService {
     /// Apart from `transfer`, so that a backup or restore never finds the slot taken by
     /// a copy of a sleeping sandbox. The copy waits for them instead.
     sleep_copy: Arc<Semaphore>,
+    /// Sandboxes on their way back from the backup storage.
+    sleep_returns: Mutex<HashMap<Uuid, sleep_return::Progress>>,
+    sleep_return_slots: Arc<Semaphore>,
     disk_access: Mutex<DiskAccess>,
     delete_finished: Condvar,
     upload_finished: Condvar,
@@ -719,6 +727,8 @@ impl BackupService {
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
             sleep_copy: Arc::new(Semaphore::new(1)),
+            sleep_returns: Mutex::default(),
+            sleep_return_slots: Arc::new(Semaphore::new(sleep_return::AT_ONCE)),
             disk_access: Mutex::default(),
             delete_finished: Condvar::new(),
             upload_finished: Condvar::new(),
@@ -962,7 +972,8 @@ impl BackupService {
         self.store.as_ref().ok_or(BackupError::Unavailable)
     }
 
-    pub(crate) fn call(self: &Arc<Self>, vmm: &dyn Vmm, request: Request) -> Reply {
+    pub(crate) fn call(self: &Arc<Self>, shared: &Arc<dyn Vmm>, request: Request) -> Reply {
+        let vmm = &**shared;
         let result = match request {
             Request::SelfTest { account } => Ok(Reply::SelfTest(
                 Handle::current().block_on(self.self_test(Some(&account))),
@@ -1016,7 +1027,7 @@ impl BackupService {
                         .is_some_and(|checked| checked.at_ms > paused_at_ms),
                 )
             }),
-            Request::CopySleep(request) => self.copy_sleep(vmm, *request).map(Reply::SleepCopy),
+            Request::CopySleep(request) => self.copy_sleep(shared, *request).map(Reply::SleepCopy),
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),

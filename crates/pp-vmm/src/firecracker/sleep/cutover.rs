@@ -702,6 +702,7 @@ mod tests {
             cold_boot: None,
             on_wake: None,
             memory_dropped: false,
+            away: None,
         }
         .save(&jail)
         .unwrap();

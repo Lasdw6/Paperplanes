@@ -200,6 +200,11 @@ pub(super) enum Encryption {
     Kms(String),
 }
 
+/// The key of a disk block below the account's prefix.
+pub(super) fn chunk_name(digest: &str) -> String {
+    format!("{CHUNKS}{digest}")
+}
+
 impl S3 {
     pub(super) async fn new(config: Config) -> Self {
         let publication_scope = super::checksum(
@@ -269,6 +274,7 @@ impl S3 {
         format!("{}{CHUNKS}{digest}", self.prefix)
     }
 
+    #[cfg(test)]
     async fn put(
         &self,
         key: &str,
@@ -856,26 +862,11 @@ impl S3 {
         &self,
         objects: impl Iterator<Item = (String, u64)>,
     ) -> Result<bool, BackupError> {
-        let mut requests = tokio::task::JoinSet::new();
-        for (key, bytes) in objects {
+        all_true(objects.map(|(key, bytes)| {
             let store = self.clone();
-            requests.spawn(async move { store.object_exists(key, bytes).await });
-            if requests.len() >= 16
-                && !requests
-                    .join_next()
-                    .await
-                    .ok_or(BackupError::Unavailable)?
-                    .map_err(|_| BackupError::Unavailable)??
-            {
-                return Ok(false);
-            }
-        }
-        while let Some(exists) = requests.join_next().await {
-            if !exists.map_err(|_| BackupError::Unavailable)?? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            async move { store.object_exists(key, bytes).await }
+        }))
+        .await
     }
 
     async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
@@ -883,10 +874,18 @@ impl S3 {
         if self.chunk_exists(digest, len).await? {
             return Ok(false);
         }
-        if self
-            .put(&self.chunk_key(digest), data, "application/octet-stream")
-            .await?
-        {
+        let created = self
+            .conditional_put_checked(
+                &self.chunk_key(digest),
+                data,
+                "application/octet-stream",
+                None,
+                None,
+                None,
+                sleep::base64_checksum(digest).as_deref(),
+            )
+            .await;
+        if created.map_err(MutationError::backup_error)? {
             return Ok(true);
         }
         // A concurrent transfer may have won the conditional PUT.
@@ -1705,6 +1704,31 @@ struct SnapshotHeader {
     published_at: i64,
 }
 
+/// Runs some requests at the same time, and ends with the first that is not true.
+async fn all_true(
+    requests: impl Iterator<Item = impl Future<Output = Result<bool, BackupError>> + Send + 'static>,
+) -> Result<bool, BackupError> {
+    let mut running = tokio::task::JoinSet::new();
+    for request in requests {
+        running.spawn(request);
+        if running.len() >= 16
+            && !running
+                .join_next()
+                .await
+                .ok_or(BackupError::Unavailable)?
+                .map_err(|_| BackupError::Unavailable)??
+        {
+            return Ok(false);
+        }
+    }
+    while let Some(answer) = running.join_next().await {
+        if !answer.map_err(|_| BackupError::Unavailable)?? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn compact_digest(digest: &str) -> Option<[u8; 32]> {
     if !super::valid_digest(digest) {
         return None;
@@ -2072,7 +2096,7 @@ pub(super) mod tests {
             DEFAULT_COORDINATION_STALE_SECONDS,
         ));
         let _upload = service.transfer.try_acquire().unwrap();
-        let vmm = pp_vmm::FakeVmm::default();
+        let vmm: Arc<dyn pp_vmm::Vmm> = Arc::new(pp_vmm::FakeVmm::default());
         let capture = |distinguish_capture_busy| {
             let sample = manifest();
             service.call(
@@ -2660,10 +2684,12 @@ pub(super) mod tests {
             let key = store.chunk_key(&first.chunks[0].sha256);
             handle.block_on(store.delete(&key)).unwrap();
             assert_eq!(
-                handle.block_on(store.put(
+                handle.block_on(store.conditional_put(
                     &key,
                     vec![42; CHUNK as usize],
-                    "application/octet-stream"
+                    "application/octet-stream",
+                    None,
+                    None
                 )),
                 Ok(true)
             );
@@ -2994,7 +3020,7 @@ pub(super) mod tests {
             host_id: None,
         };
         let bob = std::sync::Arc::new(bob);
-        let vmm = pp_vmm::FakeVmm::default();
+        let vmm: std::sync::Arc<dyn pp_vmm::Vmm> = std::sync::Arc::new(pp_vmm::FakeVmm::default());
         assert!(matches!(
             bob.call(
                 &vmm,
@@ -3017,7 +3043,7 @@ pub(super) mod tests {
         ));
         assert!(matches!(
             bob.restore(
-                &vmm,
+                vmm.as_ref(),
                 Uuid::new_v4(),
                 id,
                 Some(&alice_source),

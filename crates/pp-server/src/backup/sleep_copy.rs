@@ -12,7 +12,7 @@
 //! Changed disk blocks stay in the shared `chunks/` folder. The record lists them and
 //! protects them from the cleaner. A reader refuses a version or a field it doesn't know.
 
-use super::{BackupError, CHUNK, MANIFEST_LIMIT, MIB, Manifest, Placement, valid_digest};
+use super::{BackupError, CHUNK, MANIFEST_LIMIT, MIB, Manifest, valid_digest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::num::NonZeroU64;
 use uuid::Uuid;
@@ -48,14 +48,6 @@ pub(super) enum CopyFile {
 }
 
 impl CopyFolder {
-    pub(super) fn new(placement: &Placement, copy: Uuid) -> Self {
-        Self {
-            sandbox: placement.sandbox_id,
-            generation: placement.generation,
-            copy,
-        }
-    }
-
     /// The key below the account's prefix.
     pub(super) fn key(&self, file: CopyFile) -> String {
         format!(
@@ -216,7 +208,6 @@ pub(super) struct Used {
 
 /// A small file that says what happened to a copy.
 pub(super) trait Mark: DeserializeOwned + Serialize {
-    const FILE: CopyFile;
     fn identity(&self) -> (u32, Uuid, &str);
 
     fn decode(folder: &CopyFolder, data: &[u8]) -> Result<Self, BackupError> {
@@ -230,21 +221,18 @@ pub(super) trait Mark: DeserializeOwned + Serialize {
 }
 
 impl Mark for Released {
-    const FILE: CopyFile = CopyFile::Released;
     fn identity(&self) -> (u32, Uuid, &str) {
         (self.version, self.copy, &self.host_id)
     }
 }
 
 impl Mark for Claim {
-    const FILE: CopyFile = CopyFile::Claim;
     fn identity(&self) -> (u32, Uuid, &str) {
         (self.version, self.copy, &self.host_id)
     }
 }
 
 impl Mark for Used {
-    const FILE: CopyFile = CopyFile::Used;
     fn identity(&self) -> (u32, Uuid, &str) {
         (self.version, self.copy, &self.host_id)
     }

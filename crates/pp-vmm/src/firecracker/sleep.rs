@@ -4,6 +4,7 @@ use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState}
 use pp_guest::{ACTIVITY_SAMPLE_MS, ActivityUsage};
 use std::{collections::VecDeque, io::Read, num::NonZeroU32};
 
+mod away;
 mod changed;
 pub(super) mod copy;
 pub(super) mod cutover;
@@ -746,6 +747,9 @@ pub(super) struct Journal {
     // the loss again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     memory_dropped: bool,
+    // While this is set, the files here do not count and no VM may start from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    away: Option<crate::SleepAway>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1373,6 +1377,7 @@ pub(super) fn park_after_reboot(
                 // The owner sends the current command when it confirms.
                 on_wake: None,
                 memory_dropped: false,
+                away: None,
             };
             // Nobody may start it before the owner is known to still want it here.
             journal.compatibility.boot_id = earlier;
@@ -3563,6 +3568,7 @@ impl Firecracker {
             cold_boot: previous.as_ref().and_then(Journal::cold_boot),
             on_wake: vm.command_for_sleep(previous.as_ref())?,
             memory_dropped: !keep_memory,
+            away: None,
         };
         // Reserve a synced awake record before pausing. Replacing the marker
         // during rollback must not require writing a new file on a full volume.
@@ -4220,6 +4226,9 @@ impl Firecracker {
         {
             return Err(VmmError::NotFound(id));
         }
+        if journal.away.is_some() {
+            return Err(VmmError::SleepBusy);
+        }
         let allow_memory_loss = allow_memory_loss || journal.memory_dropped;
         // Only a hosted sandbox can have moved to another server while this one
         // was down. A standalone owner confirms by accepting the memory loss.
@@ -4757,6 +4766,10 @@ impl Firecracker {
     ) -> Result<(), VmmError> {
         for (record, journal) in sleepers {
             let directory = self.instances().join(record.id.to_string());
+            if let Err(error) = away::remove_arriving(&directory) {
+                // It only takes space, and the next download replaces it.
+                tracing::warn!(sandbox = %journal.id, %error, "could not remove an unfinished download");
+            }
             let reserved = journal
                 .original_disk_mib
                 .unwrap_or(record.reserved_disk_mib);

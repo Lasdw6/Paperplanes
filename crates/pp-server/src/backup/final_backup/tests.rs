@@ -194,8 +194,8 @@ impl Server {
     }
 
     async fn call(&self, request: Request) -> Reply {
-        let (service, vmm) = (Arc::clone(&self.service), Arc::clone(&self.vmm));
-        tokio::task::spawn_blocking(move || service.call(&*vmm, request))
+        let (service, vmm): (_, Arc<dyn Vmm>) = (Arc::clone(&self.service), self.vmm.clone());
+        tokio::task::spawn_blocking(move || service.call(&vmm, request))
             .await
             .unwrap()
     }

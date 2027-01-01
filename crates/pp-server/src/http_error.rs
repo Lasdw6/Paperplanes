@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pp_api::{ApiError, BackupError, CapacityDetails, ErrorCode, ErrorEnvelope};
-use pp_vmm::VmmError;
+use pp_vmm::{ReturnFailure, VmmError};
 use std::{borrow::Cow, fmt::Display, time::Duration};
 
 const RETRY_AFTER: Duration = Duration::from_secs(2);
@@ -218,6 +218,16 @@ impl From<RuntimeError> for HttpError {
                     error.to_string(),
                 )
             },
+            RuntimeError::Driver(
+                error @ VmmError::SleepReturn(ReturnFailure::StorageUnavailable),
+            ) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::BackupUnavailable,
+                error.to_string(),
+            ),
+            RuntimeError::Driver(error @ VmmError::SleepReturn(_)) => {
+                Self::new(StatusCode::CONFLICT, ErrorCode::Conflict, error.to_string())
+            }
             RuntimeError::Driver(VmmError::SleepCheckpointIncompatible) => Self::new(
                 StatusCode::CONFLICT,
                 ErrorCode::Conflict,

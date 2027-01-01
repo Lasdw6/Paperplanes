@@ -311,6 +311,12 @@ pub enum VmmError {
     WakeMemoryLossRequired,
     #[error("sandbox could not start from disk, next try in {} seconds", left.as_secs())]
     DiskStartResting { left: std::time::Duration },
+    #[error("{}", match .0 {
+        ReturnFailure::StorageUnavailable => "the backup storage did not answer; the sandbox is still asleep and nothing is lost",
+        ReturnFailure::Claimed => "another server already woke this sandbox",
+        ReturnFailure::Damaged => "the sandbox cannot start, because a part of its disk is missing or damaged in the backup storage",
+    })]
+    SleepReturn(ReturnFailure),
     #[error("the sandbox needs placement confirmation after a host reboot")]
     BootConfirmationRequired,
     #[error("sleep checkpoint format or guest protocol is incompatible with this runtime")]
@@ -424,6 +430,67 @@ pub struct SleepCopyNote {
     pub parked_at_ms: u64,
     /// The copy is complete.
     pub recorded: bool,
+    /// Set once this server gives up its own files for the copy. Only with this number may
+    /// the sandbox come back from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<Uuid>,
+}
+
+/// A sleep that counts only in the backup storage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SleepAway {
+    pub copy: Uuid,
+    /// The name of this server when it made the copy.
+    pub host_id: String,
+    pub generation: NonZeroU64,
+    pub record_sha256: String,
+    /// Saved before the storage is asked, so that this server knows its own claim again
+    /// after a lost answer or a crash.
+    pub claim: Uuid,
+    pub stage: AwayStage,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AwayStage {
+    /// The storage may already have said that it has the only copy. The files here are
+    /// still whole.
+    Leaving,
+    /// It has.
+    Away,
+}
+
+/// Why a sandbox could not come back from the backup storage.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnFailure {
+    /// Nothing is lost. The same wake can be tried again.
+    StorageUnavailable,
+    /// Another server woke the sandbox from this copy.
+    Claimed,
+    /// A part of the disk, or the description of the copy, is missing or damaged.
+    Damaged,
+}
+
+/// Room and files for a sleep that comes back. Dropping it removes what is not finished.
+pub trait SleepReturn: Send {
+    fn away(&self) -> &SleepAway;
+    fn layout(&self) -> &DiskLayout;
+    /// Size of the saved memory, if this server could still use it.
+    fn memory_bytes(&self) -> Option<u64>;
+    /// Whether the sandbox still waits for this, and was not deleted or expired.
+    fn goes_on(&self) -> bool;
+    /// New files, all zero.
+    fn files(&self) -> Result<ArrivingFiles, VmmError>;
+    /// The sleep never finished leaving, so the files that are here count again.
+    fn keep_local(&self) -> Result<(), VmmError>;
+    /// Every byte was checked. Without `state` the sandbox starts from its disk.
+    fn finish(&self, state: Option<&[u8]>) -> Result<(), VmmError>;
+}
+
+pub struct ArrivingFiles {
+    pub disk: std::fs::File,
+    pub memory: Option<std::fs::File>,
 }
 
 /// One sleep of a sandbox, to copy it elsewhere. The sandbox can wake at any time.
@@ -656,6 +723,26 @@ pub trait Vmm: Send + Sync {
     }
     fn forget_sleep_copies(&self, _id: Uuid, _notes: &[SleepCopyNote]) -> Result<(), VmmError> {
         Ok(())
+    }
+    /// From here on, the files of this sleep do not count. Comes before the storage is told.
+    fn leave_sleep(
+        &self,
+        _id: Uuid,
+        _parked_at_ms: u64,
+        _away: &SleepAway,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    /// The storage confirmed that it has the only copy.
+    fn confirm_sleep_left(&self, _id: Uuid, _copy: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    fn sleep_away(&self, _id: Uuid) -> Result<Option<SleepAway>, VmmError> {
+        Ok(None)
+    }
+    /// Reserves room for a sleep that is away.
+    fn open_sleep_return(&self, _id: Uuid) -> Result<Option<Box<dyn SleepReturn>>, VmmError> {
+        Ok(None)
     }
     fn has_failed_backup_resume(&self) -> bool {
         false

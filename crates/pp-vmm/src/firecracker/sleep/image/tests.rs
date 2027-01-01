@@ -2,18 +2,18 @@ use super::*;
 use crate::firecracker::retained::hold_tests::fixture_driver;
 
 const PIECE: usize = 64 * 1024;
-const STATE: &[u8] = b"device state";
-const PARKED: u64 = 1_767_225_600_000;
+pub(in crate::firecracker::sleep) const STATE: &[u8] = b"device state";
+pub(in crate::firecracker::sleep) const PARKED: u64 = 1_767_225_600_000;
 
 /// The default temporary directory can be tmpfs, which has no extents.
-fn disk_dir() -> tempfile::TempDir {
+pub(in crate::firecracker::sleep) fn disk_dir() -> tempfile::TempDir {
     let test_binary = std::env::current_exe().unwrap();
     let directory = std::env::var_os("PP_BACKUP_TEST_XFS_DIR").map(PathBuf::from);
     tempfile::tempdir_in(directory.unwrap_or(test_binary.parent().unwrap().into())).unwrap()
 }
 
 /// Memory with gaps, a block that is stored but zero, and an end within a piece.
-fn memory() -> Vec<u8> {
+pub(in crate::firecracker::sleep) fn memory() -> Vec<u8> {
     let mut memory = vec![0; 5 * PIECE + 4096];
     memory[0] = 1;
     memory[PIECE - 1..PIECE + 1].fill(2);
@@ -22,28 +22,36 @@ fn memory() -> Vec<u8> {
     memory
 }
 
-struct Sleeper {
-    node: Firecracker,
-    vm: Arc<Machine>,
-    journal: Journal,
+pub(in crate::firecracker::sleep) struct Sleeper {
+    pub(in crate::firecracker::sleep) node: Firecracker,
+    pub(in crate::firecracker::sleep) vm: Arc<Machine>,
+    pub(in crate::firecracker::sleep) journal: Journal,
     _directory: tempfile::TempDir,
 }
 
+fn attach(directory: &Path, id: Option<Uuid>) -> (Firecracker, Arc<Machine>) {
+    let node = fixture_driver(directory);
+    fs::create_dir_all(&node.jails).unwrap();
+    let jail = directory.join("vm");
+    fs::create_dir_all(jail.join("root")).unwrap();
+    let process = Process::new(Command::new("true").spawn().unwrap()).unwrap();
+    let mut vm = crate::firecracker::tests::test_machine_with_process(&jail, process);
+    *vm.process.lock().unwrap() = None;
+    vm.record.id = id.unwrap_or(vm.record.id);
+    vm.record.config.resources.disk_mb = 16.try_into().unwrap();
+    let vm = Arc::new(vm);
+    vm.set_sleep_state(Some(SleepState::Asleep));
+    node.machines()
+        .unwrap()
+        .insert(vm.record.id, Arc::clone(&vm));
+    (node, vm)
+}
+
 impl Sleeper {
-    fn new(format: u32) -> Self {
+    pub(in crate::firecracker::sleep) fn new(format: u32) -> Self {
         let directory = disk_dir();
-        let node = fixture_driver(directory.path());
-        fs::write(&node.binary, b"firecracker").unwrap();
-        let jail = directory.path().join("vm");
-        fs::create_dir_all(jail.join("root")).unwrap();
-        let process = Process::new(Command::new("true").spawn().unwrap()).unwrap();
-        let vm = crate::firecracker::tests::test_machine_with_process(&jail, process);
-        *vm.process.lock().unwrap() = None;
-        let vm = Arc::new(vm);
-        vm.set_sleep_state(Some(SleepState::Asleep));
-        node.machines()
-            .unwrap()
-            .insert(vm.record.id, Arc::clone(&vm));
+        fs::write(directory.path().join("firecracker"), b"firecracker").unwrap();
+        let (node, vm) = attach(directory.path(), None);
         fs::write(vm.root().join(KERNEL), b"kernel").unwrap();
         fs::write(vm.root().join(SLEEP_VMSTATE), STATE).unwrap();
         let image = File::create(vm.root().join(SLEEP_MEMORY)).unwrap();
@@ -75,8 +83,28 @@ impl Sleeper {
         }
     }
 
-    fn save(&self) {
+    /// The same files after the process that used them ended. `directory` is where that
+    /// process made its own.
+    pub(in crate::firecracker::sleep) fn reopen(directory: tempfile::TempDir) -> Self {
+        let entry = fs::read_dir(directory.path()).unwrap().next().unwrap();
+        let path = entry.unwrap().path();
+        fs::remove_dir(path.join("retained")).unwrap();
+        let journal = read_journal(&path.join("vm")).unwrap().unwrap();
+        let (node, vm) = attach(&path, Some(journal.id));
+        Self {
+            node,
+            vm,
+            journal,
+            _directory: directory,
+        }
+    }
+
+    pub(in crate::firecracker::sleep) fn save(&self) {
         self.journal.save(&self.vm.directory).unwrap();
+    }
+
+    pub(in crate::firecracker::sleep) fn source(&self) -> Box<dyn SleepSource> {
+        Box::new(self.open().unwrap().1)
     }
 
     fn open(&self) -> Result<(Option<SleepMemory>, Source), VmmError> {
@@ -244,6 +272,7 @@ fn notes_are_over_only_once_the_sandbox_ran_again() {
         generation: 3.try_into().unwrap(),
         parked_at_ms,
         recorded,
+        claim: None,
     };
     let (_, source) = sleeper.open().unwrap();
     assert_eq!(source.notes().unwrap(), []);
@@ -287,6 +316,7 @@ fn a_clock_that_went_back_never_puts_a_new_sleep_before_a_copied_one() {
         generation: 3.try_into().unwrap(),
         parked_at_ms: PARKED,
         recorded: true,
+        claim: None,
     };
     source.save_notes(std::slice::from_ref(&note)).unwrap();
     assert!(sleeper.open().is_ok());

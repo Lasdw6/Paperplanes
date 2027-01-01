@@ -8,7 +8,7 @@ use super::{
     },
     *,
 };
-use pp_vmm::{SleepCopyNote, SleepImage, SleepMemory, SleepReader, SleepSource};
+use pp_vmm::{AwayStage, SleepCopyNote, SleepImage, SleepMemory, SleepReader, SleepSource};
 
 /// Tries of one sleep that the server remembers. Cleanup finds what older ones left
 /// behind once the sandbox sleeps again or is deleted.
@@ -36,7 +36,7 @@ pub(crate) struct CopySleep {
 pub(crate) enum SleepCopied {
     /// S3 has a complete copy of this sleep.
     Done,
-    /// The copy is being made. Ask again later.
+    /// The copy is being made or checked. Ask again later.
     Started,
     /// The sandbox does not sleep this sleep now, or this server could not wake it.
     NotNow,
@@ -45,7 +45,7 @@ pub(crate) enum SleepCopied {
 impl BackupService {
     pub(super) fn copy_sleep(
         self: &Arc<Self>,
-        vmm: &dyn Vmm,
+        vmm: &Arc<dyn Vmm>,
         request: CopySleep,
     ) -> Result<SleepCopied, BackupError> {
         if !self.policy.sleep_copies {
@@ -56,6 +56,20 @@ impl BackupService {
             return Err(BackupError::Busy);
         };
         let id = request.sandbox.id;
+        match vmm.sleep_away(id) {
+            Ok(None) => {}
+            Ok(Some(away)) => {
+                if away.stage == AwayStage::Away || !self.policy.sleep_release {
+                    return Ok(SleepCopied::Done);
+                }
+                return Ok(
+                    self.release_in_background(vmm, id, permit, move |service, vmm| {
+                        service.finish_leaving(vmm, id, &away)
+                    }),
+                );
+            }
+            Err(_) => return Ok(SleepCopied::NotNow),
+        }
         if vmm
             .check_placement_capture(id, request.placement.generation.get())
             .is_err()
@@ -72,11 +86,21 @@ impl BackupService {
                 return Ok(SleepCopied::NotNow);
             }
         };
-        if notes
+        let copied = notes
             .iter()
-            .any(|note| note.recorded && note.parked_at_ms == request.parked_at_ms)
-        {
-            return Ok(SleepCopied::Done);
+            .find(|note| note.recorded && note.parked_at_ms == request.parked_at_ms);
+        if let Some(note) = copied {
+            // A copy is released only once. A sandbox that came back from it stays here
+            // until it sleeps again.
+            if !self.policy.sleep_release || note.claim.is_some() {
+                return Ok(SleepCopied::Done);
+            }
+            let note = note.clone();
+            return Ok(
+                self.release_in_background(vmm, id, permit, move |service, vmm| {
+                    service.leave(vmm, id, &note)
+                }),
+            );
         }
         if image.layout.bytes > MAX_DISK_BYTES {
             return Err(BackupError::Limit);
@@ -106,6 +130,35 @@ impl BackupService {
             }
         });
         Ok(SleepCopied::Started)
+    }
+
+    fn release_in_background(
+        self: &Arc<Self>,
+        vmm: &Arc<dyn Vmm>,
+        id: Uuid,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        release: impl FnOnce(&Self, &dyn Vmm) -> Result<(), BackupError> + Send + 'static,
+    ) -> SleepCopied {
+        let (service, vmm) = (Arc::clone(self), Arc::clone(vmm));
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let started = Instant::now();
+            match release(&service, &*vmm) {
+                Ok(()) => tracing::info!(
+                    sandbox = %id,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "the backup storage has the only copy of a sleeping sandbox that counts"
+                ),
+                // A wake came first, or a cleanup is running.
+                Err(BackupError::Busy) => {
+                    tracing::debug!(sandbox = %id, "sleeping sandbox did not leave this server");
+                }
+                Err(error) => {
+                    tracing::warn!(sandbox = %id, ?error, "sleeping sandbox did not leave this server");
+                }
+            }
+        });
+        SleepCopied::Started
     }
 
     fn upload_sleep(
@@ -164,6 +217,7 @@ impl BackupService {
             generation,
             parked_at_ms: request.parked_at_ms,
             recorded: false,
+            claim: None,
         });
         notes.drain(..notes.len().saturating_sub(MAX_NOTES));
         sleep.save_notes(&notes).map_err(|_| BackupError::Busy)?;
@@ -241,7 +295,7 @@ impl BackupService {
                     version: VERSION,
                     copy: note.copy,
                     host_id: note.host_id.clone(),
-                    claim: None,
+                    claim: note.claim,
                 };
                 // Also for a copy that was not finished: its record may still arrive.
                 Handle::current().block_on(store.mark_sleep_used(&folder, &used))
@@ -430,4 +484,4 @@ impl SleepReader for Packs<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
