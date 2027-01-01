@@ -653,8 +653,11 @@ async fn the_capacity_report_says_how_many_sleepers_take_no_room() {
     runtime.store().unwrap().set_disk_in_storage(id).unwrap();
     let allow = |mib| runtime.limit_hosted_disk(mib);
     allow(0);
-    let refused = client.send("wake").await.unwrap();
-    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    let waker = Arc::clone(runtime);
+    let refused = tokio::task::spawn_blocking(move || waker.wake_for_request(id, 1))
+        .await
+        .unwrap();
+    assert!(matches!(refused, Err(RuntimeError::WakeCapacity)));
     counts(1, 1).await;
     allow(u32::MAX);
     check_wake(&client.send("wake").await.unwrap(), 1, false, false);
