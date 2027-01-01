@@ -64,7 +64,7 @@ fn remove_files(vm: &Machine) -> io::Result<()> {
 }
 
 /// Removes what an earlier try left behind.
-pub(super) fn remove_arriving(directory: &Path) -> io::Result<()> {
+pub(in crate::firecracker) fn remove_arriving(directory: &Path) -> io::Result<()> {
     for name in [ARRIVING_DISK, ARRIVING_MEMORY, ARRIVING_STATE] {
         unlink(&directory.join(name))?;
     }

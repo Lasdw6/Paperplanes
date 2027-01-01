@@ -745,3 +745,20 @@ fn a_spare_gives_its_room_to_a_sandbox_that_comes_back() {
     drop(arriving);
     assert_returned(&sleeper);
 }
+
+#[test]
+fn a_delete_during_a_download_removes_what_arrived() {
+    let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
+    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    let arriving = open(&sleeper).unwrap();
+    download(&*arriving);
+    assert_eq!(arriving_files(&sleeper), 2);
+    node.retire_retained(id).unwrap();
+    assert!(!arriving.goes_on());
+    drop(arriving);
+    let kept = node.retained_dir.join(id.to_string());
+    assert!(kept.join("retain.json").exists());
+    for name in [ARRIVING_DISK, ARRIVING_MEMORY] {
+        assert!(!kept.join(name).exists(), "{name}");
+    }
+}
