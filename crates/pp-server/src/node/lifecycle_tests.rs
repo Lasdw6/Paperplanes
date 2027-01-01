@@ -105,6 +105,8 @@ pub(crate) struct IdleSleepFixture {
     /// Copies that were asked for, and the answers to them in turn.
     pub(crate) copies: Mutex<Vec<backup::CopySleep>>,
     pub(crate) copy_answers: Mutex<std::collections::VecDeque<backup::Reply>>,
+    /// Runs once after the node decided on such an answer, and before it is sent.
+    pub(crate) before_copy_answer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) settled: AtomicUsize,
 }
 
@@ -1114,6 +1116,10 @@ async fn idle_fixture_node(
         }) => {
             control.copies.lock().unwrap().push(*copy);
             let answer = control.copy_answers.lock().unwrap().pop_front();
+            let before = control.before_copy_answer.lock().unwrap().take();
+            if let Some(before) = before {
+                tokio::task::spawn_blocking(before).await.unwrap();
+            }
             return reply(NodeReply::Backup(answer.unwrap()));
         }
         Ok(NodeRequest::Backup {

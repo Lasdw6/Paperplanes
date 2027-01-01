@@ -79,7 +79,9 @@ and reconciles retired sandboxes after an outage. The node keeps its retained
 disk under the configured sandbox filesystem and counts it against available disk
 until disk release or an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
 to 500 GiB and charges the profile's disk size from admission through expiry and
-retention until cleanup. Existing hosted sandboxes keep their original
+retention until cleanup. A sandbox that sleeps
+[in the backup bucket](state-backup.md#waking-from-the-bucket) does not count until it
+wakes. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.

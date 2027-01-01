@@ -25,7 +25,7 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -139,6 +139,8 @@ pub(crate) struct Runtime {
     recovery: Mutex<RecoveryHealth>,
     backup: Mutex<backup::Schedule>,
     sleep_copies: Mutex<sleep_copies::SleepCopies>,
+    storage_room: Mutex<sleep_copies::StorageRoom>,
+    hosted_disk_limit_mib: AtomicU32,
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
@@ -379,6 +381,8 @@ impl Runtime {
             recovery: Mutex::new(RecoveryHealth::default()),
             backup: Mutex::new(backup::Schedule::default()),
             sleep_copies: Mutex::default(),
+            storage_room: Mutex::default(),
+            hosted_disk_limit_mib: AtomicU32::new(u32::MAX),
             reconciliation_failure_threshold: pp_vmm::recovery_failure_threshold(
                 "PP_API_RECONCILIATION_FAILURE_THRESHOLD",
             ),
@@ -1334,6 +1338,7 @@ impl Runtime {
             allow_memory_loss: hosted || allow_memory_loss,
             management: hosted,
         };
+        let _waking = hosted.then(|| self.take_storage_room(id)).transpose()?;
         let result = match (deadline, &self.backend) {
             (Some(deadline), Backend::Node(node)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1519,6 +1524,9 @@ impl Runtime {
     ) -> Result<RequestWoke, RuntimeError> {
         // Only a hosted sandbox may start from disk without being asked.
         let allow_memory_loss = self.read_store()?.sandbox_is_hosted(id)?;
+        let _waking = allow_memory_loss
+            .then(|| self.take_storage_room(id))
+            .transpose()?;
         let memory_restored = match self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss,

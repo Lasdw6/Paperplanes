@@ -68,6 +68,10 @@ fn folder_of(sandbox: Uuid, away: &SleepAway) -> CopyFolder {
     }
 }
 
+fn is_running(returns: &HashMap<Uuid, Progress>, sandbox: Uuid) -> bool {
+    matches!(returns.get(&sandbox), Some(Progress::Running))
+}
+
 fn confirm_left(vmm: &dyn Vmm, sandbox: Uuid, copy: Uuid) {
     if let Err(error) = vmm.confirm_sleep_left(sandbox, copy) {
         // A wake came first.
@@ -147,7 +151,7 @@ impl BackupService {
         }
         // A wake that is downloading now would have to begin again.
         let returns = self.sleep_returns();
-        if matches!(returns.get(&sandbox), Some(Progress::Running)) {
+        if is_running(&returns, sandbox) {
             return Ok(());
         }
         if let Err(error) = vmm.remove_left_files(sandbox, away.copy) {
@@ -158,6 +162,10 @@ impl BackupService {
         // A disk that is kept to compare the next backup with would hold the same blocks.
         drop(self.bases().take(sandbox));
         Ok(())
+    }
+
+    pub(super) fn is_returning(&self, sandbox: Uuid) -> bool {
+        is_running(&self.sleep_returns(), sandbox)
     }
 
     /// Ends once the sandbox can wake from files on this server. Until then it reports

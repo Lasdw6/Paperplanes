@@ -4,7 +4,8 @@ use super::{Runtime, RuntimeError, ensure_unprotected, now_ms};
 use crate::backup::{CopySleep, Reply, Request, SleepCopied};
 use pp_api::BackupError;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -26,6 +27,34 @@ pub(super) struct SleepCopies {
     settle_at: Option<Instant>,
 }
 
+/// The disk of a sandbox that only the storage has is not counted toward the disk limit.
+/// A wake counts it again first. This keeps an answer from before that wake from undoing it.
+#[derive(Default)]
+pub(super) struct StorageRoom {
+    /// Wakes that the node has not answered yet.
+    waking: HashMap<Uuid, usize>,
+    /// Sandboxes that the node is asked about, with no wake since.
+    asking: HashSet<Uuid>,
+}
+
+/// A wake that may bring a sandbox back from the storage.
+pub(super) struct Waking<'a> {
+    runtime: &'a Runtime,
+    id: Uuid,
+}
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        let mut room = self.runtime.storage_room();
+        if let Some(wakes) = room.waking.get_mut(&self.id) {
+            *wakes -= 1;
+            if *wakes == 0 {
+                room.waking.remove(&self.id);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Sleeper {
     /// When it fell asleep, once that is known.
@@ -44,7 +73,7 @@ impl Sleeper {
 
     fn answered(&mut self, copied: SleepCopied, now: Instant) {
         match copied {
-            SleepCopied::Done => {
+            SleepCopied::Done | SleepCopied::InStorage => {
                 self.tries = 0;
                 self.next = now + CHECK_AGAIN;
             }
@@ -76,6 +105,30 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn storage_room(&self) -> std::sync::MutexGuard<'_, StorageRoom> {
+        self.storage_room
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Before every wake of a hosted sandbox. Keep the result until the node has answered.
+    pub(super) fn take_storage_room(&self, id: Uuid) -> Result<Waking<'_>, RuntimeError> {
+        {
+            let mut room = self.storage_room();
+            room.asking.remove(&id);
+            *room.waking.entry(id).or_default() += 1;
+        }
+        let waking = Waking { runtime: self, id };
+        if self.read_store()?.disk_in_storage(id)? {
+            let limit = self.hosted_disk_limit_mib.load(Ordering::Acquire);
+            if !self.store()?.take_disk_from_storage(id, limit)? {
+                tracing::info!(sandbox = %id, "no room under the disk limit to wake from the storage");
+                return Err(RuntimeError::WakeCapacity);
+            }
+        }
+        Ok(waking)
+    }
+
     pub(crate) fn tick_sleep_copies(&self) -> Result<(), RuntimeError> {
         let policy = self.backup_policy();
         if !policy.sleep_copies || !policy.hosted {
@@ -89,6 +142,10 @@ impl Runtime {
         let mut candidates = self.read_store()?.backup_candidates(true)?;
         self.settle_sleep_copies(now)?;
         let parked = self.parked_ids()?;
+        if self.read_store()?.disks_in_storage()? {
+            let parked: Vec<_> = parked.iter().copied().collect();
+            self.store()?.count_disks_not_in_storage(&parked)?;
+        }
         candidates.retain(|id, _| parked.contains(id));
         let unknown: Vec<_> = {
             let mut copies = self.sleep_copies();
@@ -184,14 +241,33 @@ impl Runtime {
         self.ensure_current_node(&sandbox)?;
         let guest = self.backup_guest(&sandbox)?;
         let (placement, sandbox_type) = self.capture_placement(id, &account)?;
-        match self.backup_call(Request::CopySleep(Box::new(CopySleep {
+        {
+            let mut room = self.storage_room();
+            if room.waking.contains_key(&id) {
+                return Ok(SleepCopied::NotNow);
+            }
+            room.asking.insert(id);
+        }
+        let answer = self.backup_call(Request::CopySleep(Box::new(CopySleep {
             sandbox,
             sandbox_type,
             guest,
             account,
             placement,
             parked_at_ms,
-        })))? {
+        })));
+        let mut room = self.storage_room();
+        let no_wake_since = room.asking.remove(&id);
+        match answer? {
+            Reply::SleepCopy(SleepCopied::InStorage) => {
+                if !no_wake_since {
+                    return Ok(SleepCopied::NotNow);
+                }
+                if !self.read_store()?.disk_in_storage(id)? {
+                    self.store()?.set_disk_in_storage(id)?;
+                }
+                Ok(SleepCopied::InStorage)
+            }
             Reply::SleepCopy(copied) => Ok(copied),
             _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }

@@ -668,17 +668,32 @@ async fn files_stay_here_while_s3_does_not_answer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn files_stay_here_while_the_sandbox_comes_back() {
-    let server = left_with_files(Sleep::new()).await;
+    let mut server = left_with_files(Sleep::new()).await;
     let id = server.source.id;
     let running = Progress::Running;
     server.service.sleep_returns().insert(id, running);
     server.ask_to_leave().await;
     assert_eq!(server.vmm.sleep.stage(), Some(Away));
     // One that has failed does not count.
-    let failed = Progress::Failed(Failure::Local);
-    server.service.sleep_returns().insert(id, failed);
+    let failed = || Progress::Failed(Failure::Local);
+    server.service.sleep_returns().insert(id, failed());
     server.ask_to_leave().await;
     assert_eq!(server.vmm.sleep.stage(), Some(Removed));
+
+    // The same goes for the answer that its room is free, whatever the switch says now.
+    server.service = service(server.service.store().unwrap().clone());
+    assert!(!server.service.policy.sleep_release);
+    for (progress, answer) in [
+        (Progress::Running, SleepCopied::NotNow),
+        (failed(), SleepCopied::InStorage),
+    ] {
+        server.service.sleep_returns().insert(id, progress);
+        let reply = server.ask_for_copy().await;
+        assert!(
+            matches!(&reply, Reply::SleepCopy(copied) if *copied == answer),
+            "{reply:?}"
+        );
+    }
 }
 
 #[test]

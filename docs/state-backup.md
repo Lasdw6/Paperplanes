@@ -472,7 +472,11 @@ as free for other sandboxes. If a file is missing in the bucket or the bucket do
 answer, the server keeps its files and tries again later. It removes them as soon as the
 copy counts, not only when it needs the space.
 
-The disk limit of an account still counts the whole sandbox while it is in the bucket.
+A sandbox in the bucket does not count toward <code>retained_disk_limit_mib</code>. It
+counts again before a wake downloads anything. If the limit has no room for it by then,
+the wake fails like on a full server, and the sandbox stays asleep. Delete a sandbox or
+raise the limit, then wake it again. After a wake that failed, it can take about ten
+minutes until the sandbox no longer counts.
 
 A wake goes in this order:
 

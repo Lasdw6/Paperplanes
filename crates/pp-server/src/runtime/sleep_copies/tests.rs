@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     backup::Policy,
-    node::lifecycle_tests::{IdleTestRuntime, create_idle_hosted_attempt},
+    node::lifecycle_tests::{IdleTestRuntime, create_idle_hosted_attempt, idle_enrollment},
 };
 use std::sync::{Arc, atomic::Ordering};
 
@@ -133,6 +133,148 @@ async fn nothing_is_asked_for_while_the_switch_is_off() {
         assert_eq!(asked(&fixture), []);
         assert_eq!(fixture.control.settled.load(Ordering::Acquire), 0);
     }
+}
+
+/// A server with one sandbox that has slept for long.
+async fn sleeper() -> (IdleTestRuntime, Uuid) {
+    let fixture = IdleTestRuntime::new(Some(policy(true)), false).await;
+    let id = create_idle_hosted_attempt(&fixture, "a".into())
+        .await
+        .sandbox_id;
+    sleep(&fixture, id).await;
+    (fixture, id)
+}
+
+async fn sleep(fixture: &IdleTestRuntime, id: Uuid) {
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let slept = tokio::task::spawn_blocking(move || runtime.sleep(id, true));
+    slept.await.unwrap().unwrap();
+    // Since long ago.
+    *fixture.control.parked.lock().unwrap().get_mut(&id).unwrap() = 1;
+}
+
+fn disk_mib(fixture: &IdleTestRuntime) -> u64 {
+    let store = fixture.state.runtime.read_store().unwrap();
+    let usage = store.hosted_capacity_usage("acct", "host", "node", &fixture.profile_id);
+    usage.unwrap().disk_mib
+}
+
+async fn wake(fixture: &IdleTestRuntime, id: Uuid) -> Result<(), RuntimeError> {
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let woke = tokio::task::spawn_blocking(move || runtime.wake_for_request(id, 1));
+    woke.await.unwrap().map(drop)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_in_the_storage_is_counted_again_before_it_wakes() {
+    let (fixture, id) = sleeper().await;
+    let whole = disk_mib(&fixture);
+    assert!(whole > 0);
+    for copied in [SleepCopied::Started, SleepCopied::Done, SleepCopied::NotNow] {
+        answer(&fixture, [copied]);
+        tick(&fixture).await;
+        assert_eq!(disk_mib(&fixture), whole);
+        pass(&fixture, LAST_RETRY);
+    }
+    // After the last answer it is not known how long it sleeps, so that is read again.
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    assert_eq!(disk_mib(&fixture), 0);
+
+    // Another sandbox has taken the room.
+    let limit = |disk_mib: u64| {
+        let enrollment = crate::HostedEnrollment {
+            retained_disk_limit_mib: u32::try_from(disk_mib).unwrap().try_into().unwrap(),
+            ..idle_enrollment(&fixture.profile_id)
+        };
+        fixture.state.runtime.pin_hosted(&enrollment).unwrap();
+    };
+    limit(whole - 1);
+    let refused = wake(&fixture, id).await;
+    assert!(matches!(refused, Err(RuntimeError::WakeCapacity)));
+    // The server was not even asked.
+    assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert_eq!(disk_mib(&fixture), 0);
+
+    limit(whole);
+    wake(&fixture, id).await.unwrap();
+    assert_eq!(disk_mib(&fixture), whole);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_order_counts_the_disk_again_too() {
+    let (fixture, id) = sleeper().await;
+    let whole = disk_mib(&fixture);
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    assert_eq!(disk_mib(&fixture), 0);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let woke = tokio::task::spawn_blocking(move || {
+        let target = runtime.read_store().unwrap().hosted_target(id).unwrap();
+        runtime.wake_hosted(&target.unwrap(), false).map(drop)
+    });
+    woke.await.unwrap().unwrap();
+    assert_eq!(disk_mib(&fixture), whole);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_that_fails_keeps_the_room_until_the_server_says_otherwise() {
+    let (fixture, id) = sleeper().await;
+    let whole = disk_mib(&fixture);
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    fixture.control.full.store(true, Ordering::Release);
+    assert!(wake(&fixture, id).await.is_err());
+    // The download could still be running.
+    assert_eq!(disk_mib(&fixture), whole);
+    pass(&fixture, CHECK_AGAIN);
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    assert_eq!(disk_mib(&fixture), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_from_before_a_wake_frees_nothing() {
+    let (fixture, id) = sleeper().await;
+    let whole = disk_mib(&fixture);
+    let runtime = Arc::clone(&fixture.state.runtime);
+    // It was true when the server decided on it.
+    let (woke, wakes) = std::sync::mpsc::channel();
+    *fixture.control.before_copy_answer.lock().unwrap() = Some(Box::new(move || {
+        woke.send(runtime.wake_for_request(id, 1).is_ok()).unwrap();
+    }));
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    assert!(wakes.recv().unwrap());
+    assert!(!fixture.control.parked.lock().unwrap().contains_key(&id));
+    assert_eq!(disk_mib(&fixture), whole);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_asked_about_a_sandbox_while_it_wakes() {
+    let (fixture, id) = sleeper().await;
+    let whole = disk_mib(&fixture);
+    let runtime = &fixture.state.runtime;
+    let wakes = [(); 2].map(|()| runtime.take_storage_room(id).unwrap());
+    for waking in wakes {
+        tick(&fixture).await;
+        assert_eq!(asked(&fixture), []);
+        pass(&fixture, LAST_RETRY);
+        drop(waking);
+    }
+    answer(&fixture, [SleepCopied::InStorage]);
+    tick(&fixture).await;
+    assert_eq!(asked(&fixture), [(id, 1)]);
+    assert_eq!(disk_mib(&fixture), 0);
+    assert!(runtime.storage_room().waking.is_empty());
+    assert!(runtime.storage_room().asking.is_empty());
+
+    // Whatever was noted, one that runs is counted.
+    wake(&fixture, id).await.unwrap();
+    runtime.store().unwrap().set_disk_in_storage(id).unwrap();
+    assert_eq!(disk_mib(&fixture), 0);
+    tick(&fixture).await;
+    assert_eq!(disk_mib(&fixture), whole);
 }
 
 #[test]

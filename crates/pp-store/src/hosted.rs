@@ -1172,8 +1172,105 @@ fn hosted_admission_status(
     Ok((draining, fenced))
 }
 
+/// A row with this purpose says that only the backup storage has the disk of a sandbox.
+/// An older version does not know it and counts the whole disk, which is always safe.
+const IN_STORAGE: &str = "disk-in-storage";
+
+impl Store {
+    pub fn disks_in_storage(&self) -> Result<bool, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM hosted_enrollment e JOIN hosted_mutations m
+                     ON m.account_id=e.account_id AND m.host_id=e.host_id AND m.purpose=?1)",
+            )?
+            .query_row([IN_STORAGE], |row| row.get(0))?)
+    }
+
+    pub fn disk_in_storage(&self, id: Uuid) -> Result<bool, StoreError> {
+        Ok(disk_in_storage(&self.db, &self.account_id, id)?.is_some())
+    }
+
+    /// From now on the disk takes no room here.
+    pub fn set_disk_in_storage(&self, id: Uuid) -> Result<(), StoreError> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO hosted_mutations
+                 (account_id, host_id, purpose, resource_id, mutation_id, fingerprint)
+             SELECT a.account_id, a.host_id, ?3, lower(hex(a.sandbox_id)), '', x''
+             FROM hosted_attempts a JOIN sandboxes s
+                 ON s.account_id=a.runtime_account_id AND s.id=a.sandbox_id
+             WHERE a.runtime_account_id=?1 AND a.sandbox_id=?2 AND s.deleted=0 AND s.dead=0",
+            params![self.account_id, id, IN_STORAGE],
+        )?;
+        Ok(())
+    }
+
+    /// Counts the disk again before it comes back. Says `false` and changes nothing if
+    /// that is more than `max_disk_mib`.
+    pub fn take_disk_from_storage(
+        &mut self,
+        id: Uuid,
+        max_disk_mib: u32,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some((account, host, disk_mib)) = disk_in_storage(&tx, &self.account_id, id)? else {
+            return Ok(true);
+        };
+        let reserved = hosted_disk_reserved(&tx, &account, &host)?;
+        if reserved.saturating_add(u64::from(disk_mib)) > u64::from(max_disk_mib) {
+            return Ok(false);
+        }
+        forget_disk_in_storage(&tx, id)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// A sandbox that runs has its disk here, whatever was noted. A stopped one never
+    /// gets it back.
+    pub fn count_disks_not_in_storage(&self, asleep: &[Uuid]) -> Result<usize, StoreError> {
+        let asleep: Vec<_> = asleep.iter().map(|id| id.simple().to_string()).collect();
+        Ok(self.db.execute(
+            "DELETE FROM hosted_mutations WHERE purpose=?1 AND resource_id NOT IN (
+                 SELECT lower(hex(s.id)) FROM sandboxes s
+                 WHERE s.account_id=?2 AND s.deleted=0
+                     AND (s.dead=1 OR lower(hex(s.id)) IN (SELECT value FROM json_each(?3))))",
+            params![IN_STORAGE, self.account_id, serde_json::to_string(&asleep)?],
+        )?)
+    }
+}
+
+fn disk_in_storage(
+    db: &Connection,
+    runtime_account: &str,
+    id: Uuid,
+) -> Result<Option<(String, String, u32)>, StoreError> {
+    Ok(db
+        .prepare_cached(
+            "SELECT a.account_id, a.host_id, a.disk_mib
+             FROM hosted_attempts a JOIN hosted_mutations m
+                 ON m.account_id=a.account_id AND m.host_id=a.host_id AND m.purpose=?3
+                     AND m.resource_id=lower(hex(a.sandbox_id))
+             WHERE a.runtime_account_id=?1 AND a.sandbox_id=?2",
+        )?
+        .query_row(params![runtime_account, id, IN_STORAGE], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?)
+}
+
+pub(super) fn forget_disk_in_storage(db: &Connection, id: Uuid) -> Result<(), StoreError> {
+    db.execute(
+        "DELETE FROM hosted_mutations WHERE purpose=?1 AND resource_id=?2",
+        params![IN_STORAGE, id.simple().to_string()],
+    )?;
+    Ok(())
+}
+
 // Each admitted disk can become retained. Reserve its full profile size through
-// retirement and release it only once cleanup has been committed.
+// retirement and release it only once cleanup has been committed. While only the
+// backup storage has it, it takes no room here.
 fn hosted_disk_fits(
     db: &Connection,
     attempt: &Attempt,
@@ -1188,9 +1285,12 @@ fn hosted_disk_reserved(db: &Connection, account: &str, host: &str) -> Result<u6
         .prepare_cached(
             "SELECT coalesce(sum(a.disk_mib),0) FROM hosted_attempts a
          JOIN sandboxes s ON s.account_id=a.runtime_account_id AND s.id=a.sandbox_id
-         WHERE a.account_id=?1 AND a.host_id=?2 AND s.deleted=0",
+         WHERE a.account_id=?1 AND a.host_id=?2 AND s.deleted=0
+           AND NOT EXISTS (SELECT 1 FROM hosted_mutations m
+               WHERE m.account_id=a.account_id AND m.host_id=a.host_id AND m.purpose=?3
+                 AND m.resource_id=lower(hex(a.sandbox_id)))",
         )?
-        .query_row(params![account, host], |row| {
+        .query_row(params![account, host, IN_STORAGE], |row| {
             let value: i64 = row.get(0)?;
             u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, value))
         })?)

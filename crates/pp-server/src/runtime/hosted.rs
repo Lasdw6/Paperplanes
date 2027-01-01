@@ -268,6 +268,8 @@ impl Runtime {
                 "runtime store already belongs to another hosted enrollment",
             ));
         }
+        self.hosted_disk_limit_mib
+            .store(enrollment.retained_disk_limit_mib.get(), Ordering::Release);
         self.hosted_enabled.store(true, Ordering::Release);
         Ok(())
     }
