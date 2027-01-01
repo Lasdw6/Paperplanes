@@ -10,6 +10,14 @@ source /usr/local/lib/paperplanes/durable_files.sh
 # shellcheck source=deploy/terraform/aws/host/ebs-device.sh
 source /usr/local/lib/paperplanes/ebs-device.sh
 
+# Ubuntu's own updates can hold the package lock right after the first boot.
+install_packages() {
+    if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "$@"; then
+        echo "Could not install $* during host bootstrap. If another program held the package lock for 10 minutes, apt names it above." >&2
+        exit 1
+    fi
+}
+
 # Use the signed Ubuntu archives over HTTPS in both guest egress modes.
 apt_sources=/etc/apt/sources.list.d/ubuntu.sources
 durable_write preserve "$apt_sources" sed -E \
@@ -27,8 +35,7 @@ until apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o
     fi
     sleep 3
 done
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
+install_packages ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
 if systemctl cat snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1; then
     systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
 else
@@ -37,7 +44,7 @@ fi
 sync
 
 if jq -e '.spot_log_group != null' "$config" >/dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip
+    install_packages unzip
     # shellcheck source=deploy/terraform/aws/host/aws-cli.sh
     source /usr/local/lib/paperplanes/aws-cli.sh
     install_aws_cli_v2

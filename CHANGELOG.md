@@ -63,6 +63,8 @@
   after a restart. Setup changed the `agent` sandbox type after the server had stored it,
   and the server refuses a changed type. Setup now writes it before the first start, also
   for servers with the switch for sandbox internet.
+- Setup and the installer wait up to 10 minutes if another program, such as Ubuntu's own
+  updates after the first boot, holds the package lock. Before, they stopped at once.
 - The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
   because its setup script or a setting for the first boot has changed. Those changes reach
   new servers only. See [the AWS guide](docs/aws-hosted.md) for how to change a setting on an

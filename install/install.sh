@@ -8,6 +8,24 @@ usage() {
     echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--sleep-enabled] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
+# Ubuntu's own updates can hold the package locks, above all right after the first
+# boot. apt can wait for the lock of an install, but not for the one of an update.
+install_packages() {
+    local deadline=$((SECONDS + 600)) output
+    until output="$(LC_ALL=C apt-get update -qq 2>&1)"; do
+        if [[ "$output" != *"Could not get lock"* ]] || ((SECONDS >= deadline)); then
+            printf '%s\n' "$output" "Could not update the package index." >&2
+            return 1
+        fi
+        sleep 3
+    done
+    [[ -z "$output" ]] || printf '%s\n' "$output" >&2
+    if ! DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "$@"; then
+        echo "Could not install the packages. If another program held the package lock for 10 minutes, apt names it above. Run the installer again once it is done." >&2
+        return 1
+    fi
+}
+
 install_storage_dropins() {
     local unit_dir="$1" sandbox_dir="$2" state_dir="$3"
     local node_dropin="$unit_dir/paperplanes-node.service.d"
@@ -359,8 +377,7 @@ if [[ -n "$managed_staging" ]]; then
         fi
     done
 elif (( ! live_upgrade )); then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    install_packages "${packages[@]}"
 fi
 
 work="$(mktemp -d)"
