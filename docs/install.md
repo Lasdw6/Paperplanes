@@ -10,24 +10,25 @@ that it can create a KVM VM before making system changes.
 ## Check out and verify the release
 
 Use one Bash session for the install and verification. Check out the installer
-from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.27)
+from the [runtime pre-release](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.28)
 and verify the release's checksum file against the pinned SHA-256 below.
 
 ~~~bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git jq openssl python3
-git clone --branch v0.1.0-alpha.27 --depth 1 https://github.com/Lasdw6/Paperplanes.git
+git clone --branch v0.1.0-alpha.28 --depth 1 https://github.com/Lasdw6/Paperplanes.git
 cd Paperplanes
-checksums_sha256=1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee
+checksums_sha256=3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c
 checksums=$(mktemp)
-curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.27/SHA256SUMS \
+curl -fsSL https://github.com/Lasdw6/Paperplanes/releases/download/v0.1.0-alpha.28/SHA256SUMS \
     -o "$checksums" &&
     printf '%s  %s\n' "$checksums_sha256" "$checksums" | sha256sum --check --strict
 ~~~
 
-Continue only if the check prints `OK`. This release has eight assets.
-The alpha.27 release includes `SHA256SUMS` and the seven files it covers.
-They are `paperplanes`, `pp-guest`, `vmlinux`, `rootfs.ext4.zst`,
+Continue only if the check prints `OK`. This release has nine assets:
+`SHA256SUMS`, the seven files it covers, and
+`paperplanes-datacenter-source.tar.gz`, which this guide doesn't use.
+The seven files are `paperplanes`, `pp-guest`, `vmlinux`, `rootfs.ext4.zst`,
 `guest-protocol`, `upgrade-compat.json`, and
 `paperplanes-host-upgrade-linux-x86_64.tar.gz`.
 
@@ -126,7 +127,7 @@ download of `SHA256SUMS` against the pin before verifying the prebuilt
 binaries, guest kernel, root filesystem, and compatibility files.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.27 \
+sudo bash install/install.sh --release v0.1.0-alpha.28 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}" \
     --token-config "$token_dir/runtime-tokens.json"
 ~~~
@@ -602,7 +603,7 @@ Install `v0.1.0-alpha.28` fresh; sandboxes from earlier alphas are not carried o
 Run this command for either path.
 
 ~~~bash
-sudo bash install/install.sh --release v0.1.0-alpha.27 \
+sudo bash install/install.sh --release v0.1.0-alpha.28 \
     --release-checksums-sha256 "${checksums_sha256:?Verify SHA256SUMS first}"
 ~~~
 
@@ -938,8 +939,8 @@ The file is a map from component to tag to digest:
 
 ~~~json
 {
-  "pilot": { "v0.1.0-alpha.11": "96bf88f4cd36c6498164d564d920ad754ecaf09d9d3014e90d80197d934d1ab2" },
-  "runtime": { "v0.1.0-alpha.27": "1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee" }
+  "pilot": { "v0.1.0-alpha.18": "51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39" },
+  "runtime": { "v0.1.0-alpha.28": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c" }
 }
 ~~~
 

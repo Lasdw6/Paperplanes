@@ -30,8 +30,8 @@ locals {
     var.deployment.sleep_copy_memory ? ["PP_NODE_SLEEP_COPY_MEMORY=true"] : [],
     var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : [],
   ) }
-  # A change to these bytes replaces the servers of existing deployments. Add new
-  # content only behind a setting that is off by default.
+  # Only the first boot uses this. A change reaches new servers only, so keep a way
+  # to make the same change on a running one.
   # The outer gzip compresses shell text directly and avoids nested base64.
   cloud_init = { for key, server in local.servers : key => base64gzip("#cloud-config\n${yamlencode({
     write_files = concat([
@@ -46,10 +46,11 @@ locals {
           max_sandboxes      = server.sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
           sandbox_gib        = server.gib
-          guest_egress       = local.internet ? "internet" : null
-          runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
-          pilot              = var.deployment.pilot
-          spot_log_group     = server.spot ? one(aws_cloudwatch_log_group.spot[*].name) : null
+          # Also with the managed switch: that one controls forwarding, and the profile must allow internet.
+          guest_egress   = local.internet_transport ? "internet" : null
+          runtime        = { for key, value in var.deployment.runtime : key => value if value != null }
+          pilot          = var.deployment.pilot
+          spot_log_group = server.spot ? one(aws_cloudwatch_log_group.spot[*].name) : null
         } : key => value if key != "guest_egress" || value != null })
       },
       {
@@ -179,6 +180,16 @@ resource "aws_iam_instance_profile" "host" {
   tags = local.tags
 }
 
+locals {
+  boot_guest_egress = var.deployment.managed_guest_egress ? "managed" : var.deployment.guest_egress
+  # Let Terraform read known user data during plan even if other host attributes change.
+  host_boot_user_data = aws_instance.host.user_data_base64
+}
+
+resource "terraform_data" "boot_guest_egress" {
+  input = local.boot_guest_egress
+}
+
 resource "aws_instance" "host" {
   ami                         = var.deployment.ami_id
   instance_type               = var.deployment.instance_type
@@ -189,7 +200,6 @@ resource "aws_instance" "host" {
   associate_public_ip_address = false
   disable_api_termination     = false
   ebs_optimized               = true
-  user_data_replace_on_change = true
 
   dynamic "cpu_options" {
     for_each = var.deployment.virtualization == "nested" ? [true] : []
@@ -249,9 +259,13 @@ resource "aws_instance" "host" {
     create = var.deployment.virtualization == "metal" ? "30m" : null
   }
 
-  user_data_base64 = local.cloud_init["main"]
+  user_data_base64            = local.cloud_init["main"]
+  user_data_replace_on_change = true
 
   lifecycle {
+    # Only boot-time egress changes need a replacement.
+    ignore_changes       = [user_data_base64, user_data_replace_on_change]
+    replace_triggered_by = [terraform_data.boot_guest_egress]
     precondition {
       condition     = local.create_vpc ? true : data.aws_subnet.existing_host[0].vpc_id == local.vpc_id
       error_message = "The host subnet must be in the selected VPC."
@@ -265,4 +279,14 @@ resource "aws_instance" "host" {
   # Boot in the private subnet while NAT and its route are being created.
   # Bootstrap retries the signed package index until HTTPS egress is available.
   depends_on = [aws_iam_role_policy.session, aws_vpc_security_group_egress_rule.host_https]
+}
+
+# The first plan on older state creates the trigger without replacing the host.
+# Check the retained user data so that plan cannot also change egress in place.
+data "external" "host_boot_egress" {
+  program = ["python3", "${path.module}/host_boot_egress.py"]
+  query = {
+    user_data = local.host_boot_user_data
+    requested = local.boot_guest_egress
+  }
 }

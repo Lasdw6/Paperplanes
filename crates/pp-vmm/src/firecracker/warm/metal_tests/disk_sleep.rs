@@ -54,7 +54,7 @@ fn a_sandbox_can_sleep_without_its_memory() {
     vmm.snapshot_disk_mib.store(u64::MAX / 2, Ordering::Release);
     let short = pp_profile::SleepPolicy {
         max_sleep_seconds: NonZeroU32::MIN,
-        ..sleep_policy()
+        ..background_sleep_policy()
     };
     sleep_when_ready(&vmm, id, short);
     vmm.snapshot_disk_mib.store(0, Ordering::Release);
@@ -92,7 +92,7 @@ fn a_sandbox_can_sleep_without_its_memory() {
             number: crate::create_clock_us(),
             lease_cutoff_ms: None,
         };
-        match vmm.idle_sleep(id, sleep_policy(), attempt) {
+        match vmm.idle_sleep(id, background_sleep_policy(), attempt) {
             Ok(()) => break,
             Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy) | VmmError::SleepBusy)
                 if Instant::now() < deadline =>
@@ -106,7 +106,7 @@ fn a_sandbox_can_sleep_without_its_memory() {
     check_disk_wake(&vmm, id, 3);
     vmm.set_keep_memory(id, true).unwrap();
     exec(&vmm, id, "echo present >/dev/shm/kept");
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.sandbox_power(id).unwrap().snapshot_bytes > 0);
     assert!(vmm.wake(id, false).unwrap());
     exec(&vmm, id, "grep -qx present /dev/shm/kept");
@@ -124,7 +124,7 @@ fn a_sleep_without_memory_survives_a_node_that_dies() {
         let _reaper = vmm.start_exit_reaper().unwrap();
         setup(&vmm, id);
         vmm.install_hosted_lease(id, 600, 900).unwrap();
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         panic!("fault was not reached");
     }
     for (point, power) in [
