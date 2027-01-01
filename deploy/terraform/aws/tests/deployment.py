@@ -6,7 +6,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+import re
+from subprocess import CalledProcessError, CompletedProcess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -352,6 +353,85 @@ def check_receipt(deployment, files):
             raise AssertionError("The verifier accepted a different state lineage.")
 
 
+def check_every_kind(deployment, files):
+    """verify-empty must know every kind of resource that an installation can have. An unknown kind never counts as empty."""
+    region, account, name = (deployment[key] for key in ("region", "account_id", "name"))
+    created = {kind for source in MODULE.rglob("*.tf")
+               for kind in re.findall(r'^resource\s+"(\w+)"', source.read_text(encoding="utf-8"), re.M)}
+    assert {"aws_instance", "aws_nat_gateway", "aws_lb", "aws_acm_certificate", "aws_cloudwatch_log_group"} <= created
+    # The receipt adds the host's volumes. Pilot adds the S3 endpoint when sandbox backups are on.
+    kinds = created - commands.NON_OBJECT_RESOURCES | {"aws_ebs_volume", "aws_vpc_endpoint"}
+    endpoint_tag = {"ResourceARN": f"arn:aws:ec2:{region}:{account}:vpc-endpoint/vpce-fixture"}
+
+    def verify(ids, answers=None, tagged=()):
+        asked, answers = [], answers or {}
+
+        def fake_aws(_, service, operation, *args):
+            asked.append((operation, args))
+            if service == "sts":
+                return {"Account": account}
+            if isinstance(answers.get(operation), Exception):
+                raise answers[operation]
+            fields = {"get-resources": "ResourceTagMappingList", "describe-instances": "Reservations",
+                      "describe-security-group-rules": "SecurityGroupRules", "describe-launch-templates": "LaunchTemplates",
+                      "describe-spot-instance-requests": "SpotInstanceRequests", "list-roles": "Roles",
+                      "list-instance-profiles": "InstanceProfiles", "describe-load-balancers": "LoadBalancers",
+                      "describe-target-groups": "TargetGroups", "describe-log-groups": "logGroups",
+                      "list-hosted-zones": "HostedZones"}
+            fields |= {row[0]: row[1] for row in commands.EC2_INVENTORY.values() if row[0] not in fields}
+            return {fields[operation]: list(tagged) if operation == "get-resources" else answers.get(operation, [])}
+
+        receipt = files / "kinds.json"
+        receipt.write_text(json.dumps({
+            "schema_version": 2, "backend": "fixture", "lineage": "fixture", "serial": 1, "name": name, "region": region,
+            "account_id": account, "instance_id": None, "records": [], "ids": ids}))
+        post = {"lineage": "fixture", "serial": 2, "resources": []}
+        with patch.object(commands, "current_backend", return_value="fixture"), \
+             patch.object(commands, "deployed_state", return_value=post), \
+             patch.object(commands, "certificate_exists", return_value=False), \
+             patch.object(commands, "aws", side_effect=fake_aws), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                commands.verify_empty(SimpleNamespace(receipt=receipt))
+            except SystemExit as error:
+                assert error.code == 1
+        report = json.loads(output.getvalue())
+        assert report["empty"] is (not report["remaining"])
+        return report["remaining"], [args for operation, args in asked if operation == "describe-vpc-endpoints"]
+
+    for kind in sorted(kinds):
+        assert verify({kind: ["fixture"]})[0] == [], kind
+    assert verify({kind: ["fixture"] for kind in kinds})[0] == []
+    try:
+        verify({"aws_vpc": ["vpc-fixture"], "aws_unknown_thing": ["fixture"]})
+    except ValueError as error:
+        assert "aws_unknown_thing" in str(error) and "aws_vpc" not in str(error)
+    else:
+        raise AssertionError("A resource kind without a check counted as empty.")
+
+    def endpoint(state):
+        return {"describe-vpc-endpoints": [{"VpcEndpointId": "vpce-fixture", "State": state}]}
+
+    ids = {"aws_vpc_endpoint": ["vpce-fixture"]}
+    for state in ("available", "deleting", "Deleting", "pending", "failed"):
+        assert verify(ids, endpoint(state))[0] == ["vpce-fixture"], state
+    for state in ("deleted", "Deleted"):
+        assert verify(ids, endpoint(state))[0] == [], state
+    # AWS keeps the tags of a deleted endpoint for a while. The direct lookup decides.
+    remaining, lookups = verify(ids, tagged=[endpoint_tag])
+    assert remaining == [] and [args[-1] for args in lookups] == [
+        f"Name=tag:{commands.TAG},Values={name}", "Name=vpc-endpoint-id,Values=vpce-fixture"]
+    # Without an endpoint in the receipt the lookup may not be allowed. It is not made, and a tagged one still counts.
+    remaining, lookups = verify({"aws_vpc": ["vpc-fixture"]}, tagged=[endpoint_tag])
+    assert remaining == [endpoint_tag["ResourceARN"]] and not lookups
+    try:
+        verify(ids, {"describe-vpc-endpoints": CalledProcessError(254, "aws")})
+    except CalledProcessError:
+        pass
+    else:
+        raise AssertionError("A failed endpoint lookup counted as empty.")
+
+
 def check_state_seed(deployment, files):
     manifest = files / "state-seed.json"
     manifest.write_text(json.dumps({"deployment": deployment}))
@@ -525,6 +605,7 @@ if __name__ == "__main__":
     check_public_certificate()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))
+        check_every_kind(case, Path(temp))
         check_contract(Path(temp))
         check_guided_policies(Path(temp))
         check_expiry(case, Path(temp))

@@ -381,6 +381,7 @@ EC2_INVENTORY = {
     "aws_subnet": ("describe-subnets", "Subnets", "SubnetId", "subnet-id"),
     "aws_vpc": ("describe-vpcs", "Vpcs", "VpcId", "vpc-id"),
     "aws_key_pair": ("describe-key-pairs", "KeyPairs", "KeyPairId", "key-pair-id"),
+    "aws_vpc_endpoint": ("describe-vpc-endpoints", "VpcEndpoints", "VpcEndpointId", "vpc-endpoint-id"),
 }
 NON_OBJECT_RESOURCES = {
     "aws_acm_certificate_validation", "aws_iam_role_policy",
@@ -532,12 +533,15 @@ def verify_empty(args, before=None):
         raise ValueError("AWS credentials do not match the receipt account.")
     ids = dict(before["ids"])
     vpc_ids = ids.get("aws_vpc", [])
+    # An installation without endpoints may not have the permission to list them. The tag index still finds a stray one.
+    has_endpoints = "aws_vpc_endpoint" in ids
+    native_tags = EC2_NATIVE_TAG_TYPES | ({"vpc-endpoint"} if has_endpoints else set())
     remaining = {
         row["ResourceARN"]
         for row in aws(region, "resourcegroupstaggingapi", "get-resources",
                        "--tag-filters", f"Key={TAG},Values={name}")["ResourceTagMappingList"]
         if not (row["ResourceARN"].split(":")[2] == "ec2" and
-                row["ResourceARN"].split(":", 5)[-1].split("/", 1)[0] in EC2_NATIVE_TAG_TYPES)
+                row["ResourceARN"].split(":", 5)[-1].split("/", 1)[0] in native_tags)
     }
 
     def collect(kind, rows, key):
@@ -545,6 +549,8 @@ def verify_empty(args, before=None):
         remaining.update(row[key] for row in rows if row[key] in recorded)
 
     for kind, (operation, items, id_key, id_filter) in EC2_INVENTORY.items():
+        if kind == "aws_vpc_endpoint" and not has_endpoints:
+            continue
         recorded = ids.pop(kind, [])
         flag = "--filter" if kind == "aws_nat_gateway" else "--filters"
         # Query the IDs separately so an untagged leak can't pass verification.
@@ -559,7 +565,7 @@ def verify_empty(args, before=None):
             if kind == "aws_instance":
                 rows = [row for reservation in result["Reservations"] for row in reservation[items]
                         if row["State"]["Name"] != "terminated"]
-            remaining.update(row[id_key] for row in rows if row.get("State") != "deleted")
+            remaining.update(row[id_key] for row in rows if str(row.get("State")).lower() != "deleted")
             if kind == "aws_route_table":
                 remaining.update(
                     entry["RouteTableAssociationId"] for row in rows for entry in row["Associations"]
@@ -609,11 +615,11 @@ def verify_empty(args, before=None):
         if certificate_exists(region, arn):
             remaining.add(arn)
 
-    if "aws_lb" in ids:
+    if {"aws_lb", "aws_lb_listener", "aws_lb_listener_rule", "aws_lb_target_group"} & ids.keys():
         lbs = aws(region, "elbv2", "describe-load-balancers")["LoadBalancers"]
         # Listeners and rules cannot survive their parent load balancer.
         for lb in lbs:
-            if lb["LoadBalancerArn"] not in ids["aws_lb"]:
+            if lb["LoadBalancerArn"] not in ids.get("aws_lb", []):
                 continue
             listeners = aws(region, "elbv2", "describe-listeners",
                             "--load-balancer-arn", lb["LoadBalancerArn"])["Listeners"]
