@@ -538,6 +538,236 @@ async fn a_first_copy_during_a_cleanup_protects_the_disk_blocks_that_it_reuses()
 }
 
 #[tokio::test]
+async fn a_cleanup_without_rights_to_the_copies_stops_and_removes_nothing() {
+    for method in ["LIST", "GET", "DELETE"] {
+        let fixture = Fixture::new().await;
+        fixture.copy(folder(1), 5, &whole(&[CopyFile::Used]), None);
+        fixture.put(&format!("{CHUNKS}{}", "a".repeat(64)), vec![1], None);
+        let before = fixture.keys();
+        let allowed = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+        assert_eq!(allowed.totals.sleep_objects, 4);
+        fixture.state.lock().unwrap().deny = Some((method, "test/sleep/"));
+        let denied = fixture.store.preview_gc(NOW, policy()).await;
+        assert_eq!(denied.is_err(), method != "DELETE", "{method}");
+        let result = fixture
+            .store
+            .apply_gc(NOW, allowed, CleanupTiming::default())
+            .await;
+        assert_eq!(result.status, CleanupStatus::StorageError, "{method}");
+        assert_eq!(result.deleted.sleep_objects, 0, "{method}");
+        if method != "DELETE" {
+            // Not even the disk block that nothing seems to need.
+            assert_eq!(fixture.keys(), before, "{method}");
+        }
+    }
+}
+
+const HOST: &str = "host-1";
+
+/// Uploads like a server, up to the record. The disk has one block.
+async fn upload(store: &S3, folder: CopyFolder, parked_at_ms: u64) -> SleepRecord {
+    let mut record = fixtures::record();
+    record.copy = folder.copy;
+    record.parked_at_ms = parked_at_ms;
+    let block = shared_block();
+    record.disk.chunks = vec![Chunk {
+        index: 0,
+        sha256: checksum(&block),
+    }];
+    for (file, data) in [(CopyFile::Pack(0), PACK), (CopyFile::State, STATE)] {
+        store
+            .put_sleep_file(&folder, file, data.to_vec())
+            .await
+            .unwrap();
+    }
+    record
+}
+
+fn shared_block() -> Vec<u8> {
+    vec![7; crate::backup::CHUNK as usize]
+}
+
+/// Writes the record like a server.
+async fn commit(store: &S3, folder: &CopyFolder, record: &SleepRecord) -> Result<(), BackupError> {
+    let started = store.storage_now().await?;
+    let mut guard = store.transfer_as(Some(HOST)).await?;
+    let block = shared_block();
+    let result = async {
+        guard.put_chunk(&checksum(&block), block).await?;
+        guard.commit_sleep(folder, record, started).await
+    }
+    .await;
+    guard.release().await?;
+    result
+}
+
+/// Stops the cleaner at its first delete, with the lock in its hand.
+async fn pause_before_deleting(
+    fixture: &Fixture,
+) -> (
+    Arc<crate::backup::s3::gc_fault_tests::ScanPause>,
+    tokio::task::JoinHandle<CleanupResult>,
+) {
+    let preview = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+    let pause = Arc::new(crate::backup::s3::gc_fault_tests::ScanPause::default());
+    fixture.state.lock().unwrap().pause_delete = Some(Arc::clone(&pause));
+    let store = fixture.store.clone();
+    let apply =
+        tokio::spawn(async move { store.apply_gc(NOW, preview, CleanupTiming::default()).await });
+    tokio::time::timeout(Duration::from_secs(5), pause.reached.notified())
+        .await
+        .unwrap();
+    (pause, apply)
+}
+
+/// A sleep that a cleanup would remove if the server did not release it: its clock went
+/// back, so an older copy that was used looks newer.
+async fn sleep_before_a_used_one(fixture: &Fixture) -> Vec<String> {
+    fixture.copy(folder(1), 1000, &whole(&[CopyFile::Used]), None);
+    let record = upload(&fixture.store, folder(2), 900).await;
+    commit(&fixture.store, &folder(2), &record).await.unwrap();
+    let mut files = keys(folder(2), &whole(&[CopyFile::Released]));
+    files.insert(0, format!("{CHUNKS}{}", checksum(&shared_block())));
+    files
+}
+
+#[tokio::test]
+async fn a_cleanup_with_an_old_list_cannot_remove_a_released_sleep() {
+    let fixture = Fixture::new().await;
+    fixture.clean().await;
+    let files = sleep_before_a_used_one(&fixture).await;
+    let chosen = fixture.store.preview_gc(NOW, policy()).await.unwrap();
+    assert_eq!(chosen.totals.sleep_objects, 7);
+
+    let (pause, apply) = pause_after_reading_manifests(&fixture.store, &fixture.state).await;
+    let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+    assert_eq!(released.unwrap().parked_at_ms, 900);
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted.sleep_objects, 4);
+    fixture.clean().await;
+    assert_eq!(fixture.keys(), files);
+}
+
+#[tokio::test]
+async fn a_sleep_is_not_released_while_a_cleanup_removes_it() {
+    let fixture = Fixture::new().await;
+    fixture.clean().await;
+    sleep_before_a_used_one(&fixture).await;
+    let (pause, apply) = pause_before_deleting(&fixture).await;
+    let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+    assert_eq!(released.unwrap_err(), BackupError::Busy);
+    pause.resume.notify_one();
+    assert_eq!(apply.await.unwrap().deleted.sleep_objects, 7);
+    // The server still has its own files, and now it learns that it needs them.
+    let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+    assert_eq!(released.unwrap_err(), BackupError::Missing);
+    assert!(!fixture.keys().iter().any(|key| key.starts_with(SLEEP)));
+}
+
+#[tokio::test]
+async fn a_sleep_with_a_missing_file_is_not_released() {
+    for missing in ["memory/00000", "state", "chunks/"] {
+        let fixture = Fixture::new().await;
+        let files = sleep_before_a_used_one(&fixture).await;
+        let gone = files.iter().find(|key| key.contains(missing)).unwrap();
+        let key = format!("{}{gone}", fixture.store.prefix);
+        fixture.state.lock().unwrap().objects.remove(&key).unwrap();
+        let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+        assert_eq!(released.unwrap_err(), BackupError::Corrupt, "{missing}");
+        let mark = folder(2).key(CopyFile::Released);
+        assert!(!fixture.keys().contains(&mark), "{missing}");
+    }
+}
+
+#[tokio::test]
+async fn an_upload_that_stalled_for_days_is_kept_whole_or_not_recorded() {
+    // The bucket says that all of its files are eight days old.
+    for release in [true, false] {
+        let fixture = Fixture::new().await;
+        fixture.clean().await;
+        let record = upload(&fixture.store, folder(1), 5).await;
+        let (pause, apply) = pause_after_reading_manifests(&fixture.store, &fixture.state).await;
+        commit(&fixture.store, &folder(1), &record).await.unwrap();
+        if release {
+            let released = fixture.store.release_sleep_copy(&folder(1), HOST).await;
+            released.unwrap();
+        }
+        let files = fixture.keys();
+        assert_eq!(files.len(), if release { 5 } else { 4 });
+        pause.resume.notify_one();
+        let result = apply.await.unwrap();
+        assert_eq!(result.status, CleanupStatus::Complete);
+        assert_eq!(result.deleted, CleanupTotals::default());
+        assert_eq!(fixture.keys(), files);
+    }
+
+    let fixture = Fixture::new().await;
+    fixture.clean().await;
+    let record = upload(&fixture.store, folder(2), 6).await;
+    let (pause, apply) = pause_before_deleting(&fixture).await;
+    let committed = commit(&fixture.store, &folder(2), &record).await;
+    assert_eq!(committed.unwrap_err(), BackupError::Busy);
+    pause.resume.notify_one();
+    assert_eq!(apply.await.unwrap().deleted.sleep_objects, 2);
+    let committed = commit(&fixture.store, &folder(2), &record).await;
+    assert_eq!(committed.unwrap_err(), BackupError::Unavailable);
+    let record = folder(2).key(CopyFile::Record);
+    assert!(!fixture.keys().contains(&record));
+}
+
+#[tokio::test]
+async fn a_copy_that_took_too_long_is_not_recorded() {
+    let fixture = Fixture::new().await;
+    let record = upload(&fixture.store, folder(1), 5).await;
+    let started = fixture.store.storage_now().await.unwrap();
+    for (date, recorded) in [
+        ("Wed, 21 Oct 2015 14:28:00 GMT", false),
+        ("Wed, 21 Oct 2015 12:28:00 GMT", true),
+    ] {
+        fixture.state.lock().unwrap().storage_date = date;
+        let mut guard = fixture.store.transfer().await.unwrap();
+        let block = shared_block();
+        guard.put_chunk(&checksum(&block), block).await.unwrap();
+        let committed = guard.commit_sleep(&folder(1), &record, started).await;
+        guard.release().await.unwrap();
+        assert_eq!(committed.is_ok(), recorded, "{date}");
+        let key = folder(1).key(CopyFile::Record);
+        assert_eq!(fixture.keys().contains(&key), recorded, "{date}");
+    }
+}
+
+#[tokio::test]
+async fn a_disk_block_that_a_new_copy_reuses_is_kept_or_uploaded_again() {
+    let fixture = Fixture::new().await;
+    fixture.clean().await;
+    let block = format!("{CHUNKS}{}", checksum(&shared_block()));
+    // Nothing needs this old block yet.
+    fixture.put(&block, shared_block(), None);
+    let record = upload(&fixture.store, folder(1), 5).await;
+    let (pause, apply) = pause_after_reading_manifests(&fixture.store, &fixture.state).await;
+    commit(&fixture.store, &folder(1), &record).await.unwrap();
+    pause.resume.notify_one();
+    let result = apply.await.unwrap();
+    assert_eq!(result.status, CleanupStatus::Complete);
+    assert_eq!(result.deleted, CleanupTotals::default());
+    assert!(fixture.keys().contains(&block));
+
+    let fixture = Fixture::new().await;
+    fixture.clean().await;
+    fixture.put(&block, shared_block(), None);
+    let (pause, apply) = pause_before_deleting(&fixture).await;
+    let record = upload(&fixture.store, folder(1), 5).await;
+    let committed = commit(&fixture.store, &folder(1), &record).await;
+    assert_eq!(committed.unwrap_err(), BackupError::Busy);
+    pause.resume.notify_one();
+    assert_eq!(apply.await.unwrap().deleted.chunks, 1);
+    commit(&fixture.store, &folder(1), &record).await.unwrap();
+    assert!(fixture.keys().contains(&block));
+}
+
+#[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_cleans_up_sleeping_sandboxes() {
     let mut store = create_bucket().await;

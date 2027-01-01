@@ -171,7 +171,14 @@ impl S3 {
             .into_paginator()
             .send();
         while let Some(page) = pages.next().await {
-            for listed in page.map_err(|_| BackupError::Unavailable)?.contents() {
+            // Without the list, a cleanup could remove disk blocks that only these copies
+            // need. So it removes nothing at all.
+            let page = page.map_err(|error| {
+                let code = error.as_service_error().and_then(ProvideErrorMetadata::code);
+                tracing::error!(?code, "backup cleanup stopped: it could not list the copies of sleeping sandboxes. It needs the rights to list, read and delete sleep/");
+                BackupError::Unavailable
+            })?;
+            for listed in page.contents() {
                 let object = CleanupObject::listed(listed, CleanupKind::Sleep)?;
                 let Some((folder, file)) = object
                     .key

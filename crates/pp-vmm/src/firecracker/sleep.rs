@@ -8,6 +8,7 @@ mod changed;
 pub(super) mod copy;
 pub(super) mod cutover;
 mod extents;
+mod image;
 mod on_wake;
 mod speed;
 

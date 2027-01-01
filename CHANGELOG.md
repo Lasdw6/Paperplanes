@@ -56,6 +56,9 @@
   image with changed contents is still refused.
 - An upgrade that is refused because too much memory of sleeping sandboxes is saved now
   says how much, what the limit is and what to do.
+- A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
+  and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
+  server keeps its own files, and nothing wakes from a copy yet.
 
 ## v0.1.0-alpha.28
 

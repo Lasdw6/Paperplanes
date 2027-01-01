@@ -292,6 +292,22 @@ impl S3 {
         generation: Option<NonZeroU64>,
         publication: Option<PublicationMetadata>,
     ) -> Result<bool, MutationError> {
+        self.conditional_put_checked(key, data, content_type, etag, generation, publication, None)
+            .await
+    }
+
+    /// With a SHA-256 checksum in Base64, S3 refuses data that does not match it.
+    #[allow(clippy::too_many_arguments)]
+    async fn conditional_put_checked(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        content_type: &'static str,
+        etag: Option<&str>,
+        generation: Option<NonZeroU64>,
+        publication: Option<PublicationMetadata>,
+        checksum: Option<&str>,
+    ) -> Result<bool, MutationError> {
         let data = SdkBody::from(data);
         let mut backoff = MutationBackoff::default();
         loop {
@@ -316,6 +332,10 @@ impl S3 {
                 Some(PublicationMetadata::Abandoned(sequence)) => put
                     .metadata(ABANDONED, "1")
                     .metadata(SEQUENCE, sequence.to_string()),
+                None => put,
+            };
+            let put = match checksum {
+                Some(checksum) => put.checksum_sha256(checksum),
                 None => put,
             };
             let put = match etag {
@@ -601,7 +621,11 @@ impl S3 {
         self.acquire(false, host_id).await
     }
 
-    async fn acquire(&self, gc: bool, host_id: Option<&str>) -> Result<Guard<'_>, BackupError> {
+    pub(super) async fn acquire(
+        &self,
+        gc: bool,
+        host_id: Option<&str>,
+    ) -> Result<Guard<'_>, BackupError> {
         self.acquire_at(gc, host_id, None, None).await
     }
 
@@ -779,19 +803,56 @@ impl S3 {
     }
 
     async fn chunk_exists(&self, digest: &str, len: usize) -> Result<bool, BackupError> {
+        self.object_exists(self.chunk_key(digest), len as u64).await
+    }
+
+    async fn object_exists(&self, key: String, len: u64) -> Result<bool, BackupError> {
         let head = self
             .client
             .head_object()
             .bucket(&self.bucket)
-            .key(self.chunk_key(digest))
+            .key(key)
             .send()
             .await;
         match head {
-            Ok(head) if head.content_length() == Some(len as i64) => Ok(true),
+            Ok(head) if head.content_length() == i64::try_from(len).ok() => Ok(true),
             Ok(_) => Err(BackupError::Corrupt),
             Err(error) if error.as_service_error().is_some_and(|e| e.is_not_found()) => Ok(false),
             Err(_) => Err(BackupError::Unavailable),
         }
+    }
+
+    fn chunks_of(&self, manifest: &Manifest) -> impl Iterator<Item = (String, u64)> {
+        manifest.chunks.iter().map(|chunk| {
+            let bytes = (manifest.disk.bytes - chunk.index * super::CHUNK).min(super::CHUNK);
+            (self.chunk_key(&chunk.sha256), bytes)
+        })
+    }
+
+    async fn all_exist(
+        &self,
+        objects: impl Iterator<Item = (String, u64)>,
+    ) -> Result<bool, BackupError> {
+        let mut requests = tokio::task::JoinSet::new();
+        for (key, bytes) in objects {
+            let store = self.clone();
+            requests.spawn(async move { store.object_exists(key, bytes).await });
+            if requests.len() >= 16
+                && !requests
+                    .join_next()
+                    .await
+                    .ok_or(BackupError::Unavailable)?
+                    .map_err(|_| BackupError::Unavailable)??
+            {
+                return Ok(false);
+            }
+        }
+        while let Some(exists) = requests.join_next().await {
+            if !exists.map_err(|_| BackupError::Unavailable)?? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
@@ -811,6 +872,19 @@ impl S3 {
         } else {
             Err(BackupError::Unavailable)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn read_file(&self, key: &str) -> Vec<u8> {
+        let key = format!("{}{key}", self.prefix);
+        let object = self.get_object(&key, super::CHUNK as usize * 4).await;
+        object.unwrap().data
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_account(mut self, account: &str) -> Self {
+        self.account = Some(account.into());
+        self
     }
 
     #[cfg(test)]
@@ -1266,29 +1340,7 @@ impl Guard<'_> {
         &self,
         manifest: &Manifest,
     ) -> Result<bool, BackupError> {
-        let mut requests = tokio::task::JoinSet::new();
-        for chunk in &manifest.chunks {
-            let store = self.store.clone();
-            let digest = chunk.sha256.clone();
-            let size =
-                (manifest.disk.bytes - chunk.index * super::CHUNK).min(super::CHUNK) as usize;
-            requests.spawn(async move { store.chunk_exists(&digest, size).await });
-            if requests.len() >= 16
-                && !requests
-                    .join_next()
-                    .await
-                    .ok_or(BackupError::Unavailable)?
-                    .map_err(|_| BackupError::Unavailable)??
-            {
-                return Ok(false);
-            }
-        }
-        while let Some(exists) = requests.join_next().await {
-            if !exists.map_err(|_| BackupError::Unavailable)?? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.store.all_exist(self.store.chunks_of(manifest)).await
     }
 
     pub(super) fn download_chunk(
@@ -1742,9 +1794,9 @@ fn single_attempt() -> aws_sdk_s3::config::Builder {
 }
 
 #[cfg(test)]
-mod gc_fault_tests;
+pub(super) mod gc_fault_tests;
 #[cfg(test)]
-mod recovery_tests;
+pub(super) mod recovery_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -2452,7 +2504,9 @@ pub(super) mod tests {
                 Ok(true)
             );
             service
-                .upload_chunks(&export, &mut disk, &mut first, None)
+                .upload_chunks(&export, &mut disk, &mut first, None, service.rate, &|| {
+                    Ok(())
+                })
                 .unwrap();
             assert_eq!(first.chunks[0].sha256, reused);
             assert_eq!(first.uploaded_bytes, MIB);
