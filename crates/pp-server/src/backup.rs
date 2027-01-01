@@ -708,6 +708,8 @@ impl BackupService {
             Ok(BackupCoordination {
                 gc_blocks_transfers: registrations.gc.is_some(),
                 gc_unconfirmed_write: registrations.unconfirmed_gc,
+                unfinished_cleanups: registrations.unfinished_cleanups as u32,
+                deletes_settle_at_ms: registrations.deletes_settle_at_ms,
                 oldest_registration: registrations
                     .gc
                     .or_else(|| registrations.transfers.into_iter().next()),

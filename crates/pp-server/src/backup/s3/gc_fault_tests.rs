@@ -75,11 +75,41 @@ pub(in crate::backup) struct MemoryBucket {
     /// A method and the start of the keys for which the role has no right.
     pub(super) deny: Option<(&'static str, &'static str)>,
     drop_on_get: Option<String>,
+    /// Holds the next delete of data until it arrives much later.
+    pub(super) hold_delete: Option<Arc<Notify>>,
+    pub(super) held: Vec<HeldDelete>,
+    /// As an S3-compatible store might do it.
+    pub(super) ignores_signing_time: bool,
+    /// The signing times of all deletes of data.
+    pub(super) signing_times: Vec<i64>,
     refused_coordination_reads: usize,
     refuse_reads: Option<(StatusCode, Instant, usize)>,
     /// Writes until S3 cannot be reached any more, and whether it still stores the last.
     pub(in crate::backup) gone_after: Option<(usize, bool)>,
     gone: bool,
+}
+
+pub(super) struct HeldDelete {
+    key: String,
+    etag: String,
+    signed_at_ms: i64,
+}
+
+pub(super) fn millis(date: &str) -> i64 {
+    let date = DateTime::from_str(date, DateTimeFormat::HttpDate).unwrap();
+    date.to_millis().unwrap()
+}
+
+/// What S3 reads from `X-Amz-Date`.
+fn signing_time(headers: &header::HeaderMap) -> i64 {
+    let date = headers["x-amz-date"].to_str().unwrap();
+    let part = |range: std::ops::Range<usize>| &date[range];
+    let (day, time) = (
+        [part(0..4), part(4..6), part(6..8)].join("-"),
+        [part(9..11), part(11..13), part(13..15)].join(":"),
+    );
+    let date = DateTime::from_str(&format!("{day}T{time}Z"), DateTimeFormat::DateTime).unwrap();
+    date.to_millis().unwrap()
 }
 
 impl MemoryBucket {
@@ -90,6 +120,27 @@ impl MemoryBucket {
     pub(in crate::backup) fn come_back(&mut self) {
         self.gone = false;
         self.gone_after = None;
+    }
+
+    /// S3 compares the signing time with its own clock when a request arrives.
+    fn refuses_signing_time(&self, signed_at_ms: i64) -> bool {
+        !self.ignores_signing_time
+            && (millis(self.storage_date) - signed_at_ms).abs() > 15 * 60 * 1000
+    }
+
+    /// The held deletes reach S3 now. Returns how many of them remove something.
+    pub(super) fn deliver_held(&mut self) -> usize {
+        let held = std::mem::take(&mut self.held);
+        held.into_iter()
+            .filter(|delete| {
+                let matches = !self.refuses_signing_time(delete.signed_at_ms)
+                    && self
+                        .objects
+                        .get(&delete.key)
+                        .is_some_and(|(etag, _)| *etag == delete.etag);
+                matches && self.objects.remove(&delete.key).is_some()
+            })
+            .count()
     }
 
     pub(super) fn put(&mut self, key: String, data: Vec<u8>) {
@@ -264,7 +315,28 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             .unwrap();
     }
     let key = path.strip_prefix("/local-bucket/").unwrap();
-    if request.method == Method::DELETE && !key.starts_with("test/maintenance/") {
+    if request.method == Method::DELETE && !key.starts_with("test/maintenance/cleanup-") {
+        let signed_at_ms = signing_time(&request.headers);
+        let hold = {
+            let mut bucket = state.lock().unwrap();
+            if bucket.refuses_signing_time(signed_at_ms) {
+                return error(StatusCode::FORBIDDEN, "RequestTimeTooSkewed");
+            }
+            bucket.signing_times.push(signed_at_ms);
+            let hold = bucket.hold_delete.take();
+            if hold.is_some() {
+                bucket.held.push(HeldDelete {
+                    key: key.to_owned(),
+                    etag: request.headers[header::IF_MATCH].to_str().unwrap().into(),
+                    signed_at_ms,
+                });
+            }
+            hold
+        };
+        if let Some(hold) = hold {
+            hold.notify_one();
+            return std::future::pending().await;
+        }
         let pause = state.lock().unwrap().pause_delete.take();
         if let Some(pause) = pause {
             pause.reached.notify_one();
@@ -415,6 +487,10 @@ pub(in crate::backup) async fn bucket(
         pause_delete: None,
         deny: None,
         drop_on_get: None,
+        hold_delete: None,
+        held: Vec::new(),
+        ignores_signing_time: false,
+        signing_times: Vec::new(),
         refused_coordination_reads: 0,
         refuse_reads: None,
         gone_after: None,

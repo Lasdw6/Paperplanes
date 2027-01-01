@@ -270,6 +270,11 @@ impl From<RuntimeError> for HttpError {
                     ErrorCode::BackupUnavailable,
                     "state backup operation failed",
                 ),
+                BackupError::UnfinishedCleanup => Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ErrorCode::BackupUnavailable,
+                    "an interrupted backup cleanup may still delete data of this backup",
+                ),
             },
             RuntimeError::ReservationCommit(error)
                 if matches!(*error, pp_store::StoreError::TeardownFence(_)) =>

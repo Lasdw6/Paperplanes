@@ -514,6 +514,25 @@ signed receipt. Keep a stopped host stopped through clearance. S3 does
 not guarantee that an unacknowledged PUT or DELETE has settled within
 15 minutes. The wait is an operational precaution.
 
+The last deletes of a cleanup can still arrive after its registration was
+cleared. Cleanup therefore lists the files of each batch in
+<code>coordination.json</code> before it deletes them, and the list stays if the
+cleanup did not finish. Until it is gone, a backup that needs a disk block on it
+fails with <code>unfinished_cleanup</code> and is tried again on schedule. All
+other backups and every restore go on. Backup health shows the number of such
+cleanups as <code>unfinished_cleanups</code>.
+
+Every delete is signed with the time at which S3 answered just before the
+cleanup took its lock. S3 refuses a request that was signed more than 15
+minutes ago. The first cleanup after 24 hours checks this with a test delete for a
+name that does not exist, and removes the list. Backup health shows that time as
+<code>deletes_settle_at_ms</code>. Run <code>paperplanes backup-gc</code> then if you do not want
+to wait for the next scheduled cleanup. With eight lists, cleanup stops with
+<code>too_many_unfinished_cleanups</code> until the first of them can go.
+
+Amazon S3 documents the limit of 15 minutes. If another S3-compatible store accepts
+the test delete, the list stays and the cleanup log says so.
+
 Install the raw 32-byte Ed25519 public key in the root-owned regular file
 <code>/etc/paperplanes/backup-fence.pub</code> with no group or world write
 permission. Supply the original JSON and its raw 64-byte detached signature.

@@ -23,6 +23,9 @@ pub enum BackupError {
     Incompatible,
     Corrupt,
     Limit,
+    /// An interrupted cleanup may still delete a disk block of this backup. The next
+    /// backups try again. See `deletes_settle_at_ms`.
+    UnfinishedCleanup,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -52,6 +55,10 @@ pub struct BackupSettings {
     pub retention_days: u16,
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct BackupCoordination {
     /// Oldest registration at probe time. Registrations of unknown age sort first.
@@ -61,6 +68,13 @@ pub struct BackupCoordination {
     /// The cleaner kept its registration after an unconfirmed storage write.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gc_unconfirmed_write: bool,
+    /// Interrupted cleanups whose last deletes may still arrive. Backups that need a disk
+    /// block on their lists wait. At eight, cleanup stops as well.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unfinished_cleanups: u32,
+    /// Unix milliseconds. The first cleanup after this time ends the wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletes_settle_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

@@ -1607,6 +1607,7 @@ version = "0.1.0-alpha.28"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
+ "aws-smithy-async",
  "axum",
  "base64 0.22.1",
  "http-body",

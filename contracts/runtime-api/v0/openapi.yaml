@@ -1342,6 +1342,13 @@ components:
       required:
       - gc_blocks_transfers
       properties:
+        deletes_settle_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix milliseconds. The first cleanup after this time ends the wait.
+          minimum: 0
         gc_blocks_transfers:
           type: boolean
         gc_unconfirmed_write:
@@ -1352,6 +1359,13 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/BackupRegistration'
             description: Oldest registration at probe time. Registrations of unknown age sort first.
+        unfinished_cleanups:
+          type: integer
+          format: int32
+          description: |-
+            Interrupted cleanups whose last deletes may still arrive. Backups that need a disk
+            block on their lists wait. At eight, cleanup stops as well.
+          minimum: 0
     BackupError:
       type: string
       enum:
@@ -1363,6 +1377,7 @@ components:
       - incompatible
       - corrupt
       - limit
+      - unfinished_cleanup
     BackupHealth:
       allOf:
       - $ref: '#/components/schemas/RecoveryCheck_BackupStatus'
