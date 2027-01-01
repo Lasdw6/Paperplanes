@@ -6456,7 +6456,7 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 .control
                 .backup_lookup_unavailable
                 .store(case == "unknown_store", Ordering::Release);
-            // A second capture would report a missed backup while the worker is occupied.
+            // A second capture tries once, and does not hold up the delete.
             fixture.control.upload_busy.store(
                 !matches!(case, "disappeared" | "scheduled"),
                 Ordering::Release,
@@ -6524,7 +6524,7 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         }
         let events = fixture.control.events.lock().unwrap().clone();
         if case == "disappeared" {
-            assert_eq!(events, [(id, "delete")]);
+            assert_eq!(events, [(id, "backup"), (id, "delete")]);
         }
         if case == "scheduled" {
             assert_eq!(events, [(id, "backup"), (id, "delete")]);
@@ -6544,7 +6544,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             );
             assert_eq!(events.last(), Some(&(id, "delete")));
         }
-        assert!(!events.contains(&(id, "upload_busy")));
+        // A backup that is stored or still being read is enough.
+        let again = matches!(case, "pending" | "stale_index" | "unknown_store");
+        let tries = events.iter().filter(|event| event.1 == "upload_busy");
+        assert_eq!(tries.count(), usize::from(again), "{case}");
         let operations = fixture.control.operations.lock().unwrap();
         let operations = operations.as_ref().unwrap();
         assert_eq!(
@@ -6563,11 +6566,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                     )
                 })
                 .collect();
-            assert_eq!(
-                actions,
-                ["release_hosted_disk", "backup/get", "delete"],
-                "{case}"
-            );
+            let capture = (case != "indexed").then_some("backup/capture");
+            let expected = ["release_hosted_disk", "backup/get"].into_iter();
+            let expected: Vec<_> = expected.chain(capture).chain(["delete"]).collect();
+            assert_eq!(actions, expected, "{case}");
         }
         if case == "pending" {
             assert!(operations.iter().filter(|op| *op == "backup/get").count() > 1);
@@ -6855,6 +6857,7 @@ fn fixture_disk_capture(id: Uuid) -> NodeRequest {
             placement: None,
             reuse_unchanged: false,
             remember: false,
+            last: false,
         },
     }
 }

@@ -34,6 +34,24 @@ pub enum BackupError {
     Incompatible,
     Corrupt,
     Limit,
+    /// An interrupted cleanup may still delete a disk block of this backup. The next
+    /// backups try again. See `deletes_settle_at_ms`.
+    UnfinishedCleanup,
+    /// Somebody decided not to wait for this backup any longer.
+    GivenUp,
+}
+
+/// The last backups of deleted sandboxes that are not stored yet, or lost.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FinalBackups {
+    pub waiting: u32,
+    /// Recorded as lost by this request.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub given_up: u32,
+    /// The sandboxes that are still waiting.
+    pub sandbox_ids: Vec<Uuid>,
+    /// The sandboxes whose last backup was lost or given up in the last seven days.
+    pub lost_sandbox_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -53,6 +71,13 @@ pub struct BackupHealth {
     /// Whether this node stores hosted snapshots.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hosted: bool,
+    /// Deleted sandboxes whose last backup is not stored yet. The server keeps their disks
+    /// and tries again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub final_backups_waiting: u32,
+    /// Deleted sandboxes whose last backup could not be made, in the last seven days.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub final_backups_lost: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -61,6 +86,10 @@ pub struct BackupSettings {
     pub on_pause: bool,
     pub on_stop: bool,
     pub retention_days: u16,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -72,6 +101,13 @@ pub struct BackupCoordination {
     /// The cleaner kept its registration after an unconfirmed storage write.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gc_unconfirmed_write: bool,
+    /// Interrupted cleanups whose last deletes may still arrive. Backups that need a disk
+    /// block on their lists wait. At eight, cleanup stops as well.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unfinished_cleanups: u32,
+    /// Unix milliseconds. A server ends the wait soon after this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletes_settle_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

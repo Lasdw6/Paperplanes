@@ -212,6 +212,24 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn final_backups(
+        &self,
+        account: String,
+        host: String,
+    ) -> Result<pp_api::FinalBackups, RuntimeError> {
+        let request = Request::FinalBackups {
+            owner: Some(crate::backup::Owner {
+                account: Some(account),
+                host: Some(host),
+            }),
+            give_up: None,
+        };
+        match self.backup_call(request)? {
+            Reply::FinalBackups(finals) => Ok(finals),
+            _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
+        }
+    }
+
     pub(crate) fn capture_snapshot(&self, id: Uuid) -> Result<StateSnapshot, RuntimeError> {
         self.capture_scoped(id, None)
     }
@@ -546,6 +564,8 @@ impl Runtime {
                 placement,
                 reuse_unchanged,
                 remember,
+                // Only a delete asks for this distinction.
+                last: distinguish_capture_busy,
             },
             deadline,
         )? {

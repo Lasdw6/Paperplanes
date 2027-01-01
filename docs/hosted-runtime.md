@@ -163,8 +163,9 @@ the host. An unfinished required backup can keep that disk indefinitely, even
 if new backups are disabled. Let the final backup finish and enable disk
 release. If the old backup bucket is unavailable, configure a working bucket
 and restart the runtime and node. The node can capture the retained disk
-again and release it once the replacement backup completes. Deleting the
-sandbox gives up its final state. A completed backup still leaves the disk in
+again and release it once the replacement backup completes. If you delete
+the sandbox, its disk is released, and the server keeps a copy until the last backup
+is stored or [given up](state-backup.md#last-backups-that-are-not-stored-yet). A completed backup still leaves the disk in
 place when disk release is disabled. An upgrade starting from alpha.23 uses alpha.23's executor, so the
 hold-aware retained-disk path is available only on a later upgrade.
 

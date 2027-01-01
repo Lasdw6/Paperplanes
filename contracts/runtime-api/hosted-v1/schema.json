@@ -895,6 +895,56 @@
       },
       "additionalProperties": false
     },
+    "FinalBackupsRequest": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FinalBackups": {
+      "type": "object",
+      "required": [
+        "waiting",
+        "sandbox_ids",
+        "lost_sandbox_ids"
+      ],
+      "properties": {
+        "waiting": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sandbox_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "lost_sandbox_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      }
+    },
     "SetDrain": {
       "type": "object",
       "required": [

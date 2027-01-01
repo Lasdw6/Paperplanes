@@ -1342,6 +1342,13 @@ components:
       required:
       - gc_blocks_transfers
       properties:
+        deletes_settle_at_ms:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Unix milliseconds. A server ends the wait soon after this time.
+          minimum: 0
         gc_blocks_transfers:
           type: boolean
         gc_unconfirmed_write:
@@ -1352,6 +1359,13 @@ components:
           - type: 'null'
           - $ref: '#/components/schemas/BackupRegistration'
             description: Oldest registration at probe time. Registrations of unknown age sort first.
+        unfinished_cleanups:
+          type: integer
+          format: int32
+          description: |-
+            Interrupted cleanups whose last deletes may still arrive. Backups that need a disk
+            block on their lists wait. At eight, cleanup stops as well.
+          minimum: 0
     BackupError:
       type: string
       enum:
@@ -1363,6 +1377,8 @@ components:
       - incompatible
       - corrupt
       - limit
+      - unfinished_cleanup
+      - given_up
     BackupHealth:
       allOf:
       - $ref: '#/components/schemas/RecoveryCheck_BackupHealthStatus'
@@ -1378,6 +1394,18 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/BackupError'
               description: Error from the most recent probe, if it failed.
+          final_backups_lost:
+            type: integer
+            format: int32
+            description: Deleted sandboxes whose last backup could not be made, in the last seven days.
+            minimum: 0
+          final_backups_waiting:
+            type: integer
+            format: int32
+            description: |-
+              Deleted sandboxes whose last backup is not stored yet. The server keeps their disks
+              and tries again.
+            minimum: 0
           hosted:
             type: boolean
             description: Whether this node stores hosted snapshots.

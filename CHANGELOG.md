@@ -24,6 +24,24 @@
   reads the missing parts again, with pauses of 1 to 30 seconds, until the time of the
   restore itself ends. Every part is still checked against its checksum. Wrong data
   and refused access end the restore at once, as before.
+- A cleanup that was interrupted can no longer damage later backups. After its lock is
+  cleared, its last deletes could still reach the backup storage and remove a disk block
+  that a new backup had used again. Now such a backup fails with `unfinished_cleanup`
+  and is tried again until the storage refuses those deletes, which the servers check
+  after 24 hours. Backup health shows `unfinished_cleanups` and `deletes_settle_at_ms`.
+  Update every server and maintenance binary that uses the bucket.
+- The servers clear the lock of a cleanup that stopped in the middle after about 30
+  minutes, once the storage proves that it refuses the deletes of that cleanup. Before,
+  such a lock stopped every backup until somebody cleared it by hand.
+- The last backup of a deleted sandbox is no longer lost if it cannot be stored at once.
+  The server keeps a copy of the disk and tries again, also after a restart. Backups and
+  restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
+  `final_backups_lost`. No copy is kept if there would be no room for another sandbox.
+- `paperplanes final-backups` shows the last backups that are not stored yet, names the
+  sandboxes whose last backup was lost, and can give up waiting ones.
+  `POST /hosted/v1/final-backups` only shows them. A server with such backups is not empty
+  and says `final_backup_waiting`. The uninstaller stops and names them, unless it gets
+  `--discard-last-backups`.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with
@@ -71,6 +89,21 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- A server set up by the AWS Terraform module with `guest_egress = "internet"` starts again
+  after a restart. Setup changed the `agent` sandbox type after the server had stored it,
+  and the server refuses a changed type. Setup now writes it before the first start, also
+  for servers with the switch for sandbox internet.
+- AWS bootstrap and this release's installer wait for the package install and
+  archive locks. The installer also waits for the package index lock. Each
+  allows up to 10 minutes total for these locks.
+- The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
+  because its setup script or a setting for the first boot has changed. Those changes reach
+  new servers only. Changing manual sandbox internet or moving to or from the
+  managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
+- Sandboxes run on Firecracker 1.19.0. AMX is available again on Intel processors
+  that have it, and keeps its data after a prepared start, a wake and a restore.
+  Guest clocks no longer jump or run backwards after a wake.
+- Install fresh; servers with Firecracker 1.14.1 are not upgraded.
 
 ## v0.1.0-alpha.28
 
