@@ -123,7 +123,8 @@ impl Runtime {
         let policy = self.backup_policy();
         let interval = match policy.schedule_seconds {
             Some(interval) => interval.get(),
-            None if policy.retention_days.is_some() && self.sleep_enabled() => 30,
+            // Without a schedule, a sleeping sandbox is still backed up once.
+            None if policy.backs_up_sleepers() && self.sleep_enabled() => 30,
             None => return Ok(()),
         };
         let scheduled = policy.schedule_seconds.is_some();
