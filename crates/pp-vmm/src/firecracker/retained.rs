@@ -31,6 +31,17 @@ pub(super) fn placement_source_charge(path: &Path, id: Uuid) -> io::Result<u64> 
     Ok(record.disk_mib)
 }
 
+pub(super) fn jail_retention_owner(jail: &Path) -> io::Result<Option<Uuid>> {
+    match record_recovery::read_record::<RetainedDisk>(&jail.join(MARKER)) {
+        Ok(record) if !record.sandbox_id.is_nil() => Ok(Some(record.sandbox_id)),
+        Ok(_) => Err(io::Error::other(
+            "retained disk record does not identify a sandbox",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn hosted_lease_sandbox(jail: &Path) -> io::Result<Option<Uuid>> {
     let path = jail.join(MARKER);
     match fs::symlink_metadata(&path) {
@@ -657,7 +668,12 @@ fn verify_no_untracked_jail(id: Uuid, instances: &Path, tracked: &HashSet<Uuid>)
         if tracked.contains(&physical) {
             continue;
         }
-        if physical == id || hosted_lease_sandbox(&jail)?.is_none_or(|sandbox| sandbox == id) {
+        let owner = match hosted_lease_sandbox(&jail) {
+            Ok(Some(sandbox)) => Some(sandbox),
+            // One damaged lease record must not stop restores of other sandboxes.
+            _ => record_recovery::owner(&jail, physical),
+        };
+        if physical == id || owner.is_none_or(|sandbox| sandbox == id) {
             return Err(io::Error::other(format!(
                 "untracked jail may contain hosted disk: {}",
                 jail.display()
@@ -718,6 +734,7 @@ pub(super) fn recover_retained(
     retained: &Path,
     boot_id: Uuid,
     departed: &[Uuid],
+    issues: &mut Vec<pp_api::SandboxRecordIssue>,
 ) -> io::Result<u64> {
     let now = unix_millis().map_err(io::Error::other)?;
     let boot_ms = leases::boot_millis()?;
@@ -742,7 +759,7 @@ pub(super) fn recover_retained(
     }
     if crate::retained_cutover_held() {
         tracing::warn!("retained disk cutover hold is active; skipping deletion receipt replay");
-        return disk_usage(retained);
+        return disk_usage(retained, issues);
     }
     for entry in fs::read_dir(retained)? {
         let path = entry?.path();
@@ -768,21 +785,29 @@ pub(super) fn recover_retained(
         }
     }
     super::placement::recover_sources(retained)?;
-    disk_usage(retained)
+    disk_usage(retained, issues)
 }
 
-pub(super) fn disk_usage(retained: &Path) -> io::Result<u64> {
-    let mut total = 0;
-    for entry in fs::read_dir(retained)? {
-        let path = entry?.path();
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| Uuid::parse_str(name).ok())
-            .is_some()
-        {
-            let record: RetainedDisk = read_json(&path.join(MARKER))?;
-            total += record.disk_mib;
+fn disk_usage(retained: &Path, issues: &mut Vec<pp_api::SandboxRecordIssue>) -> io::Result<u64> {
+    let mut total = 0_u64;
+    for (id, path) in vm_entries(retained)? {
+        let record =
+            record_recovery::read_record::<RetainedDisk>(&path.join(MARKER)).and_then(|record| {
+                if record.sandbox_id != id {
+                    return Err(io::Error::other(
+                        "retained disk record identifies another sandbox",
+                    ));
+                }
+                Ok(record)
+            });
+        match record {
+            Ok(record) => total = total.saturating_add(record.disk_mib),
+            Err(error) => issues.push(record_recovery::report(
+                id,
+                None,
+                record_recovery::disk_charge(&path),
+                &error,
+            )),
         }
     }
     Ok(total)
@@ -993,7 +1018,8 @@ mod tests {
         fs::write(archive.join("disk"), b"retained customer data").unwrap();
         for _ in 0..2 {
             assert_eq!(
-                recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
+                recover_retained(root.path(), &retained, Uuid::nil(), &[], &mut Vec::new())
+                    .unwrap(),
                 32
             );
             assert!(receipt.exists());
@@ -1004,7 +1030,7 @@ mod tests {
         }
         fs::remove_file(marker).unwrap();
         assert_eq!(
-            recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
+            recover_retained(root.path(), &retained, Uuid::nil(), &[], &mut Vec::new()).unwrap(),
             0
         );
         assert!(!receipt.exists());
@@ -1039,7 +1065,14 @@ mod tests {
         };
         write_json(&physical.join(MARKER), &record).unwrap();
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
+            recover_retained(
+                &instances,
+                &retained,
+                Uuid::nil(),
+                &[physical_id],
+                &mut Vec::new()
+            )
+            .unwrap(),
             32
         );
         let destination = retained.join(sandbox_id.to_string());
@@ -1048,7 +1081,14 @@ mod tests {
             b"customer data"
         );
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
+            recover_retained(
+                &instances,
+                &retained,
+                Uuid::nil(),
+                &[physical_id],
+                &mut Vec::new()
+            )
+            .unwrap(),
             32
         );
         let archived: RetainedDisk = read_json(&destination.join(MARKER)).unwrap();
@@ -1057,7 +1097,14 @@ mod tests {
         assert_eq!(archived.lease, record.lease);
         write_json(&destination.with_extension("delete.json"), &record).unwrap();
         assert_eq!(
-            recover_retained(&instances, &retained, Uuid::nil(), &[physical_id]).unwrap(),
+            recover_retained(
+                &instances,
+                &retained,
+                Uuid::nil(),
+                &[physical_id],
+                &mut Vec::new()
+            )
+            .unwrap(),
             0
         );
         assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);

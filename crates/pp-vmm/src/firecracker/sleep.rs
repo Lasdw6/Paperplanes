@@ -17,8 +17,8 @@ pub(super) use on_wake::OnWakeState;
 const DENSE_CHECKPOINT_FORMAT: u32 = 1;
 
 const JOURNAL: &str = "sleep.json";
-const SLEEP_MEMORY: &str = "sleep-memory";
-const SLEEP_VMSTATE: &str = "sleep-vmstate";
+pub(super) const SLEEP_MEMORY: &str = "sleep-memory";
+pub(super) const SLEEP_VMSTATE: &str = "sleep-vmstate";
 pub(super) const BLOCK_GUESTS: usize = usize::MAX;
 const CAPTURING: u8 = 1;
 const REQUESTED: u8 = 2;
@@ -1233,6 +1233,7 @@ pub(super) fn recover(
     instances: &Path,
     cgroups: &Path,
     boot_id: Uuid,
+    excluded_jails: &HashSet<Uuid>,
 ) -> io::Result<Vec<(MachineRecord, Journal)>> {
     let held = crate::retained_cutover_held();
     let mut cohort = if held {
@@ -1243,6 +1244,9 @@ pub(super) fn recover(
     };
     let mut parked = Vec::new();
     for (physical, directory) in vm_entries(instances)? {
+        if excluded_jails.contains(&physical) {
+            continue;
+        }
         if held {
             let expected = cohort.remove(&physical);
             match (expected, read_journal(&directory)?) {
@@ -5213,9 +5217,14 @@ mod tests {
         const CHILD_ROOT: &str = "PP_TEST_HELD_SLEEP_RECOVERY_ROOT";
         if let Some(path) = std::env::var_os(CHILD_ROOT) {
             let root = PathBuf::from(path);
-            let error = recover(&root.join("jails"), &root.join("cgroups"), Uuid::nil())
-                .err()
-                .expect("the held journal must exist before ordinary startup recovery");
+            let error = recover(
+                &root.join("jails"),
+                &root.join("cgroups"),
+                Uuid::nil(),
+                &HashSet::new(),
+            )
+            .err()
+            .expect("the held journal must exist before ordinary startup recovery");
             assert!(error.to_string().contains("differs from the held cohort"));
             return;
         }
@@ -6494,7 +6503,7 @@ mod tests {
         }
         for _ in 0..3 {
             assert!(
-                recover(&instances, &cgroups, Uuid::nil())
+                recover(&instances, &cgroups, Uuid::nil(), &HashSet::new())
                     .unwrap()
                     .is_empty()
             );
@@ -6525,7 +6534,7 @@ mod tests {
         fs::create_dir(instances.join(good.to_string())).unwrap();
         fs::write(instances.join(broken.to_string()).join(JOURNAL), b"partial").unwrap();
         assert!(
-            recover(&instances, &cgroups, Uuid::nil())
+            recover(&instances, &cgroups, Uuid::nil(), &HashSet::new())
                 .unwrap()
                 .is_empty()
         );
