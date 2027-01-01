@@ -36,7 +36,7 @@ fn is_hidden(probe: &Probe) -> bool {
 }
 
 fn sleep_and_wake(vmm: &Firecracker, id: Uuid) {
-    sleep_when_ready(vmm, id, sleep_policy());
+    sleep_when_ready(vmm, id, background_sleep_policy());
     assert!(vmm.wake(id, false).unwrap());
 }
 
@@ -110,7 +110,7 @@ fn an_update_replaces_prepared_machines_that_show_amx() {
         vmm.start(sleeper).unwrap();
         compile(&vmm, sleeper);
         exec(&vmm, sleeper, "echo kept >/dev/shm/before-update");
-        sleep_when_ready(&vmm, sleeper, sleep_policy());
+        sleep_when_ready(&vmm, sleeper, background_sleep_policy());
         vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
             .unwrap();
         let slot = vmm.warm.slot(&profile.id).unwrap();
@@ -166,7 +166,7 @@ fn an_update_replaces_prepared_machines_that_show_amx() {
     let woken = probe(&vmm, sleeper, "the update and a wake, in an older sandbox");
     assert!(!is_hidden(&woken));
     vmm.set_keep_memory(sleeper, false).unwrap();
-    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    sleep_when_ready(&vmm, sleeper, background_sleep_policy());
     assert!(!vmm.wake(sleeper, false).unwrap());
     exec(&vmm, sleeper, "test ! -e /dev/shm/before-update");
     let from_disk = probe(&vmm, sleeper, "a start from disk, in an older sandbox");
