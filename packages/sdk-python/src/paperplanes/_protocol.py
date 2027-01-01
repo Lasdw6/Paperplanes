@@ -225,6 +225,14 @@ def checked_origin(origin: str, *, insecure_loopback: bool = False) -> str:
     return origin
 
 
+def canonical_origin(origin: str, *, insecure_loopback: bool = False) -> str:
+    """The checked origin in one spelling, without a final slash or the default port."""
+    parsed = urlsplit(checked_origin(origin.removesuffix("/"), insecure_loopback=insecure_loopback))
+    host = f"[{parsed.hostname}]" if ":" in (parsed.hostname or "") else parsed.hostname
+    default = parsed.port is None or parsed.port == (443 if parsed.scheme == "https" else 80)
+    return f"{parsed.scheme}://{host}" + ("" if default else f":{parsed.port}")
+
+
 # No IP address, no localhost, and no second "extra." in front.
 _DNS_ORIGIN = r"https://(?!extra\.)(?:[a-z0-9-]+\.)+(?!localhost(?::|$))[a-z][a-z0-9-]*(?::[0-9]+)?"
 

@@ -206,6 +206,19 @@ class ReconnectTest(unittest.TestCase):
         self.assertEqual(len(self.new_calls), 1)
         self.assertIn("extra.runtime.example.com", looked_up)
 
+    def test_runtime_redirects_are_never_followed(self):
+        # The other server is listed too, so only the client itself can refuse to go there.
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status):
+                runtime = self.setup_reconnect(lambda request, count: (
+                    status, {}, {"Location": self.target + request.path}))
+                for call in (lambda: runtime.download_file("/fixture"), lambda: runtime.exec(["true"]),
+                             lambda: runtime.upload_file("/fixture", b"data")):
+                    with self.assertRaises(PaperplanesError):
+                        call()
+                self.assertEqual(len(self.old_calls), 3)
+                self.assertEqual(self.new_calls, [])
+
     def test_read_reconnects_on_connection_404_410_and_moved_code(self):
         for status, code in [(None, None), (404, "not_found"), (410, "lease_expired"), (409, "sandbox_moved")]:
             with self.subTest(status=status):

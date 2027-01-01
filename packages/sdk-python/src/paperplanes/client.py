@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from ._protocol import (
     ETAG, IDENTIFIER, SANDBOX_ID, Credential, DpopKey, OutcomeUnknownError, PaperplanesError, RefusedMoveError, RequestNotSentError, Response, Transport,
-    checked_origin, epoch, json_bytes, matches, pin_for, server_error, unpinned_runtime_error, valid_generation, with_nonce,
+    canonical_origin, checked_origin, epoch, json_bytes, matches, pin_for, server_error, unpinned_runtime_error, valid_generation, with_nonce,
 )
 
 
@@ -163,11 +163,13 @@ class PaperplanesClient:
         self._timeout = timeout_seconds
         self._control = Transport(self._origin, ca_file, control=True)
         self._data: dict[str, Transport] = {}
-        self._runtime_cas = dict(runtime_origins or {})
-        for origin, ca in (runtime_origins or {}).items():
-            checked_origin(origin)
-            if origin == self._origin or origin.removesuffix(":443") == self._origin.removesuffix(":443"):
+        self._control_origin = canonical_origin(self._origin, insecure_loopback=allow_insecure_loopback)
+        self._runtime_cas: dict[str, str | None] = {}
+        for value, ca in (runtime_origins or {}).items():
+            origin = canonical_origin(value)
+            if origin == self._control_origin:
                 raise ValueError("The runtime and control API require separate origins")
+            self._runtime_cas[origin] = ca
             self._data[origin] = Transport(origin, ca)
         self._attempts: dict[str, CreateHandle] = {}
         self._bindings: dict[str, _BindingEntry] = {}
@@ -175,8 +177,12 @@ class PaperplanesClient:
 
     def _runtime_transport(self, origin: str) -> Transport | None:
         """The connection to an allowed runtime origin, or None for any other address."""
+        try:
+            origin = canonical_origin(origin)
+        except ValueError:
+            return None
         transport = self._data.get(origin)
-        if transport is None and origin.removesuffix(":443") != self._origin.removesuffix(":443"):
+        if transport is None and origin != self._control_origin:
             pin = pin_for(origin, self._runtime_cas)
             if pin is not None:
                 transport = self._data.setdefault(origin, Transport(origin, self._runtime_cas[pin]))
@@ -469,6 +475,8 @@ class PaperplanesClient:
             if pin_error.runtime_origin:
                 raise ValueError(str(pin_error))
             raise ValueError("Pin the customer-verified HTTPS origin in runtime_origins")
+        # Proofs name the origin as the server enrolled it, so only a final slash goes.
+        binding = replace(binding, origin=binding.origin.removesuffix("/"))
         if not matches(IDENTIFIER, binding.grant_id):
             raise ValueError("The continuation binding requires a valid grant ID")
         if binding.generation is not None and not valid_generation(binding.generation):

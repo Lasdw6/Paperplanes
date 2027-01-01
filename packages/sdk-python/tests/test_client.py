@@ -113,6 +113,23 @@ class ClientTest(unittest.TestCase):
     def requests(self):
         return [(method, path) for method, path, _, _ in self.server.received]
 
+    def test_control_redirects_are_never_followed(self):
+        other = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        other.replies, other.received = Queue(), []
+        thread = Thread(target=other.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        target = f"http://127.0.0.1:{other.server_port}{SANDBOX_PATH}"
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status), self.assertRaises(PaperplanesError) as raised:
+                self.queue(Reply(status, {}, {"Location": target}))
+                self.client.get_sandbox(SANDBOX_ID)
+            self.assertEqual((raised.exception.code, raised.exception.status), ("unexpected_response", status))
+        self.assertEqual(self.requests(), [("GET", SANDBOX_PATH)] * 5)
+        self.assertEqual(other.received, [])
+
     def test_sandbox_default_options_allow_file_round_trips(self):
         key = DpopKey.generate()
         token = credential(key.thumbprint, int(time()) + 120)
