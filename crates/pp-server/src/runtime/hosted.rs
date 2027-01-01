@@ -150,6 +150,25 @@ fn deadline(budget: &wire::Budget, now: u64) -> Instant {
         )
 }
 
+/// The caller stops listening at its own deadline. Leave it time to hear that
+/// the sandbox is busy, or it cannot know whether the order was carried out.
+fn answer_before(deadline: Instant) -> Instant {
+    let now = Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    now + (remaining - (remaining / 4).min(Duration::from_secs(1)))
+}
+
+/// Only for a delete that left no receipt. The sandbox still exists, and the
+/// caller can send the delete again.
+fn hosted_delete_busy(id: Uuid) -> RuntimeError {
+    tracing::info!(
+        sandbox = %id,
+        reason = "sandbox_busy",
+        "delete order refused; the caller can try again"
+    );
+    RuntimeError::HostedBusy
+}
+
 pub(crate) fn fingerprint(value: &impl Serialize) -> Result<[u8; 32], RuntimeError> {
     Ok(Sha256::digest(serde_json::to_vec(value).map_err(StoreError::from)?).into())
 }
@@ -1509,8 +1528,19 @@ impl Runtime {
         }
         let lock = self.sandbox_lock(id, "hosted_delete")?;
         let wait_deadline = deadline.min(Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP);
+        let busy_deadline = answer_before(wait_deadline);
         let _guard = if self.idle_sleep.enabled() {
-            super::idle_sleep::lock_sleep_operation(&lock, wait_deadline)?
+            match super::idle_sleep::lock_sleep_operation(&lock, busy_deadline) {
+                Err(error @ RuntimeError::Driver(VmmError::SleepBusy)) => {
+                    return match self.store()?.hosted_receipt(receipt)? {
+                        HostedReceipt::Complete(outcome) => Ok(outcome),
+                        HostedReceipt::Missing => Err(hosted_delete_busy(id)),
+                        // An earlier try of this delete was accepted, so it stays final.
+                        HostedReceipt::InProgress | HostedReceipt::Conflict => Err(error),
+                    };
+                }
+                guard => guard?,
+            }
         } else {
             lock.lock().map_err(|_| RuntimeError::Poisoned)?
         };
@@ -1594,7 +1624,13 @@ impl Runtime {
         drop(store);
         let deleting = record.sandbox.state != wire::SandboxState::Deleted;
         if deleting {
-            self.quiesce_for_delete(id, wait_deadline)?;
+            self.quiesce_for_delete(id, busy_deadline)
+                .map_err(|error| match error {
+                    RuntimeError::Driver(VmmError::SleepBusy) if needs_receipt => {
+                        hosted_delete_busy(id)
+                    }
+                    error => error,
+                })?;
         }
         // The hold can become active while we wait for the node. A refused
         // delete must leave the receipt, catalog and disk available for retry.
