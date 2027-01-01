@@ -348,6 +348,75 @@ async fn an_expired_sandbox_loses_its_memory_first_and_its_files_with_its_backup
     assert!(!files.clone().any(|key| fixture.keys().contains(&key)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn without_backups_nothing_of_an_expired_sleep_is_left() {
+    use crate::backup::{BackupService, Placement, Policy};
+    let on = Policy {
+        on_stop: true,
+        ..Policy::default()
+    };
+    for (policies, kept) in [
+        (vec![Policy::default()], false),
+        (vec![on], true),
+        // Another mark says that there are backups.
+        (vec![Policy::default(), on], true),
+    ] {
+        let fixture = Fixture::new().await;
+        let files = whole(&[CopyFile::Released]);
+        let block = fixture.copy(folder(1), 5, &files, Some(A_YEAR_AGO));
+        let asleep = CopyFolder {
+            sandbox: Uuid::from_u128(2),
+            ..folder(2)
+        };
+        let other = fixture.copy(asleep, 5, &files, Some(A_YEAR_AGO));
+        for (at, policy) in (1..).zip(policies) {
+            let service = BackupService::new(
+                Some(fixture.store.clone()),
+                policy,
+                crate::backup::MIB,
+                crate::backup::MIB,
+                Duration::ZERO,
+                std::num::NonZero::new(u32::MAX).unwrap(),
+            );
+            let placement = Placement {
+                sandbox_id: folder(1).sandbox,
+                generation: folder(1).generation,
+            };
+            tokio::task::spawn_blocking(move || {
+                service.mark_expired(ACCOUNT, &placement, at).map(drop)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let mark = format!(
+                "{}{EXPIRATIONS}{}/{}/{at}",
+                fixture.store.prefix,
+                folder(1).sandbox,
+                folder(1).generation
+            );
+            let mut state = fixture.state.lock().unwrap();
+            assert!(state.objects.contains_key(&mark));
+            state.list_dates.insert(mark, HOURS_AGO);
+        }
+        for _ in 0..2 {
+            fixture.clean().await;
+        }
+        let left = fixture.keys();
+        assert_eq!(left.contains(&block), kept);
+        let record = folder(1).key(CopyFile::Record);
+        assert_eq!(left.contains(&record), kept);
+        let memory = [CopyFile::Pack(0), CopyFile::State];
+        assert!(
+            !keys(folder(1), &memory)
+                .iter()
+                .any(|key| left.contains(key))
+        );
+        // A sandbox that still sleeps keeps everything.
+        assert!(left.contains(&other));
+        assert!(keys(asleep, &files).iter().all(|key| left.contains(key)));
+    }
+}
+
 #[tokio::test]
 async fn a_later_sleep_takes_back_an_expiry() {
     let fixture = Fixture::new().await;
@@ -395,6 +464,29 @@ async fn a_file_that_this_version_does_not_understand_stops_the_whole_run() {
             .await;
         assert_eq!(result.status, CleanupStatus::StorageError, "{file}");
         assert_eq!(fixture.keys(), before, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_folder_made_by_hand_does_not_stop_the_cleanup() {
+    for folder_name in [SLEEP, CHUNKS, MANIFESTS, DELETIONS, EXPIRATIONS] {
+        let fixture = Fixture::new().await;
+        fixture.copy(folder(1), 5, &whole(&[CopyFile::Used]), None);
+        fixture.put(folder_name, Vec::new(), None);
+        fixture.clean().await;
+        assert!(fixture.keys().contains(&folder_name.to_owned()));
+        assert!(!fixture.keys().contains(&folder(1).key(CopyFile::State)));
+
+        // Anything else there is still unknown.
+        for (name, data) in [
+            (folder_name.to_owned(), vec![1]),
+            (format!("{folder_name}new/"), Vec::new()),
+        ] {
+            let fixture = Fixture::new().await;
+            fixture.put(&name, data, None);
+            let preview = fixture.store.preview_gc(NOW, policy()).await;
+            assert!(preview.is_err(), "{name}");
+        }
     }
 }
 
@@ -669,8 +761,11 @@ async fn a_cleanup_with_an_old_list_cannot_remove_a_released_sleep() {
     assert_eq!(chosen.totals.sleep_objects, 7);
 
     let (pause, apply) = pause_after_reading_manifests(&fixture.store, &fixture.state).await;
-    let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
-    assert_eq!(released.unwrap().parked_at_ms, 900);
+    let released = fixture
+        .store
+        .release_sleep_copy(&folder(2), HOST, |_| true)
+        .await;
+    released.unwrap();
     pause.resume.notify_one();
     let result = apply.await.unwrap();
     assert_eq!(result.status, CleanupStatus::Complete);
@@ -685,12 +780,18 @@ async fn a_sleep_is_not_released_while_a_cleanup_removes_it() {
     fixture.clean().await;
     sleep_before_a_used_one(&fixture).await;
     let (pause, apply) = pause_before_deleting(&fixture).await;
-    let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+    let released = fixture
+        .store
+        .release_sleep_copy(&folder(2), HOST, |_| true)
+        .await;
     assert_eq!(released.unwrap_err(), BackupError::Busy);
     pause.resume.notify_one();
     assert_eq!(apply.await.unwrap().deleted.sleep_objects, 7);
     // The server still has its own files, and now it learns that it needs them.
-    let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+    let released = fixture
+        .store
+        .release_sleep_copy(&folder(2), HOST, |_| true)
+        .await;
     assert_eq!(released.unwrap_err(), BackupError::Missing);
     assert!(!fixture.keys().iter().any(|key| key.starts_with(SLEEP)));
 }
@@ -731,7 +832,12 @@ async fn after_a_lost_cleanup_a_sleep_is_released_once_no_delete_can_hit_it() {
             lose_cleanup(&fixture).await;
         }
         let sleep = folder(2);
-        let release = async || fixture.store.release_sleep_copy(&sleep, HOST).await;
+        let release = async || {
+            fixture
+                .store
+                .release_sleep_copy(&sleep, HOST, |_| true)
+                .await
+        };
         for _ in 0..2 {
             let refused = release().await.unwrap_err();
             assert_eq!(refused, BackupError::UnfinishedCleanup, "{reuses_block}");
@@ -752,7 +858,10 @@ async fn after_a_lost_cleanup_a_sleep_is_released_once_no_delete_can_hit_it() {
             later.disk.chunks.clear();
             put_memory(&fixture.store, folder(3)).await;
             commit(&fixture.store, &folder(3), &later).await.unwrap();
-            let released = fixture.store.release_sleep_copy(&folder(3), HOST).await;
+            let released = fixture
+                .store
+                .release_sleep_copy(&folder(3), HOST, |_| true)
+                .await;
             released.unwrap();
         }
     }
@@ -769,7 +878,10 @@ async fn nothing_is_released_if_a_cleanup_did_not_say_what_it_deletes() {
         Ok(())
     });
     forget.await.unwrap();
-    let released = fixture.store.release_sleep_copy(&folder(1), HOST).await;
+    let released = fixture
+        .store
+        .release_sleep_copy(&folder(1), HOST, |_| true)
+        .await;
     assert_eq!(released.unwrap_err(), BackupError::UnfinishedCleanup);
 }
 
@@ -781,7 +893,10 @@ async fn a_sleep_with_a_missing_file_is_not_released() {
         let gone = files.iter().find(|key| key.contains(missing)).unwrap();
         let key = format!("{}{gone}", fixture.store.prefix);
         fixture.state.lock().unwrap().objects.remove(&key).unwrap();
-        let released = fixture.store.release_sleep_copy(&folder(2), HOST).await;
+        let released = fixture
+            .store
+            .release_sleep_copy(&folder(2), HOST, |_| true)
+            .await;
         assert_eq!(released.unwrap_err(), BackupError::Corrupt, "{missing}");
         let mark = folder(2).key(CopyFile::Released);
         assert!(!fixture.keys().contains(&mark), "{missing}");
@@ -798,7 +913,10 @@ async fn an_upload_that_stalled_for_days_is_kept_whole_or_not_recorded() {
         let (pause, apply) = pause_after_reading_manifests(&fixture.store, &fixture.state).await;
         commit(&fixture.store, &folder(1), &record).await.unwrap();
         if release {
-            let released = fixture.store.release_sleep_copy(&folder(1), HOST).await;
+            let released = fixture
+                .store
+                .release_sleep_copy(&folder(1), HOST, |_| true)
+                .await;
             released.unwrap();
         }
         let files = fixture.keys();
@@ -883,7 +1001,8 @@ async fn minio_state_backup_round_trip_cleans_up_sleeping_sandboxes() {
     store.announce_sleep_copies().await.unwrap();
     let put = async |key: String, data: &[u8]| {
         let key = format!("{}{key}", store.prefix);
-        let created = store.put(&key, data.to_vec(), "application/octet-stream");
+        let created =
+            store.conditional_put(&key, data.to_vec(), "application/octet-stream", None, None);
         assert!(created.await.unwrap());
     };
     // One sandbox woke from S3. The other one sleeps and uses the same disk block.

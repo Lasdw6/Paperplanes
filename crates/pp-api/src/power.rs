@@ -136,6 +136,8 @@ pub struct PowerCapacity {
     pub active: usize,
     pub asleep: usize,
     pub wake_reserve: usize,
+    /// How many of `asleep` are only in the backup storage and take no disk space here.
+    pub in_storage: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ToSchema)]

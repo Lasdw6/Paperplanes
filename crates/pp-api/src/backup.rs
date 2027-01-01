@@ -12,6 +12,17 @@ pub enum BackupStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupHealthStatus {
+    /// Nothing is backed up automatically, and nothing that uses the backup storage failed.
+    Off,
+    #[default]
+    Pending,
+    Complete,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupError {
@@ -61,7 +72,7 @@ impl BackupError {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
 pub struct BackupHealth {
     #[serde(flatten)]
-    pub check: RecoveryCheck<BackupStatus>,
+    pub check: RecoveryCheck<BackupHealthStatus>,
     /// Coordination state from the latest probe, when the read succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordination: Option<BackupCoordination>,

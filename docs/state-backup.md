@@ -32,11 +32,12 @@ source host to make inventory and retention easier to manage.
 | <code>PP_BACKUP_MIB_PER_SECOND</code> | Export target in MiB/s. Defaults to 16. The node applies a lower ceiling when the disk budget requires it. |
 | <code>PP_BACKUP_RESTORE_MIB_PER_SECOND</code> | Restore target in MiB/s. Defaults to 64. The node caps this at one quarter of its sustained disk budget, including lower configured physical limits. |
 | <code>PP_BACKUP_FULL_VERIFY_SECONDS</code> | Age of a sandbox's last full scan at which its next export scans the disk again. Defaults to 3600 seconds. Zero makes every export a full scan. |
-| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. To turn automatic backups off, also set <code>PP_BACKUP_ON_PAUSE</code> and <code>PP_BACKUP_ON_STOP</code> to false. Sleeping sandboxes are then not backed up either. The scheduler checks every five seconds and services one eligible sandbox per check. |
+| <code>PP_BACKUP_INTERVAL_SECONDS</code> | Minimum interval between scheduled attempts for each sandbox. Defaults to 300 seconds. Zero disables scheduling. To turn automatic backups off, also set <code>PP_BACKUP_ON_PAUSE</code> and <code>PP_BACKUP_ON_STOP</code> to false. Then sleeping sandboxes are not backed up either, and an expired sandbox gets no last backup. A backup that someone asks for still works. The scheduler checks every five seconds and services one eligible sandbox per check. |
 | <code>PP_BACKUP_COORDINATION_STALE_SECONDS</code> | Positive age in seconds at which a transfer or GC registration degrades backup health. Defaults to 21600 (six hours), three times the two-hour export I/O deadline, allowing headroom for slow storage and maintenance. |
 | <code>PP_BACKUP_ON_PAUSE</code> | Defaults to true on sandboxes with a supported pause operation. |
 | <code>PP_BACKUP_ON_STOP</code> | Defaults to true. Attempts a best-effort capture before explicit deletion and captures after hosted lease expiry when the retained disk is available. Explicit customer deletion ends retention protection for the sandbox's snapshots. |
 | <code>PP_BACKUP_SLEEP_COPIES</code> | Defaults to false. Copies hosted sandboxes that sleep for five minutes to the bucket, with their memory. See [Copies of sleeping sandboxes](#copies-of-sleeping-sandboxes). |
+| <code>PP_BACKUP_SLEEP_RELEASE</code> | Defaults to false. Needs <code>PP_BACKUP_SLEEP_COPIES</code>. Lets a finished copy replace the files on the server, so that the sandbox wakes from the bucket. See [Waking from the bucket](#waking-from-the-bucket). |
 
 The node uses the AWS SDK's default credential chain, including instance
 roles, shared profiles, and environment credentials. The API server and
@@ -155,6 +156,12 @@ through completion and check the sandbox inventory if a response is lost.
   <code>recovery.backup</code> and <code>recovery.degraded</code> in
   <code>/v0/healthz</code> for failures. Pending and failed exports are local
   and temporary. The last committed snapshot determines the recoverable point.
+- With automatic backups off, the status in <code>recovery.backup</code> is
+  <code>off</code>, and the server counts as healthy. It becomes <code>failed</code> and
+  degrades the server if a backup or restore that someone asked for fails, if the
+  storage does not take a copy of a sleeping sandbox or give it back, or if the storage
+  cannot be read. It is <code>off</code> again after the next success. For a sleeping
+  sandbox, that is its own next success, or when it runs again or is gone.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
@@ -434,11 +441,13 @@ them only with <code>PP_BACKUP_SLEEP_COPIES=true</code>. Before its first copy, 
 server sets <code>sleep_copies</code> in <code>coordination.json</code>. Without it,
 cleanup neither lists this folder nor reports it.
 
-The server keeps its own files and wakes sandboxes from them. Nothing reads the
-copies yet. A copy uses at most the restore rate, pauses while a backup or restore
-runs, and ends when the sandbox wakes. Failed copies are in the log and are tried
-again. They do not change backup health. If you turn this off, the last copy of a
-sandbox stays until that sandbox is deleted or expires. Saved memory can contain passwords and
+The server keeps its own files and wakes sandboxes from them, unless you also turn on
+[waking from the bucket](#waking-from-the-bucket). A copy uses at most the restore
+rate, pauses while a backup or restore runs, and ends when the sandbox wakes. Failed
+copies are in the log and are tried again. Backup health shows <code>failed</code>
+until the copy succeeds, or the sandbox runs again or is gone. If you
+turn copies off later, the server makes no new ones. Each sandbox's last copy stays in
+the bucket until that sandbox runs again, is deleted or expires. Saved memory can contain passwords and
 keys, and anyone who can read the bucket can read it.
 
 **Before you turn this on,** give the cleanup role the rights on
@@ -455,14 +464,78 @@ to remove it:
 | <code>released.json</code> without both <code>claim.json</code> and <code>used.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
 | The sandbox was deleted | Removed at the next run |
 | The sandbox expired | Memory is removed at the next run, the record after the retention period |
+| The sandbox expired on a server with backups off | Removed at the next run |
 | No <code>record.json</code>, and nothing was added for 24 hours | Removed. A server gives up a copy after six hours and starts a new one |
 | Any other copy | Kept |
 
 A kept record also protects its disk blocks in <code>chunks/</code>. They become
-unreferenced when the record is gone, so a later run removes them. Copies do not
+unreferenced when the record is gone, so a later run removes them. Copies are not
+backups: no list of backups has them, and nobody can restore from them. They do not
 count toward the limits on removing more than half of the backups. A file with an
 unknown name, version, or field stops the whole run before it removes anything.
 Totals have a <code>sleep_objects</code> field only if there are copies.
+
+### Waking from the bucket
+
+With <code>PP_BACKUP_SLEEP_RELEASE=true</code>, a finished copy becomes the only one
+that counts. The server first checks the SHA-256 of every file of the copy in the
+bucket. From then on the sandbox wakes only from the bucket.
+
+After that, the server looks up every file of the copy once more and removes its own
+disk and memory files of the sandbox. Only when they are gone does it count their space
+as free for other sandboxes. If a file is missing in the bucket or the bucket does not
+answer, the server keeps its files and tries again later. It removes them as soon as the
+copy counts, not only when it needs the space.
+
+A sandbox in the bucket does not count toward <code>retained_disk_limit_mib</code>. It
+counts again before a wake downloads anything. If the limit has no room for it by then,
+the wake fails like on a full server, and the sandbox stays asleep. Delete a sandbox or
+raise the limit, then wake it again. After a wake that failed, it can take a few seconds
+until the sandbox no longer counts.
+
+A wake goes in this order:
+
+1. The server reserves disk space for the whole sandbox. Without enough space the wake
+   fails and nothing changes.
+2. It claims the copy with a file that can be created only once. So two servers can
+   never wake the same sandbox.
+3. It downloads the disk and the memory into new files and checks every part.
+4. Only then are the new files used, and the sandbox starts.
+
+A server that stops at any point repeats the wake with its own claim. Until the
+download is done, a wake answers that the sandbox is busy. After that:
+
+| Problem | What happens |
+| --- | --- |
+| The bucket does not answer | The download waits up to 60 seconds, then the wake fails with 503 <code>backup_unavailable</code>. Nothing is lost. Wake it again |
+| Saved memory is missing or damaged | The sandbox starts from its disk. The log says so |
+| A part of the disk is missing or damaged | The sandbox does not start. The wake fails with 409 and the log names the part |
+| Another server claimed the copy | The wake fails with 409 here |
+| The sandbox is deleted or expires | The download ends and its files are removed |
+
+A sandbox in the bucket is still backed up, also when it is deleted or expires. The
+backup names the disk blocks that its copy already has there, so nothing is uploaded
+and the sandbox is not woken. After a delete, the copy stays until the last backup is
+stored or [given up](#last-backups-that-are-not-stored-yet).
+
+A sandbox that stops while it is in the bucket, for example because nobody confirmed it
+after a server reboot, cannot start again from the disk of its server. It stays stopped.
+Restore its last backup instead.
+
+Keep the bucket settings of a server for as long as it has sandboxes there. If you turn
+this or the copies off, sandboxes that are already in the bucket still wake from it, and
+no others are moved. Do not install an older version while sandboxes are in the bucket: it does
+not know that their files on the server are out of date or removed.
+
+An older cleanup could remove disk blocks that only sleeping sandboxes need. Before you
+turn on the copies, ask the program that runs <code>backup-gc</code> what it knows:
+
+~~~sh
+paperplanes version --sleep-storage
+~~~
+
+It must print <code>1</code> or a higher number. A version that refuses the option is too
+old and must not clean up this bucket.
 
 Use an S3-compatible endpoint that implements conditional PUT and DELETE
 atomically. Keep current-key object lifecycle rules disabled and upgrade

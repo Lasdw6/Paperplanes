@@ -280,10 +280,15 @@ pub(crate) enum NodeReply {
     },
     BootConfirmationRequired,
     SleepCheckpointIncompatible,
+    SleepReturn(pp_vmm::ReturnFailure),
     Inventory {
         machines: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
+        /// Those of `sleeping` that count only in the backup storage and are not on their
+        /// way back.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        away: BTreeMap<Uuid, pp_vmm::AwayStage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake_reserve_slots: Option<u32>,
         untracked_jails: Vec<Uuid>,
@@ -677,6 +682,7 @@ impl NodeClient {
             }),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::SleepCheckpointIncompatible => Err(VmmError::SleepCheckpointIncompatible),
+            NodeReply::SleepReturn(failure) => Err(VmmError::SleepReturn(failure)),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
             NodeReply::GuestQueueTimeout => Err(VmmError::GuestQueueTimeout),
             NodeReply::VmMissing(id) => Err(VmmError::NotFound(id)),
@@ -1212,7 +1218,7 @@ async fn handle_node(
                 NodeReply::PlacementFinalSnapshot(snapshot)
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
-                Some(backup) => backup.call(vmm, request),
+                Some(backup) => backup.call(&state.vmm, request),
                 None if let backup::Request::FinalBackups { owner, give_up } = &request => {
                     backup::final_disks_without_backups(vmm, owner.as_ref(), give_up.as_ref())
                 }
@@ -1296,20 +1302,58 @@ async fn handle_node(
                 check,
             ),
             request => {
-                let mut reply = reply_for(apply(vmm, request, check));
-                if let NodeReply::Inventory { backup, .. } = &mut reply {
-                    *backup = state
-                        .backup
-                        .as_ref()
-                        .map(|service| service.status(vmm.has_failed_backup_resume()));
+                if let NodeRequest::Wake { id, generation, .. } = &request
+                    && let Err(error) =
+                        bring_back(vmm, state.backup.as_ref(), *id, generation.unwrap_or(1))
+                {
+                    return reply_for(Err(error));
                 }
-                reply
+                if let NodeRequest::Inventory = request {
+                    return reply_for(inventory(vmm, state.backup.as_ref()));
+                }
+                reply_for(apply(vmm, request, check))
             }
         }
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(Envelope::new(reply)))
+}
+
+fn inventory(vmm: &dyn Vmm, backup: Option<&Arc<BackupService>>) -> Result<NodeReply, VmmError> {
+    let found = match backup {
+        Some(service) => service.power_inventory(vmm)?,
+        None => vmm.power_inventory()?,
+    };
+    Ok(NodeReply::Inventory {
+        machines: found.awake,
+        sleeping: found.sleeping,
+        away: found.away,
+        wake_reserve_slots: vmm.wake_reserve_slots(),
+        untracked_jails: vmm.untracked_jails()?,
+        sandbox_record_issues: vmm.sandbox_record_issues(),
+        unused_pool_vms: vmm.unused_pool_vms()?,
+        reattached_paused: vmm.reattached_paused()?,
+        warm_pools: vmm.warm_pool_health(),
+        backup: backup.map(|service| service.status(vmm.has_failed_backup_resume())),
+    })
+}
+
+/// A sleep that is only in the backup storage has to come back before a wake.
+fn bring_back(
+    vmm: &dyn Vmm,
+    backup: Option<&Arc<BackupService>>,
+    id: Uuid,
+    generation: u64,
+) -> Result<(), VmmError> {
+    vmm.check_placement_guest(id, generation)?;
+    match backup {
+        Some(backup) => backup.bring_back(vmm, id),
+        None if vmm.sleep_away(id)?.is_some() => Err(VmmError::SleepReturn(
+            pp_vmm::ReturnFailure::StorageUnavailable,
+        )),
+        None => Ok(()),
+    }
 }
 
 fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
@@ -1329,6 +1373,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         },
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::SleepCheckpointIncompatible) => NodeReply::SleepCheckpointIncompatible,
+        Err(VmmError::SleepReturn(failure)) => NodeReply::SleepReturn(failure),
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
         Err(VmmError::GuestQueueTimeout) => NodeReply::GuestQueueTimeout,
         Err(VmmError::NotFound(id)) => NodeReply::VmMissing(id),
@@ -1520,18 +1565,7 @@ pub(crate) fn apply(
             return Ok(NodeReply::ImageCheck(state));
         }
         NodeRequest::Inventory => {
-            let inventory = vmm.power_inventory()?;
-            return Ok(NodeReply::Inventory {
-                machines: inventory.awake,
-                sleeping: inventory.sleeping,
-                wake_reserve_slots: vmm.wake_reserve_slots(),
-                untracked_jails: vmm.untracked_jails()?,
-                sandbox_record_issues: vmm.sandbox_record_issues(),
-                unused_pool_vms: vmm.unused_pool_vms()?,
-                reattached_paused: vmm.reattached_paused()?,
-                warm_pools: vmm.warm_pool_health(),
-                backup: None,
-            });
+            return inventory(vmm, None);
         }
         NodeRequest::Create { .. } | NodeRequest::HostedCreate { .. } => {
             let (id, profile, lease_seconds) = match request {

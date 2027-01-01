@@ -24,6 +24,8 @@ struct Machine {
     /// In blocks. Zero is a disk that is smaller than one block.
     size: AtomicU64,
     free_mib: AtomicU64,
+    /// Nobody can read where its files are.
+    lost_journal: AtomicBool,
 }
 
 impl Vmm for Machine {
@@ -65,6 +67,12 @@ impl Vmm for Machine {
     }
     fn final_disks(&self, discard: bool) -> Result<u32, VmmError> {
         Ok(pp_vmm::final_disks_in(&self.staging, discard).unwrap())
+    }
+    fn sleep_away(&self, _: Uuid) -> Result<Option<pp_vmm::SleepAway>, VmmError> {
+        if self.lost_journal.load(Ordering::Acquire) {
+            return Err(VmmError::Driver("damaged sleep journal".into()));
+        }
+        Ok(None)
     }
     fn capture_disk(&self, _: Uuid) -> Result<(pp_vmm::BackupDisk, DiskLayout, u64), VmmError> {
         let byte = self.disk.lock().unwrap();
@@ -148,6 +156,7 @@ impl Server {
                 disk: Mutex::new(Some(7)),
                 size: AtomicU64::new(0),
                 free_mib: AtomicU64::new(DEFAULT_SANDBOX_MIB),
+                lost_journal: AtomicBool::new(false),
             }),
             source: manifest().source,
             host: None,
@@ -224,8 +233,8 @@ impl Server {
     }
 
     async fn call(&self, request: Request) -> Reply {
-        let (service, vmm) = (Arc::clone(&self.service), Arc::clone(&self.vmm));
-        tokio::task::spawn_blocking(move || service.call(&*vmm, request))
+        let (service, vmm): (_, Arc<dyn Vmm>) = (Arc::clone(&self.service), self.vmm.clone());
+        tokio::task::spawn_blocking(move || service.call(&vmm, request))
             .await
             .unwrap()
     }
@@ -765,13 +774,14 @@ async fn restart_after_giving_up(old: bool, renamed: bool) {
     server.delete().await;
     server.try_again().await;
     let mut kept = server.kept();
-    let disk = fs::read(&kept.disk).unwrap();
+    let path = kept.disk.clone().unwrap();
+    let disk = fs::read(&path).unwrap();
     server.final_backups(Some(GiveUp::All)).await;
     assert_eq!(server.files(), 0);
 
     // The process stopped after it had recorded the loss, before it removed the files.
     // In the second case it had stopped during `rename_final` before.
-    fs::write(&kept.disk, disk).unwrap();
+    fs::write(&path, disk).unwrap();
     if renamed {
         kept.manifest.id = Uuid::new_v4();
     }
@@ -800,7 +810,7 @@ async fn a_disk_that_cannot_be_removed_is_tried_again_and_never_uploaded() {
         server.bucket.lock().unwrap().gone_after = Some((0, false));
         server.delete().await;
         server.try_again().await;
-        let disk = server.kept().disk;
+        let disk = server.kept().disk.unwrap();
         // The system refuses to remove this as a file.
         fs::remove_file(&disk).unwrap();
         fs::create_dir(&disk).unwrap();
@@ -828,7 +838,7 @@ async fn an_old_loss_is_remembered_until_its_disk_is_gone() {
     server.bucket.lock().unwrap().gone_after = Some((0, false));
     server.delete().await;
     server.try_again().await;
-    let disk = server.kept().disk;
+    let disk = server.kept().disk.unwrap();
     fs::remove_file(&disk).unwrap();
     fs::create_dir(&disk).unwrap();
     let sandbox = GiveUp::Sandboxes(vec![server.source.id]);
@@ -1153,6 +1163,7 @@ fn kept_disks_can_be_removed_after_backups_were_turned_off() {
         disk: Mutex::default(),
         size: AtomicU64::new(0),
         free_mib: AtomicU64::new(0),
+        lost_journal: AtomicBool::new(false),
     };
     for (give_up, expected) in [(None, (2, 0)), (Some(GiveUp::All), (0, 2)), (None, (0, 0))] {
         // Nobody knows whose they are.
@@ -1169,4 +1180,57 @@ fn kept_disks_can_be_removed_after_backups_were_turned_off() {
     let one = final_disks_without_backups(&vmm, None, Some(&one));
     assert!(matches!(one, Reply::Error(BackupError::Disabled)));
     assert!(dir.path().join("other").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_without_a_readable_journal_still_gets_its_last_backup() {
+    let server = Server::new().await;
+    server.vmm.lost_journal.store(true, Ordering::Release);
+    assert!(matches!(server.delete().await, Reply::Snapshot(_)));
+    server.all_stored().await;
+    assert_eq!(server.stored().await.len(), 1);
+    assert_eq!(server.counts(), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_by_hand_that_fails_before_its_upload_shows_in_the_health() {
+    use pp_api::BackupHealthStatus;
+
+    let server = Server::new().await;
+    let health = || server.service.status(false).1.check;
+    assert_eq!(health().status, BackupHealthStatus::Off);
+    // The old record of the last check cannot be removed.
+    let id = server.source.id;
+    let record = server.dir.path().join("backup-checks").join(id.to_string());
+    fs::create_dir_all(&record).unwrap();
+    let Reply::Snapshot(accepted) = server.capture_of(id, false).await else {
+        panic!("not accepted");
+    };
+    let failed = || {
+        let jobs = server.service.jobs();
+        let job = jobs.iter().find(|job| job.id == accepted.id).unwrap();
+        job.status == BackupStatus::Failed
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !failed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(health().status, BackupHealthStatus::Failed);
+    assert_eq!(health().consecutive_failures, 1);
+
+    fs::remove_dir(&record).unwrap();
+    // The failed one may not have given back its turn yet.
+    drop(server.service.transfer.acquire().await.unwrap());
+    let accepted = server.capture_of(id, false).await;
+    assert!(matches!(accepted, Reply::Snapshot(_)), "{accepted:?}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while health().status != BackupHealthStatus::Off {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

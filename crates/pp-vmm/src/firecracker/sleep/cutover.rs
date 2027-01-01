@@ -358,7 +358,10 @@ impl CheckpointCheck {
         if !fs::symlink_metadata(&record.root)?.is_dir() {
             return Err(io::Error::other("invalid checkpoint root directory"));
         }
-        let disk = rootfs::verify_writable_disk(&record.root, &record.config, record.uid)
+        let removed = journal.files_removed();
+        let disk = (!removed)
+            .then(|| rootfs::verify_writable_disk(&record.root, &record.config, record.uid))
+            .transpose()
             .map_err(|error| named_checkpoint_error("writable disk", error))?;
         // Keep the cutover estimate conservative, including for sparse files.
         let mut verify_bytes = journal.memory_bytes.saturating_add(journal.state_bytes);
@@ -366,11 +369,11 @@ impl CheckpointCheck {
             (path.join(JOURNAL), true),
             (path.join("vm.json"), true),
             (path.join("retain.json"), true),
-            (disk, true),
         ];
-        if rebooted || disk_only {
-            // The old image cannot resume, or there is none. Keep the journal and
-            // its boot ID. Verify the writable disk and its owner.
+        directory_paths.extend(disk.map(|disk| (disk, true)));
+        if rebooted || disk_only || removed {
+            // The old image cannot resume, or there is none here. Keep the journal
+            // and its boot ID. Verify the writable disk, if it is here, and its owner.
             let files = directory_paths
                 .iter()
                 .map(|(file, private)| file_evidence(file, *private))
@@ -547,6 +550,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a root-owned jail, for example in `unshare -r`"]
+    fn a_sleeper_whose_files_are_in_the_storage_needs_none_here() {
+        let temp = tempfile::tempdir().unwrap();
+        let (physical, sandbox) = (Uuid::new_v4(), Uuid::new_v4());
+        let jail = temp.path().join(physical.to_string());
+        let record = fixture_record(physical, sandbox, &jail);
+        fs::create_dir_all(&record.root).unwrap();
+        fs::write(record.root.join(KERNEL), b"kernel").unwrap();
+        let firecracker = temp.path().join("firecracker");
+        fs::write(&firecracker, b"firecracker").unwrap();
+        write_json(&jail.join("vm.json"), &record).unwrap();
+        let check = CheckpointCheck {
+            cgroups: temp.path().join("cgroups"),
+            boot: crate::machine_boot_id().unwrap(),
+            metadata: SnapshotMetadata {
+                format_version: SNAPSHOT_FORMAT_VERSION.into(),
+                vmm: "firecracker".into(),
+                vmm_version: FIRECRACKER_VERSION.into(),
+                cpu_model: host_cpu_model().unwrap(),
+            },
+            firecracker,
+            verify_data: true,
+            rollback: false,
+            verified_bases: rootfs::VerifiedBases::default(),
+        };
+        let window = leases::LeaseWindow::new(3600).unwrap();
+        let lease = VmLease {
+            revision: 2,
+            expires_at_ms: window.wall_ms + 3_600_000,
+        };
+        let boot_ms = window.deadline(lease).unwrap();
+        let mark = json!({
+            "sandbox_id": sandbox, "disk_mib": disk_mib(&record.config.resources),
+            "lease": lease, "boot_deadline": {"boot_id": check.boot, "expires_at_ms": boot_ms}
+        });
+        write_json(&jail.join("retain.json"), &mark).unwrap();
+        let mut journal: Journal = serde_json::from_str(include_str!("format-1.json")).unwrap();
+        journal.id = sandbox;
+        journal.compatibility = Compatibility::current(
+            check.boot,
+            &check.metadata,
+            &check.firecracker,
+            &record.root,
+            Some(DENSE_CHECKPOINT_FORMAT),
+            record.config.image.agent_protocol,
+        )
+        .unwrap();
+        journal.lease = Some(SleepLease {
+            lease,
+            window,
+            boot_ms,
+        });
+        for (stage, passes) in [
+            (crate::AwayStage::Leaving, false),
+            (crate::AwayStage::Away, false),
+            (crate::AwayStage::Removed, true),
+        ] {
+            journal.away = Some(crate::SleepAway {
+                copy: Uuid::new_v4(),
+                host_id: "host-1".into(),
+                generation: 3.try_into().unwrap(),
+                record_sha256: "1".repeat(64),
+                claim: Uuid::new_v4(),
+                stage,
+            });
+            journal.save(&jail).unwrap();
+            match check.sleeper(&jail, physical, &journal, None) {
+                Ok((_, sleeper)) => {
+                    assert!(passes);
+                    assert_eq!(sleeper.sandbox_id, sandbox);
+                    assert_eq!(sleeper.verify_bytes, 0);
+                }
+                Err(error) => {
+                    assert!(!passes, "{error}");
+                    assert!(error.to_string().contains("writable disk"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn format_one_keeps_its_evidence_and_new_formats_refuse_wake() {
         let journal: Journal = serde_json::from_str(include_str!("format-1.json")).unwrap();
         let lease = journal.lease.unwrap();
@@ -704,6 +788,7 @@ mod tests {
             cold_boot: None,
             on_wake: None,
             memory_dropped: false,
+            away: None,
         }
         .save(&jail)
         .unwrap();

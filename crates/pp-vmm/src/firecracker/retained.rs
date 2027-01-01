@@ -502,6 +502,10 @@ impl Firecracker {
             record.expired = record.expiry_observed;
             write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
         }
+        if super::sleep::away::disk_removed(&machine.directory) {
+            record.disk_mib = 0;
+            write_json(&machine.directory.join(MARKER), &record).map_err(driver_error)?;
+        }
         if machine.network_started.load(Ordering::Relaxed) {
             machine
                 .record
@@ -509,6 +513,8 @@ impl Firecracker {
                 .remove(&self.host_network)
                 .map_err(driver_error)?;
         }
+        // A download that is still open could not find them any more.
+        super::sleep::away::remove_arriving(&machine.directory).map_err(driver_error)?;
         archive(&machine.directory, &self.retained_dir, &record).map_err(driver_error)?;
         let mut machines = self.machines()?;
         self.retained_disk_mib

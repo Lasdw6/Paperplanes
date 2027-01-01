@@ -24,6 +24,7 @@ use tokio::{
 };
 
 mod sleep_copies;
+pub use sleep_copies::SLEEP_STORAGE_VERSION;
 
 const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;
@@ -948,6 +949,9 @@ impl S3 {
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
             for listed in page.contents() {
+                if self.empty_folder(listed, MANIFESTS) {
+                    continue;
+                }
                 // Keep the immutable fence at its manifest key. It has no
                 // chunk references and a delayed PUT must still lose to it.
                 if self.listed_tombstone(listed).await? {
@@ -1037,6 +1041,9 @@ impl S3 {
         while let Some(page) = pages.next().await {
             let page = page.map_err(|_| BackupError::Unavailable)?;
             for listed in page.contents() {
+                if self.empty_folder(listed, CHUNKS) {
+                    continue;
+                }
                 let object = CleanupObject::listed(listed, CleanupKind::Chunk)?;
                 let digest = object
                     .key

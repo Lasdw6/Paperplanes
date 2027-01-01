@@ -115,13 +115,14 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             service
                 .upload(
                     &|| Ok(()),
-                    disk.file.as_file_mut(),
+                    crate::backup::Disk::File(disk.file.as_file_mut()),
                     &mut manifest,
                     None,
                     Some(&crate::backup::CapturePlacement {
                         generation: NonZeroU64::new(2).unwrap(),
                         host_id: DEAD_HOST.into(),
                     }),
+                    &mut Ok(()),
                 )
                 .unwrap();
             vmm.delete(id).unwrap();

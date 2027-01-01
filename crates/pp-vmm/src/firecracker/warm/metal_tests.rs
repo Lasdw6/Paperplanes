@@ -2106,7 +2106,7 @@ fn a_sleeper_survives_a_restart_with_sleep_off() {
     let vmm = sleep_enabled_fixture(&fixture);
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     drop(vmm);
 
     let mut vmm = fixture.open();

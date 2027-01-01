@@ -7,6 +7,12 @@
 - With backups turned off, sleeping sandboxes are no longer backed up. Before, a server
   with no schedule and with the backups on pause and on stop both off still backed up
   every sandbox that fell asleep.
+- With backups turned off, an expired sandbox also gets no last backup, even if someone
+  asked for a backup of it before. The next cleanup removes its whole copy from the
+  sleep storage, not only the memory.
+- With backups turned off, `/v0/healthz` shows the backup status `off`. Before, it showed
+  `pending` or `complete`. Failures still show as `failed`. This includes a storage that
+  does not take copies of sleeping sandboxes, which was only in the log before.
 - The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
   deployment's region as free. Before, such a plan had no estimate. Any other VPC
   endpoint still leaves the estimate unknown.
@@ -29,6 +35,8 @@
 - The servers clear the lock of a cleanup that stopped in the middle after about 30
   minutes, once the storage proves that it refuses the deletes of that cleanup. Before,
   such a lock stopped every backup until somebody cleared it by hand.
+- An empty folder that somebody made by hand in the backup storage, such as `sleep/`, no
+  longer stops every cleanup. Any other unknown file there still does.
 - The last backup of a deleted sandbox is no longer lost if it cannot be stored at once.
   The server keeps a copy of the disk and tries again, also after a restart. Backups and
   restores of other sandboxes go first. Backup health shows `final_backups_waiting` and
@@ -38,6 +46,16 @@
   `POST /hosted/v1/final-backups` only shows them. A server with such backups is not empty
   and says `final_backup_waiting`. The uninstaller stops and names them, unless it gets
   `--discard-last-backups`.
+- Sleeping hosted sandboxes can move to the backup storage and wake from it. Every part is
+  checked before the server removes its own files, and again before the sandbox starts.
+  Only one server can wake it. In the meantime its space on the server and under
+  `retained_disk_limit_mib` is free for other sandboxes. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
+  Both are off by default. Backups of such a sandbox are made from its copy in the
+  storage. The capacity report says how many there are in `power.in_storage`. Servers
+  with a backup bucket list the feature `sandbox_sleep_storage`. After the switches are
+  turned off, the sandboxes that are still there wake as before. `paperplanes version
+  --sleep-storage` prints a number if `backup-gc` of that version can clean up such a
+  storage. An older version refuses the option and must not be used for it.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

@@ -398,6 +398,38 @@ async fn a_request_waits_for_room_on_a_full_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_that_cannot_come_back_is_not_a_full_queue() {
+    use pp_vmm::ReturnFailure::{Claimed, Damaged, StorageUnavailable};
+
+    let client = Client::new().await;
+    client.sleep(1).await;
+    let exec = || Body::from(json!({"argv":["true"]}).to_string());
+    for (failure, status, code) in [
+        (Damaged, StatusCode::CONFLICT, "conflict"),
+        (Claimed, StatusCode::CONFLICT, "conflict"),
+        (
+            StorageUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backup_unavailable",
+        ),
+    ] {
+        *client.fixture.control.not_back.lock().unwrap() = Some(failure);
+        for request in [client.send("wake"), client.request("POST", "exec", exec())] {
+            let answer = request.await.unwrap();
+            assert_eq!(answer.status, status, "{}", answer.body);
+            assert_eq!(answer.body["code"], code);
+            assert!(!answer.headers.contains_key("x-paperplanes-queue-reason"));
+        }
+        // The Console asks here.
+        let order = json!({"target": client.target});
+        let answer = manage(&client.host, "wake", order).await;
+        assert_eq!((answer.0, &answer.1["code"]), (status, &json!(code)));
+    }
+    *client.fixture.control.not_back.lock().unwrap() = None;
+    check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sleep_finishes_after_its_client_leaves() {
     let client = Client::new().await;
     let id = client.target.sandbox_id;
@@ -546,6 +578,7 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
             ("sandbox_cannot_sleep", true),
             ("sandbox_sleep_enabled", on),
             ("sandbox_type_sleep", on),
+            ("sandbox_sleep_storage", false),
         ] {
             assert_eq!(listed.contains(&json!(name)), expected, "{name}");
         }
@@ -582,6 +615,72 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
             assert!(control.parked.lock().unwrap().is_empty());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_capacity_report_says_how_many_sleepers_take_no_room() {
+    // With the switch off, some can still be there from before. Without a policy the
+    // server has just started and does not know its backup settings yet.
+    let off = crate::backup::Policy {
+        hosted: true,
+        ..Default::default()
+    };
+    let on = crate::backup::Policy {
+        sleep_copies: true,
+        sleep_release: true,
+        ..off
+    };
+    for policy in [Some(on), Some(off), None] {
+        reports_sleepers_in_storage(policy).await;
+    }
+}
+
+async fn reports_sleepers_in_storage(policy: Option<crate::backup::Policy>) {
+    use pp_vmm::AwayStage;
+    use std::sync::atomic::Ordering;
+
+    let client = Client::with_runtime(IdleTestRuntime::new(policy, false).await).await;
+    let control = &client.fixture.control;
+    control.reports_capacity.store(true, Ordering::Release);
+    let feature = async || {
+        let features = ask(&client.host, "features").await;
+        let listed = features["capabilities"].as_array().unwrap();
+        listed.contains(&json!("sandbox_sleep_storage"))
+    };
+    assert_eq!(feature().await, policy.is_some());
+
+    client.sleep(1).await;
+    // What the server itself says counts, also before the runtime took note of it.
+    let counts = async |asleep: u32, in_storage: u32| {
+        let capacity = ask(&client.host, "capacity?power=1").await;
+        assert_eq!(capacity["power"]["asleep"], asleep, "{capacity}");
+        assert_eq!(capacity["power"]["in_storage"], in_storage, "{capacity}");
+    };
+    counts(1, 0).await;
+    let id = client.target.sandbox_id;
+    for (stage, in_storage) in [
+        (AwayStage::Leaving, 0),
+        (AwayStage::Away, 0),
+        (AwayStage::Removed, 1),
+    ] {
+        control.away.lock().unwrap().insert(id, stage);
+        counts(1, in_storage).await;
+    }
+    // The server refuses a wake for which it has no room. The sandbox is still there.
+    let runtime = &client.fixture.state.runtime;
+    runtime.store().unwrap().set_disk_in_storage(id).unwrap();
+    assert!(feature().await);
+    let allow = |mib| runtime.limit_hosted_disk(mib);
+    allow(0);
+    let waker = Arc::clone(runtime);
+    let refused = tokio::task::spawn_blocking(move || waker.wake_for_request(id, 1))
+        .await
+        .unwrap();
+    assert!(matches!(refused, Err(RuntimeError::WakeCapacity)));
+    counts(1, 1).await;
+    allow(u32::MAX);
+    check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+    counts(0, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

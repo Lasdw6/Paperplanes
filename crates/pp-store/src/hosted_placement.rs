@@ -116,6 +116,8 @@ fn remove_local_copy(
     target: &Target,
 ) -> Result<(), StoreError> {
     let id = target.sandbox_id;
+    // The disk of the next generation is here, and counts.
+    super::hosted::forget_disk_in_storage(db, id)?;
     db.execute(
         "DELETE FROM hosted_challenges WHERE account_id=?1 AND host_id=?2 AND sandbox_id=?3",
         params![target.account_id, target.host_id, id],
@@ -963,6 +965,95 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_in_the_storage_takes_no_room_until_it_comes_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("storage.sqlite3");
+        let mut store = Store::open(&path, "local").unwrap();
+        store
+            .pin_hosted_enrollment("account", "host", "https://host.example")
+            .unwrap();
+        store
+            .register_catalog(
+                &pp_profile::built_in_profiles().unwrap(),
+                &pp_api::Node {
+                    id: "node".into(),
+                    state: pp_api::NodeState::Ready,
+                    protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+                },
+            )
+            .unwrap();
+        let admit = |store: &mut Store, max_disk_mib| {
+            let target = Target {
+                account_id: "account".into(),
+                host_id: "host".into(),
+                sandbox_id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let attempt = placement_attempt(&target, &target.sandbox_id.to_string());
+            let limits = HostedLimits {
+                max_per_node: 9,
+                max_sandboxes: 9,
+                max_disk_mib,
+                ..limits()
+            };
+            let reservation = reservation(target.sandbox_id);
+            let admitted =
+                store.admit_hosted(&attempt, b"create", &reservation, limits, || Ok(None));
+            if !matches!(admitted.unwrap(), HostedAdmission::Launch) {
+                return None;
+            }
+            let ready = record(&target, Uuid::new_v4());
+            store.publish_hosted(&attempt, &ready).unwrap();
+            Some(target.sandbox_id)
+        };
+        let disk_mib = |store: &Store| {
+            let usage = store.hosted_capacity_usage("account", "host", "node", "agent");
+            usage.unwrap().disk_mib
+        };
+        let first = admit(&mut store, 1).unwrap();
+        assert!(admit(&mut store, 1).is_none());
+        assert!(store.disks_in_storage().unwrap().is_empty());
+        // Nothing to take, so the limit does not matter.
+        assert!(store.take_disk_from_storage(first, 0).unwrap());
+        assert_eq!(disk_mib(&store), 1);
+
+        for _ in 0..2 {
+            store.set_disk_in_storage(first).unwrap();
+            assert_eq!(disk_mib(&store), 0);
+        }
+        drop(store);
+        let mut store = Store::open(&path, "local").unwrap();
+        assert_eq!(store.disks_in_storage().unwrap(), [first].into());
+        assert!(store.disk_in_storage(first).unwrap());
+        let second = admit(&mut store, 1).unwrap();
+        assert!(!store.disk_in_storage(second).unwrap());
+
+        // The other one has its room now.
+        assert!(!store.take_disk_from_storage(first, 1).unwrap());
+        assert!(store.disk_in_storage(first).unwrap());
+        assert_eq!(disk_mib(&store), 1);
+        for _ in 0..2 {
+            assert!(store.take_disk_from_storage(first, 2).unwrap());
+            assert!(!store.disk_in_storage(first).unwrap());
+            assert_eq!(disk_mib(&store), 2);
+        }
+
+        // One that is here counts, whatever the limit says.
+        store.set_disk_in_storage(first).unwrap();
+        store.set_disk_in_storage(second).unwrap();
+        store.count_disk_here(second).unwrap();
+        assert_eq!(store.disks_in_storage().unwrap(), [first].into());
+        assert_eq!(disk_mib(&store), 1);
+        // A stopped one never needs its disk here again.
+        store.mark_sandbox_dead(first).unwrap();
+        assert!(store.disks_in_storage().unwrap().is_empty());
+        assert_eq!(disk_mib(&store), 1);
+        store.mark_sandbox_dead(second).unwrap();
+        store.set_disk_in_storage(second).unwrap();
+        assert!(!store.disk_in_storage(second).unwrap());
+    }
+
+    #[test]
     fn retained_placement_requires_a_stopped_predecessor_and_rolls_back_rejected_admission() {
         let mut store = Store::in_memory("local").unwrap();
         let previous = Target {
@@ -1025,7 +1116,14 @@ mod tests {
             move_with(&mut store, "running", false),
             Err(StoreError::PlacementConflict)
         ));
+        // It stops while only the backup storage has its disk.
+        store.set_disk_in_storage(previous.sandbox_id).unwrap();
         store.mark_sandbox_dead(previous.sandbox_id).unwrap();
+        let disk_mib = |store: &Store| {
+            let usage = store.hosted_capacity_usage("account", "host", "node", "agent");
+            usage.unwrap().disk_mib
+        };
+        assert_eq!(disk_mib(&store), 0);
         store.db.execute(
             "INSERT INTO hosted_challenges VALUES (?1,?2,?3,1,'grant','key','unused',9999999999)",
             params![previous.account_id, previous.host_id, previous.sandbox_id],
@@ -1039,10 +1137,13 @@ mod tests {
             store.hosted_target(previous.sandbox_id).unwrap(),
             Some(previous.clone())
         );
+        assert_eq!(disk_mib(&store), 0);
         assert!(matches!(
             move_with(&mut store, "retained", false).unwrap(),
             HostedAdmission::Launch
         ));
+        // The next generation has a disk here.
+        assert_eq!(disk_mib(&store), 1);
         assert_eq!(
             store.pending_placement(next.sandbox_id).unwrap(),
             Some(next)

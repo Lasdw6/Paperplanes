@@ -1381,7 +1381,7 @@ components:
       - given_up
     BackupHealth:
       allOf:
-      - $ref: '#/components/schemas/RecoveryCheck_BackupStatus'
+      - $ref: '#/components/schemas/RecoveryCheck_BackupHealthStatus'
       - type: object
         properties:
           coordination:
@@ -1884,7 +1884,7 @@ components:
           type: string
         template_id:
           type: string
-    RecoveryCheck_BackupStatus:
+    RecoveryCheck_BackupHealthStatus:
       type: object
       required:
       - status
@@ -1917,6 +1917,7 @@ components:
         status:
           type: string
           enum:
+          - off
           - pending
           - complete
           - failed

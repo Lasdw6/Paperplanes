@@ -6,7 +6,7 @@
 
 use super::{checks::write_record, *};
 use pp_api::SandboxState;
-use pp_vmm::FINAL_DISK_PREFIX;
+use pp_vmm::{FINAL_DISK_PREFIX, SleepAway};
 use std::{collections::HashSet, fs};
 
 pub(super) const DIRECTORY: &str = "final";
@@ -35,7 +35,11 @@ struct Kept {
     manifest: Manifest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement: Option<CapturePlacement>,
-    disk: PathBuf,
+    /// Missing if the sandbox slept in the storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    away: Option<SleepAway>,
 }
 
 impl Kept {
@@ -112,6 +116,8 @@ type Unfinished = (u32, Option<u64>);
 struct Waiting {
     sandbox: Uuid,
     owner: Owner,
+    /// Its disk is only in the storage.
+    away: bool,
     /// The cleanups of which one may still delete a block of this backup.
     refused_for: Option<Unfinished>,
     /// The sandbox was stopped, so its disk cannot have changed since.
@@ -127,6 +133,7 @@ impl Waiting {
         Self {
             sandbox: kept.manifest.source.id,
             owner: kept.owner(),
+            away: kept.away.is_some(),
             refused_for: None,
             stopped: stopped(&kept.manifest, kept.placement.as_ref()),
             next: Instant::now(),
@@ -215,6 +222,13 @@ impl BackupService {
         self.finals().waiting.contains_key(&id)
     }
 
+    /// The copy of this sleeping sandbox is needed for a backup that is not stored yet.
+    pub(super) fn final_needs_copy(&self, sandbox: Uuid) -> bool {
+        let finals = self.finals();
+        let mut waiting = finals.waiting.values();
+        waiting.any(|final_| final_.away && final_.sandbox == sandbox)
+    }
+
     /// Drops the oldest jobs, but none whose disk is kept.
     pub(super) fn shorten(&self, jobs: &mut VecDeque<StateSnapshot>) {
         let finals = self.finals();
@@ -261,7 +275,7 @@ impl BackupService {
                 return Ok(Reply::Snapshot(job));
             }
         }
-        let (mut disk, layout, captured_at_ms) = match vmm.capture_disk(sandbox) {
+        let (mut disk, layout, captured_at_ms) = match self.capture_source(vmm, sandbox) {
             Ok(captured) => captured,
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
@@ -278,7 +292,11 @@ impl BackupService {
         let mut summary = manifest.summary();
         summary.status = BackupStatus::Pending;
         summary.uploaded_bytes = None;
-        match vmm.has_free_disk(DEFAULT_SANDBOX_MIB) {
+        let room = match &disk {
+            Captured::File(_) => vmm.has_free_disk(DEFAULT_SANDBOX_MIB),
+            Captured::Away(_) => Ok(true),
+        };
+        match room {
             Ok(true) => {}
             Ok(false) => {
                 tracing::error!(%sandbox, "no room to keep the disk for the final backup");
@@ -294,17 +312,19 @@ impl BackupService {
             // The record of the kept disk says the same.
             tracing::warn!(%sandbox, ?error, "could not record that the final backup was accepted");
         }
+        let (file, away) = match &disk {
+            Captured::File(disk) => (Some(disk.file.path()), None),
+            Captured::Away(away) => (None, Some(away.clone())),
+        };
         let kept = Kept {
-            disk: disk
-                .file
-                .path()
-                .with_file_name(format!("{FINAL_DISK_PREFIX}{id}")),
+            disk: file.map(|file| file.with_file_name(format!("{FINAL_DISK_PREFIX}{id}"))),
+            away,
             manifest,
             placement,
         };
         let service = Arc::clone(self);
         let files = self.final_files();
-        let saved = self.keep(&kept, disk.file.path(), disk.file.as_file());
+        let saved = self.keep(&kept, &disk);
         self.jobs().push_front(summary.clone());
         if saved.is_ok() {
             self.finals().waiting.insert(id, Waiting::new(&kept, false));
@@ -313,7 +333,7 @@ impl BackupService {
         if let Err(error) = saved {
             tracing::error!(%sandbox, %error, "could not keep the disk for the final backup; there is only one try");
             tokio::task::spawn_blocking(move || {
-                let ended = service.upload_final(&kept, disk.file.as_file_mut(), false);
+                let ended = service.upload_final(&kept, disk.file(), false);
                 service.final_backup_ended(&kept, ended);
             });
         } else {
@@ -322,12 +342,17 @@ impl BackupService {
         Ok(Reply::Snapshot(summary))
     }
 
-    fn keep(&self, kept: &Kept, staged: &Path, file: &File) -> io::Result<()> {
+    fn keep(&self, kept: &Kept, staged: &Captured) -> io::Result<()> {
         let dir = self.finals_dir().ok_or(io::ErrorKind::NotFound)?;
-        file.sync_all()?;
+        if let Captured::File(staged) = staged {
+            staged.file.as_file().sync_all()?;
+        }
         let saved = save(&dir, kept.manifest.id, kept).and_then(|()| {
-            fs::hard_link(staged, &kept.disk)?;
-            File::open(kept.disk.parent().ok_or(io::ErrorKind::NotFound)?)?.sync_all()
+            let (Captured::File(staged), Some(disk)) = (staged, &kept.disk) else {
+                return Ok(());
+            };
+            fs::hard_link(staged.file.path(), disk)?;
+            File::open(disk.parent().ok_or(io::ErrorKind::NotFound)?)?.sync_all()
         });
         if saved.is_err() {
             self.forget_final(kept);
@@ -342,7 +367,8 @@ impl BackupService {
             return;
         };
         let id = kept.manifest.id;
-        let removed = remove(&kept.disk).and_then(|()| remove(&dir.join(id.to_string())));
+        let disk = kept.disk.as_deref().map_or(Ok(()), remove);
+        let removed = disk.and_then(|()| remove(&dir.join(id.to_string())));
         let mut finals = self.finals();
         if let Err(error) = removed {
             tracing::warn!(snapshot = %id, %error, "could not remove what a final backup left");
@@ -401,7 +427,11 @@ impl BackupService {
             let given_up = lost.iter().any(|(id, record)| {
                 *id == name || record.as_ref().is_some_and(|lost| lost.is_about(&kept))
             });
-            if given_up || !kept.disk.try_exists()? {
+            let gone = match &kept.disk {
+                Some(disk) => !disk.try_exists()?,
+                None => false,
+            };
+            if given_up || gone {
                 self.forget_final(&kept);
                 continue;
             }
@@ -523,7 +553,7 @@ impl BackupService {
 
     fn try_final(&self, mut id: Uuid, sent: bool) {
         let kept = self.load_final(&id.to_string()).and_then(|kept| {
-            let file = File::open(&kept.disk)?;
+            let file = kept.disk.as_ref().map(File::open).transpose()?;
             Ok((kept, file))
         });
         let (mut kept, mut file) = match kept {
@@ -575,7 +605,7 @@ impl BackupService {
         }
         // A cleanup that ends during the upload must not be missed.
         let unfinished = self.unfinished_cleanups();
-        match self.upload_final(&kept, &mut file, true) {
+        match self.upload_final(&kept, file.as_mut(), true) {
             Err(error) if error != BackupError::Limit => self.try_later(id, error, unfinished),
             ended => self.final_backup_ended(&kept, ended),
         }
@@ -736,7 +766,12 @@ impl BackupService {
     }
 
     /// `waits`: it can be given up, and there is another try.
-    fn upload_final(&self, kept: &Kept, file: &mut File, waits: bool) -> Result<(), BackupError> {
+    fn upload_final(
+        &self,
+        kept: &Kept,
+        file: Option<&mut File>,
+        waits: bool,
+    ) -> Result<(), BackupError> {
         let _one_at_a_time = self
             .final_upload
             .lock()
@@ -758,16 +793,18 @@ impl BackupService {
         may_go_on()?;
         let base = self.bases().take(manifest.source.id);
         let placement = kept.placement.as_ref();
-        self.complete_capture_while(
-            &may_go_on,
-            file,
-            &mut manifest,
-            base.as_ref(),
-            placement,
-            // An unchanged disk gets its own backup too. An older one can be deleted
-            // before this disk is, or soon after.
-            false,
-        )
+        // An unchanged disk gets its own backup too. An older one can be deleted before
+        // this disk is, or soon after.
+        let reuse = false;
+        let manifest = &mut manifest;
+        match (file, &kept.away) {
+            (Some(file), _) => {
+                let (disk, base) = (Disk::File(file), base.as_ref());
+                self.complete_capture_while(&may_go_on, disk, manifest, base, placement, reuse)
+            }
+            (None, Some(away)) => self.back_up_copy(&may_go_on, away, manifest, placement, reuse),
+            (None, None) => Err(BackupError::Capture),
+        }
         .map(drop)
     }
 

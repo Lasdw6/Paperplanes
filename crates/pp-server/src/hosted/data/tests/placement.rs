@@ -52,7 +52,7 @@ async fn placement_fixture() -> (
                         ),
                         "inventory" => NodeReply::Inventory {
                             machines: Vec::new(),
-                            sleeping: node.power.lock().unwrap().iter().copied().collect(), wake_reserve_slots: None,
+                            sleeping: node.power.lock().unwrap().iter().copied().collect(), away: Default::default(), wake_reserve_slots: None,
                             untracked_jails: Vec::new(), sandbox_record_issues: Vec::new(), unused_pool_vms: Vec::new(), reattached_paused: Vec::new(),
                             warm_pools: Default::default(), backup: None,
                         },

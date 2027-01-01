@@ -25,7 +25,7 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -139,6 +139,8 @@ pub(crate) struct Runtime {
     recovery: Mutex<RecoveryHealth>,
     backup: Mutex<backup::Schedule>,
     sleep_copies: Mutex<sleep_copies::SleepCopies>,
+    storage_room: Mutex<sleep_copies::StorageRoom>,
+    hosted_disk_limit_mib: AtomicU32,
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
@@ -379,6 +381,8 @@ impl Runtime {
             recovery: Mutex::new(RecoveryHealth::default()),
             backup: Mutex::new(backup::Schedule::default()),
             sleep_copies: Mutex::default(),
+            storage_room: Mutex::default(),
+            hosted_disk_limit_mib: AtomicU32::new(u32::MAX),
             reconciliation_failure_threshold: pp_vmm::recovery_failure_threshold(
                 "PP_API_RECONCILIATION_FAILURE_THRESHOLD",
             ),
@@ -1374,6 +1378,7 @@ impl Runtime {
             allow_memory_loss: hosted || allow_memory_loss,
             management: hosted,
         };
+        let _waking = hosted.then(|| self.take_storage_room(id)).transpose()?;
         let result = match (deadline, &self.backend) {
             (Some(deadline), Backend::Node(node)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1442,6 +1447,14 @@ impl Runtime {
     /// with sleep off.
     pub(crate) fn understands_sleep(&self) -> bool {
         matches!(self.backend, Backend::Node(_))
+    }
+
+    /// Whether sandboxes can wake from the backup storage here, and the capacity report
+    /// says how many are there. Does not depend on the switch that sends them there.
+    pub(crate) fn wakes_from_storage(&self) -> Result<bool, RuntimeError> {
+        // After a start, sandboxes in the storage are known before the backup settings.
+        Ok(self.understands_sleep()
+            && (self.backup_policy().hosted || !self.read_store()?.disks_in_storage()?.is_empty()))
     }
 
     /// Whether the node can be asked for the power state now.
@@ -1538,6 +1551,7 @@ impl Runtime {
         let NodeReply::Inventory {
             machines,
             sleeping,
+            away,
             wake_reserve_slots,
             ..
         } = self.backend.call(NodeRequest::Inventory)?
@@ -1545,10 +1559,14 @@ impl Runtime {
             return Err(VmmError::Driver("unexpected power inventory response".into()).into());
         };
         let asleep = sleeping.values().filter(|state| is_parked(**state)).count();
+        let in_storage = sleeping.iter().filter(|(id, state)| {
+            is_parked(**state) && away.get(id) == Some(&pp_vmm::AwayStage::Removed)
+        });
         Ok(pp_api::power::PowerCapacity {
             active: machines.len() + sleeping.len() - asleep,
             asleep,
             wake_reserve: asleep.min(wake_reserve_slots.unwrap_or_default() as usize),
+            in_storage: in_storage.count(),
         })
     }
 
@@ -1559,6 +1577,9 @@ impl Runtime {
     ) -> Result<RequestWoke, RuntimeError> {
         // Only a hosted sandbox may start from disk without being asked.
         let allow_memory_loss = self.read_store()?.sandbox_is_hosted(id)?;
+        let _waking = allow_memory_loss
+            .then(|| self.take_storage_room(id))
+            .transpose()?;
         let memory_restored = match self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss,

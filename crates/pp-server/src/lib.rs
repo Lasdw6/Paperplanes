@@ -19,7 +19,7 @@ mod runtime;
 pub use auth::{InvalidToken, RuntimeToken};
 pub use backup::{
     BackupService, CleanupPolicy, CleanupPreview, CleanupResult, CleanupStatus, CleanupStopReason,
-    CleanupTiming, GiveUp, apply_backup_garbage, clear_backup_registration,
+    CleanupTiming, GiveUp, SLEEP_STORAGE_VERSION, apply_backup_garbage, clear_backup_registration,
     clear_local_backup_registration, mark_standalone_backup_deleted, preview_backup_garbage,
     unmark_standalone_backup_deleted,
 };
@@ -557,17 +557,18 @@ fn start_runtime_maintenance(state: &AppState, gate: Option<Arc<PathBuf>>) {
                 };
                 // Without a schedule, only sleeping disks need retries.
                 let policy = runtime.backup_policy();
-                if !upgrade_paused(backup_gate.as_deref().map(PathBuf::as_path))
-                    && (policy.schedule_seconds.is_some() || policy.retention_days.is_some())
-                {
+                let backups = policy.schedule_seconds.is_some() || policy.retention_days.is_some();
+                if !upgrade_paused(backup_gate.as_deref().map(PathBuf::as_path)) {
                     let _ = tokio::task::spawn_blocking(move || {
-                        let backup = runtime
-                            .tick_backup()
-                            .inspect_err(|error| tracing::warn!(%error, "backup check failed"));
+                        let backup = backups.then(|| {
+                            runtime
+                                .tick_backup()
+                                .inspect_err(|error| tracing::warn!(%error, "backup check failed"))
+                        });
                         let copies = runtime.tick_sleep_copies().inspect_err(
-                            |error| tracing::warn!(%error, "sleeping sandboxes not copied"),
+                            |error| tracing::warn!(%error, "sleeping sandboxes not checked"),
                         );
-                        for result in [backup, copies] {
+                        for result in backup.into_iter().chain([copies]) {
                             let _ = result.map_err(|error| runtime.observe_store_error(error));
                         }
                     })

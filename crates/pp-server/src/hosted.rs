@@ -128,6 +128,7 @@ enum HostedFailureCode {
     Conflict,
     SleepUnavailable,
     LifecycleBusy,
+    BackupUnavailable,
     CreateQueueFull,
     CreateQueueTimeout,
     ServiceUnavailable,
@@ -144,6 +145,7 @@ impl HostedFailureCode {
             Self::Conflict => "conflict",
             Self::SleepUnavailable => "sleep_unavailable",
             Self::LifecycleBusy => "lifecycle_busy",
+            Self::BackupUnavailable => "backup_unavailable",
             Self::CreateQueueFull => "create_queue_full",
             Self::CreateQueueTimeout => "create_queue_timeout",
             Self::ServiceUnavailable => "service_unavailable",
@@ -193,6 +195,18 @@ fn sleep_failure(error: HttpError) -> HostedFailure {
         return HostedFailure::new(
             StatusCode::CONFLICT,
             HostedFailureCode::SleepUnavailable,
+            error.api_error().message,
+        );
+    }
+    error.into()
+}
+
+/// The sandbox still sleeps, and only the storage with its files did not answer.
+fn wake_failure(error: HttpError) -> HostedFailure {
+    if *error.code() == ErrorCode::BackupUnavailable {
+        return HostedFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            HostedFailureCode::BackupUnavailable,
             error.api_error().message,
         );
     }
@@ -294,6 +308,7 @@ fn hosted_error_codes_are_listed_in_the_schema() {
         HostedFailureCode::ImageNotInstalled,
         HostedFailureCode::Conflict,
         HostedFailureCode::LifecycleBusy,
+        HostedFailureCode::BackupUnavailable,
         HostedFailureCode::CreateQueueFull,
         HostedFailureCode::CreateQueueTimeout,
         HostedFailureCode::ServiceUnavailable,
@@ -740,7 +755,7 @@ async fn features(
     }
     let placements = state.placements;
     let include_placement = query_flag(query.as_deref(), "placement=1");
-    let ((understood, offered), boot_id, placement) = state
+    let ((understood, offered, from_storage), boot_id, placement) = state
         .app
         .run(move |runtime| {
             let boot_id = placements.then(|| runtime.placement_boot_id()).flatten();
@@ -757,7 +772,11 @@ async fn features(
                 }
                 None => None,
             };
-            let sleep = (runtime.understands_sleep(), runtime.offers_sleep());
+            let sleep = (
+                runtime.understands_sleep(),
+                runtime.offers_sleep(),
+                runtime.wakes_from_storage()?,
+            );
             Ok((sleep, boot_id, placement))
         })
         .await?;
@@ -773,6 +792,9 @@ async fn features(
     if offered {
         capabilities.push("sandbox_type_sleep");
         capabilities.push("sandbox_sleep_enabled");
+    }
+    if from_storage {
+        capabilities.push("sandbox_sleep_storage");
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
@@ -877,7 +899,8 @@ async fn wake(
         state
             .app
             .mutate(move |runtime| runtime.wake_hosted(&request.target, request.allow_memory_loss))
-            .await?,
+            .await
+            .map_err(wake_failure)?,
     ))
 }
 

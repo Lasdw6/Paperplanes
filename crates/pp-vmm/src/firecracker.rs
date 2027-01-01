@@ -248,6 +248,8 @@ struct Machine {
     idle_sleep_cancelled: Mutex<u64>,
     reserved_disk_mib: AtomicU64,
     sleep_image_mib: AtomicU64,
+    /// As the sleep journal says.
+    away: Mutex<Option<crate::AwayStage>>,
     verified_sleep_image: Mutex<Option<sleep::VerifiedImage>>,
     anonymous_sleep_memory: AtomicBool,
     // The unlinked image this process woke from. Only a copy of it is ever
@@ -797,6 +799,7 @@ impl Firecracker {
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(0),
                 sleep_image_mib: AtomicU64::new(0),
+                away: Mutex::new(None),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),
@@ -1075,6 +1078,7 @@ impl Firecracker {
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(requested_disk),
             sleep_image_mib: AtomicU64::new(0),
+            away: Mutex::new(None),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),
@@ -1943,6 +1947,7 @@ impl Vmm for Firecracker {
         let mut inventory = crate::PowerInventory {
             awake: Vec::new(),
             sleeping: BTreeMap::new(),
+            away: BTreeMap::new(),
         };
         for (&id, vm) in machines.iter() {
             if vm.internal.load(Ordering::Acquire) || vm.exited.load(Ordering::Acquire) {
@@ -1951,6 +1956,9 @@ impl Vmm for Firecracker {
             match vm.sleep_state() {
                 Some(state) => {
                     inventory.sleeping.insert(id, state);
+                    if let Some(stage) = *vm.away.lock().map_err(lock_error)? {
+                        inventory.away.insert(id, stage);
+                    }
                 }
                 None => inventory.awake.push(id),
             }
@@ -1994,6 +2002,31 @@ impl Vmm for Firecracker {
         notes: &[crate::SleepCopyNote],
     ) -> Result<(), VmmError> {
         self.forget_sleep_notes(id, notes)
+    }
+
+    fn leave_sleep(
+        &self,
+        id: Uuid,
+        parked_at_ms: u64,
+        away: &crate::SleepAway,
+    ) -> Result<(), VmmError> {
+        self.leave(id, parked_at_ms, away)
+    }
+
+    fn confirm_sleep_left(&self, id: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        self.confirm_left(id, copy)
+    }
+
+    fn remove_left_files(&self, id: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        self.remove_left(id, copy)
+    }
+
+    fn sleep_away(&self, id: Uuid) -> Result<Option<crate::SleepAway>, VmmError> {
+        self.away(id)
+    }
+
+    fn open_sleep_return(&self, id: Uuid) -> Result<Option<Box<dyn crate::SleepReturn>>, VmmError> {
+        self.open_return(id)
     }
 
     fn has_failed_backup_resume(&self) -> bool {
@@ -5159,6 +5192,7 @@ mod tests {
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
+            away: Mutex::new(None),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),

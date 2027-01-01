@@ -121,6 +121,11 @@
         "wake_reserve": {
           "type": "integer",
           "minimum": 0
+        },
+        "in_storage": {
+          "description": "How many of asleep are only in the backup storage. If this is missing, the number is unknown.",
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [

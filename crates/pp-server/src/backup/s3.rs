@@ -49,6 +49,8 @@ const PLACEMENT_READS: usize = 16;
 const PINS: &str = "retention/pins/";
 const DELETIONS: &str = "retention/deleted/";
 const EXPIRATIONS: &str = "retention/expired/";
+/// Content of an expiry mark if the server makes no backups. Other marks are empty.
+const WITHOUT_BACKUPS: &[u8] = b"without-backups";
 const COORDINATION: &str = "coordination.json";
 const COORDINATION_LIMIT: usize = 64 * 1024;
 const COORDINATION_ATTEMPTS: usize = 8;
@@ -200,6 +202,11 @@ pub(super) enum Encryption {
     Kms(String),
 }
 
+/// The key of a disk block below the account's prefix.
+pub(super) fn chunk_name(digest: &str) -> String {
+    format!("{CHUNKS}{digest}")
+}
+
 impl S3 {
     pub(super) async fn new(config: Config) -> Self {
         let publication_scope = super::checksum(
@@ -269,6 +276,7 @@ impl S3 {
         format!("{}{CHUNKS}{digest}", self.prefix)
     }
 
+    #[cfg(test)]
     async fn put(
         &self,
         key: &str,
@@ -856,26 +864,11 @@ impl S3 {
         &self,
         objects: impl Iterator<Item = (String, u64)>,
     ) -> Result<bool, BackupError> {
-        let mut requests = tokio::task::JoinSet::new();
-        for (key, bytes) in objects {
+        all_true(objects.map(|(key, bytes)| {
             let store = self.clone();
-            requests.spawn(async move { store.object_exists(key, bytes).await });
-            if requests.len() >= 16
-                && !requests
-                    .join_next()
-                    .await
-                    .ok_or(BackupError::Unavailable)?
-                    .map_err(|_| BackupError::Unavailable)??
-            {
-                return Ok(false);
-            }
-        }
-        while let Some(exists) = requests.join_next().await {
-            if !exists.map_err(|_| BackupError::Unavailable)?? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            async move { store.object_exists(key, bytes).await }
+        }))
+        .await
     }
 
     async fn put_chunk(&self, digest: &str, data: Vec<u8>) -> Result<bool, BackupError> {
@@ -883,10 +876,18 @@ impl S3 {
         if self.chunk_exists(digest, len).await? {
             return Ok(false);
         }
-        if self
-            .put(&self.chunk_key(digest), data, "application/octet-stream")
-            .await?
-        {
+        let created = self
+            .conditional_put_checked(
+                &self.chunk_key(digest),
+                data,
+                "application/octet-stream",
+                None,
+                None,
+                None,
+                sleep::base64_checksum(digest).as_deref(),
+            )
+            .await;
+        if created.map_err(MutationError::backup_error)? {
             return Ok(true);
         }
         // A concurrent transfer may have won the conditional PUT.
@@ -1102,6 +1103,26 @@ impl S3 {
         placement: &Placement,
         expired_at_ms: Option<u64>,
     ) -> Result<(), BackupError> {
+        self.put_retirement(placement, expired_at_ms, &[]).await
+    }
+
+    /// Lets the next cleanup remove the whole copy of a sandbox that was asleep. Backups
+    /// that were asked for are kept as long as after any other expiry.
+    pub(super) async fn mark_expired_without_backups(
+        &self,
+        placement: &Placement,
+        expired_at_ms: u64,
+    ) -> Result<(), BackupError> {
+        self.put_retirement(placement, Some(expired_at_ms), WITHOUT_BACKUPS)
+            .await
+    }
+
+    async fn put_retirement(
+        &self,
+        placement: &Placement,
+        expired_at_ms: Option<u64>,
+        content: &[u8],
+    ) -> Result<(), BackupError> {
         let key = match expired_at_ms {
             None => self.placement_key(DELETIONS, placement),
             Some(at) => format!("{}/{at}", self.placement_key(EXPIRATIONS, placement)),
@@ -1113,7 +1134,13 @@ impl S3 {
             guard.refresh_standalone_marker(&key).await
         } else {
             let put = self
-                .conditional_put(&key, Vec::new(), "application/octet-stream", None, None)
+                .conditional_put(
+                    &key,
+                    content.to_vec(),
+                    "application/octet-stream",
+                    None,
+                    None,
+                )
                 .await;
             guard.finish_mutation(put).map(|created| {
                 if created {
@@ -1166,7 +1193,7 @@ impl S3 {
 
     async fn retired_placements(&self, cutoff: i64) -> Result<Retired, BackupError> {
         let mut retired = Retired::default();
-        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64)>::new();
+        let mut expiry_times = HashMap::<(Uuid, NonZeroU64), (i64, i64, bool)>::new();
         for kind in [DELETIONS, EXPIRATIONS] {
             let mut pages = self
                 .client
@@ -1178,6 +1205,9 @@ impl S3 {
             while let Some(page) = pages.next().await {
                 let page = page.map_err(|_| BackupError::Unavailable)?;
                 for object in page.contents() {
+                    if self.empty_folder(object, kind) {
+                        continue;
+                    }
                     let (sandbox, generation, tail) = object
                         .key()
                         .and_then(|key| self.parse_placement(kind, key))
@@ -1212,25 +1242,31 @@ impl S3 {
                                 .filter(|time| *time > 0)
                                 .ok_or(BackupError::Corrupt)?;
                             let grace_start = at.max(published);
+                            // An old version writes an empty mark, and only lists them.
+                            let no_backups = object.size().is_some_and(|size| size > 0);
                             expiry_times
                                 .entry((sandbox, generation))
-                                .and_modify(|(grace, upload)| {
+                                .and_modify(|(grace, upload, without)| {
                                     *grace = (*grace).max(grace_start);
                                     *upload = (*upload).max(published);
+                                    // The marks can come from different settings.
+                                    *without &= no_backups;
                                 })
-                                .or_insert((grace_start, published));
+                                .or_insert((grace_start, published, no_backups));
                         }
                         _ => return Err(BackupError::Corrupt),
                     }
                 }
             }
         }
-        retired.expired = expiry_times
-            .into_iter()
-            .filter_map(|(placement, (grace, marker))| {
-                (grace <= cutoff).then_some((placement, marker))
-            })
-            .collect();
+        for (placement, (grace, marker, without_backups)) in expiry_times {
+            if grace <= cutoff {
+                retired.expired.insert(placement, marker);
+                if without_backups {
+                    retired.without_backups.insert(placement);
+                }
+            }
+        }
         Ok(retired)
     }
 
@@ -1637,6 +1673,8 @@ struct Retired {
     deleted: HashMap<Uuid, NonZeroU64>,
     standalone_deleted: HashMap<Uuid, i64>,
     expired: HashMap<(Uuid, NonZeroU64), i64>,
+    /// Expired on a server that makes no backups.
+    without_backups: HashSet<(Uuid, NonZeroU64)>,
 }
 
 impl Retired {
@@ -1703,6 +1741,31 @@ struct SnapshotHeader {
     sequence: Option<NonZeroU64>,
     captured_at: u64,
     published_at: i64,
+}
+
+/// Runs some requests at the same time, and ends with the first that is not true.
+async fn all_true(
+    requests: impl Iterator<Item = impl Future<Output = Result<bool, BackupError>> + Send + 'static>,
+) -> Result<bool, BackupError> {
+    let mut running = tokio::task::JoinSet::new();
+    for request in requests {
+        running.spawn(request);
+        if running.len() >= 16
+            && !running
+                .join_next()
+                .await
+                .ok_or(BackupError::Unavailable)?
+                .map_err(|_| BackupError::Unavailable)??
+        {
+            return Ok(false);
+        }
+    }
+    while let Some(answer) = running.join_next().await {
+        if !answer.map_err(|_| BackupError::Unavailable)?? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn compact_digest(digest: &str) -> Option<[u8; 32]> {
@@ -1844,15 +1907,15 @@ pub(super) mod recovery_tests;
 pub(super) mod tests {
     use super::*;
     use crate::backup::{
-        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB, Policy,
-        checksum, tests::manifest,
+        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, Disk, MIB,
+        Policy, checksum, tests::manifest,
     };
     use axum::{
         Router,
         http::{StatusCode, header::ETAG},
         routing::get,
     };
-    use pp_api::{BackupStatus, RecoveryErrorClass};
+    use pp_api::{BackupHealthStatus, BackupStatus, RecoveryErrorClass};
     use pp_vmm::CreateCheck;
     use serde_json::json;
     use std::{
@@ -2065,14 +2128,14 @@ pub(super) mod tests {
         use std::time::Instant;
         let service = Arc::new(BackupService::new(
             Some(test_store("127.0.0.1:0".parse().unwrap())),
-            Policy::default(),
+            crate::backup::tests::with_backups(),
             MIB,
             MIB,
             DEFAULT_FULL_VERIFY,
             DEFAULT_COORDINATION_STALE_SECONDS,
         ));
         let _upload = service.transfer.try_acquire().unwrap();
-        let vmm = pp_vmm::FakeVmm::default();
+        let vmm: Arc<dyn pp_vmm::Vmm> = Arc::new(pp_vmm::FakeVmm::default());
         let capture = |distinguish_capture_busy| {
             let sample = manifest();
             service.call(
@@ -2097,12 +2160,12 @@ pub(super) mod tests {
             Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
         assert!(matches!(capture(false), Reply::Error(BackupError::Busy)));
         let (_, healthy) = service.status(false);
-        assert_eq!(healthy.check.status, BackupStatus::Complete);
+        assert_eq!(healthy.check.status, BackupHealthStatus::Complete);
         assert!(!healthy.check.degraded);
         assert_eq!(healthy.check.consecutive_failures, 0);
         assert!(matches!(capture(true), Reply::Error(BackupError::Busy)));
         let (_, missed) = service.status(false);
-        assert_eq!(missed.check.status, BackupStatus::Failed);
+        assert_eq!(missed.check.status, BackupHealthStatus::Failed);
         assert_eq!(
             missed.check.last_error_class,
             Some(RecoveryErrorClass::Capacity)
@@ -2491,6 +2554,8 @@ pub(super) mod tests {
         service.poll_coordination().await;
         let (_, health) = service.status(false);
         assert!(health.check.degraded);
+        // Automatic backups are off, but what uses the storage cannot work.
+        assert_eq!(health.check.status, BackupHealthStatus::Failed);
         assert_eq!(health.coordination_error, Some(BackupError::Unavailable));
         assert!(health.coordination.is_none());
 
@@ -2498,6 +2563,7 @@ pub(super) mod tests {
         service.poll_coordination().await;
         let (_, health) = service.status(false);
         assert!(!health.check.degraded);
+        assert_eq!(health.check.status, BackupHealthStatus::Off);
         assert!(health.coordination_error.is_none());
     }
 
@@ -2611,7 +2677,14 @@ pub(super) mod tests {
             repeat.source = first.source.clone();
             repeat.captured_at_ms = first.captured_at_ms + 1;
             service
-                .upload(&|| Ok(()), &mut disk, &mut repeat, None, None)
+                .upload(
+                    &|| Ok(()),
+                    Disk::File(&mut disk),
+                    &mut repeat,
+                    None,
+                    None,
+                    &mut Ok(()),
+                )
                 .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
@@ -2660,10 +2733,12 @@ pub(super) mod tests {
             let key = store.chunk_key(&first.chunks[0].sha256);
             handle.block_on(store.delete(&key)).unwrap();
             assert_eq!(
-                handle.block_on(store.put(
+                handle.block_on(store.conditional_put(
                     &key,
                     vec![42; CHUNK as usize],
-                    "application/octet-stream"
+                    "application/octet-stream",
+                    None,
+                    None
                 )),
                 Ok(true)
             );
@@ -2699,15 +2774,26 @@ pub(super) mod tests {
             handle
                 .block_on(store.mark_retired(&placement, None))
                 .unwrap();
+            // The grace period starts at the time in the list, which MinIO gives in
+            // milliseconds. The storage's clock only has whole seconds.
+            let listed = handle.block_on(store.retired_placements(i64::MAX)).unwrap();
+            let marked = listed.standalone_deleted[&placement.sandbox_id];
             let now = handle.block_on(store.cleanup_now()).unwrap();
-            assert!(
-                !handle
-                    .block_on(store.retired_placements(now - ORPHAN_GRACE_MS))
-                    .unwrap()
-                    .contains(placement.sandbox_id, placement.generation)
-            );
+            assert!(marked / 1000 <= now / 1000, "{marked} {now}");
+            for (cutoff, ended) in [
+                (now - ORPHAN_GRACE_MS, false),
+                (marked - 1, false),
+                (marked, true),
+            ] {
+                let retired = handle.block_on(store.retired_placements(cutoff)).unwrap();
+                assert_eq!(
+                    retired.contains(placement.sandbox_id, placement.generation),
+                    ended,
+                    "{cutoff}"
+                );
+            }
             let grace = handle
-                .block_on(store.gc(now + ORPHAN_GRACE_MS - 1, 1, true))
+                .block_on(store.gc(marked + ORPHAN_GRACE_MS - 1, 1, true))
                 .unwrap();
             assert_eq!(grace.expired_manifests, 0);
             let retired = handle
@@ -2769,7 +2855,14 @@ pub(super) mod tests {
                 snapshot.source.id = sandbox;
                 snapshot.disk.bytes = source.metadata().unwrap().len();
                 let verified_at = service
-                    .upload(&|| Ok(()), &mut disk, &mut snapshot, base, None)
+                    .upload(
+                        &|| Ok(()),
+                        Disk::File(&mut disk),
+                        &mut snapshot,
+                        base,
+                        None,
+                        &mut Ok(()),
+                    )
                     .unwrap();
 
                 let handle = tokio::runtime::Handle::current();
@@ -2994,7 +3087,7 @@ pub(super) mod tests {
             host_id: None,
         };
         let bob = std::sync::Arc::new(bob);
-        let vmm = pp_vmm::FakeVmm::default();
+        let vmm: std::sync::Arc<dyn pp_vmm::Vmm> = std::sync::Arc::new(pp_vmm::FakeVmm::default());
         assert!(matches!(
             bob.call(
                 &vmm,
@@ -3017,7 +3110,7 @@ pub(super) mod tests {
         ));
         assert!(matches!(
             bob.restore(
-                &vmm,
+                vmm.as_ref(),
                 Uuid::new_v4(),
                 id,
                 Some(&alice_source),

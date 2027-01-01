@@ -68,13 +68,17 @@ pub(in crate::backup) struct MemoryBucket {
     list_pages: usize,
     pub(in crate::backup) storage_date: &'static str,
     recent_manifests: std::collections::HashSet<String>,
-    pub(super) list_dates: BTreeMap<String, &'static str>,
+    /// The checksums that came with uploads, as S3 keeps them.
+    pub(in crate::backup) checksums: BTreeMap<String, String>,
+    pub(in crate::backup) list_dates: BTreeMap<String, &'static str>,
     pause_chunks: Option<Arc<ScanPause>>,
     /// Holds the first delete of data, before it takes effect.
     pub(super) pause_delete: Option<Arc<ScanPause>>,
     /// A method and the start of the keys for which the role has no right.
-    pub(super) deny: Option<(&'static str, &'static str)>,
+    pub(in crate::backup) deny: Option<(&'static str, &'static str)>,
     drop_on_get: Option<String>,
+    /// A file, and the content that it has after the next read.
+    pub(in crate::backup) changes_after_get: Option<(String, Vec<u8>)>,
     /// Holds the next delete of data until it arrives much later.
     pub(super) hold_delete: Option<Arc<Notify>>,
     pub(super) held: Vec<HeldDelete>,
@@ -91,6 +95,8 @@ pub(in crate::backup) struct MemoryBucket {
     /// Writes until S3 cannot be reached any more, and whether it still stores the last.
     pub(in crate::backup) gone_after: Option<(usize, bool)>,
     gone: bool,
+    /// Reads of data, but not of marks, that fail as if S3 had a problem.
+    pub(in crate::backup) failing_reads: usize,
 }
 
 pub(super) struct HeldDelete {
@@ -388,6 +394,13 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             return error(status, code);
         }
     }
+    if request.method == Method::GET
+        && bucket.failing_reads != 0
+        && (key.contains("/memory/") || key.contains("/chunks/"))
+    {
+        bucket.failing_reads -= 1;
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+    }
     let existing = bucket.objects.get(key);
     if matches!(request.method, Method::GET | Method::HEAD) {
         let modified = if bucket.recent_manifests.contains(key) {
@@ -395,10 +408,22 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
         } else {
             DATE
         };
-        let Some((etag, data)) = existing else {
+        let Some((etag, data)) = existing.cloned() else {
             return error(StatusCode::NOT_FOUND, "NoSuchKey");
         };
-        return Response::builder()
+        if request.method == Method::GET
+            && let Some((key, next)) = bucket.changes_after_get.take_if(|next| next.0 == key)
+        {
+            bucket.put(key, next);
+        }
+        let mut response = Response::builder();
+        if request.method == Method::HEAD
+            && request.headers.contains_key("x-amz-checksum-mode")
+            && let Some(checksum) = bucket.checksums.get(key)
+        {
+            response = response.header("x-amz-checksum-sha256", checksum);
+        }
+        return response
             .status(StatusCode::OK)
             .header(header::ETAG, etag)
             .header(header::LAST_MODIFIED, modified)
@@ -468,6 +493,11 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
         std::panic::resume_unwind(Box::new("fixture dropped connection before commit"));
     }
     if request.method == Method::PUT {
+        bucket.checksums.remove(key);
+        if let Some(checksum) = request.headers.get("x-amz-checksum-sha256") {
+            let checksum = checksum.to_str().unwrap().to_owned();
+            bucket.checksums.insert(key.to_owned(), checksum);
+        }
         bucket.put(key.to_owned(), body.to_vec());
     } else if request.method == Method::DELETE {
         bucket.objects.remove(key);
@@ -511,11 +541,13 @@ pub(in crate::backup) async fn bucket(
         list_pages: 0,
         storage_date: DATE,
         recent_manifests: std::collections::HashSet::new(),
+        checksums: BTreeMap::new(),
         list_dates: BTreeMap::new(),
         pause_chunks: None,
         pause_delete: None,
         deny: None,
         drop_on_get: None,
+        changes_after_get: None,
         hold_delete: None,
         held: Vec::new(),
         ignores_signing_time: false,
@@ -526,6 +558,7 @@ pub(in crate::backup) async fn bucket(
         refuse_reads: None,
         gone_after: None,
         gone: false,
+        failing_reads: 0,
     }));
     {
         let mut bucket = state.lock().unwrap();

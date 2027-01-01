@@ -1,10 +1,15 @@
 //! Decides which sleeping sandbox is copied to the backup storage next.
 
-use super::{Runtime, RuntimeError, ensure_unprotected, now_ms};
-use crate::backup::{CopySleep, Reply, Request, SleepCopied};
+use super::{Runtime, RuntimeError, ensure_unprotected, is_parked, now_ms};
+use crate::{
+    backup::{CopySleep, Reply, Request, SleepCopied},
+    node::{NodeReply, NodeRequest},
+};
 use pp_api::BackupError;
+use pp_vmm::{AwayStage, VmmError};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -24,6 +29,41 @@ const PER_TICK: usize = 32;
 pub(super) struct SleepCopies {
     sleepers: HashMap<Uuid, Sleeper>,
     settle_at: Option<Instant>,
+}
+
+/// The disk of a sandbox that only the storage has is not counted toward the disk limit.
+/// Only the node knows where a disk is, and the store repeats what it says. A wake counts
+/// the disk again first. This keeps an answer from before that wake from undoing it.
+#[derive(Default)]
+pub(super) struct StorageRoom {
+    /// Wakes that the node has not answered yet.
+    waking: HashMap<Uuid, usize>,
+    /// Those, and all that began since the node was asked.
+    woken: HashSet<Uuid>,
+}
+
+struct Sleepers {
+    parked: HashSet<Uuid>,
+    /// They have begun to leave, and their files are still on the server.
+    leaving: HashSet<Uuid>,
+}
+
+/// A wake that may bring a sandbox back from the storage.
+pub(super) struct Waking<'a> {
+    runtime: &'a Runtime,
+    id: Uuid,
+}
+
+impl Drop for Waking<'_> {
+    fn drop(&mut self) {
+        let mut room = self.runtime.storage_room();
+        if let Some(wakes) = room.waking.get_mut(&self.id) {
+            *wakes -= 1;
+            if *wakes == 0 {
+                room.waking.remove(&self.id);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -76,20 +116,86 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn storage_room(&self) -> std::sync::MutexGuard<'_, StorageRoom> {
+        self.storage_room
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Before every wake of a hosted sandbox. Keep the result until the node has answered.
+    pub(super) fn take_storage_room(&self, id: Uuid) -> Result<Waking<'_>, RuntimeError> {
+        {
+            let mut room = self.storage_room();
+            room.woken.insert(id);
+            *room.waking.entry(id).or_default() += 1;
+        }
+        let waking = Waking { runtime: self, id };
+        if self.read_store()?.disk_in_storage(id)? {
+            let limit = self.hosted_disk_limit_mib.load(Ordering::Acquire);
+            if !self.store()?.take_disk_from_storage(id, limit)? {
+                tracing::info!(sandbox = %id, "no room under the disk limit to wake from the storage");
+                return Err(RuntimeError::WakeCapacity);
+            }
+        }
+        Ok(waking)
+    }
+
+    /// Asks the node for the sandboxes that are asleep, and counts exactly the disks that
+    /// it has. This needs no switch and no earlier answer, so a wake that failed, a
+    /// restart or a switch that was turned off cannot leave a wrong count behind.
+    fn sleepers(&self) -> Result<Sleepers, RuntimeError> {
+        {
+            let mut room = self.storage_room();
+            room.woken = room.waking.keys().copied().collect();
+        }
+        let NodeReply::Inventory { sleeping, away, .. } =
+            self.backend.call(NodeRequest::Inventory)?
+        else {
+            return Err(VmmError::Driver("unexpected power inventory response".into()).into());
+        };
+        let (in_storage, leaving): (HashSet<_>, HashSet<_>) =
+            away.keys().partition(|id| away[*id] == AwayStage::Removed);
+        // No wake begins until this is written down.
+        let room = self.storage_room();
+        let noted = self.read_store()?.disks_in_storage()?;
+        for id in noted.symmetric_difference(&in_storage) {
+            if room.woken.contains(id) {
+                continue;
+            }
+            if in_storage.contains(id) {
+                self.store()?.set_disk_in_storage(*id)?;
+            } else {
+                self.store()?.count_disk_here(*id)?;
+            }
+        }
+        let parked = sleeping
+            .into_iter()
+            .filter(|(_, state)| is_parked(*state))
+            .map(|(id, _)| id)
+            .collect();
+        Ok(Sleepers { parked, leaving })
+    }
+
     pub(crate) fn tick_sleep_copies(&self) -> Result<(), RuntimeError> {
-        let policy = self.backup_policy();
-        if !policy.sleep_copies || !policy.hosted {
+        if !self.has_hosted() || !self.understands_sleep() {
             return Ok(());
         }
         self.storage.require_available()?;
+        let Sleepers { parked, leaving } = self.sleepers()?;
+        let policy = self.backup_policy();
+        if !policy.hosted {
+            return Ok(());
+        }
         if self.restores_go_first() {
             return Ok(());
         }
         let now = Instant::now();
-        let mut candidates = self.read_store()?.backup_candidates(true)?;
+        // Also with the switch off: old copies go once their sandbox ran, and a sandbox
+        // that has begun to leave is not left halfway.
         self.settle_sleep_copies(now)?;
-        let parked = self.parked_ids()?;
-        candidates.retain(|id, _| parked.contains(id));
+        let mut candidates = self.read_store()?.backup_candidates(true)?;
+        candidates
+            .retain(|id, _| parked.contains(id) && (policy.sleep_copies || leaving.contains(id)));
         let unknown: Vec<_> = {
             let mut copies = self.sleep_copies();
             copies.sleepers.retain(|id, _| candidates.contains_key(id));

@@ -79,7 +79,9 @@ and reconciles retired sandboxes after an outage. The node keeps its retained
 disk under the configured sandbox filesystem and counts it against available disk
 until disk release or an authorized delete. The enrollment's `retained_disk_limit_mib` defaults
 to 500 GiB and charges the profile's disk size from admission through expiry and
-retention until cleanup. Existing hosted sandboxes keep their original
+retention until cleanup. A sandbox that sleeps
+[in the backup bucket](state-backup.md#waking-from-the-bucket) does not count until it
+wakes. Existing hosted sandboxes keep their original
 generation and client binding. A server restart preserves direct access when the
 node and guest survive. A node restart stops its guests and carries forward the
 hosted disks and create outcomes.
@@ -96,8 +98,11 @@ runtime indicates no optional capabilities.
 | `sandbox_sleep_wake` | The server reports which sandboxes sleep and accepts wake orders, also with sleep off. |
 | `sandbox_sleep_enabled` | Sleep is on: the server also accepts sleep orders and sleep policies. |
 | `sandbox_type_sleep` | Sleep is on, and sandbox types can have a sleep policy. |
+| `sandbox_sleep_storage` | The server has a backup bucket and can [wake sandboxes from it](state-backup.md#waking-from-the-bucket), also if it no longer moves any there. `power.in_storage` in the capacity report says how many of `asleep` are only there. If it is missing, the number is unknown. |
 
 With sleep off, a sleep order or sleep policy is refused with 409 `sleep_unavailable`.
+A wake order is refused with 503 `backup_unavailable` if the backup storage that has the
+files of the sandbox does not answer. The sandbox stays asleep, and a later order can work.
 
 ### Finished sandbox disks
 
@@ -116,8 +121,9 @@ restore completed snapshots after disk release. Guest data and lease updates
 require a running sandbox.
 
 With <code>PP_BACKUP_ON_STOP=false</code>, a sandbox with an earlier scheduled export
-still gets a stopped capture before its disk is released. A sandbox without an
-outstanding capture can release its disk without another backup. If the owning
+still gets a stopped capture before its disk is released, unless the schedule and
+<code>PP_BACKUP_ON_PAUSE</code> are off too. A sandbox without an outstanding capture can
+release its disk without another backup. If the owning
 node confirms the disk is missing before a required capture can complete, the
 runtime records the loss of the final state and releases the retained disk quota.
 

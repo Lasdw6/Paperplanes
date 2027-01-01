@@ -9,6 +9,15 @@ use crate::backup::sleep_copy::{
 };
 use std::collections::BTreeMap;
 
+/// What this cleaner knows about sleeping sandboxes in the storage. A manager asks for it
+/// before a server may send its first one there, because an older cleaner could remove disk
+/// blocks that only they need. Raise it with every change after which an older cleaner must
+/// not touch the storage any more.
+///
+/// 1: copies, releases and claims, the locks of stopped cleaners, and expiry marks of
+/// servers without backups.
+pub const SLEEP_STORAGE_VERSION: u32 = 1;
+
 pub(super) struct SleepCopy {
     folder: CopyFolder,
     files: BTreeMap<CopyFile, CleanupObject>,
@@ -115,9 +124,12 @@ pub(super) fn removals<'a>(
         };
         let removal = match ended.reason(sandbox, generation) {
             Some(CleanupReason::Expired)
-                if copy.record.is_some() && !retired.contains(sandbox, generation) =>
+                if copy.record.is_some()
+                    && !retired.contains(sandbox, generation)
+                    && !ended.without_backups.contains(&(sandbox, generation)) =>
             {
-                // The files of an expired sandbox are kept as long as its backups.
+                // The files of an expired sandbox are kept as long as its backups. Without
+                // backups they were only needed for the sleep.
                 let objects: Vec<_> = copy
                     .files
                     .iter()
@@ -159,6 +171,16 @@ pub(super) fn removals<'a>(
 }
 
 impl S3 {
+    /// "Create folder" on the S3 website stores an empty object with the name of the folder.
+    pub(in crate::backup::s3) fn empty_folder(
+        &self,
+        listed: &aws_sdk_s3::types::Object,
+        folder: &str,
+    ) -> bool {
+        let name = listed.key().and_then(|key| key.strip_prefix(&self.prefix));
+        name == Some(folder) && listed.size() == Some(0)
+    }
+
     pub(super) async fn sleep_copies(
         &self,
         cache: &mut ManifestCache,
@@ -180,6 +202,9 @@ impl S3 {
                 BackupError::Unavailable
             })?;
             for listed in page.contents() {
+                if self.empty_folder(listed, SLEEP) {
+                    continue;
+                }
                 let object = CleanupObject::listed(listed, CleanupKind::Sleep)?;
                 let Some((folder, file)) = object
                     .key

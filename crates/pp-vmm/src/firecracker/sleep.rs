@@ -4,6 +4,7 @@ use pp_api::power::{IdleSleepRefusal, SandboxActivity, SandboxPower, SleepState}
 use pp_guest::{ACTIVITY_SAMPLE_MS, ActivityUsage};
 use std::{collections::VecDeque, io::Read, num::NonZeroU32};
 
+pub(super) mod away;
 mod changed;
 pub(super) mod copy;
 pub(super) mod cutover;
@@ -776,6 +777,9 @@ pub(super) struct Journal {
     // the loss again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     memory_dropped: bool,
+    // While this is set, the files here do not count and no VM may start from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    away: Option<crate::SleepAway>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1159,6 +1163,11 @@ impl Journal {
         }
     }
 
+    fn files_removed(&self) -> bool {
+        let away = self.away.as_ref();
+        away.is_some_and(|away| away.stage == crate::AwayStage::Removed)
+    }
+
     // Asleep with only its disk. The next wake starts from it.
     fn disk_only(&self) -> bool {
         self.phase == Phase::Asleep && self.memory_bytes == 0 && self.state_bytes == 0
@@ -1199,6 +1208,9 @@ impl Journal {
     }
 
     fn storage_mib(&self) -> u64 {
+        if self.files_removed() {
+            return 0;
+        }
         self.memory_storage_bytes().div_ceil(MIB) + self.state_bytes.div_ceil(MIB)
     }
 }
@@ -1407,6 +1419,7 @@ pub(super) fn park_after_reboot(
                 // The owner sends the current command when it confirms.
                 on_wake: None,
                 memory_dropped: false,
+                away: None,
             };
             // Nobody may start it before the owner is known to still want it here.
             journal.compatibility.boot_id = earlier;
@@ -3611,6 +3624,7 @@ impl Firecracker {
             cold_boot: previous.as_ref().and_then(Journal::cold_boot),
             on_wake: vm.command_for_sleep(previous.as_ref())?,
             memory_dropped: !keep_memory,
+            away: None,
         };
         // Reserve a synced awake record before pausing. Replacing the marker
         // during rollback must not require writing a new file on a full volume.
@@ -4268,6 +4282,9 @@ impl Firecracker {
         {
             return Err(VmmError::NotFound(id));
         }
+        if journal.away.is_some() {
+            return Err(VmmError::SleepBusy);
+        }
         let allow_memory_loss = allow_memory_loss || journal.memory_dropped;
         // Only a hosted sandbox can have moved to another server while this one
         // was down. A standalone owner confirms by accepting the memory loss.
@@ -4805,9 +4822,11 @@ impl Firecracker {
     ) -> Result<(), VmmError> {
         for (record, journal) in sleepers {
             let directory = self.instances().join(record.id.to_string());
-            let reserved = journal
-                .original_disk_mib
-                .unwrap_or(record.reserved_disk_mib);
+            if let Err(error) = away::remove_arriving(&directory) {
+                // It only takes space, and the next download replaces it.
+                tracing::warn!(sandbox = %journal.id, %error, "could not remove an unfinished download");
+            }
+            let (reserved, image) = away::reserved_mib(&record, &journal);
             let updated = record.disk_rate_limit;
             let warm_profile = record.warm_profile.clone();
             let vm = Arc::new(Machine {
@@ -4823,7 +4842,8 @@ impl Firecracker {
                 finishing_save: AtomicBool::new(false),
                 idle_sleep_cancelled: Mutex::new(0),
                 reserved_disk_mib: AtomicU64::new(reserved),
-                sleep_image_mib: AtomicU64::new(journal.storage_mib()),
+                sleep_image_mib: AtomicU64::new(image),
+                away: Mutex::new(journal.away.as_ref().map(|away| away.stage)),
                 verified_sleep_image: Mutex::new(None),
                 anonymous_sleep_memory: AtomicBool::new(false),
                 sleep_base: Mutex::new(None),
@@ -5132,7 +5152,12 @@ impl Firecracker {
                 _ => self.give_up_save(vm, &mut journal).map_err(driver_error)?,
             }
         }
-        if journal.phase == Phase::Asleep && crate::unix_millis()? >= journal.asleep_until_ms {
+        // A sandbox that is only in the backup storage still has to come back. Its
+        // return leaves expired memory out and brings only the disk.
+        if journal.phase == Phase::Asleep
+            && journal.away.is_none()
+            && crate::unix_millis()? >= journal.asleep_until_ms
+        {
             self.fail_sleep(vm, &mut journal, RemoveCheckpoint::Authorized)
                 .map_err(driver_error)?;
         }

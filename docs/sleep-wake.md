@@ -225,6 +225,8 @@ server is busy, the reply is a retryable 503.
 | --- | --- |
 | 409 `sandbox_in_use` | A command or other work kept the sandbox awake. Try again later. |
 | 409 `sleep_unavailable` | Sleep is off for this sandbox, or it has too much memory to save quickly enough. |
+| 409 `conflict` | The sandbox cannot wake here: a part of its disk is missing or damaged in the backup storage, or another server woke it. Trying again does not help. |
+| 503 `backup_unavailable` | The backup storage with the files of this sandbox did not answer. Nothing is lost. Try again later. |
 
 A command or upload that arrives during a sleep wins: it ends the sleep, or wakes
 the sandbox if the sleep was already done. On the standalone API, a repeated sleep

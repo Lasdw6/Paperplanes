@@ -6,8 +6,10 @@ use super::{
     },
     *,
 };
-use pp_vmm::{FakeVmm, SleepNeeds};
+use pp_vmm::{ArrivingFiles, FakeVmm, SleepAway, SleepNeeds, SleepReturn};
 use std::io::{Seek as _, SeekFrom, Write as _};
+
+pub(in crate::backup) use crate::backup::s3::gc_fault_tests::ACCOUNT as ACCOUNT_ID;
 
 const PARKED_AT_MS: u64 = 5;
 const GENERATION: NonZeroU64 = NonZeroU64::new(3).unwrap();
@@ -15,10 +17,27 @@ const GENERATION: NonZeroU64 = NonZeroU64::new(3).unwrap();
 type Hook = Box<dyn FnMut(&Sleep) + Send>;
 
 /// A sleeping sandbox with memory and a place for the server's notes.
-struct Sleep {
-    memory: Vec<u8>,
-    state: Vec<u8>,
-    awake: AtomicBool,
+pub(in crate::backup) struct Sleep {
+    pub(in crate::backup) memory: Vec<u8>,
+    pub(in crate::backup) state: Vec<u8>,
+    /// It woke or was deleted.
+    pub(in crate::backup) awake: AtomicBool,
+    /// It wakes while S3 proves the copy.
+    pub(in crate::backup) wakes_during_proof: AtomicBool,
+    /// The server has no room for it.
+    pub(in crate::backup) full: AtomicBool,
+    /// The file for which the disk has no room in the middle of a download.
+    pub(in crate::backup) no_room_for: Mutex<Option<&'static str>>,
+    unfinished: std::sync::atomic::AtomicUsize,
+    /// A way back waits until the node looks where the files are, and ends before it answers.
+    pub(in crate::backup) returns_during_a_look: AtomicBool,
+    /// Its files cannot be removed right now.
+    pub(in crate::backup) keeps_files: AtomicBool,
+    /// Its files leave right before its disk is read.
+    pub(in crate::backup) leaves_during_capture: AtomicBool,
+    /// As in the journal.
+    away: Mutex<Option<SleepAway>>,
+    arrived: Mutex<Option<Arrived>>,
     damaged: AtomicBool,
     notes: Mutex<Vec<SleepCopyNote>>,
     /// Saves of the notes that still succeed.
@@ -27,28 +46,72 @@ struct Sleep {
     before_piece: Mutex<Option<Hook>>,
 }
 
+/// The files that came back from S3.
+#[derive(Clone)]
+pub(in crate::backup) struct Arrived {
+    pub(in crate::backup) disk: Vec<u8>,
+    pub(in crate::backup) memory: Option<(Vec<u8>, Vec<u8>)>,
+}
+
 impl Sleep {
+    pub(in crate::backup) fn away(&self) -> Option<SleepAway> {
+        self.away.lock().unwrap().clone()
+    }
+
+    pub(in crate::backup) fn set_away(&self, away: SleepAway) {
+        *self.away.lock().unwrap() = Some(away);
+    }
+
+    pub(in crate::backup) fn stage(&self) -> Option<AwayStage> {
+        self.away().map(|away| away.stage)
+    }
+
+    pub(in crate::backup) fn arrived(&self) -> Arrived {
+        self.arrived.lock().unwrap().clone().unwrap()
+    }
+
+    pub(in crate::backup) fn has_arrived(&self) -> bool {
+        self.arrived.lock().unwrap().is_some()
+    }
+
+    pub(in crate::backup) fn fail_to_finish(&self, times: usize) {
+        self.unfinished.store(times, Ordering::Release);
+    }
+
+    pub(in crate::backup) fn disk(self: &Arc<Self>) -> Vec<u8> {
+        std::fs::read(self.image().disk.file.path()).unwrap()
+    }
+
     /// Three pieces of memory, of which the middle one is zero and the last one short.
-    fn new() -> Arc<Self> {
+    pub(in crate::backup) fn new() -> Arc<Self> {
         let mut memory = vec![0; 2 * PIECE as usize + 100];
         memory[7] = 1;
         memory[2 * PIECE as usize + 99] = 2;
         Self::with_memory(memory)
     }
 
-    fn with_memory(memory: Vec<u8>) -> Arc<Self> {
+    pub(in crate::backup) fn with_memory(memory: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             memory,
             state: b"cpu registers".to_vec(),
             awake: AtomicBool::new(false),
+            full: AtomicBool::new(false),
+            no_room_for: Mutex::default(),
+            unfinished: std::sync::atomic::AtomicUsize::new(0),
+            returns_during_a_look: AtomicBool::new(false),
+            keeps_files: AtomicBool::new(false),
+            leaves_during_capture: AtomicBool::new(false),
+            away: Mutex::default(),
+            arrived: Mutex::default(),
             damaged: AtomicBool::new(false),
             notes: Mutex::default(),
             saves: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            wakes_during_proof: AtomicBool::new(false),
             before_piece: Mutex::default(),
         })
     }
 
-    fn noted(&self) -> Vec<SleepCopyNote> {
+    pub(in crate::backup) fn noted(&self) -> Vec<SleepCopyNote> {
         self.notes.lock().unwrap().clone()
     }
 
@@ -118,10 +181,81 @@ impl SleepSource for Source {
     }
 }
 
-/// A server with one sleeping sandbox.
-struct Sleeper {
-    vm: FakeVmm,
+/// A way back, with files in a folder of its own.
+struct Return {
     sleep: Arc<Sleep>,
+    away: SleepAway,
+    layout: DiskLayout,
+    folder: tempfile::TempDir,
+}
+
+impl SleepReturn for Return {
+    fn away(&self) -> &SleepAway {
+        &self.away
+    }
+    fn layout(&self) -> &DiskLayout {
+        &self.layout
+    }
+    fn memory_bytes(&self) -> Option<u64> {
+        let bytes = self.sleep.memory.len() as u64;
+        (bytes != 0).then_some(bytes)
+    }
+    fn goes_on(&self) -> bool {
+        !self.sleep.awake.load(Ordering::Acquire) && self.sleep.away().as_ref() == Some(&self.away)
+    }
+    fn files(&self) -> Result<ArrivingFiles, VmmError> {
+        let create = |name, bytes| {
+            if *self.sleep.no_room_for.lock().unwrap() == Some(name) {
+                return File::options().write(true).open("/dev/full").unwrap();
+            }
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(self.folder.path().join(name))
+                .unwrap();
+            file.set_len(bytes).unwrap();
+            file
+        };
+        Ok(ArrivingFiles {
+            disk: create("disk", self.layout.bytes),
+            memory: self.memory_bytes().map(|bytes| create("memory", bytes)),
+        })
+    }
+    fn keep_local(&self) -> Result<(), VmmError> {
+        assert!(self.goes_on());
+        assert_eq!(self.away.stage, AwayStage::Leaving);
+        *self.sleep.away.lock().unwrap() = None;
+        Ok(())
+    }
+    fn finish(&self, state: Option<&[u8]>) -> Result<(), VmmError> {
+        while self.sleep.returns_during_a_look.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let left = &self.sleep.unfinished;
+        if left
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+            || !self.goes_on()
+        {
+            return Err(VmmError::SleepBusy);
+        }
+        let read = |name| std::fs::read(self.folder.path().join(name)).unwrap();
+        *self.sleep.arrived.lock().unwrap() = Some(Arrived {
+            disk: read("disk"),
+            memory: state.map(|state| (read("memory"), state.to_vec())),
+        });
+        *self.sleep.away.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+/// A server with one sleeping sandbox.
+pub(in crate::backup) struct Sleeper {
+    vm: FakeVmm,
+    pub(in crate::backup) sleep: Arc<Sleep>,
     sandbox: Uuid,
     fenced: AtomicBool,
 }
@@ -185,6 +319,89 @@ impl Vmm for Sleeper {
             },
         )
     }
+    fn leave_sleep(&self, id: Uuid, parked_at_ms: u64, away: &SleepAway) -> Result<(), VmmError> {
+        assert_eq!((id, parked_at_ms), (self.sandbox, PARKED_AT_MS));
+        if self.sleep.wakes_during_proof.load(Ordering::Acquire) {
+            self.sleep.awake.store(true, Ordering::Release);
+        }
+        if self.sleep.awake.load(Ordering::Acquire) || self.sleep.away().is_some() {
+            return Err(VmmError::SleepBusy);
+        }
+        let mut notes = self.sleep.notes.lock().unwrap();
+        let note = notes.iter_mut().find(|note| note.copy == away.copy);
+        note.unwrap().claim = Some(away.claim);
+        self.sleep.set_away(away.clone());
+        Ok(())
+    }
+    fn confirm_sleep_left(&self, _: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        let mut away = self.sleep.away.lock().unwrap();
+        let Some(entry) = away
+            .as_mut()
+            .filter(|away| away.copy == copy && away.stage == AwayStage::Leaving)
+        else {
+            return Err(VmmError::SleepBusy);
+        };
+        entry.stage = AwayStage::Away;
+        Ok(())
+    }
+    fn remove_left_files(&self, _: Uuid, copy: Uuid) -> Result<(), VmmError> {
+        let mut away = self.sleep.away.lock().unwrap();
+        let Some(entry) = away.as_mut().filter(|away| {
+            away.copy == copy
+                && away.stage != AwayStage::Leaving
+                && !self.sleep.keeps_files.load(Ordering::Acquire)
+        }) else {
+            return Err(VmmError::SleepBusy);
+        };
+        entry.stage = AwayStage::Removed;
+        Ok(())
+    }
+    fn capture_disk(&self, _: Uuid) -> Result<(pp_vmm::BackupDisk, DiskLayout, u64), VmmError> {
+        if self.sleep.leaves_during_capture.load(Ordering::Acquire) {
+            self.sleep.away.lock().unwrap().as_mut().unwrap().stage = AwayStage::Away;
+        }
+        Err(VmmError::Driver("No such file or directory".into()))
+    }
+    fn sleep_away(&self, _: Uuid) -> Result<Option<SleepAway>, VmmError> {
+        Ok(self.sleep.away())
+    }
+    fn power_inventory(&self) -> Result<pp_vmm::PowerInventory, VmmError> {
+        let stage = self.sleep.stage();
+        let looked = &self.sleep.returns_during_a_look;
+        if looked.swap(false, Ordering::AcqRel) {
+            while self.sleep.away().is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Time to end completely, if nothing holds it back.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(pp_vmm::PowerInventory {
+            awake: Vec::new(),
+            sleeping: [(self.sandbox, pp_api::power::SleepState::Asleep)].into(),
+            away: stage
+                .map(|stage| (self.sandbox, stage))
+                .into_iter()
+                .collect(),
+        })
+    }
+    fn open_sleep_return(&self, _: Uuid) -> Result<Option<Box<dyn SleepReturn>>, VmmError> {
+        let Some(away) = self.sleep.away() else {
+            return Ok(None);
+        };
+        if self.sleep.full.load(Ordering::Acquire) {
+            return Err(VmmError::HostCapacity {
+                resource: "disk",
+                limit: 1,
+                current: 1,
+            });
+        }
+        Ok(Some(Box::new(Return {
+            sleep: Arc::clone(&self.sleep),
+            away,
+            layout: manifest().disk,
+            folder: tempfile::tempdir().unwrap(),
+        })))
+    }
     fn forget_sleep_copies(&self, _: Uuid, notes: &[SleepCopyNote]) -> Result<(), VmmError> {
         self.sleep
             .notes
@@ -211,12 +428,12 @@ fn needs() -> SleepNeeds {
 }
 
 /// A server that copies to a bucket in memory.
-struct Server {
-    service: Arc<BackupService>,
-    bucket: Arc<Mutex<MemoryBucket>>,
+pub(in crate::backup) struct Server {
+    pub(in crate::backup) service: Arc<BackupService>,
+    pub(in crate::backup) bucket: Arc<Mutex<MemoryBucket>>,
     http: tokio::task::JoinHandle<()>,
-    vmm: Arc<Sleeper>,
-    source: Sandbox,
+    pub(in crate::backup) vmm: Arc<Sleeper>,
+    pub(in crate::backup) source: Sandbox,
 }
 
 impl Drop for Server {
@@ -226,8 +443,17 @@ impl Drop for Server {
 }
 
 impl Server {
-    async fn new(sleep: Arc<Sleep>) -> Self {
+    pub(in crate::backup) async fn new(sleep: Arc<Sleep>) -> Self {
         Self::with_fault(sleep, Write::Other, Fault::RefuseFor(Duration::ZERO)).await
+    }
+
+    /// Another server that knows the same sandbox, as after a move.
+    pub(in crate::backup) async fn twin(&self) -> Self {
+        let mut twin = Self::new(Sleep::new()).await;
+        twin.service = service(self.service.store().unwrap().clone());
+        twin.source = self.source.clone();
+        Arc::get_mut(&mut twin.vmm).unwrap().sandbox = self.source.id;
+        twin
     }
 
     async fn with_fault(sleep: Arc<Sleep>, write: Write, fault: Fault) -> Self {
@@ -263,7 +489,7 @@ impl Server {
     }
 
     /// One try, until it has ended.
-    async fn upload(&self) -> Result<SleepRecord, BackupError> {
+    pub(in crate::backup) async fn upload(&self) -> Result<SleepRecord, BackupError> {
         self.start().await.unwrap()
     }
 
@@ -276,19 +502,19 @@ impl Server {
         })
     }
 
-    async fn ask(&self, request: Request) -> Reply {
+    pub(in crate::backup) async fn ask(&self, request: Request) -> Reply {
         let service = Arc::clone(&self.service);
-        let vmm = Arc::clone(&self.vmm);
-        tokio::task::spawn_blocking(move || service.call(&*vmm, request))
+        let vmm: Arc<dyn Vmm> = self.vmm.clone();
+        tokio::task::spawn_blocking(move || service.call(&vmm, request))
             .await
             .unwrap()
     }
 
-    async fn ask_for_copy(&self) -> Reply {
+    pub(in crate::backup) async fn ask_for_copy(&self) -> Reply {
         self.ask(Request::CopySleep(Box::new(self.request()))).await
     }
 
-    fn keys(&self, prefix: &str) -> Vec<String> {
+    pub(in crate::backup) fn keys(&self, prefix: &str) -> Vec<String> {
         let prefix = format!("test/{prefix}");
         let bucket = self.bucket.lock().unwrap();
         bucket
@@ -299,13 +525,13 @@ impl Server {
             .collect()
     }
 
-    fn object(&self, key: &str) -> Vec<u8> {
+    pub(in crate::backup) fn object(&self, key: &str) -> Vec<u8> {
         self.bucket.lock().unwrap().objects[&format!("test/{key}")]
             .1
             .clone()
     }
 
-    fn folder(&self, copy: Uuid) -> CopyFolder {
+    pub(in crate::backup) fn folder(&self, copy: Uuid) -> CopyFolder {
         CopyFolder {
             sandbox: self.source.id,
             generation: GENERATION,
@@ -323,7 +549,7 @@ impl Server {
     }
 
     /// Puts the sandbox together from S3 alone and compares it with the original.
-    fn check_copy(&self) {
+    pub(in crate::backup) fn check_copy(&self) {
         let [folder] = self.records()[..] else {
             panic!("{:?}", self.keys("sleep/"));
         };
@@ -368,7 +594,7 @@ impl Server {
     }
 }
 
-fn service(store: S3) -> Arc<BackupService> {
+pub(in crate::backup) fn service(store: S3) -> Arc<BackupService> {
     Arc::new(BackupService::new(
         Some(store),
         Policy {
@@ -557,6 +783,102 @@ async fn damaged_memory_is_not_recorded_and_no_backup_failure_is_reported() {
     assert_eq!(server.upload().await.unwrap_err(), BackupError::Capture);
     assert!(server.records().is_empty());
     assert_eq!(server.service.status(false).1.check.consecutive_failures, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_that_does_not_take_copies_shows_in_the_health() {
+    use pp_api::BackupHealthStatus;
+
+    // These servers make no backups. Copies are all they use the storage for.
+    let status = |server: &Server| server.service.status(false).1.check.status;
+    let without_storage = || async {
+        let server = Server::new(Sleep::new()).await;
+        server.http.abort();
+        while !server.http.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(status(&server), BackupHealthStatus::Off);
+        server
+    };
+    let server = without_storage().await;
+    server.ask_for_copy().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while status(&server) != BackupHealthStatus::Failed {
+            tokio::time::sleep(WAIT / 4).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let server = without_storage().await;
+    server.vmm.sleep.awake.store(true, Ordering::Release);
+    server.vmm.sleep.notes.lock().unwrap().push(SleepCopyNote {
+        copy: Uuid::new_v4(),
+        host_id: "host-1".into(),
+        generation: GENERATION,
+        parked_at_ms: PARKED_AT_MS,
+        recorded: true,
+        claim: None,
+    });
+    let reply = server.ask(Request::SettleSleepCopies).await;
+    assert!(
+        matches!(reply, Reply::Error(BackupError::Unavailable)),
+        "{reply:?}"
+    );
+    assert_eq!(status(&server), BackupHealthStatus::Failed);
+
+    // A copy or a mark that arrives ends the failure.
+    let server = Server::new(Sleep::new()).await;
+    let fail = || {
+        let failed = Err(BackupError::Unavailable);
+        server
+            .service
+            .record_sleep_storage(server.source.id, failed);
+        assert_eq!(status(&server), BackupHealthStatus::Failed);
+    };
+    fail();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(
+            server.ask_for_copy().await,
+            Reply::SleepCopy(SleepCopied::Done)
+        ) {
+            tokio::time::sleep(WAIT / 4).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status(&server), BackupHealthStatus::Off);
+    fail();
+    server.vmm.sleep.awake.store(true, Ordering::Release);
+    server.ask(Request::SettleSleepCopies).await;
+    assert_eq!(status(&server), BackupHealthStatus::Off);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_record_in_the_storage_shows_in_the_health() {
+    use pp_api::BackupHealthStatus;
+
+    // The server stopped before it took note of the finished copy.
+    let server = Server::new(Sleep::new()).await;
+    server.vmm.sleep.saves.store(1, Ordering::Release);
+    server.upload().await.unwrap_err();
+    server.vmm.sleep.saves.store(9, Ordering::Release);
+    let record = server.records()[0].key(CopyFile::Record);
+    {
+        let mut bucket = server.bucket.lock().unwrap();
+        let stored = bucket.objects.get_mut(&format!("test/{record}")).unwrap();
+        stored.1 = b"{".to_vec();
+    }
+    let status = || server.service.status(false).1.check.status;
+    assert_eq!(status(), BackupHealthStatus::Off);
+    server.ask_for_copy().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while status() != BackupHealthStatus::Failed {
+            tokio::time::sleep(WAIT / 4).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -767,10 +1089,15 @@ async fn minio_state_backup_round_trip_copies_a_sleeping_sandbox() {
         let data = store.read_file(&format!("chunks/{}", chunk.sha256)).await;
         assert_eq!(checksum(&data), chunk.sha256);
     }
-    let released = store.release_sleep_copy(&folder, "host-1").await.unwrap();
-    assert_eq!(released, record);
+    store
+        .release_sleep_copy(&folder, "host-1", |_| true)
+        .await
+        .unwrap();
     // After a lost answer, the same mark is written again.
-    store.release_sleep_copy(&folder, "host-1").await.unwrap();
+    store
+        .release_sleep_copy(&folder, "host-1", |_| true)
+        .await
+        .unwrap();
 
     server.vmm.sleep.awake.store(true, Ordering::Release);
     server.ask(Request::SettleSleepCopies).await;
