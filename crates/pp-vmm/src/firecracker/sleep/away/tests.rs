@@ -710,15 +710,9 @@ fn idle_spare(sleeper: &Sleeper, mib: u64) -> Uuid {
 fn a_spare_gives_its_room_to_a_sandbox_that_comes_back() {
     let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
     let node = &sleeper.node;
-    let reserved = crate::firecracker::disk_commitment_mib(
-        &node.machines().unwrap(),
-        &node.snapshot_disk_mib,
-        &node.retained_disk_mib,
-    );
     let budget = crate::firecracker::disk_budget_mib(&node.jails, node.limits.disk_reserve_mib);
-    let (total, free) = budget.unwrap();
-    // It took the room that the sleeper gave back.
-    let spare = idle_spare(&sleeper, total.min(free) - reserved);
+    // It took the room that the sleeper gave back, and all other room.
+    let spare = idle_spare(&sleeper, budget.unwrap().0);
     let arriving = open(&sleeper).unwrap();
     assert!(!node.machines().unwrap().contains_key(&spare));
     download(&*arriving);
