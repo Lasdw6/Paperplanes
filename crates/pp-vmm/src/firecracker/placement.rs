@@ -609,6 +609,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fenced_placement_is_settled_when_its_failure_cannot_be_recorded() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = retained::hold_tests::fixture_driver(directory.path());
+        let id = Uuid::new_v4();
+        let generation = 2;
+        let archive = node.retained_dir.join(id.to_string());
+        let staged = archive.with_extension(SOURCE_SUFFIX);
+        retained::hold_tests::seed_archive(&staged, id);
+        node.fence_placement(id, generation).unwrap();
+
+        node.fail_placement(id, generation, PlacementFailure::DeadlineExceeded)
+            .unwrap();
+
+        assert!(!staged.exists());
+        assert!(matches!(
+            node.retained_status(id).unwrap(),
+            crate::LeaseStatus::Retired { .. }
+        ));
+    }
+
+    #[test]
     fn terminal_placement_failures_survive_node_restart() {
         const STATE_DIR: &str = "PP_TEST_PLACEMENT_FAILURE_STATE_DIR";
         let lease = PlacementLease {

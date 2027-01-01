@@ -2034,7 +2034,9 @@ impl Vmm for Firecracker {
         generation: u64,
         failure: crate::PlacementFailure,
     ) -> Result<(), VmmError> {
-        self.record_placement_failure(id, generation, failure)?;
+        if let Err(error) = self.record_placement_failure(id, generation, failure) {
+            tracing::warn!(sandbox = %id, generation, %error, "could not record placement failure");
+        }
         self.complete_placement(id, false).map(drop)
     }
 
