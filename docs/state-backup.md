@@ -155,6 +155,11 @@ through completion and check the sandbox inventory if a response is lost.
   <code>recovery.backup</code> and <code>recovery.degraded</code> in
   <code>/v0/healthz</code> for failures. Pending and failed exports are local
   and temporary. The last committed snapshot determines the recoverable point.
+- With automatic backups off, the status in <code>recovery.backup</code> is
+  <code>off</code>, and the server counts as healthy. It becomes <code>failed</code> and
+  degrades the server if a backup or restore that someone asked for fails, if the
+  storage does not take a copy of a sleeping sandbox, or if the storage cannot be read.
+  It is <code>off</code> again after the next success.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |

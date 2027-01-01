@@ -447,9 +447,11 @@ fn checksum(data: &[u8]) -> String {
 
 #[derive(Default)]
 struct Recovery {
-    operations: RecoveryCheck<BackupStatus>,
+    operations: RecoveryCheck<pp_api::BackupHealthStatus>,
     coordination: Option<Result<BackupCoordination, BackupError>>,
     coordination_failures: u32,
+    /// Copies of sleeping sandboxes that the storage did not take, in a row.
+    sleep_failures: u32,
     busy: Option<(Instant, Instant)>,
 }
 
@@ -759,13 +761,14 @@ impl BackupService {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut check = recovery.operations.clone();
-        if resume_failed || incremental_mismatch || recovery.coordination_failures > 0 {
-            check.status = BackupStatus::Failed;
+        if !self.policy.captures_enabled() && check.status != pp_api::BackupHealthStatus::Failed {
+            check.status = pp_api::BackupHealthStatus::Off;
+        }
+        let storage_failures = recovery.coordination_failures.max(recovery.sleep_failures);
+        if resume_failed || incremental_mismatch || storage_failures > 0 {
+            check.status = pp_api::BackupHealthStatus::Failed;
             check.degraded = true;
-            check.consecutive_failures = check
-                .consecutive_failures
-                .max(recovery.coordination_failures)
-                .max(1);
+            check.consecutive_failures = check.consecutive_failures.max(storage_failures).max(1);
             check.last_error_class = Some(if resume_failed {
                 RecoveryErrorClass::Node
             } else {
@@ -809,7 +812,7 @@ impl BackupService {
             *last = now;
             if now.duration_since(*since) >= grace {
                 recovery.operations.record_failure(
-                    BackupStatus::Failed,
+                    pp_api::BackupHealthStatus::Failed,
                     RecoveryErrorClass::Capacity,
                     NonZeroU32::MIN,
                 );
@@ -818,15 +821,33 @@ impl BackupService {
         }
         recovery.busy = None;
         match result {
-            Ok(()) => recovery
-                .operations
-                .record_success(BackupStatus::Complete, pp_vmm::unix_millis().ok()),
+            Ok(()) => recovery.operations.record_success(
+                pp_api::BackupHealthStatus::Complete,
+                pp_vmm::unix_millis().ok(),
+            ),
             Err(error) => {
-                recovery
-                    .operations
-                    .record_failure(BackupStatus::Failed, class, NonZeroU32::MIN);
+                recovery.operations.record_failure(
+                    pp_api::BackupHealthStatus::Failed,
+                    class,
+                    NonZeroU32::MIN,
+                );
                 tracing::warn!(?error, "state backup operation failed");
             }
+        }
+    }
+
+    /// Only a storage that does not work. A copy can also end because the sandbox woke.
+    fn record_sleep_storage(&self, result: Result<(), BackupError>) {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match result {
+            Ok(()) => recovery.sleep_failures = 0,
+            Err(BackupError::Unavailable) => {
+                recovery.sleep_failures = recovery.sleep_failures.saturating_add(1);
+            }
+            Err(_) => {}
         }
     }
 
@@ -836,7 +857,7 @@ impl BackupService {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         recovery.operations.record_failure(
-            BackupStatus::Failed,
+            pp_api::BackupHealthStatus::Failed,
             RecoveryErrorClass::Capacity,
             NonZeroU32::MIN,
         );
@@ -2294,6 +2315,7 @@ fn cleanup_host(host: Option<&str>) -> Result<&str, BackupError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pp_api::BackupHealthStatus;
 
     #[test]
     fn cleanup_apply_requires_an_explicit_valid_host() {
@@ -2339,7 +2361,7 @@ mod tests {
     fn a_busy_backup_does_not_change_operation_health() {
         let service = BackupService::new(
             None,
-            Policy::default(),
+            with_backups(),
             MIB,
             MIB,
             DEFAULT_FULL_VERIFY,
@@ -2348,7 +2370,7 @@ mod tests {
         service.record(Ok(()), RecoveryErrorClass::Backup);
         service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
         let (_, health) = service.status(false);
-        assert_eq!(health.check.status, BackupStatus::Complete);
+        assert_eq!(health.check.status, BackupHealthStatus::Complete);
         assert!(!health.check.degraded);
         assert_eq!(health.check.consecutive_failures, 0);
     }
@@ -2357,7 +2379,7 @@ mod tests {
     fn continued_storage_contention_degrades_backup_health_until_recovery() {
         let service = BackupService::new(
             None,
-            Policy::default(),
+            with_backups(),
             MIB,
             MIB,
             DEFAULT_FULL_VERIFY,
@@ -2371,7 +2393,7 @@ mod tests {
             Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
         service.record(Err(BackupError::Busy), RecoveryErrorClass::Capacity);
         let (_, health) = service.status(false);
-        assert_eq!(health.check.status, BackupStatus::Failed);
+        assert_eq!(health.check.status, BackupHealthStatus::Failed);
         assert!(health.check.degraded);
         service.record(Ok(()), RecoveryErrorClass::Backup);
         let (_, health) = service.status(false);
@@ -2382,7 +2404,7 @@ mod tests {
     fn failed_resume_keeps_recovery_degraded_after_other_backups_succeed() {
         let service = BackupService::new(
             None,
-            Policy::default(),
+            with_backups(),
             MIB,
             MIB,
             DEFAULT_FULL_VERIFY,
@@ -2390,15 +2412,68 @@ mod tests {
         );
         service.record(Ok(()), RecoveryErrorClass::Backup);
         let (_, health) = service.status(true);
-        assert_eq!(health.check.status, BackupStatus::Failed);
+        assert_eq!(health.check.status, BackupHealthStatus::Failed);
         assert!(health.check.degraded);
         assert_eq!(
             health.check.last_error_class,
             Some(RecoveryErrorClass::Node)
         );
         let (_, recovered) = service.status(false);
-        assert_eq!(recovered.check.status, BackupStatus::Complete);
+        assert_eq!(recovered.check.status, BackupHealthStatus::Complete);
         assert!(!recovered.check.degraded);
+    }
+
+    /// A server that makes a backup of every sandbox that stops.
+    pub(super) fn with_backups() -> Policy {
+        Policy {
+            on_stop: true,
+            ..Policy::default()
+        }
+    }
+
+    #[test]
+    fn without_automatic_backups_the_health_is_off_until_something_fails() {
+        for policy in [Policy::default(), with_backups()] {
+            let off = !policy.captures_enabled();
+            let service = BackupService::new(
+                None,
+                policy,
+                MIB,
+                MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            let check = || {
+                let check = service.status(false).1.check;
+                assert_eq!(check.degraded, check.status == BackupHealthStatus::Failed);
+                check
+            };
+            let healthy = |status| if off { BackupHealthStatus::Off } else { status };
+            assert_eq!(check().status, healthy(BackupHealthStatus::Pending));
+
+            // A backup or restore that somebody asked for.
+            service.record(Ok(()), RecoveryErrorClass::Backup);
+            assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
+            assert!(check().last_success_at_ms.is_some());
+            service.record(Err(BackupError::Corrupt), RecoveryErrorClass::Backup);
+            assert_eq!(check().status, BackupHealthStatus::Failed);
+            assert_eq!(check().last_error_class, Some(RecoveryErrorClass::Backup));
+            service.record(Ok(()), RecoveryErrorClass::Backup);
+            assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
+
+            // A copy of a sleeping sandbox.
+            service.record_sleep_storage(Err(BackupError::Unavailable));
+            service.record(Ok(()), RecoveryErrorClass::Backup);
+            assert_eq!(check().status, BackupHealthStatus::Failed);
+            service.record_sleep_storage(Ok(()));
+            assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
+            // It woke, or its own files are damaged. The storage is fine.
+            service.record_sleep_storage(Err(BackupError::Busy));
+            service.record_sleep_storage(Err(BackupError::Capture));
+            assert_eq!(check().status, healthy(BackupHealthStatus::Complete));
+        }
+        let wire = serde_json::to_value(BackupHealthStatus::Off).unwrap();
+        assert_eq!(wire, "off");
     }
 
     pub(super) fn manifest() -> Manifest {
