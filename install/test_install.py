@@ -78,7 +78,9 @@ as_builder() { if [[ "$1" == curl ]]; then echo sums >"$build/SHA256SUMS"; else 
                 r'jq -n .* > "\$stage/tokens.json"',
                 # $profile_dir is inside $stage. The installer publishes its files durably.
                 r'cp -- "\$stage/runtime/profiles/"\*\.json "\$profile_dir/"',
-                r'\x27 "\$stage/runtime/profiles/agent\.json" > "\$profile_dir/agent\.json"',
+                r'jq \x27.* "\$stage/runtime/profiles/agent\.json" > "\$profile_dir/agent\.json"',
+                r'\x27 "\$profile_dir/agent\.json" > "\$stage/agent\.json"',
+                r'mv -- "\$stage/agent\.json" "\$profile_dir/agent\.json"',
             ],
             "deploy/terraform/aws/host/aws-cli.sh": [],
             "deploy/terraform/aws/host/enroll.sh": [
