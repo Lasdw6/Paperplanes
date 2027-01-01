@@ -211,8 +211,11 @@ impl BackupService {
         (finals.waiting.len() as u32, finals.lost.len() as u32)
     }
 
+    /// Only what is recorded on disk. Damaged records of kept disks are shown as lost too,
+    /// but nobody knows yet how those backups ended.
     pub(super) fn lost_final(&self, id: Uuid) -> bool {
-        self.finals().lost.contains_key(&id)
+        self.lost_dir()
+            .is_some_and(|dir| dir.join(id.to_string()).exists())
     }
 
     pub(super) fn keeps_final(&self, id: Uuid) -> bool {
