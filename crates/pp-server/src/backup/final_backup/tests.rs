@@ -186,11 +186,28 @@ impl Server {
         .await
     }
 
+    /// As the command on the server does it.
     async fn final_backups(&self, give_up: Option<GiveUp>) -> FinalBackups {
-        match self.call(Request::FinalBackups { give_up }).await {
+        self.final_backups_of(None, give_up).await
+    }
+
+    async fn final_backups_of(
+        &self,
+        account: Option<&str>,
+        give_up: Option<GiveUp>,
+    ) -> FinalBackups {
+        let account = account.map(str::to_owned);
+        match self.call(Request::FinalBackups { account, give_up }).await {
             Reply::FinalBackups(finals) => finals,
             reply => panic!("{reply:?}"),
         }
+    }
+
+    /// The only kept backup, with its disk.
+    fn kept(&self) -> Kept {
+        let names = records(&self.service.finals_dir().unwrap()).unwrap();
+        assert_eq!(names.len(), 1);
+        self.service.load_final(&names[0]).unwrap()
     }
 
     async fn call(&self, request: Request) -> Reply {
@@ -564,15 +581,22 @@ async fn waiting_backups_can_be_given_up_and_are_shown_as_lost() {
     let seen = server.final_backups(None).await;
     assert_eq!((seen.waiting, seen.given_up), (3, 0));
     assert_eq!(seen.sandbox_ids, ids);
-    let unknown = GiveUp::Sandbox(Uuid::new_v4());
+    assert!(seen.lost_sandbox_ids.is_empty());
+    let unknown = GiveUp::Sandboxes(vec![Uuid::new_v4()]);
     assert_eq!(server.final_backups(Some(unknown)).await, seen);
 
-    let one = server.final_backups(Some(GiveUp::Sandbox(ids[1]))).await;
+    let second = GiveUp::Sandboxes(vec![ids[1]]);
+    let one = server.final_backups(Some(second.clone())).await;
     assert_eq!((one.waiting, one.given_up), (2, 1));
     assert_eq!(one.sandbox_ids, [ids[0], ids[2]]);
+    assert_eq!(one.lost_sandbox_ids, [ids[1]]);
     assert_eq!(server.files(), 4);
+    // The same request again changes nothing.
+    let again = server.final_backups(Some(second)).await;
+    assert_eq!((again.waiting, again.given_up), (2, 0));
     server.restart();
     assert_eq!(server.counts(), (2, 1));
+    assert_eq!(server.final_backups(None).await, again);
     let lost = |server: &Server| -> Vec<_> {
         let jobs = server.service.jobs();
         let lost = jobs
@@ -628,10 +652,10 @@ async fn a_backup_that_is_stored_after_all_is_not_shown_as_lost() {
     server.bucket.lock().unwrap().gone_after = Some((0, false));
     server.delete().await;
     server.try_again().await;
-    let id = server.service.jobs()[0].id;
+    let kept = server.kept();
     server.final_backups(Some(GiveUp::All)).await;
     assert_eq!(server.counts(), (0, 1));
-    server.service.final_backup_ended(id, Ok(()), false);
+    server.service.final_backup_ended(&kept, Ok(()));
     assert_eq!(server.counts(), (0, 0));
     assert_eq!(
         fs::read_dir(server.service.lost_dir().unwrap())
@@ -639,6 +663,246 @@ async fn a_backup_that_is_stored_after_all_is_not_shown_as_lost() {
             .count(),
         0
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_ends_while_it_is_given_up_has_one_outcome() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let (service, kept) = (Arc::clone(&server.service), Arc::new(server.kept()));
+    let (began, begun) = std::sync::mpsc::channel();
+    *server.service.before_loss.lock().unwrap() = Some(Box::new(move |_| {
+        let (service, kept, began) = (Arc::clone(&service), Arc::clone(&kept), began.clone());
+        thread::spawn(move || {
+            service.final_backup_ended(&kept, Ok(()));
+            began.send(()).unwrap();
+        });
+        // Time enough to end now, if nothing holds it back.
+        thread::sleep(Duration::from_millis(500));
+    }));
+    server.final_backups(Some(GiveUp::All)).await;
+    tokio::task::spawn_blocking(move || begun.recv().unwrap())
+        .await
+        .unwrap();
+    *server.service.before_loss.lock().unwrap() = None;
+    for _ in 0..2 {
+        assert_eq!(server.counts(), (0, 0));
+        assert!(server.service.jobs().is_empty());
+        assert_eq!(server.files(), 0);
+        server.restart();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_that_was_given_up_is_lost_only_if_the_storage_does_not_have_it() {
+    let server = Server::new().await;
+    server.bucket.lock().unwrap().writes.clear();
+    server.delete().await;
+    server.try_again().await;
+    let steps = server.bucket.lock().unwrap().writes.len();
+    let mut cases = tokio::task::JoinSet::new();
+    for step in 0..steps {
+        cases.spawn(given_up_after_write(step, false));
+        cases.spawn(given_up_after_write(step, true));
+    }
+    let outcomes = cases.join_all().await;
+    assert!(
+        outcomes.contains(&0) && outcomes.contains(&1),
+        "{outcomes:?}"
+    );
+}
+
+/// Returns how many backups the storage has in the end.
+async fn given_up_after_write(step: usize, restart: bool) -> usize {
+    let mut server = Server::new().await;
+    // The storage took this write, but its answer never came.
+    server.bucket.lock().unwrap().gone_after = Some((step, true));
+    server.delete().await;
+    server.try_again().await;
+    let sandbox = GiveUp::Sandboxes(vec![server.source.id]);
+    server.final_backups(Some(sandbox)).await;
+    if restart {
+        server.restart();
+    }
+    server.bucket.lock().unwrap().come_back();
+    server.try_again().await;
+    let stored = server.stored().await.len();
+    assert!(stored <= 1);
+    assert_eq!(server.counts(), (0, 1 - stored as u32), "{step} {restart}");
+    assert_eq!(server.files(), 0);
+    stored
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_never_uploads_what_was_given_up() {
+    let mut cases = tokio::task::JoinSet::new();
+    for (old, renamed) in [(false, false), (false, true), (true, false), (true, true)] {
+        cases.spawn(restart_after_giving_up(old, renamed));
+    }
+    cases.join_all().await;
+}
+
+async fn restart_after_giving_up(old: bool, renamed: bool) {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let mut kept = server.kept();
+    let disk = fs::read(&kept.disk).unwrap();
+    server.final_backups(Some(GiveUp::All)).await;
+    assert_eq!(server.files(), 0);
+
+    // The process stopped after it had recorded the loss, before it removed the files.
+    // In the second case it had stopped during `rename_final` before.
+    fs::write(&kept.disk, disk).unwrap();
+    if renamed {
+        kept.manifest.id = Uuid::new_v4();
+    }
+    let dir = server.service.finals_dir().unwrap();
+    write_record(&dir, &kept.manifest.id.to_string(), &kept).unwrap();
+    let lost_dir = server.service.lost_dir().unwrap();
+    if old {
+        let record = lost_dir.join(&records(&lost_dir).unwrap()[0]);
+        let mut lost: Lost = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        lost.at_ms -= SHOW_LOST_MS;
+        fs::write(&record, serde_json::to_vec(&lost).unwrap()).unwrap();
+    }
+    server.bucket.lock().unwrap().come_back();
+    for _ in 0..2 {
+        server.restart();
+        server.try_again().await;
+        let at = format!("{old} {renamed}");
+        assert_eq!(server.counts(), (0, u32::from(!old)), "{at}");
+        assert!(server.stored().await.is_empty(), "{at}");
+        assert_eq!(server.files(), 0, "{at}");
+        assert_eq!(records(&lost_dir).unwrap().len(), usize::from(!old));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_cannot_be_removed_is_tried_again_and_never_uploaded() {
+    for restart in [false, true] {
+        let mut server = Server::new().await;
+        server.bucket.lock().unwrap().gone_after = Some((0, false));
+        server.delete().await;
+        server.try_again().await;
+        let disk = server.kept().disk;
+        // The system refuses to remove this as a file.
+        fs::remove_file(&disk).unwrap();
+        fs::create_dir(&disk).unwrap();
+        let sandbox = GiveUp::Sandboxes(vec![server.source.id]);
+        let seen = server.final_backups(Some(sandbox)).await;
+        assert_eq!((seen.waiting, seen.given_up), (0, 1));
+        server.bucket.lock().unwrap().come_back();
+        if restart {
+            server.restart();
+        }
+        server.try_again().await;
+        assert_eq!(server.counts(), (0, 1));
+        assert_eq!(server.files(), 2);
+        fs::remove_dir(&disk).unwrap();
+        fs::write(&disk, block(7)).unwrap();
+        server.try_again().await;
+        assert_eq!(server.files(), 0);
+        assert!(server.stored().await.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_given_up_if_that_cannot_be_recorded() {
+    let server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let lost = server.service.lost_dir().unwrap();
+    fs::write(&lost, "").unwrap();
+    let request = Request::FinalBackups {
+        account: None,
+        give_up: Some(GiveUp::All),
+    };
+    let reply = server.call(request).await;
+    assert!(
+        matches!(reply, Reply::Error(BackupError::Capture)),
+        "{reply:?}"
+    );
+    assert_eq!(server.counts(), (1, 0));
+    assert_eq!(server.files(), 2);
+    server.bucket.lock().unwrap().come_back();
+    server.try_again().await;
+    assert_eq!(server.stored().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_neither_gets_nor_sees_a_last_backup() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    server.bucket.lock().unwrap().come_back();
+    let other = "another-account";
+    let own = server.store.clone();
+    server.store = own.clone().for_account(other);
+    server.restart();
+    server.bucket.lock().unwrap().writes.clear();
+    server.try_again().await;
+    assert!(server.bucket.lock().unwrap().writes.is_empty());
+    assert_eq!(server.files(), 2);
+    // It stays visible on the server.
+    assert_eq!(server.counts(), (1, 0));
+    assert!(server.service.status(false).1.check.degraded);
+
+    let sandbox = server.source.id;
+    for give_up in [None, Some(GiveUp::Sandboxes(vec![sandbox]))] {
+        let seen = server.final_backups_of(Some(other), give_up).await;
+        assert_eq!(seen, FinalBackups::default());
+    }
+    for account in [None, Some(ACCOUNT)] {
+        let seen = server.final_backups_of(account, None).await;
+        assert_eq!(seen.sandbox_ids, [sandbox]);
+    }
+    assert_eq!(server.files(), 2);
+
+    server.store = own;
+    server.restart();
+    server.try_again().await;
+    assert_eq!(server.counts(), (0, 0));
+    assert_eq!(server.stored().await.len(), 1);
+
+    // The same for lost ones.
+    *server.vmm.disk.lock().unwrap() = None;
+    server.capture().await;
+    for (account, lost) in [(None, 1), (Some(ACCOUNT), 1), (Some(other), 0)] {
+        let seen = server.final_backups_of(account, None).await;
+        assert_eq!(seen.lost_sandbox_ids, vec![sandbox; lost]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_that_ends_during_an_upload_does_not_cost_a_day() {
+    let mut server = Server::new().await;
+    // The first block of a larger disk.
+    let mut first = block(7);
+    first.resize(CHUNK as usize, 0);
+    server.store.lose_cleanup_of(&first, &server.bucket).await;
+    let mut slow = new_service(&server.store, 16 * MIB, DEFAULT_FULL_VERIFY);
+    slow.checks_dir = Some(server.dir.path().join("backup-checks"));
+    server.service = Arc::new(slow);
+    server.bucket.lock().unwrap().storage_date = HALF_AN_HOUR_LATER;
+    server.service.poll_coordination().await;
+    assert_eq!(server.service.unfinished_cleanups().unwrap().0, 1);
+    server.vmm.size.store(8, Ordering::Release);
+    server.delete().await;
+    while server.keys("chunks").len() < 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    server.bucket.lock().unwrap().storage_date = A_DAY_LATER;
+    server.service.poll_coordination().await;
+    assert_eq!(server.service.unfinished_cleanups(), Some((0, None)));
+    assert!(server.keys("manifests").is_empty());
+    server.all_stored().await;
+    assert_eq!(server.keys("manifests").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -749,12 +1013,17 @@ fn kept_disks_can_be_removed_after_backups_were_turned_off() {
         free_mib: AtomicU64::new(0),
     };
     for (give_up, expected) in [(None, (2, 0)), (Some(GiveUp::All), (0, 2)), (None, (0, 0))] {
-        let Reply::FinalBackups(seen) = final_disks_without_backups(&vmm, give_up) else {
+        // Nobody knows whose they are.
+        let asked = final_disks_without_backups(&vmm, Some(ACCOUNT), give_up.as_ref());
+        assert!(matches!(asked, Reply::Error(BackupError::Disabled)));
+        let Reply::FinalBackups(seen) = final_disks_without_backups(&vmm, None, give_up.as_ref())
+        else {
             panic!("no answer");
         };
         assert_eq!((seen.waiting, seen.given_up), expected);
     }
-    let one = final_disks_without_backups(&vmm, Some(GiveUp::Sandbox(Uuid::nil())));
+    let one = GiveUp::Sandboxes(vec![Uuid::nil()]);
+    let one = final_disks_without_backups(&vmm, None, Some(&one));
     assert!(matches!(one, Reply::Error(BackupError::Disabled)));
     assert!(dir.path().join("other").exists());
 }

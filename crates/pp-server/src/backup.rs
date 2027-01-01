@@ -264,8 +264,11 @@ pub(crate) enum Request {
     CopySleep(Box<CopySleep>),
     /// Tells the storage which copies are not needed, because the sandbox ran again.
     SettleSleepCopies,
-    /// Shows the last backups of deleted sandboxes that are not stored yet.
+    /// Shows the last backups of deleted sandboxes that are not stored yet, or lost.
     FinalBackups {
+        /// Only those of this account. Without one, all that this server has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         give_up: Option<GiveUp>,
     },
@@ -291,11 +294,12 @@ pub(crate) enum Request {
 }
 
 /// Last backups that nobody wants to wait for any longer.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GiveUp {
+    /// Also what nobody can read any more. Only for somebody on the server itself.
     All,
-    Sandbox(Uuid),
+    Sandboxes(Vec<Uuid>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -372,9 +376,8 @@ pub(crate) enum BackupSelfTestFailure {
     Timeout,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(test, derive(Clone))]
 struct Manifest {
     version: u32,
     id: Uuid,
@@ -390,9 +393,8 @@ struct Manifest {
     uploaded_bytes: u64,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(test, derive(Clone))]
 struct Chunk {
     index: u64,
     sha256: String,
@@ -552,8 +554,11 @@ pub struct BackupService {
     coordination_stale_seconds: NonZeroU32,
     stopping: AtomicBool,
     finals: Mutex<final_backup::Finals>,
-    /// Held for writing while kept disks are given up, so that no record comes back.
+    /// Held for writing while it is decided how a last backup ended, so that there is only
+    /// one answer and no record comes back.
     final_files: RwLock<()>,
+    #[cfg(test)]
+    before_loss: Mutex<Option<final_backup::BeforeLoss>>,
     /// Held by the thread that uploads final backups.
     final_worker: Mutex<()>,
     final_upload: Mutex<()>,
@@ -561,9 +566,14 @@ pub struct BackupService {
     next_proof: Mutex<Option<Instant>>,
 }
 
-/// Backups were turned off while last backups waited. Only their disks can be counted then.
-pub(crate) fn final_disks_without_backups(vmm: &dyn Vmm, give_up: Option<GiveUp>) -> Reply {
-    if let Some(GiveUp::Sandbox(_)) = give_up {
+/// Backups were turned off while last backups waited. Only their disks can be counted then,
+/// and nobody knows whose they are.
+pub(crate) fn final_disks_without_backups(
+    vmm: &dyn Vmm,
+    account: Option<&str>,
+    give_up: Option<&GiveUp>,
+) -> Reply {
+    if account.is_some() || matches!(give_up, Some(GiveUp::Sandboxes(_))) {
         return Reply::Error(BackupError::Disabled);
     }
     let discard = give_up.is_some();
@@ -580,6 +590,7 @@ pub(crate) fn final_disks_without_backups(vmm: &dyn Vmm, give_up: Option<GiveUp>
                 waiting,
                 given_up,
                 sandbox_ids: Vec::new(),
+                lost_sandbox_ids: Vec::new(),
             })
         }
         Err(error) => {
@@ -735,6 +746,8 @@ impl BackupService {
             stopping: AtomicBool::new(false),
             finals: Mutex::default(),
             final_files: RwLock::default(),
+            #[cfg(test)]
+            before_loss: Mutex::default(),
             final_worker: Mutex::default(),
             final_upload: Mutex::default(),
             next_proof: Mutex::default(),
@@ -1020,8 +1033,8 @@ impl BackupService {
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),
-            Request::FinalBackups { give_up } => self
-                .list_final_backups(vmm, give_up)
+            Request::FinalBackups { account, give_up } => self
+                .list_final_backups(vmm, account.as_deref(), give_up.as_ref())
                 .map(Reply::FinalBackups),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)

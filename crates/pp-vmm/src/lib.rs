@@ -538,6 +538,9 @@ pub fn final_disks_in(snapshots: &std::path::Path, discard: bool) -> std::io::Re
         }
         count += 1;
     }
+    if discard {
+        std::fs::File::open(snapshots)?.sync_all()?;
+    }
     Ok(count)
 }
 

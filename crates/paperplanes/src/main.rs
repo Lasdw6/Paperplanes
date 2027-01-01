@@ -678,18 +678,25 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             let give_up = give_up
                 .map(|which| match which.as_str() {
                     "all" => Ok(pp_server::GiveUp::All),
-                    id => id.parse().map(pp_server::GiveUp::Sandbox),
+                    id => id.parse().map(|id| pp_server::GiveUp::Sandboxes(vec![id])),
                 })
                 .transpose()?;
             let node =
                 NodeClient::new(node_socket, node_uid, fs::read_to_string(node_token_file)?)?;
+            let gives_up = give_up.is_some();
             let finals = tokio::task::spawn_blocking(move || node.final_backups(give_up)).await??;
-            if give_up.is_some() {
+            if gives_up {
                 println!("{} last backups given up", finals.given_up);
             }
             println!("{} last backups not stored yet", finals.waiting);
             for id in finals.sandbox_ids {
                 println!("{id}");
+            }
+            if !finals.lost_sandbox_ids.is_empty() {
+                println!("The last backups of these sandboxes were lost in the last 7 days:");
+                for id in finals.lost_sandbox_ids {
+                    println!("{id}");
+                }
             }
         }
         Command::BackupMarkDeleted {

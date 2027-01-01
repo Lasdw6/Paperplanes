@@ -440,13 +440,16 @@ impl NodeClient {
         self.call_with_timeout(request, timeout)
     }
 
-    /// Shows the last backups of deleted sandboxes that are not stored yet, after those in
-    /// `give_up` were recorded as lost.
+    /// Shows all last backups of deleted sandboxes that are not stored yet or lost, after
+    /// those in `give_up` were recorded as lost.
     pub fn final_backups(
         &self,
         give_up: Option<backup::GiveUp>,
     ) -> Result<pp_api::FinalBackups, VmmError> {
-        let request = backup::Request::FinalBackups { give_up };
+        let request = backup::Request::FinalBackups {
+            account: None,
+            give_up,
+        };
         match self.call(NodeRequest::Backup { request })? {
             NodeReply::Backup(backup::Reply::FinalBackups(finals)) => Ok(finals),
             NodeReply::Backup(backup::Reply::Error(error)) => {
@@ -1205,8 +1208,9 @@ async fn handle_node(
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
-                None if let backup::Request::FinalBackups { give_up } = request => {
-                    backup::final_disks_without_backups(vmm, give_up)
+                None if let backup::Request::FinalBackups { account, give_up } = &request => {
+                    let account = account.as_deref();
+                    backup::final_disks_without_backups(vmm, account, give_up.as_ref())
                 }
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
