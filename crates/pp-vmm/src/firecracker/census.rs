@@ -69,7 +69,9 @@ fn scan_volume(volume: &Path, binary: &OsStr, found: &mut Found) -> io::Result<(
 
 fn scan_snapshots(directory: &Path, found: &mut Found) -> io::Result<()> {
     for (name, _) in entries(directory)? {
-        let reason = if name.starts_with(backup::STAGING_PREFIX) {
+        let reason = if name.starts_with(backup::STAGING_PREFIX)
+            || name.starts_with(crate::FINAL_DISK_PREFIX)
+        {
             BlockReason::BackupUnfinished
         } else if is_uuid(&name) {
             BlockReason::LocalDisk
@@ -268,8 +270,8 @@ mod tests {
         let snapshots =
             |names: &[&str]| reasons(|path, found| scan_snapshots(path, found).unwrap(), names);
         assert_eq!(
-            snapshots(&[ID, ".state-backup-abc", "other"]),
-            [(LocalDisk, 1), (BackupUnfinished, 1), (Unclassified, 1)]
+            snapshots(&[ID, ".state-backup-abc", &format!("final-{ID}"), "other"]),
+            [(LocalDisk, 1), (BackupUnfinished, 2), (Unclassified, 1)]
         );
     }
 

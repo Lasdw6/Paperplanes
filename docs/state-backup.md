@@ -158,10 +158,45 @@ through completion and check the sandbox inventory if a response is lost.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
-| Customer delete | The final backup is best effort. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
+| Customer delete | The delete does not wait for the upload. The server copies the disk first and keeps that copy until the backup is stored, also over a restart. It tries again after 1 to 10 minutes, or when an unfinished cleanup that the backup waits for has ended. Backups and restores of other sandboxes go first. Backup health shows these as <code>final_backups_waiting</code>. If the disk cannot be copied, or if that would leave less room than one more sandbox with a 4 GiB disk needs, the delete goes on without a backup. The list of backups then shows a failed one, and backup health counts it in <code>final_backups_lost</code> for seven days. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
 | Hosted stop, lease or lifetime expiry | The node stops the VM on time. The runtime keeps undecided disks until the first sweep that can read backup policy. If stop backups are off at that sweep, nothing is owed. An already recorded final backup stays owed until upload is confirmed. A busy worker can be retried on the next sweep. A failed or unconfirmed attempt increases the retry delay up to five minutes. Success or a policy change resets the delay. |
 | Failed create | Cleans up the unpublished sandbox. No final backup is required. |
 | Drain and upgrade | Retains admission fences. During the cutover hold, an expired sleeper stays parked and automatic disk cleanup waits. The runtime records the undecided disk for the sweep after the hold. |
+
+### Last backups that are not stored yet
+
+If the backup storage cannot be reached, the disks of deleted sandboxes stay on the
+server. A server is not empty while it has some, so it cannot be given back. They
+are listed as <code>final_backup_waiting</code>, with their number. To see them on the
+server, run:
+
+```bash
+sudo paperplanes final-backups
+```
+
+Fix the access to the storage, and the server stores them by itself. If nobody needs
+them any more, give up one or all of them:
+
+```bash
+sudo paperplanes final-backups --give-up SANDBOX_ID
+sudo paperplanes final-backups --give-up all
+```
+
+**This deletes the last state of those sandboxes for good.** They are then shown as
+failed with <code>given_up</code> and counted in <code>final_backups_lost</code>. Backups
+that were stored before stay. If backups are turned off on the server, only
+<code>all</code> works and the loss is written to the log only.
+
+The command also names the sandboxes whose last backup was lost or given up in the last
+seven days.
+
+<code>POST /hosted/v1/final-backups</code> on the local management API, with
+<code>account_id</code> and <code>host_id</code>, only shows what belongs to them:
+<code>waiting</code>, <code>sandbox_ids</code> and <code>lost_sandbox_ids</code>. It needs
+backups to be on.
+
+If the account of the backup storage has changed, a last backup of the old account is not
+uploaded. Its disk stays on the server, and the command still shows it.
 
 After an upgrade, hosts with automatic disk release enabled continue to
 process their existing retained disks. With disk release off, recorded
@@ -195,7 +230,8 @@ and snapshot detail reports <code>checked_at_ms</code> separately from
 S3. After a restart or loss of the private reflink, the node compares the
 captured contents against the committed chunk digests. A missing check
 record or an unavailable manifest takes the normal export path. Explicit
-capture requests still publish a new snapshot ID.
+capture requests and the last backup of a deleted sandbox still publish a
+new snapshot ID.
 
 The periodic scheduler selects running disks and standalone paused disks
 that still need a check after pausing. Pausing records the pending check
@@ -416,7 +452,7 @@ to remove it:
 | Copy | Cleanup |
 | --- | --- |
 | The sandbox ran again, or has a finished copy of a later sleep | Removed at the next run |
-| <code>released.json</code> without <code>claim.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
+| <code>released.json</code> without both <code>claim.json</code> and <code>used.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
 | The sandbox was deleted | Removed at the next run |
 | The sandbox expired | Memory is removed at the next run, the record after the retention period |
 | No <code>record.json</code>, and nothing was added for 24 hours | Removed. A server gives up a copy after six hours and starts a new one |
@@ -514,6 +550,35 @@ signed receipt. Keep a stopped host stopped through clearance. S3 does
 not guarantee that an unacknowledged PUT or DELETE has settled within
 15 minutes. The wait is an operational precaution.
 
+The last deletes of a cleanup can still arrive after its registration was
+cleared. Cleanup therefore lists the files of each batch in
+<code>coordination.json</code> before it deletes them, and the list stays if the
+cleanup did not finish. Until it is gone, a backup that needs a disk block on it
+fails with <code>unfinished_cleanup</code> and is tried again on schedule. All
+other backups and every restore go on. Backup health shows the number of such
+cleanups as <code>unfinished_cleanups</code>.
+
+Nobody has to clear any of this by hand. Every delete is signed with the time at
+which S3 answered just before the cleanup took its lock, and S3 refuses a request that
+was signed more than 15 minutes ago. Every server checks this once a minute by reading
+<code>coordination.json</code> with the same old signing time. Only if S3 refuses that as
+too old does the server do the following:
+
+- It clears the registration of a cleanup that took its lock more than 30 minutes
+  ago. A cleanup never holds its lock for longer than 10 minutes, and one that was
+  paused can no longer delete anything.
+- It removes a list after 24 hours. Backup health shows that time as
+  <code>deletes_settle_at_ms</code>.
+
+If a cleanup stops in the middle, backups therefore wait for 30 minutes at most, and
+those that need one of its blocks for about a day. With eight lists, cleanup
+stops with <code>too_many_unfinished_cleanups</code> until the first of them can go.
+
+Amazon S3 documents the limit of 15 minutes. If another S3-compatible store accepts
+old requests, the registration and the lists stay and the server log says so. The
+registration of an older version, which did not list its files, also stays. Clear
+such a registration as described above.
+
 Install the raw 32-byte Ed25519 public key in the root-owned regular file
 <code>/etc/paperplanes/backup-fence.pub</code> with no group or world write
 permission. Supply the original JSON and its raw 64-byte detached signature.
@@ -549,14 +614,11 @@ For a terminated instance use <code>{"kind":"terminated"}</code>.
 Clearing is conditional on the current registration and removes only the
 named holder. If the registration belongs to a node process that is
 still running, restart that node first. Then use the exact local exit
-proof for the previous process, or a signed receipt if its boot ended. For entries without trustworthy ownership, stop all nodes
-and maintenance processes using the prefix. After observing them stopped,
-wait at least 15 minutes before removing the current
-<code>coordination.json</code> object with the maintenance credential.
-Keep <code>maintenance/cleanup-policy.json</code> and
-<code>maintenance/cleanup-started</code> in place. They preserve the
-approved retention policy and evidence of earlier cleanup when
-coordination is recovered. Restart the nodes after clearing the record.
+proof for the previous process, or a signed receipt if its boot ended.
+
+Do not delete <code>coordination.json</code>. It also holds the lists of files that
+unfinished cleanups may still delete. For an entry without trustworthy ownership,
+contact Paperplanes.
 
 GC removes current objects. On a versioned bucket, space is freed only
 when the bucket lifecycle policy expires the noncurrent versions.

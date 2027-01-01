@@ -27,7 +27,7 @@ mod sleep_copies;
 
 const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;
-const BATCH_OBJECTS: usize = 128;
+pub(super) const BATCH_OBJECTS: usize = 128;
 const DELETE_CONCURRENCY: usize = 8;
 const PROOF_FIELD: &str = "cleanup_retirement_proofs";
 const PROOF_LIMIT: usize = 8;
@@ -38,11 +38,13 @@ const FORCE_AFTER: usize = 3;
 use super::publication_history::Watermark;
 const LEGACY_POLICY_FIELD: &str = "last_cleanup_policy";
 const POLICY_KEY: &str = "maintenance/cleanup-policy.json";
-const CLEANUP_STARTED: &str = "maintenance/cleanup-started";
+pub(super) const CLEANUP_STARTED: &str = "maintenance/cleanup-started";
 const CHUNK_JOURNAL: &str = "maintenance/cleanup-chunks-v1.json";
 const CHUNK_JOURNAL_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_PREVIEW_OBJECTS: usize = 65_536;
 const MAX_PREVIEW_ORPHANS: usize = 8_192;
+/// S3 refuses deletes 15 minutes after the lock was taken.
+const LONGEST_LOCK: Duration = Duration::from_secs(10 * 60);
 const TRANSFER_WINDOW: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -183,6 +185,9 @@ pub enum CleanupStopReason {
     ConcurrentObjectChange,
     UnconfirmedLock,
     UnconfirmedDelete,
+    /// Eight interrupted cleanups may still delete something. Their deletes expire after
+    /// 24 hours, and then cleanup goes on.
+    TooManyUnfinishedCleanups,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1276,12 +1281,18 @@ impl S3 {
             );
             return result;
         };
+        let timing = CleanupTiming {
+            lock_limit: timing.lock_limit.min(LONGEST_LOCK),
+            ..timing
+        };
         let total_deadline = Instant::now() + timing.run_limit;
         let mut session: Option<CleanupSession> = None;
         let mut explained_chunks = HashMap::new();
         let key = format!("{}{COORDINATION}", self.prefix);
         let mut policy_committed = false;
         let mut started_recorded = false;
+        let mut started_before = false;
+        let mut ended_dead = false;
         let mut journal_committed = false;
         let mut blocked_since = None;
         let mut attempts = 0;
@@ -1302,6 +1313,19 @@ impl S3 {
                     }
                     Err(_) => break,
                 };
+            if !ended_dead && coordination.needs_proof_for_ms().is_some() {
+                ended_dead = true;
+                match timeout_at(total_deadline, self.end_dead_cleanups()).await {
+                    Ok(Ok(_)) => continue,
+                    _ => {
+                        result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        );
+                        return result;
+                    }
+                }
+            }
             if coordination.gc.is_some() {
                 let blocked = *blocked_since.get_or_insert_with(Instant::now);
                 let until = (blocked + timing.lock_limit).min(total_deadline);
@@ -1316,6 +1340,13 @@ impl S3 {
                 continue;
             }
             result.registrations = None;
+            if coordination.unfinished_cleanups() >= MAX_LISTS {
+                result.stop(
+                    CleanupStatus::Blocked,
+                    CleanupStopReason::TooManyUnfinishedCleanups,
+                );
+                return result;
+            }
             let previous = match timeout_at(
                 total_deadline,
                 self.observe_cleanup_policy(&coordination),
@@ -1481,9 +1512,40 @@ impl S3 {
                     && safety_stop.is_none()
                     && valid_retirement_claims(&preview, selection)
             });
+            let mut batch = Batch {
+                keys: selection
+                    .objects
+                    .iter()
+                    .take(BATCH_OBJECTS)
+                    .map(|entry| entry.object.key.clone())
+                    .collect(),
+                first: false,
+            };
+            // Nobody else can have started since, or the revision of the lock is new.
+            if !started_before {
+                let marker = format!("{}{CLEANUP_STARTED}", self.prefix);
+                match timeout_at(work_end, self.cleanup_object_exists(&marker)).await {
+                    Ok(Ok(exists)) => started_before = exists,
+                    _ => {
+                        result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        );
+                        return result;
+                    }
+                }
+                batch.first = !started_before;
+            }
             let acquired = timeout_at(
                 work_end,
-                self.acquire_with_deadline(true, None, Some(revision), certify, Some(window)),
+                self.acquire_with_deadline(
+                    true,
+                    None,
+                    Some(revision),
+                    certify,
+                    Some(window),
+                    Some(&batch),
+                ),
             )
             .await;
             let mut guard = match acquired {
@@ -1517,6 +1579,7 @@ impl S3 {
             attempts = 0;
             let mut saw_slowdown = false;
             let cleanup_id = guard.id;
+            let signature = signed_at(guard.signed_at_ms.expect("checked with the batch"));
             if let Some(reason) = safety_stop {
                 result.stop(CleanupStatus::SafetyStop, reason);
             } else {
@@ -1638,19 +1701,21 @@ impl S3 {
                     let step = first.object.delete_step();
                     let mut requests = JoinSet::new();
                     while requests.len() < DELETE_CONCURRENCY
-                        && selection
-                            .objects
-                            .front()
-                            .is_some_and(|entry| entry.object.delete_step() == step)
+                        && selection.objects.front().is_some_and(|entry| {
+                            entry.object.delete_step() == step
+                                && batch.keys.contains(&entry.object.key)
+                        })
                     {
                         let entry = selection.objects.pop_front().expect("checked queue");
                         let store = self.clone();
+                        let signature = signature.clone();
                         requests.spawn(async move {
                             let deleted = timeout_at(
                                 deadline,
                                 store.conditional_delete(
                                     &entry.object.key,
                                     Some(&entry.object.etag),
+                                    signature,
                                 ),
                             )
                             .await
@@ -1899,6 +1964,8 @@ impl Coordination {
         // recorded and checked against the storage clock.
         let lease_clock = self.storage_now_ms.unwrap_or(now);
         Registrations {
+            unfinished_cleanups: self.unfinished_cleanups(),
+            deletes_settle_at_ms: self.deletes_settle_at_ms(),
             unconfirmed_gc: self
                 .gc
                 .as_ref()
@@ -1945,7 +2012,7 @@ impl S3 {
         }
     }
 
-    async fn cleanup_object_exists(&self, key: &str) -> Result<bool, BackupError> {
+    pub(super) async fn cleanup_object_exists(&self, key: &str) -> Result<bool, BackupError> {
         match self
             .client
             .head_object()
@@ -2053,7 +2120,7 @@ impl Guard<'_> {
         Ok(())
     }
 
-    async fn save_chunk_journal(
+    pub(super) async fn save_chunk_journal(
         &mut self,
         entries: &HashMap<CleanupObject, CleanupReason>,
     ) -> Result<(), BackupError> {
@@ -2063,7 +2130,11 @@ impl Guard<'_> {
         }
         let key = format!("{}{CHUNK_JOURNAL}", self.store.prefix);
         if entries.is_empty() {
-            let result = self.store.conditional_delete(&key, etag.as_deref()).await;
+            let signature = self.signed_at_ms.map_or_else(single_attempt, signed_at);
+            let result = self
+                .store
+                .conditional_delete(&key, etag.as_deref(), signature)
+                .await;
             return self
                 .finish_mutation(result)?
                 .then_some(())
@@ -2094,7 +2165,7 @@ impl Guard<'_> {
     ) -> Result<bool, BackupError> {
         let result = self
             .store
-            .conditional_delete(&object.key, Some(&object.etag))
+            .conditional_delete(&object.key, Some(&object.etag), single_attempt())
             .await;
         self.finish_mutation(result)
     }

@@ -60,6 +60,29 @@ pub(in crate::firecracker) fn seed_archive(archive: &Path, id: Uuid) {
     fs::write(archive.join("disk"), DISK).unwrap();
 }
 
+#[test]
+fn free_disk_room_leaves_out_the_reserve_and_kept_disks_are_counted() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut driver = fixture_driver(directory.path());
+    fs::create_dir(&driver.jails).unwrap();
+    driver.limits.disk_reserve_mib = 0;
+    assert!(driver.has_free_disk(1).unwrap());
+    assert!(!driver.has_free_disk(u64::MAX).unwrap());
+    driver.limits.disk_reserve_mib = u64::MAX;
+    assert!(!driver.has_free_disk(1).unwrap());
+
+    fs::create_dir_all(&driver.snapshots).unwrap();
+    let kept = driver
+        .snapshots
+        .join(format!("{}1", crate::FINAL_DISK_PREFIX));
+    fs::write(&kept, "disk").unwrap();
+    assert_eq!(Vmm::final_disks(&driver, false).unwrap(), 1);
+    assert!(kept.exists());
+    assert_eq!(Vmm::final_disks(&driver, true).unwrap(), 1);
+    assert!(!kept.exists());
+    assert_eq!(Vmm::final_disks(&driver, false).unwrap(), 0);
+}
+
 pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
     fs::create_dir_all(path.join("retained")).unwrap();
     let disk_budget = DiskBudget {

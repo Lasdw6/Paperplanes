@@ -1137,9 +1137,14 @@ async fn minio_state_backup_round_trip_exact_key_cleaner_recovers_after_crash() 
         Err(MutationError::Denied)
     ));
     assert_eq!(
-        cleaner.conditional_delete(&control, None).await,
+        cleaner
+            .conditional_delete(&control, None, single_attempt())
+            .await,
         Err(MutationError::Denied)
     );
+    // Its rights are enough to find out that old deletes can no longer arrive.
+    let long_ago = cleaner.cleanup_now().await.unwrap() as u64 - 86_400_000;
+    assert!(cleaner.refuses_requests_signed_at(long_ago).await.unwrap());
 
     let policy = cleanup_policy(7, false);
     let first = placement(Uuid::new_v4(), 1);
@@ -2282,6 +2287,8 @@ async fn cleanup_delete_sends_the_approved_etag_and_honors_precondition_failure(
         unresolved_write: false,
         change: None,
         needs_inventory_rescan: false,
+        signed_at_ms: None,
+        pending_deletes: PendingDeletes::default(),
     };
     let mut approved = CleanupObject {
         key: "test/chunks/object".into(),
@@ -2336,6 +2343,8 @@ async fn cleanup_slowdown_is_refused_and_an_unclassified_503_is_unconfirmed() {
         unresolved_write: false,
         change: None,
         needs_inventory_rescan: false,
+        signed_at_ms: None,
+        pending_deletes: PendingDeletes::default(),
     };
     let mut approved = CleanupObject {
         key: "test/chunks/object".into(),

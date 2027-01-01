@@ -2382,6 +2382,15 @@ impl Vmm for Firecracker {
         })
     }
 
+    fn has_free_disk(&self, mib: u64) -> Result<bool, VmmError> {
+        let free = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, 0);
+        Ok(free.map_err(driver_error)? >= mib)
+    }
+
+    fn final_disks(&self, discard: bool) -> Result<u32, VmmError> {
+        crate::final_disks_in(&self.snapshots, discard).map_err(driver_error)
+    }
+
     fn retirement_census(&self) -> Result<pp_api::elastic::Blockers, VmmError> {
         self.retirement_census()
     }
