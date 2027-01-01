@@ -218,6 +218,8 @@ server is busy, the reply is a retryable 503.
 | --- | --- |
 | 409 `sandbox_in_use` | A command or other work kept the sandbox awake. Try again later. |
 | 409 `sleep_unavailable` | Sleep is off for this sandbox, or it has too much memory to save quickly enough. |
+| 409 `conflict` | The sandbox cannot wake here: a part of its disk is missing or damaged in the backup storage, or another server woke it. Trying again does not help. |
+| 503 `backup_unavailable` | The backup storage with the files of this sandbox did not answer. Nothing is lost. Try again later. |
 
 A command or upload that arrives during a sleep wins: it ends the sleep, or wakes
 the sandbox if the sleep was already done. On the standalone API, a repeated sleep
@@ -354,7 +356,9 @@ If the host has no internet capacity left when the node restarts, a waking
 internet sandbox stays fenced with its memory. Each wake retry rebuilds and
 checks its firewall policy before the uplink opens.
 
-Each sleep is backed up once when backups are on. If the disk of a hosted
+Each sleep is backed up once when backups are on, even without a schedule. If
+<code>PP_BACKUP_INTERVAL_SECONDS</code> is 0 and <code>PP_BACKUP_ON_PAUSE</code> and
+<code>PP_BACKUP_ON_STOP</code> are both false, no sleep is backed up. If the disk of a hosted
 sandbox has not changed, the check confirms its last backup again instead of
 uploading a new one.
 

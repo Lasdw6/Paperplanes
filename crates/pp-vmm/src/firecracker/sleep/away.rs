@@ -244,6 +244,8 @@ impl Return {
         checkpoint_test_fault("arrived_files");
         journal.away = None;
         journal.save(&self.vm.directory).map_err(driver_error)?;
+        #[cfg(test)]
+        checkpoint_test_fault("arrived_saved");
         self.vm
             .sleep_image_mib
             .store(journal.storage_mib(), Ordering::Release);
@@ -308,7 +310,6 @@ impl SleepReturn for Return {
             _ => None,
         };
         let drive = crate::firecracker::rootfs::writable_drive(self.layout.base_sha256.is_some());
-        let lost = arrived.is_none();
         self.commit(|journal| {
             // Until the journal is saved, the sandbox counts as away. A crash in between
             // downloads everything again with the same claim.
@@ -327,6 +328,9 @@ impl SleepReturn for Return {
                 });
                 journal.digests = Some(digests);
             } else {
+                // Here they still count as away. Later they could belong to a newer sleep.
+                discard_files(self.vm.root(), RemoveCheckpoint::Authorized)
+                    .map_err(driver_error)?;
                 journal.forget_memory();
             }
             for directory in [self.vm.root(), &self.vm.directory] {
@@ -335,11 +339,7 @@ impl SleepReturn for Return {
                     .map_err(driver_error)?;
             }
             Ok(())
-        })?;
-        if lost && let Err(error) = discard_files(self.vm.root(), RemoveCheckpoint::Authorized) {
-            tracing::warn!(sandbox = %self.vm.record.id, %error, "could not remove memory that is not used any more");
-        }
-        Ok(())
+        })
     }
 }
 
