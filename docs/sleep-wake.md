@@ -541,7 +541,11 @@ A hosted upgrade can carry a sleeping checkpoint when both runtimes
 verify the same checkpoint and the release preserves the guest protocol,
 kernel, Firecracker, and catalog formats. Start while the checkpoint and
 lease have time for the required storage checks. A near-expiry checkpoint
-or a sleep or wake in progress can delay or block cutover. Resolve an
+or a sleep or wake in progress can delay or block cutover. An upgrade checks
+at most 7 GiB of saved data: the full memory size of each sandbox that sleeps
+with its memory, and each of their images once. Above that it is refused before
+anything stops. Delete some of these sandboxes, or wake them and let them
+finish. Resolve an
 incompatible checkpoint while the runtime is online. If the host reboots
 during a held cutover, the executor rolls back to the previous runtime and
 the hosted wake path requires its usual after-reboot confirmation.

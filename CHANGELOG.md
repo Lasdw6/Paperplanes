@@ -42,6 +42,11 @@
   for retirement, with signed orders and receipts. A lease deadline can keep every
   sandbox within the time a server is meant to run. Off by default. See
   `docs/hosted-runtime.md`.
+- An install or upgrade on a running server no longer stops with "base image failed
+  validation" because the server starts a sandbox while the image is being checked. An
+  image with changed contents is still refused.
+- An upgrade that is refused because too much memory of sleeping sandboxes is saved now
+  says how much, what the limit is and what to do.
 
 ## v0.1.0-alpha.28
 

@@ -188,6 +188,19 @@ printf 'tampered' > "$image"
 touch -r "$2/saved" "$image"
 # Matching size and mtime cannot hide an in-place change.
 if validate_rootfs_base "$image" "$digest" "$stamp"; then exit 1; fi
+cp -p --remove-destination -- "$2/saved" "$image"
+# A node that starts a sandbox during the check adds a link to the image.
+sha256sum() { ln -- "$image" "$(mktemp -u -- "${image%/*}/link.XXXXXX")"; command sha256sum "$@"; }
+if verify_rootfs_base "$image" "$digest"; then exit 1; fi
+stamp="$(verify_rootfs_base "$image" "$digest" while-serving)"
+unset -f sha256sum
+# The stamp is out of date now, so the image is hashed again once the node has stopped.
+if (sha256sum() { return 1; }; validate_rootfs_base "$image" "$digest" "$stamp"); then exit 1; fi
+validate_rootfs_base "$image" "$digest" "$stamp"
+# A change of the contents during the check is still refused.
+sha256sum() { command sha256sum "$@"; chmod 0644 "$image"; printf 'tampered' > "$image"; chmod 0444 "$image"; }
+if verify_rootfs_base "$image" "$digest" while-serving; then exit 1; fi
+unset -f sha256sum
 rm -- "$image"
 ln -s -- "$2/saved" "$image"
 if validate_rootfs_base "$image" "$digest" "$stamp"; then exit 1; fi

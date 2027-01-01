@@ -554,7 +554,7 @@ if (( live_upgrade )); then
     if [[ ! -e "$base_image" && ! -L "$base_image" ]]; then
         upgrade_paths+=("$base_image")
     else
-        if ! verified_base="$(verify_rootfs_base "$base_image" "$base_digest")"; then
+        if ! verified_base="$(verify_rootfs_base "$base_image" "$base_digest" while-serving)"; then
             echo "The existing content-addressed base image failed validation." >&2
             exit 1
         fi

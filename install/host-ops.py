@@ -859,28 +859,34 @@ def supports_sleep_cutover(binary):
         return False
 
 
-def sleep_read_seconds(sleepers):
-    # Budget serial reads of memory, device state and base images at 32 MiB/s.
-    rate = 32 << 20
-    bytes_to_read = 0
+def sleep_read_bytes(sleepers):
+    # Saved memory of each sleeper, and each base image once.
+    memory = images = 0
     bases = set()
     for entry in sleepers.values():
-        bytes_to_read += entry["verify_bytes"]
+        memory += entry["verify_bytes"]
         evidence = entry.get("evidence")
         files = evidence.get("files", []) if isinstance(evidence, dict) else []
         if len(files) >= 8:
             base = files[7][0]
+            memory -= base["size"]
             identity = (base["dev"], base["inode"])
-            if identity in bases:
-                bytes_to_read -= base["size"]
+            if identity not in bases:
+                images += base["size"]
             bases.add(identity)
-    return (bytes_to_read + rate - 1) // rate
+    return memory, images
+
+
+def sleep_read_seconds(sleepers):
+    # Budget serial reads of memory, device state and base images at 32 MiB/s.
+    return -(-sum(sleep_read_bytes(sleepers)) // SLEEP_READ_RATE)
 
 
 # Leave ten minutes of the service's 30-minute TimeoutStartSec for the
 # catalog backup, migration rehearsal, service start and readiness probes.
 SLEEP_CHECK_BUDGET = 20 * 60
 SLEEP_CHECK_OVERHEAD = 64
+SLEEP_READ_RATE = 32 << 20
 MAX_DRAIN_PROBE_FAILURES = 3
 
 
@@ -899,9 +905,18 @@ def check_sleep_budget(sleepers, started, *, passes):
     # underway, its elapsed time already includes some of that work.
     required = SLEEP_CHECK_OVERHEAD // 2 + passes * sleep_check_timeout(sleepers)
     if SLEEP_CHECK_OVERHEAD + 4 * sleep_check_timeout(sleepers) > SLEEP_CHECK_BUDGET:
-        raise SleepCutoverBlocked(sleep_blocker(
-            {entry["sandbox_id"] for entry in sleepers.values()},
-            "checkpoint checks cannot fit within the host-operations service timeout", online=False))
+        memory, images = sleep_read_bytes(sleepers)
+        saved = sum(entry["verify_bytes"] > 0 for entry in sleepers.values())
+        limit = ((SLEEP_CHECK_BUDGET - SLEEP_CHECK_OVERHEAD) // 4 - 60) * SLEEP_READ_RATE
+
+        def gib(size):  # rounded up, so that a total just above the limit never looks equal to it
+            return f"{-(-size * 10 // (1 << 30)) / 10:.1f} GiB"
+
+        # Waking alone is not enough: an upgrade waits for running sandboxes.
+        raise SleepCutoverBlocked(
+            f"Too much saved data to check during an upgrade: {gib(memory + images)}, the limit is {gib(limit)}. "
+            f"Sleeping sandboxes with saved memory: {saved} ({gib(memory)}). Their images: {gib(images)}. "
+            "Delete some of these sandboxes, or wake them and let them finish. Then start the upgrade again.")
     excess = time.monotonic() - started + required - SLEEP_CHECK_BUDGET
     if excess > 0:
         raise SleepTickBudgetExhausted(excess)
