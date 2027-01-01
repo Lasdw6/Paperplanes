@@ -41,6 +41,8 @@
 - An install or upgrade on a running server no longer stops with "base image failed
   validation" because the server starts a sandbox while the image is being checked. An
   image with changed contents is still refused.
+- An upgrade that is refused because too much memory of sleeping sandboxes is saved now
+  says how much, what the limit is and what to do.
 
 ## v0.1.0-alpha.28
 
