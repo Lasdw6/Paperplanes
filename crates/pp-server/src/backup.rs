@@ -5,6 +5,7 @@ mod census;
 mod checks;
 mod extents;
 mod fence;
+mod final_backup;
 mod incremental;
 mod s3;
 // The wake from S3 uses the marks that nothing else writes.
@@ -16,8 +17,8 @@ use checks::{Checked, Publication};
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
 use incremental::{Base, Bases};
 use pp_api::{
-    BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, RecoveryCheck,
-    RecoveryErrorClass, Sandbox, StateSnapshot, StateSnapshots,
+    BackupCoordination, BackupError, BackupHealth, BackupSettings, BackupStatus, FinalBackups,
+    RecoveryCheck, RecoveryErrorClass, Sandbox, StateSnapshot, StateSnapshots,
 };
 use pp_profile::Guest;
 use pp_vmm::{CreateCheck, DiskLayout, Vmm, VmmError};
@@ -36,7 +37,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -73,6 +74,14 @@ pub(crate) struct Policy {
     /// Copy sleeping hosted sandboxes to the backup storage, with their memory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sleep_copies: bool,
+}
+
+impl Policy {
+    /// Retention is always set, so it does not say that the owner wants backups.
+    pub(crate) fn backs_up_sleepers(&self) -> bool {
+        self.retention_days.is_some()
+            && (self.schedule_seconds.is_some() || self.on_pause || self.on_stop)
+    }
 }
 
 struct Config {
@@ -252,6 +261,9 @@ pub(crate) enum Request {
         /// Remember this backup across a restart until it has ended.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remember: bool,
+        /// The sandbox is being deleted. Keep the copy of its disk until it is stored.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        last: bool,
     },
     StandaloneChecked {
         sandbox_id: Uuid,
@@ -260,6 +272,14 @@ pub(crate) enum Request {
     CopySleep(Box<CopySleep>),
     /// Tells the storage which copies are not needed, because the sandbox ran again.
     SettleSleepCopies,
+    /// Shows the last backups of deleted sandboxes that are not stored yet, or lost.
+    FinalBackups {
+        /// Only theirs. Without this, all that this server has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Owner>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        give_up: Option<GiveUp>,
+    },
     MarkDeleted {
         account: String,
         placement: Placement,
@@ -279,6 +299,22 @@ pub(crate) enum Request {
         #[serde(default)]
         hosted: Option<HostedSource>,
     },
+}
+
+/// Last backups that nobody wants to wait for any longer.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GiveUp {
+    /// Also what nobody can read any more. Only for somebody on the server itself.
+    All,
+    Sandboxes(Vec<Uuid>),
+}
+
+/// Whose last backup it is. A server without accounts has neither.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Owner {
+    pub account: Option<String>,
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -330,6 +366,7 @@ pub(crate) enum Reply {
     List(StateSnapshots),
     Checked(bool),
     SleepCopy(SleepCopied),
+    FinalBackups(FinalBackups),
     Deleted,
     CaptureBusy,
     Error(BackupError),
@@ -354,9 +391,8 @@ pub(crate) enum BackupSelfTestFailure {
     Timeout,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(test, derive(Clone))]
 struct Manifest {
     version: u32,
     id: Uuid,
@@ -372,9 +408,8 @@ struct Manifest {
     uploaded_bytes: u64,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(test, derive(Clone))]
 struct Chunk {
     index: u64,
     sha256: String,
@@ -445,6 +480,7 @@ struct CaptureOptions {
     sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
     remember: bool,
+    last: bool,
 }
 
 #[derive(Default)]
@@ -532,6 +568,51 @@ pub struct BackupService {
     recovery: Mutex<Recovery>,
     coordination_stale_seconds: NonZeroU32,
     stopping: AtomicBool,
+    finals: Mutex<final_backup::Finals>,
+    /// Held for writing while it is decided how a last backup ended, so that there is only
+    /// one answer and no record comes back.
+    final_files: RwLock<()>,
+    #[cfg(test)]
+    before_loss: Mutex<Option<final_backup::BeforeLoss>>,
+    /// Held by the thread that uploads final backups.
+    final_worker: Mutex<()>,
+    final_upload: Mutex<()>,
+    /// The storage accepts old requests, so there is nothing to ask before this.
+    next_proof: Mutex<Option<Instant>>,
+}
+
+/// Backups were turned off while last backups waited. Only their disks can be counted then,
+/// and nobody knows whose they are.
+pub(crate) fn final_disks_without_backups(
+    vmm: &dyn Vmm,
+    owner: Option<&Owner>,
+    give_up: Option<&GiveUp>,
+) -> Reply {
+    if owner.is_some() || matches!(give_up, Some(GiveUp::Sandboxes(_))) {
+        return Reply::Error(BackupError::Disabled);
+    }
+    let discard = give_up.is_some();
+    match vmm.final_disks(discard) {
+        Ok(count) => {
+            if discard && count > 0 {
+                tracing::error!(
+                    count,
+                    "final backups given up, and backups are off, so health cannot show it"
+                );
+            }
+            let (waiting, given_up) = if discard { (0, count) } else { (count, 0) };
+            Reply::FinalBackups(FinalBackups {
+                waiting,
+                given_up,
+                sandbox_ids: Vec::new(),
+                lost_sandbox_ids: Vec::new(),
+            })
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not read the disks of final backups");
+            Reply::Error(BackupError::Capture)
+        }
+    }
 }
 
 impl BackupService {
@@ -600,7 +681,7 @@ impl BackupService {
                     )
                 }
             };
-        let mut service = Self::new(
+        let service = Self::new(
             store,
             policy,
             rate,
@@ -608,8 +689,16 @@ impl BackupService {
             full_verify,
             stale_seconds,
         );
-        service.checks_dir = Some(state_dir.join("backup-checks"));
-        let service = Arc::new(service);
+        Some(service.start(state_dir))
+    }
+
+    /// Goes on with what an earlier process left, and repeats it every minute.
+    fn start(mut self, state_dir: &Path) -> Arc<Self> {
+        self.checks_dir = Some(state_dir.join("backup-checks"));
+        if let Err(error) = self.find_final_backups() {
+            tracing::error!(%error, "could not look for final backups that are not stored yet");
+        }
+        let service = Arc::new(self);
         if service.store.is_none() {
             service.record(
                 Err(BackupError::Unavailable),
@@ -631,10 +720,13 @@ impl BackupService {
                     let cleanup = Arc::clone(&service);
                     let _ = tokio::task::spawn_blocking(move || cleanup.bases().expire()).await;
                     service.poll_coordination().await;
+                    // Apart from this loop, because an upload can take hours.
+                    let finals = Arc::clone(&service);
+                    tokio::task::spawn_blocking(move || finals.upload_finals());
                 }
             });
         }
-        Some(service)
+        service
     }
 
     fn new(
@@ -667,6 +759,13 @@ impl BackupService {
             recovery: Mutex::new(Recovery::default()),
             coordination_stale_seconds,
             stopping: AtomicBool::new(false),
+            finals: Mutex::default(),
+            final_files: RwLock::default(),
+            #[cfg(test)]
+            before_loss: Mutex::default(),
+            final_worker: Mutex::default(),
+            final_upload: Mutex::default(),
+            next_proof: Mutex::default(),
         }
     }
 
@@ -702,12 +801,40 @@ impl BackupService {
         self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    async fn end_dead_cleanups(&self, store: &S3) {
+        let next = |next: Option<Instant>| {
+            let mut slot = self
+                .next_proof
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::replace(&mut *slot, next)
+        };
+        let wait = next(None);
+        if wait.is_some_and(|at| Instant::now() < at) {
+            next(wait);
+            return;
+        }
+        match store.end_dead_cleanups().await {
+            Ok(true) => {}
+            Ok(false) => {
+                next(Some(Instant::now() + Duration::from_secs(60 * 60)));
+            }
+            Err(error) => {
+                tracing::debug!(?error, "could not check what a cleanup left behind");
+            }
+        }
+    }
+
     async fn poll_coordination(&self) {
         let result = async {
-            let registrations = self.store()?.registrations().await?;
+            let store = self.store()?;
+            self.end_dead_cleanups(store).await;
+            let registrations = store.registrations().await?;
             Ok(BackupCoordination {
                 gc_blocks_transfers: registrations.gc.is_some(),
                 gc_unconfirmed_write: registrations.unconfirmed_gc,
+                unfinished_cleanups: registrations.unfinished_cleanups as u32,
+                deletes_settle_at_ms: registrations.deletes_settle_at_ms,
                 oldest_registration: registrations
                     .gc
                     .or_else(|| registrations.transfers.into_iter().next()),
@@ -760,6 +887,7 @@ impl BackupService {
                 RecoveryErrorClass::Backup
             });
         }
+        let (final_backups_waiting, final_backups_lost) = self.final_backups();
         let (coordination, coordination_error) = match &recovery.coordination {
             Some(Ok(coordination)) => (Some(coordination.clone()), None),
             Some(Err(error)) => (None, Some(*error)),
@@ -778,6 +906,8 @@ impl BackupService {
                     retention_days: days.get(),
                 }),
                 hosted: self.policy.hosted,
+                final_backups_waiting,
+                final_backups_lost,
             },
         )
     }
@@ -875,6 +1005,7 @@ impl BackupService {
                 placement,
                 reuse_unchanged,
                 remember,
+                last,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
                     self.capture(
@@ -884,6 +1015,7 @@ impl BackupService {
                         account,
                         placement,
                         CaptureOptions {
+                            last,
                             sandbox_type,
                             reuse_unchanged,
                             remember,
@@ -916,6 +1048,9 @@ impl BackupService {
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),
+            Request::FinalBackups { owner, give_up } => self
+                .list_final_backups(vmm, owner.as_ref(), give_up.as_ref())
+                .map(Reply::FinalBackups),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)
             }
@@ -964,6 +1099,24 @@ impl BackupService {
         options: CaptureOptions,
     ) -> Result<Reply, BackupError> {
         self.store()?;
+        if options.last {
+            let manifest = Manifest {
+                version: 1,
+                id: Uuid::new_v4(),
+                account_id: account,
+                source,
+                sandbox_type: options.sandbox_type.clone(),
+                guest,
+                captured_at_ms: 0,
+                disk: pp_vmm::DiskLayout {
+                    bytes: 0,
+                    base_sha256: None,
+                },
+                chunks: Vec::new(),
+                uploaded_bytes: 0,
+            };
+            return self.capture_final(vmm, manifest, placement, &options);
+        }
         let (upload, reading) = {
             let mut access = self
                 .disk_access
@@ -1069,7 +1222,7 @@ impl BackupService {
                     job.status = BackupStatus::Failed;
                     job.error = Some(error);
                 }
-                jobs.truncate(128);
+                service.shorten(&mut jobs);
             } else {
                 jobs.retain(|job| {
                     job.id != id
@@ -1348,10 +1501,23 @@ impl BackupService {
         placement: Option<&CapturePlacement>,
         reuse_unchanged: bool,
     ) -> Result<Instant, BackupError> {
+        self.complete_capture_while(&|| Ok(()), file, manifest, base, placement, reuse_unchanged)
+    }
+
+    /// Asks `may_go_on` before each block. It can wait, or end the upload.
+    fn complete_capture_while(
+        &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
+        file: &mut File,
+        manifest: &mut Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+        reuse_unchanged: bool,
+    ) -> Result<Instant, BackupError> {
         let attempt = manifest.id;
         let at = manifest.captured_at_ms;
         if reuse_unchanged {
-            let checked = self.confirm_unchanged(file, manifest, base, placement);
+            let checked = self.confirm_unchanged(may_go_on, file, manifest, base, placement);
             if let Ok(Some((canonical, verified_at, verified_at_ms))) = checked {
                 self.save_check(attempt, &canonical, at, verified_at_ms)?;
                 *manifest = canonical;
@@ -1367,7 +1533,7 @@ impl BackupService {
         if let Some(dir) = &self.checks_dir {
             Checked::clear(dir, manifest.source.id)?;
         }
-        let verified_at = self.upload(file, manifest, base, placement)?;
+        let verified_at = self.upload(may_go_on, file, manifest, base, placement)?;
         let verified_at_ms = pp_vmm::unix_millis()
             .unwrap_or(at)
             .saturating_sub(verified_at.elapsed().as_millis() as u64);
@@ -1393,6 +1559,7 @@ impl BackupService {
 
     fn confirm_unchanged(
         &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
         file: &mut File,
         request: &Manifest,
         base: Option<&Base>,
@@ -1450,6 +1617,7 @@ impl BackupService {
         let mut next_data_offset = 0;
         for index in 0..request.disk.bytes.div_ceil(CHUNK) {
             io.check()?;
+            may_go_on()?;
             let old = chunks.next_if(|chunk| chunk.index == index);
             if changes
                 .as_ref()
@@ -1488,7 +1656,9 @@ impl BackupService {
                         .manifest_for_generation(previous.id, source, generation)
                         .await;
                     match current {
-                        Ok((current, _)) if current == previous => {
+                        Ok((current, _))
+                            if current == previous && !transfer.may_lose_blocks(&previous) =>
+                        {
                             transfer.verify_manifest_chunks(&previous).await
                         }
                         Ok(_) | Err(BackupError::Missing) => Ok(false),
@@ -1562,6 +1732,7 @@ impl BackupService {
 
     fn upload(
         &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
         file: &mut File,
         manifest: &mut Manifest,
         base: Option<&Base>,
@@ -1603,7 +1774,7 @@ impl BackupService {
             manifest,
             reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
             self.rate,
-            &|| Ok(()),
+            may_go_on,
         ).and_then(|scanned_bytes| {
             if reuse.is_none()
                 && let Some((base, changed)) = &changes

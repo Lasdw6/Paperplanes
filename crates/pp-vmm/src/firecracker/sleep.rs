@@ -324,9 +324,9 @@ fn reached_rate(
     Some((mib as f64 / (elapsed.as_secs_f64() * share)) as u64)
 }
 
-// Firecracker 1.14.1 writes a Diff image at the wrong offsets when the last
-// pages of one memory slot are untouched and another slot follows. x86 guests
-// get a second slot above 3 GiB. Fixed upstream in 1.14.2 (#5705).
+// Before 1.14.2, Firecracker wrote a Diff image at the wrong offsets when the last
+// pages of one memory slot were untouched and another slot followed (#5705). x86
+// guests get a second slot above 3 GiB. Lifting this needs its own tests.
 const MAX_DIFF_MEMORY_MIB: u32 = 3072;
 
 // How a capture saves guest memory.

@@ -15,6 +15,7 @@ Use JSON on the private management listener. Bind the local credential to enroll
 | PATCH /hosted/v1/sandboxes | Patch | PatchOutcome |
 | POST /hosted/v1/sandboxes/delete | Delete | DeleteOutcome |
 | PUT /hosted/v1/drain | SetDrain | DrainState |
+| POST /hosted/v1/final-backups | FinalBackupsRequest | FinalBackups |
 | POST /v0/admission/teardown-fence | TeardownFenceAcquire | TeardownFenceView |
 | PUT /v0/admission/teardown-fence | TeardownFenceToken | TeardownFenceView |
 | DELETE /v0/admission/teardown-fence | TeardownFenceToken | 204 |

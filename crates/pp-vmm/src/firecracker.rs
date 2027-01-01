@@ -1,6 +1,5 @@
 //! Single-host, jailed Firecracker driver for Linux.
 
-mod amx;
 mod backup;
 mod capacity;
 mod census;
@@ -140,7 +139,7 @@ static CLOSED_WARM_EGRESS: pp_profile::Egress = pp_profile::Egress {
     mode: pp_profile::EgressMode::DenyByDefault,
     allowlist: Vec::new(),
 };
-const FIRECRACKER_VERSION: &str = "v1.14.1";
+const FIRECRACKER_VERSION: &str = "v1.19.0";
 const KERNEL: &str = "vmlinux";
 const MEMORY: &str = "memory";
 const VM_STATE: &str = "vmstate";
@@ -2372,6 +2371,15 @@ impl Vmm for Firecracker {
         })
     }
 
+    fn has_free_disk(&self, mib: u64) -> Result<bool, VmmError> {
+        let free = available_disk_mib(&self.jails, self.limits.disk_reserve_mib, 0);
+        Ok(free.map_err(driver_error)? >= mib)
+    }
+
+    fn final_disks(&self, discard: bool) -> Result<u32, VmmError> {
+        crate::final_disks_in(&self.snapshots, discard).map_err(driver_error)
+    }
+
     fn retirement_census(&self) -> Result<pp_api::elastic::Blockers, VmmError> {
         self.retirement_census()
     }
@@ -3169,7 +3177,6 @@ impl Machine {
         logical_cpus: u64,
         check: CreateCheck<'_>,
     ) -> io::Result<()> {
-        self.hide_amx(check)?;
         let config = &self.record.config;
         let digest = config.image.rootfs_sha256.as_deref();
         let access = if digest.is_some() { "ro" } else { "rw" };
@@ -3907,7 +3914,7 @@ fn clear_jailer_devices(root: &File) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    for name in [c"kvm", c"urandom", c"userfaultfd"] {
+    for name in [c"kvm", c"urandom", c"userfaultfd", c"nitro_enclaves"] {
         unlink_at(&dev, name)?;
     }
     match open_child_directory(&dev, c"net") {

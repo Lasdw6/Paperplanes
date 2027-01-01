@@ -10,7 +10,7 @@ use pp_store::{PreparedReservation, Reservation, Store};
 use pp_vmm::{FakeVmm, PreparedImage};
 use std::{
     fs, io,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
     sync::{atomic::AtomicUsize, mpsc},
     thread,
@@ -3488,6 +3488,35 @@ async fn idle_snapshots_wait_and_scheduled_backup_retries_soon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleeping_sandbox_is_not_backed_up_when_every_backup_is_off() {
+    for (on_pause, on_stop) in [(false, false), (true, false), (false, true)] {
+        let fixture = IdleTestRuntime::new(
+            Some(backup::Policy {
+                on_pause,
+                on_stop,
+                // Always set, whatever else is on.
+                retention_days: NonZeroU16::new(7),
+                ..Default::default()
+            }),
+            false,
+        )
+        .await;
+        let id = fixture.create().await;
+        fixture.run(fixture.claim().await).await.unwrap();
+        assert!(fixture.control.parked.lock().unwrap().contains_key(&id));
+        let runtime = Arc::clone(&fixture.state.runtime);
+        spawn_blocking(move || runtime.tick_backup())
+            .await
+            .unwrap()
+            .unwrap();
+        let events = fixture.control.events.lock().unwrap();
+        let backups = events.iter().filter(|event| **event == (id, "backup"));
+        let expected = usize::from(on_pause || on_stop);
+        assert_eq!(backups.count(), expected, "{on_pause} {on_stop}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_restore_goes_before_the_next_scheduled_backup() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {
@@ -4809,7 +4838,8 @@ async fn hosted_delete_reaches_node_when_final_backup_stays_busy_until_deadline(
 async fn idle_pause_and_snapshot_wait_for_parked_backup_and_wake_slots() {
     let fixture = IdleTestRuntime::new(
         Some(backup::Policy {
-            retention_days: std::num::NonZeroU16::new(7),
+            on_stop: true,
+            retention_days: NonZeroU16::new(7),
             ..Default::default()
         }),
         false,
@@ -6372,7 +6402,7 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 .control
                 .backup_lookup_unavailable
                 .store(case == "unknown_store", Ordering::Release);
-            // A second capture would report a missed backup while the worker is occupied.
+            // A second capture tries once, and does not hold up the delete.
             fixture.control.upload_busy.store(
                 !matches!(case, "disappeared" | "scheduled"),
                 Ordering::Release,
@@ -6440,7 +6470,7 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         }
         let events = fixture.control.events.lock().unwrap().clone();
         if case == "disappeared" {
-            assert_eq!(events, [(id, "delete")]);
+            assert_eq!(events, [(id, "backup"), (id, "delete")]);
         }
         if case == "scheduled" {
             assert_eq!(events, [(id, "backup"), (id, "delete")]);
@@ -6460,7 +6490,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             );
             assert_eq!(events.last(), Some(&(id, "delete")));
         }
-        assert!(!events.contains(&(id, "upload_busy")));
+        // A backup that is stored or still being read is enough.
+        let again = matches!(case, "pending" | "stale_index" | "unknown_store");
+        let tries = events.iter().filter(|event| event.1 == "upload_busy");
+        assert_eq!(tries.count(), usize::from(again), "{case}");
         let operations = fixture.control.operations.lock().unwrap();
         let operations = operations.as_ref().unwrap();
         assert_eq!(
@@ -6479,11 +6512,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                     )
                 })
                 .collect();
-            assert_eq!(
-                actions,
-                ["release_hosted_disk", "backup/get", "delete"],
-                "{case}"
-            );
+            let capture = (case != "indexed").then_some("backup/capture");
+            let expected = ["release_hosted_disk", "backup/get"].into_iter();
+            let expected: Vec<_> = expected.chain(capture).chain(["delete"]).collect();
+            assert_eq!(actions, expected, "{case}");
         }
         if case == "pending" {
             assert!(operations.iter().filter(|op| *op == "backup/get").count() > 1);
@@ -6771,6 +6803,7 @@ fn fixture_disk_capture(id: Uuid) -> NodeRequest {
             placement: None,
             reuse_unchanged: false,
             remember: false,
+            last: false,
         },
     }
 }

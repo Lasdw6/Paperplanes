@@ -205,6 +205,8 @@ pub enum BlockReason {
     /// The lease ended and its disk is still here.
     ExpiredDisk,
     BackupUnfinished,
+    /// The last backup of a deleted sandbox is not stored yet.
+    FinalBackupWaiting,
     LeaseActive,
     AccessActive,
     Unclassified,
