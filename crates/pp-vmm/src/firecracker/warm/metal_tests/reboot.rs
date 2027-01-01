@@ -86,7 +86,7 @@ fn check_disk_start(vmm: &Firecracker, id: Uuid) {
     };
     assert!(vmm.set_hosted_lease(id, lease).unwrap());
 
-    assert!(!vmm.wake(id, true).unwrap());
+    assert!(!wake_when_ready(vmm, id, true).unwrap());
     let power = vmm.sandbox_power(id).unwrap();
     assert_eq!((power.power, power.boot), (SleepState::Awake, 2));
     assert_eq!(
@@ -103,7 +103,7 @@ fn check_disk_start(vmm: &Firecracker, id: Uuid) {
     );
     // The next sleep saves memory again.
     sleep_when_ready(vmm, id, sleep_policy());
-    assert!(vmm.wake(id, false).unwrap());
+    assert!(wake_when_ready(vmm, id, false).unwrap());
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn a_confirmed_sleeper_starts_from_disk_after_a_reboot() {
     let _reaper = vmm.start_exit_reaper().unwrap();
     assert!(vmm.power_inventory().unwrap().sleeping.contains_key(&id));
     assert!(matches!(
-        vmm.wake(id, true),
+        wake_when_ready(&vmm, id, true),
         Err(VmmError::BootConfirmationRequired)
     ));
     // Repeating a lost confirmation changes nothing.
@@ -135,7 +135,7 @@ fn a_confirmed_sleeper_starts_from_disk_after_a_reboot() {
     assert!(!vmm.keep_sleeping_placement(id, first()).unwrap());
     sleep_when_ready(&vmm, id, sleep_policy());
     assert!(vmm.keep_sleeping_placement(id, first()).unwrap());
-    assert!(vmm.wake(id, false).unwrap());
+    assert!(wake_when_ready(&vmm, id, false).unwrap());
     vmm.delete(id).unwrap();
 }
 
@@ -164,7 +164,7 @@ fn on_wake_runs_for_the_disk_start_after_a_reboot() {
     let _reaper = vmm.start_exit_reaper().unwrap();
     assert!(vmm.keep_sleeping_placement(id, first()).unwrap());
     assert!(vmm.sandbox_power(id).unwrap().on_wake.is_none());
-    assert!(!vmm.wake(id, true).unwrap());
+    assert!(!wake_when_ready(&vmm, id, true).unwrap());
     assert_eq!(exec(&vmm, id, "cat /root/wakes"), "disk 2\n");
     wait_for(|| {
         let run = vmm.sandbox_power(id).unwrap().on_wake.unwrap();
@@ -172,7 +172,7 @@ fn on_wake_runs_for_the_disk_start_after_a_reboot() {
     });
     let run = vmm.sandbox_power(id).unwrap().on_wake.unwrap();
     assert_eq!((run.source, run.boot), (WakeSource::Disk, 2));
-    assert!(!vmm.wake(id, true).unwrap());
+    assert!(!wake_when_ready(&vmm, id, true).unwrap());
     assert_eq!(exec(&vmm, id, "cat /root/wakes"), "disk 2\n");
     vmm.delete(id).unwrap();
 }
@@ -315,7 +315,7 @@ fn a_sandbox_that_was_awake_starts_from_disk_after_a_reboot() {
         );
         assert!(vmm.sandbox_power(id).unwrap().waiting_for_boot_confirmation);
         assert!(matches!(
-            vmm.wake(id, true),
+            wake_when_ready(&vmm, id, true),
             Err(VmmError::BootConfirmationRequired)
         ));
         let kept = crate::KeptPlacement {
@@ -344,7 +344,7 @@ fn a_sandbox_that_was_awake_starts_from_disk_after_a_reboot() {
         );
         assert!(vmm.set_hosted_lease(id, lease(2, maximum)).unwrap());
 
-        assert!(!vmm.wake(id, true).unwrap());
+        assert!(!wake_when_ready(&vmm, id, true).unwrap());
         let power = vmm.sandbox_power(id).unwrap();
         assert_eq!((power.power, power.boot), (SleepState::Awake, 2));
         assert_eq!(
@@ -467,7 +467,7 @@ fn check_power_cuts(test: &str, points: [&str; 3]) {
         let vmm = sleep_enabled_fixture(&fixture);
         let id = id.parse().unwrap();
         sleep_hosted(&vmm, id);
-        vmm.wake(id, false).unwrap();
+        wake_when_ready(&vmm, id, false).unwrap();
         panic!("fault was not reached");
     }
     let case = format!("firecracker::warm::metal_tests::reboot::{test}");
@@ -478,7 +478,7 @@ fn check_power_cuts(test: &str, points: [&str; 3]) {
         let vmm = sleep_enabled_fixture(&fixture);
         let _reaper = vmm.start_exit_reaper().unwrap();
         assert!(matches!(
-            vmm.wake(id, true),
+            wake_when_ready(&vmm, id, true),
             Err(VmmError::BootConfirmationRequired)
         ));
         let kept = crate::KeptPlacement {
@@ -526,7 +526,7 @@ fn a_power_cut_during_a_delete_leaves_nothing_that_starts() {
             // confirms this one, and the repeated delete removes it.
             assert!(left.sleeping.contains_key(&id));
             assert!(matches!(
-                vmm.wake(id, true),
+                wake_when_ready(&vmm, id, true),
                 Err(VmmError::BootConfirmationRequired)
             ));
         } else {

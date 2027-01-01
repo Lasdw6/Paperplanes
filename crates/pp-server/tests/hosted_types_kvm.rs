@@ -25,7 +25,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -216,14 +216,26 @@ impl Fixture {
     }
 
     async fn create(&self, profile_id: &str, revision: &str) -> Sandbox<'_> {
-        let now = pp_vmm::unix_millis().unwrap();
-        let operation = Uuid::new_v4();
-        let outcome = request(&self.app.management, "POST", "/hosted/v1/sandboxes", json!({
-            "attempt":{"account_id":"test-account","host_id":"test-host","attempt_key":operation,
-                "operation_id":operation},
-            "budget":{"deadline_ms":now+30000,"remaining_ms":30000},
-            "profile_id":profile_id,"profile_revision":revision,"metadata":{}
-        })).await;
+        // The first order on a server waits for the check of its image.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let outcome = loop {
+            let now = pp_vmm::unix_millis().unwrap();
+            let operation = Uuid::new_v4();
+            let (status, outcome) = response(&self.app.management, "POST", "/hosted/v1/sandboxes", json!({
+                "attempt":{"account_id":"test-account","host_id":"test-host","attempt_key":operation,
+                    "operation_id":operation},
+                "budget":{"deadline_ms":now+30000,"remaining_ms":30000},
+                "profile_id":profile_id,"profile_revision":revision,"metadata":{}
+            })).await;
+            let checking = outcome["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("still checking its sandbox image"));
+            if !checking || Instant::now() > deadline {
+                assert!(status.is_success(), "{status}: {outcome}");
+                break outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         assert_eq!(outcome["state"], "ready", "{outcome}");
         assert_eq!(outcome["sandbox"]["profile_id"], profile_id);
         assert_eq!(outcome["sandbox"]["profile_revision"], revision);

@@ -143,7 +143,7 @@ fn a_sleep_without_memory_survives_a_node_that_dies() {
         let _reaper = vmm.start_exit_reaper().unwrap();
         // A hosted VM stops with its node, so the disk is all that is left.
         assert_eq!(vmm.sandbox_power(id).unwrap().power, power, "{point}");
-        assert!(!vmm.wake(id, true).unwrap(), "{point}");
+        assert!(!wake_when_ready(&vmm, id, true).unwrap(), "{point}");
         exec(&vmm, id, "cmp /etc/machine-id /root/before-sleep");
         vmm.delete(id).unwrap();
     }

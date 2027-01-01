@@ -1330,6 +1330,20 @@ fn sleep_policy() -> pp_profile::SleepPolicy {
     }
 }
 
+// Work that just finished, such as an on_wake command, can hold the sandbox for an
+// instant longer. Callers ask again then.
+fn wake_when_ready(node: &Firecracker, id: Uuid, memory_loss: bool) -> Result<bool, VmmError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match node.wake(id, memory_loss) {
+            Err(VmmError::SleepBusy) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn sleep_when_ready(node: &Firecracker, id: Uuid, policy: pp_profile::SleepPolicy) {
     let subscriber = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
