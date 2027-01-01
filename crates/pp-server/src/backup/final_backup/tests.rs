@@ -13,6 +13,7 @@ use std::{
 };
 
 const HALF_AN_HOUR_LATER: &str = "Wed, 21 Oct 2015 07:58:02 GMT";
+const HOST: &str = "host-1";
 const A_DAY_LATER: &str = "Thu, 22 Oct 2015 07:28:02 GMT";
 
 /// Its sandbox has a disk until it is deleted.
@@ -100,6 +101,7 @@ struct Server {
     http: tokio::task::JoinHandle<()>,
     vmm: Arc<Machine>,
     source: Sandbox,
+    host: Option<String>,
     dir: tempfile::TempDir,
 }
 
@@ -148,6 +150,7 @@ impl Server {
                 free_mib: AtomicU64::new(DEFAULT_SANDBOX_MIB),
             }),
             source: manifest().source,
+            host: None,
             dir,
         }
     }
@@ -178,7 +181,10 @@ impl Server {
             report_busy: true,
             distinguish_capture_busy: true,
             account: Some(ACCOUNT.into()),
-            placement: None,
+            placement: self.host.clone().map(|host_id| CapturePlacement {
+                generation: INITIAL_GENERATION,
+                host_id,
+            }),
             reuse_unchanged: true,
             remember: true,
             last,
@@ -193,11 +199,10 @@ impl Server {
 
     async fn final_backups_of(
         &self,
-        account: Option<&str>,
+        owner: Option<Owner>,
         give_up: Option<GiveUp>,
     ) -> FinalBackups {
-        let account = account.map(str::to_owned);
-        match self.call(Request::FinalBackups { account, give_up }).await {
+        match self.call(Request::FinalBackups { owner, give_up }).await {
             Reply::FinalBackups(finals) => finals,
             reply => panic!("{reply:?}"),
         }
@@ -849,7 +854,7 @@ async fn nothing_is_given_up_if_that_cannot_be_recorded() {
     let lost = server.service.lost_dir().unwrap();
     fs::write(&lost, "").unwrap();
     let request = Request::FinalBackups {
-        account: None,
+        owner: None,
         give_up: Some(GiveUp::All),
     };
     let reply = server.call(request).await;
@@ -866,7 +871,14 @@ async fn nothing_is_given_up_if_that_cannot_be_recorded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn another_account_neither_gets_nor_sees_a_last_backup() {
+    let owner = |account: &str, host: &str| {
+        Some(Owner {
+            account: Some(account.into()),
+            host: Some(host.into()),
+        })
+    };
     let mut server = Server::new().await;
+    server.host = Some(HOST.into());
     server.bucket.lock().unwrap().gone_after = Some((0, false));
     server.delete().await;
     server.try_again().await;
@@ -884,15 +896,17 @@ async fn another_account_neither_gets_nor_sees_a_last_backup() {
     assert!(server.service.status(false).1.check.degraded);
 
     let sandbox = server.source.id;
-    for give_up in [None, Some(GiveUp::Sandboxes(vec![sandbox]))] {
-        let seen = server.final_backups_of(Some(other), give_up).await;
-        assert_eq!(seen, FinalBackups::default());
+    let asked = [
+        (None, 1),
+        (owner(ACCOUNT, HOST), 1),
+        (owner(other, HOST), 0),
+        (owner(ACCOUNT, "host-2"), 0),
+    ];
+    for (owner, waiting) in asked.clone() {
+        let seen = server.final_backups_of(owner, None).await;
+        assert_eq!(seen.sandbox_ids, vec![sandbox; waiting]);
+        assert_eq!(seen.waiting, waiting as u32);
     }
-    for account in [None, Some(ACCOUNT)] {
-        let seen = server.final_backups_of(account, None).await;
-        assert_eq!(seen.sandbox_ids, [sandbox]);
-    }
-    assert_eq!(server.files(), 2);
 
     server.store = own;
     server.restart();
@@ -903,9 +917,14 @@ async fn another_account_neither_gets_nor_sees_a_last_backup() {
     // The same for lost ones.
     *server.vmm.disk.lock().unwrap() = None;
     server.capture().await;
-    for (account, lost) in [(None, 1), (Some(ACCOUNT), 1), (Some(other), 0)] {
-        let seen = server.final_backups_of(account, None).await;
-        assert_eq!(seen.lost_sandbox_ids, vec![sandbox; lost]);
+    for restart in [false, true] {
+        if restart {
+            server.restart();
+        }
+        for (owner, lost) in asked.clone() {
+            let seen = server.final_backups_of(owner, None).await;
+            assert_eq!(seen.lost_sandbox_ids, vec![sandbox; lost]);
+        }
     }
 }
 
@@ -1007,8 +1026,80 @@ async fn an_unchanged_disk_is_no_backup_while_a_cleanup_may_still_delete_its_blo
         server.capture_of(server.source.id, true).await;
         server.try_again().await;
         assert_eq!(server.counts(), (u32::from(interrupted), 0));
-        assert_eq!(server.stored().await.len(), 1);
+        let stored = if interrupted { 1 } else { 2 };
+        assert_eq!(server.stored().await.len(), stored);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_backup_that_disappears_is_never_the_last_one() {
+    let mut server = Server::new().await;
+    server.vmm.size.store(8, Ordering::Release);
+    server.capture().await;
+    server.all_stored().await;
+    assert_eq!(server.keys("manifests").len(), 1);
+    // The same disk, and the storage was checked a moment ago.
+    let mut slow = new_service(&server.store, 16 * MIB, DEFAULT_FULL_VERIFY);
+    slow.checks_dir = Some(server.dir.path().join("backup-checks"));
+    server.service = Arc::new(slow);
+    server.delete().await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(server.counts(), (1, 0), "it still reads the disk");
+    for key in server.keys("manifests") {
+        server.bucket.lock().unwrap().objects.remove(&key);
+    }
+    server.all_stored().await;
+    assert_eq!(server.keys("manifests").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_backup_does_not_hold_the_server_after_a_crash() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let name = server.kept().manifest.id.to_string();
+    let accepted = server.dir.path().join("backup-checks/accepted").join(name);
+    let receipt = fs::read(&accepted).unwrap();
+    server.final_backups(Some(GiveUp::All)).await;
+    assert!(!accepted.exists());
+    // The process stopped after it had recorded the loss, before it removed this.
+    fs::write(&accepted, &receipt).unwrap();
+    server.restart();
+    assert!(!accepted.exists());
+    // Or it could not remove it.
+    fs::write(&accepted, &receipt).unwrap();
+    assert!(server.service.retirement_blockers().unwrap().is_empty());
+    assert!(!accepted.exists());
+    assert_eq!(server.counts(), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_that_was_never_seen_does_not_cost_a_day() {
+    let server = Server::new().await;
+    server.service.poll_coordination().await;
+    assert_eq!(server.service.unfinished_cleanups(), Some((0, None)));
+    let block = block(7);
+    server.store.lose_cleanup_of(&block, &server.bucket).await;
+    // Another server ends its lock, and later its list.
+    let other = service(&server.store, server.dir.path());
+    server.bucket.lock().unwrap().storage_date = HALF_AN_HOUR_LATER;
+    other.poll_coordination().await;
+    assert_eq!(other.unfinished_cleanups().unwrap().0, 1);
+    server.delete().await;
+    server.try_again().await;
+    assert_eq!(server.counts(), (1, 0));
+    {
+        let finals = server.service.finals();
+        let waiting = finals.waiting.values().next().unwrap();
+        assert!(waiting.refused_for.is_some());
+        assert!(waiting.next <= Instant::now() + LAST_RETRY);
+    }
+    server.bucket.lock().unwrap().storage_date = A_DAY_LATER;
+    other.poll_coordination().await;
+    assert_eq!(other.unfinished_cleanups(), Some((0, None)));
+    server.try_again().await;
+    assert_eq!(server.stored().await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1044,7 +1135,8 @@ fn kept_disks_can_be_removed_after_backups_were_turned_off() {
     };
     for (give_up, expected) in [(None, (2, 0)), (Some(GiveUp::All), (0, 2)), (None, (0, 0))] {
         // Nobody knows whose they are.
-        let asked = final_disks_without_backups(&vmm, Some(ACCOUNT), give_up.as_ref());
+        let owner = Owner::default();
+        let asked = final_disks_without_backups(&vmm, Some(&owner), give_up.as_ref());
         assert!(matches!(asked, Reply::Error(BackupError::Disabled)));
         let Reply::FinalBackups(seen) = final_disks_without_backups(&vmm, None, give_up.as_ref())
         else {
