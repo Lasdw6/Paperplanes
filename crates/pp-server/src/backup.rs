@@ -44,6 +44,8 @@ const MIB: u64 = 1024 * 1024;
 const CHUNK: u64 = 4 * MIB;
 const IO_BLOCK: usize = 256 * 1024;
 const RESTORE_DOWNLOADS: usize = 4;
+/// The pause before a chunk is read again doubles from the first to the last.
+const RESTORE_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(30)];
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
@@ -1901,6 +1903,14 @@ impl BackupService {
         let mut downloads = JoinSet::new();
         let started = Instant::now();
         let mut bytes = 0;
+        let mut retries = 0_u32;
+        let read = |offset: u64, len: usize, digest: String, pause: Duration| {
+            let download = transfer.download_chunk(digest.clone(), len);
+            async move {
+                tokio::time::sleep(pause).await;
+                (offset, len, digest, pause, download.await)
+            }
+        };
         let result = (|| {
             loop {
                 if self.stopping.load(Ordering::Acquire) {
@@ -1914,9 +1924,7 @@ impl BackupService {
                     let offset = chunk.index * CHUNK;
                     let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
                     network.charge(len)?;
-                    let digest = chunk.sha256.clone();
-                    let download = transfer.download_chunk(digest.clone(), len);
-                    downloads.spawn(async move { Ok((offset, len, digest, download.await?)) });
+                    downloads.spawn(read(offset, len, chunk.sha256.clone(), Duration::ZERO));
                 }
                 if downloads.is_empty() {
                     break;
@@ -1927,8 +1935,28 @@ impl BackupService {
                 let Ok(Some(completed)) = completed else {
                     continue;
                 };
-                let (offset, len, digest, data) =
-                    completed.map_err(|_| BackupError::Unavailable)??;
+                let (offset, len, digest, pause, data) =
+                    completed.map_err(|_| BackupError::Unavailable)?;
+                let data = match data {
+                    Ok(data) => data,
+                    Err(s3::ReadFailure::Final(error)) => return Err(error),
+                    // The storage was away for a moment. The time of the restore
+                    // itself limits how often the same chunk is read again.
+                    Err(s3::ReadFailure::Interrupted) => {
+                        let [first, last] = RESTORE_RETRY_PAUSES;
+                        let pause = (pause * 2).clamp(first, last);
+                        retries += 1;
+                        tracing::warn!(
+                            snapshot = %manifest.id,
+                            offset,
+                            pause_ms = pause.as_millis() as u64,
+                            "state backup storage did not answer; the restore will read this part again"
+                        );
+                        network.charge(len)?;
+                        downloads.spawn(read(offset, len, digest, pause));
+                        continue;
+                    }
+                };
                 verify_chunk(&data, len, &digest)?;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|_| BackupError::Capture)?;
@@ -1952,6 +1980,7 @@ impl BackupService {
             bytes,
             chunks = manifest.chunks.len(),
             rate = self.restore_rate,
+            retries,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "state backup restore staged"
         );

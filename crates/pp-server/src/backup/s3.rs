@@ -9,7 +9,7 @@ use aws_sdk_s3::{
         ConfigBag, Intercept, RequestChecksumCalculation, ResponseChecksumValidation,
         RuntimeComponents, interceptors::BeforeDeserializationInterceptorContextRef,
     },
-    error::ProvideErrorMetadata,
+    error::{ProvideErrorMetadata, SdkError},
     primitives::{ByteStream, DateTime, DateTimeFormat, SdkBody},
     types::ServerSideEncryption,
 };
@@ -351,6 +351,7 @@ impl S3 {
         }
     }
 
+    #[cfg(test)]
     async fn get(&self, key: &str, limit: usize) -> Result<Vec<u8>, BackupError> {
         self.get_object(key, limit).await.map(|object| object.data)
     }
@@ -373,6 +374,12 @@ impl S3 {
     }
 
     async fn get_object(&self, key: &str, limit: usize) -> Result<Object, BackupError> {
+        self.read_object(key, limit)
+            .await
+            .map_err(ReadFailure::backup_error)
+    }
+
+    async fn read_object(&self, key: &str, limit: usize) -> Result<Object, ReadFailure> {
         tokio::time::timeout(OP_TIMEOUT, async {
             let date = S3Date::default();
             let object = self
@@ -386,16 +393,22 @@ impl S3 {
                 .await
                 .map_err(|error| {
                     if error.as_service_error().is_some_and(|e| e.is_no_such_key()) {
-                        BackupError::Missing
+                        return ReadFailure::Final(BackupError::Missing);
+                    }
+                    let status = error.raw_response().map(|r| r.status().as_u16());
+                    if matches!(error, SdkError::ConstructionFailure(_))
+                        || !may_work_later(error.code(), status)
+                    {
+                        ReadFailure::Final(BackupError::Unavailable)
                     } else {
-                        BackupError::Unavailable
+                        ReadFailure::Interrupted
                     }
                 })?;
             if object
                 .content_length()
                 .is_some_and(|len| len > limit as i64)
             {
-                return Err(BackupError::Corrupt);
+                return Err(ReadFailure::Final(BackupError::Corrupt));
             }
             let etag = object.e_tag().map(str::to_owned);
             let modified_ms = object
@@ -415,9 +428,9 @@ impl S3 {
                 .take(limit as u64 + 1)
                 .read_to_end(&mut data)
                 .await
-                .map_err(|_| BackupError::Unavailable)?;
+                .map_err(|_| ReadFailure::Interrupted)?;
             if data.len() > limit {
-                return Err(BackupError::Corrupt);
+                return Err(ReadFailure::Final(BackupError::Corrupt));
             }
             Ok(Object {
                 data,
@@ -432,7 +445,7 @@ impl S3 {
             })
         })
         .await
-        .map_err(|_| BackupError::Unavailable)?
+        .map_err(|_| ReadFailure::Interrupted)?
     }
 
     async fn read_coordination(
@@ -799,12 +812,22 @@ impl S3 {
         }
     }
 
+    #[cfg(test)]
     async fn get_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, BackupError> {
-        self.get(&self.chunk_key(digest), len)
+        self.read_chunk(digest, len)
             .await
-            .map_err(|error| match error {
-                BackupError::Missing => BackupError::Corrupt,
-                error => error,
+            .map_err(ReadFailure::backup_error)
+    }
+
+    async fn read_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, ReadFailure> {
+        self.read_object(&self.chunk_key(digest), len)
+            .await
+            .map(|object| object.data)
+            .map_err(|failure| match failure {
+                ReadFailure::Final(BackupError::Missing) => {
+                    ReadFailure::Final(BackupError::Corrupt)
+                }
+                failure => failure,
             })
     }
 
@@ -1271,9 +1294,9 @@ impl Guard<'_> {
         &self,
         digest: String,
         len: usize,
-    ) -> impl Future<Output = Result<Vec<u8>, BackupError>> + Send + 'static + use<> {
+    ) -> impl Future<Output = Result<Vec<u8>, ReadFailure>> + Send + 'static + use<> {
         let store = self.store.clone();
-        async move { store.get_chunk(&digest, len).await }
+        async move { store.read_chunk(&digest, len).await }
     }
 
     pub(super) async fn pin_source(
@@ -1628,6 +1651,30 @@ enum MutationError {
     Refused,
     SlowDown,
     Unconfirmed,
+}
+
+/// Why an object could not be read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReadFailure {
+    /// The storage did not answer, stopped halfway or asked for a pause.
+    /// The same read can work later.
+    Interrupted,
+    Final(BackupError),
+}
+
+impl ReadFailure {
+    fn backup_error(self) -> BackupError {
+        match self {
+            Self::Interrupted => BackupError::Unavailable,
+            Self::Final(error) => error,
+        }
+    }
+}
+
+/// Without a status there was no answer at all.
+fn may_work_later(code: Option<&str>, status: Option<u16>) -> bool {
+    status.is_none_or(|status| status == 408 || status >= 500)
+        || MutationError::from_response(code, status) == MutationError::SlowDown
 }
 
 impl MutationError {
@@ -2033,6 +2080,186 @@ pub(super) mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Answers for one chunk, in order. The last one stays.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Status(StatusCode, &'static str),
+        /// Ends the connection halfway through the data.
+        CutOff,
+        WrongData,
+        Data,
+    }
+
+    struct CutOffBody(Option<axum::body::Bytes>);
+
+    impl http_body::Body for CutOffBody {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(Some(match self.0.take() {
+                Some(half) => Ok(http_body::Frame::data(half)),
+                None => Err(std::io::Error::other("cut off")),
+            }))
+        }
+    }
+
+    /// Downloads a disk of two chunks. The storage gives `answers` for the second one.
+    async fn download_with(
+        answers: Vec<Answer>,
+        window: Duration,
+    ) -> (Result<(), BackupError>, usize, Duration) {
+        use axum::body::{Body, Bytes};
+
+        let data = [vec![41_u8; CHUNK as usize], vec![73_u8; MIB as usize]];
+        let mut snapshot = manifest();
+        snapshot.disk.bytes = CHUNK + MIB;
+        snapshot.chunks = (0..)
+            .zip(&data)
+            .map(|(index, data)| super::super::Chunk {
+                index,
+                sha256: checksum(data),
+            })
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut store = test_store(listener.local_addr().unwrap());
+        // Count every request, without the repeats of the client itself.
+        store.client = Client::from_conf(
+            store
+                .client
+                .config()
+                .to_builder()
+                .retry_config(RetryConfig::disabled())
+                .build(),
+        );
+        let key = |index: usize| {
+            format!(
+                "/backups/{}",
+                store.chunk_key(&snapshot.chunks[index].sha256)
+            )
+        };
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let [first, second] = data.clone();
+        let router = Router::new()
+            .route(&key(0), get(move || async move { first }))
+            .route(
+                &key(1),
+                get({
+                    let requests = Arc::clone(&requests);
+                    move || async move {
+                        let request = requests.fetch_add(1, Ordering::AcqRel);
+                        let answer = axum::http::Response::builder();
+                        let body = match answers[request.min(answers.len() - 1)] {
+                            Answer::Status(status, code) => {
+                                return answer
+                                    .status(status)
+                                    .body(Body::from(format!("<Error><Code>{code}</Code></Error>")))
+                                    .unwrap();
+                            }
+                            Answer::CutOff => {
+                                let half = second[..second.len() / 2].to_vec();
+                                Body::new(CutOffBody(Some(Bytes::from(half))))
+                            }
+                            Answer::WrongData => Body::from(vec![74_u8; second.len()]),
+                            Answer::Data => Body::from(second),
+                        };
+                        answer.body(body).unwrap()
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let service = BackupService::new(
+                Some(store),
+                Policy::default(),
+                1024 * MIB,
+                1024 * MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            let guard = Guard {
+                store: service.store().unwrap(),
+                id: Uuid::new_v4(),
+                gc: false,
+                unresolved_write: false,
+                needs_inventory_rescan: false,
+                change: None,
+            };
+            let mut file = tempfile::tempfile().unwrap();
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let expires = pp_vmm::create_clock_us() + window.as_micros() as u64;
+            let started = std::time::Instant::now();
+            let result = service.download(
+                &guard,
+                &mut file,
+                &snapshot,
+                CreateCheck::new(&cancelled, expires),
+            );
+            let took = started.elapsed();
+            if result.is_ok() {
+                file.rewind().unwrap();
+                let mut contents = Vec::new();
+                file.read_to_end(&mut contents).unwrap();
+                assert!(contents == data.concat(), "the disk has other data");
+            }
+            (result, requests.load(Ordering::Acquire), took)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_restore_goes_on_after_the_storage_was_away() {
+        let away = Answer::Status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+        for interruption in [
+            away,
+            Answer::Status(StatusCode::FORBIDDEN, "SlowDown"),
+            Answer::CutOff,
+        ] {
+            let (result, requests, took) =
+                download_with(vec![interruption, Answer::Data], Duration::from_secs(60)).await;
+            assert_eq!((result, requests), (Ok(()), 2), "{interruption:?}");
+            assert!(took >= Duration::from_secs(1), "{interruption:?} {took:?}");
+        }
+        // The pauses grow: one second, then two.
+        let (result, requests, took) =
+            download_with(vec![away, away, Answer::Data], Duration::from_secs(60)).await;
+        assert_eq!((result, requests), (Ok(()), 3));
+        assert!(took >= Duration::from_secs(3), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_restore_does_not_repeat_what_cannot_get_better() {
+        for (answer, expected) in [
+            (
+                Answer::Status(StatusCode::FORBIDDEN, "AccessDenied"),
+                BackupError::Unavailable,
+            ),
+            (
+                Answer::Status(StatusCode::NOT_FOUND, "NoSuchKey"),
+                BackupError::Corrupt,
+            ),
+            (Answer::WrongData, BackupError::Corrupt),
+        ] {
+            let (result, requests, _) =
+                download_with(vec![answer, Answer::Data], Duration::from_secs(60)).await;
+            assert_eq!((result, requests), (Err(expected), 1), "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restore_ends_with_its_own_time_while_the_storage_is_away() {
+        let away = Answer::Status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+        let (result, requests, took) = download_with(vec![away], Duration::from_secs(2)).await;
+        assert_eq!(result, Err(BackupError::Unavailable));
+        assert!(requests >= 2);
+        // Not after the pause of two seconds that had just begun.
+        assert!(took < Duration::from_millis(2900), "{took:?}");
     }
 
     #[tokio::test]
