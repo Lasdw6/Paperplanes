@@ -33,6 +33,7 @@ mod publication_history;
 mod retention;
 use publication_history::InventoryChange;
 mod self_test;
+mod sleep;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const PUBLICATION_GRACE: Duration = OP_TIMEOUT;
@@ -1555,16 +1556,19 @@ impl Retired {
             self.standalone_deleted.remove(&sandbox);
             changed = true;
         }
-        let placement = (sandbox, snapshot.generation);
+        self.check_expiry(sandbox, snapshot.generation, snapshot.published_at) || changed
+    }
+
+    fn check_expiry(&mut self, sandbox: Uuid, generation: NonZeroU64, published_at: i64) -> bool {
+        let placement = (sandbox, generation);
         // LastModified is only precise to a second. A tie cannot prove that
         // the upload preceded the expiry marker.
-        if self
+        let changed = self
             .expired
             .get(&placement)
-            .is_some_and(|marker| snapshot.published_at >= *marker)
-        {
+            .is_some_and(|marker| published_at >= *marker);
+        if changed {
             self.expired.remove(&placement);
-            changed = true;
         }
         changed
     }

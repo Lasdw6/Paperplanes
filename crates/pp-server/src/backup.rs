@@ -7,6 +7,9 @@ mod extents;
 mod fence;
 mod incremental;
 mod s3;
+// The copy to S3 and the wake from it use the parts that the cleaner does not need.
+#[allow(dead_code)]
+mod sleep_copy;
 
 use checks::{Checked, Publication};
 pub use fence::{clear_backup_registration, clear_local_backup_registration};

@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use serde::{Deserialize, Serialize};
+use sleep_copies::{Removal, SleepCopy, SleepFile};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -21,6 +22,8 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep, timeout_at},
 };
+
+mod sleep_copies;
 
 const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;
@@ -56,6 +59,7 @@ pub enum CleanupKind {
     Snapshot,
     Chunk,
     SelfTest,
+    Sleep,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -82,7 +86,14 @@ pub struct CleanupTotals {
     pub chunks: u64,
     #[serde(default)]
     pub self_test_objects: u64,
+    /// Left out without sleeping sandboxes, so an older manager can read the rest.
+    #[serde(default, skip_serializing_if = "none")]
+    pub sleep_objects: u64,
     pub bytes: u64,
+}
+
+fn none(count: &u64) -> bool {
+    *count == 0
 }
 
 impl CleanupTotals {
@@ -91,6 +102,7 @@ impl CleanupTotals {
             CleanupKind::Snapshot => self.snapshots += 1,
             CleanupKind::Chunk => self.chunks += 1,
             CleanupKind::SelfTest => self.self_test_objects += 1,
+            CleanupKind::Sleep => self.sleep_objects += 1,
         }
         self.bytes = self.bytes.saturating_add(object.bytes);
     }
@@ -100,6 +112,7 @@ impl CleanupTotals {
             CleanupKind::Snapshot => self.snapshots -= 1,
             CleanupKind::Chunk => self.chunks -= 1,
             CleanupKind::SelfTest => self.self_test_objects -= 1,
+            CleanupKind::Sleep => self.sleep_objects -= 1,
         }
         self.bytes = self.bytes.saturating_sub(object.bytes);
     }
@@ -347,6 +360,7 @@ struct ManifestCache {
     _lease: File,
     directory: tempfile::TempDir,
     entries: HashMap<CleanupObject, Arc<Snapshot>>,
+    sleep_files: HashMap<CleanupObject, Arc<SleepFile>>,
 }
 
 impl ManifestCache {
@@ -414,6 +428,7 @@ impl ManifestCache {
             _lease: lease,
             directory,
             entries: HashMap::new(),
+            sleep_files: HashMap::new(),
         })
     }
 
@@ -443,6 +458,9 @@ struct Inventory {
     retired: Retired,
     pins: HashSet<(Uuid, Uuid)>,
     self_tests: Vec<CleanupObject>,
+    sleep: Vec<SleepCopy>,
+    /// Like `retired`, without the days that backups are kept after a delete.
+    ended: Retired,
 }
 
 struct CleanupSession {
@@ -450,6 +468,7 @@ struct CleanupSession {
     watermark: Option<Watermark>,
     selection: Selected,
     retired: Retired,
+    ended: Retired,
     needs_prune: bool,
 }
 
@@ -472,6 +491,8 @@ struct SelectedReference {
 enum ChunkReferences {
     Unreferenced,
     Kept,
+    /// Only a sleeping sandbox needs it.
+    Asleep,
     Candidate(SelectedReference),
 }
 
@@ -531,6 +552,17 @@ impl CleanupObject {
                 .ok_or(BackupError::Corrupt)?,
             kind,
         })
+    }
+}
+
+impl CleanupObject {
+    /// Objects of one step are all gone before the next step begins.
+    fn delete_step(&self) -> u8 {
+        match self.kind {
+            CleanupKind::Snapshot => 0,
+            CleanupKind::Sleep => sleep_copies::delete_step(&self.key),
+            CleanupKind::Chunk | CleanupKind::SelfTest => 1,
+        }
     }
 }
 
@@ -655,7 +687,7 @@ impl Inventory {
                 };
                 *existing = match (*existing, reference) {
                     (_, None) | (ChunkReferences::Kept, _) => ChunkReferences::Kept,
-                    (ChunkReferences::Unreferenced, Some(reference)) => {
+                    (ChunkReferences::Unreferenced | ChunkReferences::Asleep, Some(reference)) => {
                         ChunkReferences::Candidate(reference)
                     }
                     (ChunkReferences::Candidate(a), Some(b)) => {
@@ -666,6 +698,23 @@ impl Inventory {
                         })
                     }
                 };
+            }
+        }
+
+        // A copy protects its disk blocks until its record is gone. A later run then
+        // finds them without a reference.
+        for copy in &self.sleep {
+            for digest in copy.chunks().await?.iter() {
+                if let Some(existing) = refs.get_mut(digest) {
+                    *existing = match *existing {
+                        ChunkReferences::Unreferenced | ChunkReferences::Asleep => {
+                            ChunkReferences::Asleep
+                        }
+                        ChunkReferences::Kept | ChunkReferences::Candidate(_) => {
+                            ChunkReferences::Kept
+                        }
+                    };
+                }
             }
         }
 
@@ -731,6 +780,7 @@ impl Inventory {
         let mut attributed = HashMap::new();
         let mut extras = Vec::new();
         let mut orphans = CleanupTotals::default();
+        let mut asleep = CleanupTotals::default();
         for (digest, object) in &self.chunks {
             match refs[digest] {
                 ChunkReferences::Candidate(reference) if selected[reference.last] => {
@@ -748,6 +798,7 @@ impl Inventory {
                         extras.push((object, explained_chunks.get(object).copied()));
                     }
                 }
+                ChunkReferences::Asleep => asleep.add(object),
                 _ => {}
             }
         }
@@ -781,11 +832,33 @@ impl Inventory {
                 reason: reason.unwrap_or(CleanupReason::RetentionSchedule),
             });
         }
+        for Removal {
+            objects: copy,
+            reason,
+        } in sleep_copies::removals(&self.sleep, &self.ended, &self.retired, now)?
+        {
+            // A copy goes as a whole. An object that the preview did not show waits.
+            if !copy.iter().all(|object| allowed(object)) {
+                continue;
+            }
+            if !budget.admit(RunCost {
+                objects: copy.len(),
+                journal_bytes: 0,
+            }) {
+                more_remaining = true;
+                break;
+            }
+            objects.extend(copy.into_iter().map(|object| CleanupEntry {
+                object: object.clone(),
+                reason,
+            }));
+        }
         // Delete manifests before chunks. Every last reference must be
         // acknowledged gone before a chunk can be deleted.
         objects.make_contiguous().sort_unstable_by(|a, b| {
-            (a.object.kind != CleanupKind::Snapshot)
-                .cmp(&(b.object.kind != CleanupKind::Snapshot))
+            a.object
+                .delete_step()
+                .cmp(&b.object.delete_step())
                 .then_with(|| object_age(&a.object, &b.object))
         });
         let mut backup_totals = CleanupTotals::from_objects(
@@ -795,7 +868,11 @@ impl Inventory {
                 .chain(self.chunks.iter().map(|(_, object)| object)),
         );
         let mut stored = backup_totals;
-        for object in &self.self_tests {
+        for object in self
+            .self_tests
+            .iter()
+            .chain(self.sleep.iter().flat_map(SleepCopy::objects))
+        {
             stored.add(object);
         }
         // An interrupted first upload can dominate the bucket. Unreferenced
@@ -803,6 +880,8 @@ impl Inventory {
         // the percentage guard for backups or their referenced data.
         backup_totals.bytes = backup_totals.bytes.saturating_sub(orphans.bytes);
         backup_totals.chunks -= orphans.chunks;
+        backup_totals.bytes = backup_totals.bytes.saturating_sub(asleep.bytes);
+        backup_totals.chunks -= asleep.chunks;
         unexplained.snapshots = unexplained.snapshots.max(untrusted_snapshots);
         let safety_stop = cleanup_safety_stop(backup_totals, unexplained);
         Ok(Selected {
@@ -847,6 +926,7 @@ impl S3 {
         now: i64,
         policy: CleanupPolicy,
         cache: &mut ManifestCache,
+        sleep_copies: bool,
     ) -> Result<Inventory, BackupError> {
         let mut inventory = Inventory {
             retired: self.retired_placements(cutoff(now, policy)).await?,
@@ -920,10 +1000,19 @@ impl S3 {
             .map(|snapshot| &snapshot.object)
             .collect();
         cache.entries.retain(|object, _| observed.contains(object));
+        if sleep_copies {
+            inventory.ended = self.retired_placements(now).await?;
+            inventory.sleep = self.sleep_copies(cache).await?;
+        }
         for snapshot in &inventory.snapshots {
-            inventory
-                .retired
-                .check_upload(snapshot.sandbox, &snapshot.header);
+            for retired in [&mut inventory.retired, &mut inventory.ended] {
+                retired.check_upload(snapshot.sandbox, &snapshot.header);
+            }
+        }
+        for copy in &inventory.sleep {
+            for retired in [&mut inventory.retired, &mut inventory.ended] {
+                copy.check_expiry(retired);
+            }
         }
         if self.account.is_some() {
             inventory.pins = self.source_pins(&inventory.retired).await?;
@@ -998,7 +1087,12 @@ impl S3 {
                     // A newer marker can postpone clearance of an expiry the
                     // plan already used. An otherwise new expiry only removes
                     // protection, so the existing approvals remain conservative.
-                    if session.retired.reason(sandbox, generation) == Some(CleanupReason::Expired) {
+                    if [&session.retired, &session.ended]
+                        .into_iter()
+                        .any(|retired| {
+                            retired.reason(sandbox, generation) == Some(CleanupReason::Expired)
+                        })
+                    {
                         return Ok(false);
                     }
                     continue;
@@ -1027,7 +1121,10 @@ impl S3 {
                         .ok_or(BackupError::Corrupt)?
                         .saturating_add(999),
                 };
-                if session.retired.check_upload(manifest.source.id, &header) {
+                if [&mut session.retired, &mut session.ended]
+                    .into_iter()
+                    .any(|retired| retired.check_upload(manifest.source.id, &header))
+                {
                     // Canceling a retirement can revive a placement's older
                     // snapshots or source pins. A fresh scan is required.
                     return Ok(false);
@@ -1049,7 +1146,7 @@ impl S3 {
                 .key
                 .strip_prefix(&prefix)
                 .is_some_and(|digest| live_chunks.contains(digest)),
-            CleanupKind::SelfTest => true,
+            CleanupKind::SelfTest | CleanupKind::Sleep => true,
         };
         let count = session.selection.objects.len();
         session
@@ -1073,13 +1170,14 @@ impl S3 {
         let (coordination, _) = self.read_coordination(&key).await?;
         let previous = self.observe_cleanup_policy(&coordination).await?;
         let explained = self.read_chunk_journal().await?.0;
+        let sleep_copies = coordination.has_sleep_copies()?;
         let mut cache = ManifestCache::new()?;
-        let mut inventory = self.inventory(now, policy, &mut cache).await;
+        let mut inventory = self.inventory(now, policy, &mut cache, sleep_copies).await;
         for _ in 0..2 {
             if !matches!(inventory, Err(BackupError::Busy)) {
                 break;
             }
-            inventory = self.inventory(now, policy, &mut cache).await;
+            inventory = self.inventory(now, policy, &mut cache, sleep_copies).await;
         }
         let selection = inventory?
             .select(
@@ -1296,7 +1394,14 @@ impl S3 {
                 attempts = 0;
                 let selection = timeout_at(total_deadline, async {
                     explained_chunks.extend(self.read_chunk_journal().await?.0);
-                    let inventory = self.inventory(now, preview.policy, &mut cache).await?;
+                    let inventory = self
+                        .inventory(
+                            now,
+                            preview.policy,
+                            &mut cache,
+                            coordination.has_sleep_copies()?,
+                        )
+                        .await?;
                     let selected = inventory
                         .select(
                             now,
@@ -1306,16 +1411,17 @@ impl S3 {
                             policy_is_established(preview.policy, previous.approved),
                         )
                         .await?;
-                    Ok::<_, BackupError>((selected, inventory.retired))
+                    Ok::<_, BackupError>((selected, inventory.retired, inventory.ended))
                 })
                 .await;
                 match selection {
-                    Ok(Ok((selection, retired))) => {
+                    Ok(Ok((selection, retired, ended))) => {
                         session = Some(CleanupSession {
                             revision,
                             watermark,
                             selection,
                             retired,
+                            ended,
                             needs_prune: true,
                         });
                         journal_committed = false;
@@ -1529,12 +1635,13 @@ impl S3 {
                     let Some(first) = selection.objects.front() else {
                         break;
                     };
-                    let snapshots = first.object.kind == CleanupKind::Snapshot;
+                    let step = first.object.delete_step();
                     let mut requests = JoinSet::new();
                     while requests.len() < DELETE_CONCURRENCY
-                        && selection.objects.front().is_some_and(|entry| {
-                            (entry.object.kind == CleanupKind::Snapshot) == snapshots
-                        })
+                        && selection
+                            .objects
+                            .front()
+                            .is_some_and(|entry| entry.object.delete_step() == step)
                     {
                         let entry = selection.objects.pop_front().expect("checked queue");
                         let store = self.clone();

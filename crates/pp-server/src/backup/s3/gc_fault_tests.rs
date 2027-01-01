@@ -18,11 +18,11 @@ const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const RECENT_HTTP_DATE: &str = "Thu, 29 Oct 2015 07:28:00 GMT";
 const RECENT_DATE: &str = "2015-10-29T07:28:00.000Z";
 const LIST_DATE: &str = "2015-10-21T07:28:00.000Z";
-const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
+pub(super) const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
 const ACCOUNT: &str = "fault-fixture";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Write {
+pub(super) enum Write {
     Lock,
     Transfer,
     Started,
@@ -39,7 +39,7 @@ enum Write {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Fault {
+pub(super) enum Fault {
     SlowDown,
     LoseReply,
     LoseBeforeCommit,
@@ -49,17 +49,17 @@ enum Fault {
 }
 
 #[derive(Default)]
-struct ScanPause {
+pub(super) struct ScanPause {
     reached: Notify,
-    resume: Notify,
+    pub(super) resume: Notify,
 }
 
-struct MemoryBucket {
+pub(super) struct MemoryBucket {
     target: Write,
     fault: Fault,
     hits: usize,
     writes: Vec<Write>,
-    objects: BTreeMap<String, (String, Vec<u8>)>,
+    pub(super) objects: BTreeMap<String, (String, Vec<u8>)>,
     first_refusal: Option<Instant>,
     list_delay: Duration,
     chunk_scans: usize,
@@ -67,7 +67,7 @@ struct MemoryBucket {
     list_pages: usize,
     storage_date: &'static str,
     recent_manifests: std::collections::HashSet<String>,
-    list_dates: BTreeMap<String, &'static str>,
+    pub(super) list_dates: BTreeMap<String, &'static str>,
     pause_chunks: Option<Arc<ScanPause>>,
     drop_on_get: Option<String>,
     refused_coordination_reads: usize,
@@ -75,7 +75,7 @@ struct MemoryBucket {
 }
 
 impl MemoryBucket {
-    fn put(&mut self, key: String, data: Vec<u8>) {
+    pub(super) fn put(&mut self, key: String, data: Vec<u8>) {
         if key.starts_with("test/manifests/")
             && serde_json::from_slice::<Manifest>(&data)
                 .is_ok_and(|snapshot| snapshot.captured_at_ms == NOW as u64)
@@ -341,7 +341,7 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     reply(status, Body::empty())
 }
 
-async fn bucket(
+pub(super) async fn bucket(
     target: Write,
     fault: Fault,
 ) -> (S3, Arc<Mutex<MemoryBucket>>, tokio::task::JoinHandle<()>) {
@@ -400,7 +400,7 @@ async fn bucket(
     (store, state, server)
 }
 
-fn policy() -> CleanupPolicy {
+pub(super) fn policy() -> CleanupPolicy {
     CleanupPolicy {
         retention_days: NonZeroU16::new(7).unwrap(),
         tiered_retention: false,
@@ -805,7 +805,7 @@ fn fixture_snapshot(bucket: &MemoryBucket) -> Manifest {
     serde_json::from_slice(body).unwrap()
 }
 
-async fn pause_after_reading_manifests(
+pub(super) async fn pause_after_reading_manifests(
     store: &S3,
     state: &Arc<Mutex<MemoryBucket>>,
 ) -> (Arc<ScanPause>, tokio::task::JoinHandle<CleanupResult>) {
