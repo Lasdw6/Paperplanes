@@ -113,8 +113,12 @@ values counts as a default gp3 volume: 125 MiB/s and 3,000 IOPS.
 whose memory takes long to save. It needs a runtime that supports it; older ones
 ignore it.
 
-Both are off unless you set them, because they change the instance's user data.
-**On an existing deployment, setting either makes Terraform replace the server and
+`sleep_enabled` turns sandbox sleep on for the server. It is off by default. Each
+sandbox profile or type still decides whether its sandboxes sleep. See
+[Same-host sandbox sleep](sleep-wake.md).
+
+All three are off unless you set them, because they change the instance's user data.
+**On an existing deployment, setting any of them makes Terraform replace the server and
 delete its sandbox volume.** To keep the server, leave them out and create the same
 file on it by hand:
 
@@ -127,7 +131,8 @@ Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=100
 Environment=PP_NODE_DISK_WRITE_IOPS=2400
 ```
 
-Then run `systemctl daemon-reload && systemctl restart paperplanes-node`.
+For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true`. Then run
+`systemctl daemon-reload && systemctl restart paperplanes-node paperplanes-server`.
 
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 

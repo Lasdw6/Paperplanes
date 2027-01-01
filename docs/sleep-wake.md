@@ -2,7 +2,11 @@
 
 For explicit or automatic sleep, start the node with `--sleep-enabled` or
 `PP_NODE_SLEEP_ENABLED=true` and enable the sandbox profile's `sleep` policy.
-The defaults keep sleep disabled. Profiles are copied into each new sandbox's
+The defaults keep sleep disabled. `install.sh --sleep-enabled` and the AWS module's
+`sleep_enabled` turn it on for a server. Later installs and upgrades keep the
+installer's setting. To turn it off, set `PP_NODE_SLEEP_ENABLED=false` in
+`/etc/paperplanes/node.env` and restart `paperplanes-node` and `paperplanes-server`.
+Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
 needs agent protocol 7 and must report sleep support in its health reply. The
 activity report checks for a VMGenID driver on either the ACPI or platform

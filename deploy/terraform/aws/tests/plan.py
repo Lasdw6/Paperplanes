@@ -31,15 +31,16 @@ def configured_reads(module):
 
 
 def check_disk_limits(cloud_config, deployment):
-    # Existing deployments set neither and must keep their user data.
-    limits, copy = (deployment.get(key, False) for key in ("sandbox_disk_limits", "sleep_copy_memory"))
-    assert ("30-disk-limits.conf" in cloud_config) is (limits or copy)
+    # Existing deployments set none of them and must keep their user data.
+    limits, copy, sleep = (deployment.get(key, False) for key in ("sandbox_disk_limits", "sleep_copy_memory", "sleep_enabled"))
+    assert ("30-disk-limits.conf" in cloud_config) is (limits or copy or sleep)
     throughput, iops = deployment.get("sandbox_volume_throughput", 125), deployment.get("sandbox_volume_iops", 3000)
     expected = {
         "PP_NODE_DISK_READ_MIB_PER_SEC": throughput if limits else None,
         "PP_NODE_DISK_WRITE_MIB_PER_SEC": throughput * 4 // 5 if limits else None,
         "PP_NODE_DISK_WRITE_IOPS": iops * 4 // 5 if limits else None,
         "PP_NODE_SLEEP_COPY_MEMORY": "true" if copy else None,
+        "PP_NODE_SLEEP_ENABLED": "true" if sleep else None,
     }
     for name, value in expected.items():
         assert (name in cloud_config) is (value is not None), name
@@ -422,6 +423,8 @@ def main():
         check_plan(root, deployment, "public")
 
         pilot = json.loads((module / "deployment-v1.example.json").read_text())
+        check_pilot_plan(root, pilot, "private")
+        pilot["deployment"]["sleep_enabled"] = True
         check_pilot_plan(root, pilot, "private")
         pilot["deployment"]["sleep_copy_memory"] = True
         check_pilot_plan(root, pilot, "private")

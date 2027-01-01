@@ -28,6 +28,7 @@ locals {
       "PP_NODE_DISK_WRITE_IOPS=${floor(coalesce(server.iops, 3000) * 4 / 5)}",
     ] : [],
     var.deployment.sleep_copy_memory ? ["PP_NODE_SLEEP_COPY_MEMORY=true"] : [],
+    var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : [],
   ) }
   # A change to these bytes replaces the servers of existing deployments. Add new
   # content only behind a setting that is off by default.
