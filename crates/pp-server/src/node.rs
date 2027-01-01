@@ -9,7 +9,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use pp_api::{BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
+use pp_api::{
+    BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus,
+    hosted::ImageCheck,
+};
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
@@ -80,6 +83,9 @@ pub(crate) enum NodeRequest {
         check_internet: bool,
     },
     AdmissionCapacity {
+        profile: Box<Profile>,
+    },
+    ImageCheck {
         profile: Box<Profile>,
     },
     Create {
@@ -296,6 +302,7 @@ pub(crate) enum NodeReply {
     },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
+    ImageCheck(ImageCheck),
     TypeProfileCheck(Option<TypeProfileRejection>),
     TypeApprovalVerified(bool),
     RestoreDiskSizeMismatch,
@@ -1469,12 +1476,21 @@ pub(crate) fn apply(
             let config = machine_config(vmm, &profile)?;
             let warm_profile =
                 matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
-            let checked = vmm.image_checked(&config);
+            let image = vmm.image_check(&config);
             let mut report = vmm.admission_capacity(&config, warm_profile)?;
-            if !checked && let Some(report) = &mut report {
+            if image != ImageCheck::Ready
+                && let Some(report) = &mut report
+            {
                 report.headroom.slots = 0;
             }
             return Ok(NodeReply::AdmissionCapacity(report));
+        }
+        NodeRequest::ImageCheck { profile } => {
+            let state = match machine_config(vmm, &profile) {
+                Err(VmmError::ImageNotInstalled(_)) => ImageCheck::Failed,
+                config => vmm.image_check(&config?),
+            };
+            return Ok(NodeReply::ImageCheck(state));
         }
         NodeRequest::Inventory => {
             let inventory = vmm.power_inventory()?;
@@ -1746,14 +1762,14 @@ fn start_placement(
     reply_for(result)
 }
 
-/// Whether the image was checked in time. A short check is worth waiting for, but the
+/// Whether the check of the image ended in time. A short check is worth waiting for, but the
 /// answer has to arrive before the caller's deadline, so at most half of that time.
 fn wait_for_image(vmm: &dyn Vmm, config: &MachineConfig, check: CreateCheck<'_>) -> bool {
     let end = Instant::now()
         + check
             .limit(IMAGE_CHECK_WAIT)
             .map_or(Duration::ZERO, |left| left / 2);
-    while !vmm.image_checked(config) {
+    while vmm.image_check(config) == ImageCheck::Checking {
         if Instant::now() >= end || check.check().is_err() {
             return false;
         }

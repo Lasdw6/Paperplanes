@@ -92,7 +92,7 @@ use crate::{
     InstanceDiagnostics, LeaseStatus, MachineConfig, NodeDiagnostics, PreparedImage,
     SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotMetadata, VmLease, Vmm, VmmError,
 };
-use pp_api::{RecoveryCheck, RecoveryErrorClass, WarmPoolStatus};
+use pp_api::{RecoveryCheck, RecoveryErrorClass, WarmPoolStatus, hosted::ImageCheck};
 use pp_guest::{Reply, Request};
 use pp_profile::{Guest, Profile, ReadinessCheck, Resources};
 use serde::{Deserialize, Serialize};
@@ -1732,13 +1732,14 @@ impl Vmm for Firecracker {
         prepare_guest_image(&self.assets, guest)
     }
 
-    fn image_checked(&self, config: &MachineConfig) -> bool {
+    fn image_check(&self, config: &MachineConfig) -> ImageCheck {
+        if config.image.agent_protocol < 3 {
+            return ImageCheck::Ready;
+        }
         // A create reports an error with the image itself.
-        config.image.agent_protocol < 3
-            || self
-                .managed_base(config)
-                .and_then(|(path, digest)| self.verified_bases.checked(&path, &digest))
-                .unwrap_or(true)
+        self.managed_base(config)
+            .and_then(|(path, digest)| self.verified_bases.state(&path, &digest))
+            .unwrap_or(ImageCheck::Failed)
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {

@@ -439,6 +439,10 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
                     "headroom": {"slots": 7, "cpu_millis": 8000, "memory_bytes": 13_652 * mib, "disk_bytes": 48_000 * mib}
                 }})
             }
+            "image_check" => {
+                assert_eq!(frame["message"]["profile"]["id"], "agent");
+                json!({"result": "image_check", "value": "checking"})
+            }
             _ => panic!("unexpected node operation {frame}"),
         };
         Json(json!({"node_protocol_version": pp_api::NODE_PROTOCOL_VERSION, "message": response}))
@@ -467,7 +471,11 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
     };
 
     async fn capacity(app: &Router) -> Value {
-        let response = request(app, "GET", "/hosted/v1/capacity", MANAGEMENT, ()).await;
+        capacity_at(app, "/hosted/v1/capacity").await
+    }
+
+    async fn capacity_at(app: &Router, path: &str) -> Value {
+        let response = request(app, "GET", path, MANAGEMENT, ()).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
@@ -478,6 +486,10 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
     assert_eq!(
         capacity(&app).await,
         json!({"capacity": totals, "headroom": totals})
+    );
+    assert_eq!(
+        capacity_at(&app, "/hosted/v1/capacity?power=1&image=1").await,
+        json!({"capacity": totals, "headroom": totals, "image": "checking"})
     );
     let response = request(
         &app,

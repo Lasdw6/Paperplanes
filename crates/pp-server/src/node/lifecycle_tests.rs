@@ -195,6 +195,7 @@ struct TestVmm {
     delete_gate: Option<Arc<DeleteGate>>,
     fail_template_cleanup: Option<Arc<AtomicBool>>,
     image_unchecked: Arc<AtomicBool>,
+    image_damaged: Arc<AtomicBool>,
     placement_steps: Option<Arc<Mutex<Vec<&'static str>>>>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
@@ -223,6 +224,7 @@ impl TestVmm {
             capacity_resource: None,
             type_capacity: None,
             image_unchecked: Arc::default(),
+            image_damaged: Arc::default(),
             placement_steps: None,
             fail_delete: None,
             delete_gate: None,
@@ -262,8 +264,14 @@ impl Vmm for TestVmm {
         self.driver.prepare_image(guest)
     }
 
-    fn image_checked(&self, _: &MachineConfig) -> bool {
-        !self.image_unchecked.load(Ordering::Acquire)
+    fn image_check(&self, _: &MachineConfig) -> hosted::ImageCheck {
+        if self.image_damaged.load(Ordering::Acquire) {
+            hosted::ImageCheck::Failed
+        } else if self.image_unchecked.load(Ordering::Acquire) {
+            hosted::ImageCheck::Checking
+        } else {
+            hosted::ImageCheck::Ready
+        }
     }
 
     fn prepare_placement(
@@ -5173,6 +5181,7 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
     });
     let unchecked = Arc::clone(&fixture.image_unchecked);
     unchecked.store(true, Ordering::Release);
+    let damaged = Arc::clone(&fixture.image_damaged);
     let (address, server) = serve_fixture(fixture).await;
     let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
     profile.start = StartMode::Cold;
@@ -5209,7 +5218,11 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             let report = runtime.hosted_capacity(&enrollment, &profile.id).unwrap();
             report.unwrap().headroom.slots
         };
-        assert_eq!(slots(), 0);
+        let image = || runtime.hosted_image_check(&profile.id).unwrap().unwrap();
+        assert_eq!((slots(), image()), (0, hosted::ImageCheck::Checking));
+        damaged.store(true, Ordering::Release);
+        assert_eq!((slots(), image()), (0, hosted::ImageCheck::Failed));
+        damaged.store(false, Ordering::Release);
         let error = create(1).unwrap_err();
         assert!(matches!(error, RuntimeError::ImageUnchecked), "{error:?}");
         let answer = crate::HttpError::from(error).api_error();
@@ -5224,7 +5237,7 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             hosted::CreateOutcome::Unknown { .. }
         ));
         unchecked.store(false, Ordering::Release);
-        assert_eq!(slots(), 4);
+        assert_eq!((slots(), image()), (4, hosted::ImageCheck::Ready));
         assert!(matches!(
             create(10).unwrap(),
             hosted::CreateOutcome::Ready { .. }

@@ -864,16 +864,23 @@ async fn capacity(
         "host capacity requires an enrolled profile named 'default' when multiple profiles are enrolled",
     ))?;
     let include_power = query_flag(query.as_deref(), "power=1");
-    let (capacity, power) = state
+    let include_image = query_flag(query.as_deref(), "image=1");
+    let (capacity, power, image) = state
         .app
         .run(move |runtime| {
+            // First, so that a check which ends now cannot leave "0 free" as the last word.
+            let image = if include_image {
+                runtime.hosted_image_check(&profile_id)?
+            } else {
+                None
+            };
             let capacity = runtime.hosted_capacity(&state.enrollment, &profile_id)?;
             let power = load_opt_in_power(
                 include_power,
                 || runtime.sleep_enabled(),
                 || runtime.power_capacity(),
             )?;
-            Ok((capacity, power))
+            Ok((capacity, power, image))
         })
         .await?;
     let capacity = capacity.ok_or(HostedFailure::new(
@@ -881,10 +888,12 @@ async fn capacity(
         HostedFailureCode::ServiceUnavailable,
         "host capacity unavailable",
     ))?;
-    if let Some(power) = power {
-        return Ok(Json(pp_api::power::HostedCapacity { capacity, power }).into_response());
-    }
-    Ok(Json(capacity).into_response())
+    Ok(Json(pp_api::power::HostedCapacity {
+        capacity,
+        power,
+        image,
+    })
+    .into_response())
 }
 
 fn query_flag(query: Option<&str>, flag: &str) -> bool {
