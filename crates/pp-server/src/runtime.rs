@@ -63,6 +63,8 @@ pub enum RuntimeError {
     ImageUnchecked,
     #[error("the server is busy with a backup")]
     RestoreNotStarted,
+    #[error("the sandbox is falling asleep, waking up or being backed up")]
+    DeleteBusy,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]
@@ -1592,6 +1594,16 @@ impl Runtime {
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.delete_once(id).map_err(|error| match error {
+            RuntimeError::Driver(VmmError::SleepBusy) => {
+                tracing::info!(sandbox = %id, "delete refused for now, the sandbox is busy");
+                RuntimeError::DeleteBusy
+            }
+            error => error,
+        })
+    }
+
+    fn delete_once(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "delete")?;
         let deadline = Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP;

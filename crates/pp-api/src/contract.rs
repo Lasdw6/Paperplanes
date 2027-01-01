@@ -241,7 +241,7 @@ fn get_sandbox() {}
         (status = 401, description = "Bearer token required", body = ErrorEnvelope),
         (status = 403, description = "Admin token scope required", body = ErrorEnvelope),
         (status = 404, description = "Sandbox not found", body = ErrorEnvelope),
-        (status = 409, description = "Sandbox is protected", body = ErrorEnvelope),
+        (status = 409, description = "Sandbox is protected, or it is falling asleep, waking up or being backed up", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds, only when a later try can work"))),
         (status = 503, description = "Runtime state storage is unavailable or delete workers are busy", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds when workers are busy"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )

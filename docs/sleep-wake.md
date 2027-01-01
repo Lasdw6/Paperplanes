@@ -447,7 +447,7 @@ If its VM process died too, or the wait runs out, the sandbox shows as `failed`.
 keeps its disk, and can be started from it or deleted.
 Requests to it get the retryable `SleepBusy` error, except that it can be deleted.
 On a slow disk a delete can return a conflict first, while the stopped sandbox
-finishes its writes; asking again then works. Neither the restart nor other
+finishes its writes. The answer then has `Retry-After`, and asking again works. Neither the restart nor other
 sandboxes wait. A hosted sandbox stops at a node restart, as before.
 
 If the node cannot read a sandbox's records at startup because of an I/O error, it

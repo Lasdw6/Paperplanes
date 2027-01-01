@@ -4943,7 +4943,7 @@ impl Firecracker {
         if let Ok(Some(mut journal)) = read_journal(&vm.directory)
             && (vm.finishing_save.load(Ordering::Acquire)
                 || vm.sleep_state() == Some(SleepState::Sleeping)
-                    && journal.phase == Phase::Capturing)
+                    && matches!(journal.phase, Phase::Capturing | Phase::AbortingCapture))
         {
             // A killed Firecracker exits once the disk has what it wrote so far.
             // Its guest is gone then, so an owner who has to ask again succeeds.
@@ -6426,6 +6426,24 @@ mod tests {
             assert_eq!(vm.guest_operations.load(Ordering::Acquire), 0);
             assert!(!keeps_jail(&vm.directory).unwrap());
             vm.terminate_process().unwrap();
+        }
+    }
+
+    // A node restart records the interrupted save as aborting.
+    #[test]
+    fn a_delete_ends_a_given_up_save_also_after_a_node_restart() {
+        for phase in [Phase::Capturing, Phase::AbortingCapture] {
+            let root = tempfile::tempdir().unwrap();
+            let (node, _, vm) =
+                node_with_awake_journal(root.path(), Command::new("sleep").arg("30"));
+            let mut journal = read_journal(&vm.directory).unwrap().unwrap();
+            journal.phase = phase;
+            journal.save(&vm.directory).unwrap();
+            vm.set_sleep_state(Some(SleepState::Sleeping));
+            assert!(!vm.finishing_save.load(Ordering::Acquire));
+            node.stop_transition_for_delete(&vm).unwrap();
+            assert!(!vm.alive().unwrap(), "{phase:?}");
+            assert_eq!(vm.sleep_state(), Some(SleepState::Failed), "{phase:?}");
         }
     }
 
