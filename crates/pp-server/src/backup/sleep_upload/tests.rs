@@ -635,10 +635,11 @@ async fn a_damaged_record_in_the_storage_shows_in_the_health() {
     server.upload().await.unwrap_err();
     server.vmm.sleep.saves.store(9, Ordering::Release);
     let record = server.records()[0].key(CopyFile::Record);
-    let mut bucket = server.bucket.lock().unwrap();
-    let stored = bucket.objects.get_mut(&format!("test/{record}")).unwrap();
-    stored.1 = b"{".to_vec();
-    drop(bucket);
+    {
+        let mut bucket = server.bucket.lock().unwrap();
+        let stored = bucket.objects.get_mut(&format!("test/{record}")).unwrap();
+        stored.1 = b"{".to_vec();
+    }
     let status = || server.service.status(false).1.check.status;
     assert_eq!(status(), BackupHealthStatus::Off);
     server.ask_for_copy().await;
