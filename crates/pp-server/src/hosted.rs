@@ -524,20 +524,16 @@ async fn final_backups(
     headers: HeaderMap,
     input: Payload<wire::FinalBackupsRequest>,
 ) -> HostedResponse<pp_api::FinalBackups> {
-    use crate::backup::GiveUp;
     let request = payload(&state.lifecycle, &headers, input)?;
     if !state.enrollment.owns(&request.account_id, &request.host_id) {
         return Err(HostedFailure::denied());
     }
-    let give_up = match (request.give_up, request.sandbox_id) {
-        (false, None) => None,
-        (true, None) => Some(GiveUp::All),
-        (true, Some(id)) => Some(GiveUp::Sandbox(id)),
-        (false, Some(_)) => return Err(HostedFailure::invalid()),
-    };
+    if request.give_up.len() > wire::MAX_GIVEN_UP {
+        return Err(HostedFailure::invalid());
+    }
     let finals = state
         .app
-        .backup(move |runtime| runtime.final_backups(give_up))
+        .backup(move |runtime| runtime.final_backups(request.account_id, request.give_up))
         .await?;
     Ok(Json(finals))
 }
