@@ -82,8 +82,8 @@ test('public error codes match the OpenAPI and runtime schemas', () => {
   assert.deepEqual([...CONTROL_ERROR_CODES].sort(), codes.sort());
   const runtimeCodes = runtimeSchema.$defs.DataError.properties.code.enum;
   // The SDK understands the move response ahead of its runtime rollout. The
-  // last two belong to the sleep and wake routes, outside the pinned contract.
-  const added = ['sandbox_moved', 'sandbox_in_use', 'sleep_unavailable'];
+  // others belong to the sleep and wake routes, outside the pinned contract.
+  const added = ['sandbox_moved', 'sandbox_in_use', 'sleep_unavailable', 'conflict', 'backup_unavailable'];
   assert.deepEqual([...DATA_ERROR_CODES].sort(), [...new Set([...runtimeCodes, ...added])].sort());
   checkSchema('Sandbox', sandbox);
   checkSchema('Operation', pending);

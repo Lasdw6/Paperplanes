@@ -14,7 +14,7 @@ use axum::{
     middleware::Next,
 };
 use pp_api::power::{SandboxPower, SleepState};
-use pp_vmm::{VmmError, create_clock_us};
+use pp_vmm::{ReturnFailure, VmmError, create_clock_us};
 use runtime::{elastic::ElasticSwitch, hosted::from_ms};
 use std::{collections::HashMap, sync::Mutex};
 use tokio::sync::watch;
@@ -403,9 +403,9 @@ impl DataState {
                     Err(RuntimeError::Driver(VmmError::BootConfirmationRequired)) => {
                         Err(DataFailure::wake_queue("waiting_for_boot_confirmation"))
                     }
-                    Err(RuntimeError::Driver(error @ VmmError::DiskStartResting { .. })) => {
-                        Err(error.into())
-                    }
+                    Err(RuntimeError::Driver(
+                        error @ (VmmError::DiskStartResting { .. } | VmmError::SleepReturn(_)),
+                    )) => Err(error.into()),
                     Err(_) => Err(DataFailure::wake_queue("wake_unavailable")),
                 }
             });
@@ -1173,6 +1173,11 @@ impl DataFailure {
         )
     }
 
+    /// Another try would end in the same way.
+    fn cannot_wake(message: &'static str) -> Self {
+        Self(StatusCode::CONFLICT, "conflict", message, None, None)
+    }
+
     fn nonce(value: &str) -> Self {
         Self(
             StatusCode::UNAUTHORIZED,
@@ -1200,6 +1205,21 @@ impl From<VmmError> for DataFailure {
             VmmError::DiskStartResting { left } => Self {
                 4: Some(left),
                 ..Self::wake_queue("disk_start_failed")
+            },
+            VmmError::SleepReturn(failure) => match failure {
+                ReturnFailure::StorageUnavailable => Self(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "backup_unavailable",
+                    "The storage of this sleeping sandbox did not answer. Nothing is lost",
+                    None,
+                    None,
+                ),
+                ReturnFailure::Claimed => {
+                    Self::cannot_wake("Another server already woke this sandbox")
+                }
+                ReturnFailure::Damaged => {
+                    Self::cannot_wake("A part of the sandbox's disk is missing or damaged")
+                }
             },
             VmmError::GuestBusy => Self(
                 StatusCode::CONFLICT,

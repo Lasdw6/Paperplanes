@@ -10,7 +10,7 @@ export const DATA_ERROR_CODES = [
   'invalid_request', 'invalid_token', 'invalid_dpop_proof', 'use_dpop_nonce',
   'insufficient_scope', 'grant_revoked', 'not_found', 'lease_expired', 'result_unavailable',
   'guest_busy', 'guest_queue_full', 'guest_queue_timeout', 'sandbox_moved',
-  'sandbox_in_use', 'sleep_unavailable',
+  'sandbox_in_use', 'sleep_unavailable', 'conflict', 'backup_unavailable',
 ] as const;
 
 export type ControlErrorCode = typeof CONTROL_ERROR_CODES[number];
@@ -53,6 +53,8 @@ const messages: Record<ControlErrorCode | DataErrorCode | 'unexpected_response',
   sandbox_moved: 'The sandbox has moved to another placement',
   sandbox_in_use: 'The sandbox is in use and stayed awake. Try again when its work is done',
   sleep_unavailable: 'Sleep is off for this sandbox or not possible on its server',
+  conflict: 'The state of the sandbox does not allow this operation',
+  backup_unavailable: 'The backup storage of the sandbox did not answer. Try again later',
   unexpected_response: 'Paperplanes returned an unexpected error response',
 };
 

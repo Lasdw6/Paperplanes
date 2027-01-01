@@ -423,6 +423,25 @@ async fn a_missing_or_damaged_disk_never_starts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_disk_comes_from_the_record_that_was_checked() {
+    let server = left(Sleep::new()).await;
+    let record = server.copy().key(CopyFile::Record);
+    let mut other: serde_json::Value = serde_json::from_slice(&server.object(&record)).unwrap();
+    // Valid too, but without one block of the disk.
+    other["disk"]["chunks"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let other = serde_json::to_vec(&other).unwrap();
+    server.bucket.lock().unwrap().changes_after_get = Some((format!("test/{record}"), other));
+    server.bring_back().await.unwrap();
+    assert!(server.bucket.lock().unwrap().changes_after_get.is_none());
+    let sleep = &server.vmm.sleep;
+    assert!(sleep.arrived().disk == sleep.disk());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_storage_that_goes_away_in_the_middle_loses_nothing() {
     for file in ["/memory/", "/state", "chunks/"] {
         let server = left(Sleep::new()).await;

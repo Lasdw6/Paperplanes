@@ -77,6 +77,8 @@ pub(in crate::backup) struct MemoryBucket {
     /// A method and the start of the keys for which the role has no right.
     pub(in crate::backup) deny: Option<(&'static str, &'static str)>,
     drop_on_get: Option<String>,
+    /// A file, and the content that it has after the next read.
+    pub(in crate::backup) changes_after_get: Option<(String, Vec<u8>)>,
     /// Holds the next delete of data until it arrives much later.
     pub(super) hold_delete: Option<Arc<Notify>>,
     pub(super) held: Vec<HeldDelete>,
@@ -406,9 +408,14 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
         } else {
             DATE
         };
-        let Some((etag, data)) = existing else {
+        let Some((etag, data)) = existing.cloned() else {
             return error(StatusCode::NOT_FOUND, "NoSuchKey");
         };
+        if request.method == Method::GET
+            && let Some((key, next)) = bucket.changes_after_get.take_if(|next| next.0 == key)
+        {
+            bucket.put(key, next);
+        }
         let mut response = Response::builder();
         if request.method == Method::HEAD
             && request.headers.contains_key("x-amz-checksum-mode")
@@ -540,6 +547,7 @@ pub(in crate::backup) async fn bucket(
         pause_delete: None,
         deny: None,
         drop_on_get: None,
+        changes_after_get: None,
         hold_delete: None,
         held: Vec::new(),
         ignores_signing_time: false,
