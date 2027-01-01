@@ -27,7 +27,7 @@ pub(super) fn boot(node: &Firecracker, memory_mib: u32) -> (Uuid, Arc<Machine>) 
 
 fn sleep(node: &Firecracker, id: Uuid) -> Option<Capture> {
     LAST_CAPTURE.with(|value| value.set(None));
-    sleep_when_ready(node, id, sleep_policy());
+    sleep_when_ready(node, id, background_sleep_policy());
     LAST_CAPTURE.with(|value| value.take())
 }
 
@@ -54,7 +54,7 @@ pub(super) fn automatic_within(
             lease_cutoff_ms: left
                 .map(|left| crate::unix_millis().unwrap() + left.as_millis() as u64),
         };
-        match node.idle_sleep(id, sleep_policy(), attempt) {
+        match node.idle_sleep(id, background_sleep_policy(), attempt) {
             Err(
                 VmmError::SleepBusy
                 | VmmError::IdleSleepRefused(
@@ -87,7 +87,7 @@ fn sleep_with(
                         release: proceed,
                     });
                 });
-                let result = node.sleep(id, sleep_policy());
+                let result = node.sleep(id, background_sleep_policy());
                 gate.with(|slot| slot.borrow_mut().take());
                 (result, LAST_CAPTURE.with(|value| value.take()))
             });
@@ -376,7 +376,7 @@ fn resleep_after_a_cancelled_or_full_disk_capture_loses_nothing() {
     FILL_REFLINK_DISK.with(|value| value.set(true));
     while FILL_REFLINK_DISK.with(std::cell::Cell::get) {
         assert!(Instant::now() < deadline);
-        let result = node.sleep(id, sleep_policy());
+        let result = node.sleep(id, background_sleep_policy());
         assert!(
             matches!(
                 result,
@@ -609,7 +609,7 @@ fn resleep_recovers_when_the_node_stops_at_each_step() {
         if env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok("awake") {
             std::process::exit(72);
         }
-        sleep_when_ready(&node, id, sleep_policy());
+        sleep_when_ready(&node, id, background_sleep_policy());
         panic!("fault was not reached");
     }
     for (point, power) in [
@@ -787,7 +787,10 @@ fn capture_without_reflink_saves_all_memory() {
             };
             let deadline = Instant::now() + Duration::from_secs(40);
             while base(&vm).is_some() {
-                assert!(node.idle_sleep(id, sleep_policy(), attempt).is_err());
+                assert!(
+                    node.idle_sleep(id, background_sleep_policy(), attempt)
+                        .is_err()
+                );
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(250));
             }
@@ -983,7 +986,7 @@ fn sleep_late(node: &Firecracker, id: Uuid, used: u64) -> (Result<(), VmmError>,
     loop {
         LAST_CAPTURE.with(|value| value.set(None));
         CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(used)));
-        let result = node.sleep(id, sleep_policy());
+        let result = node.sleep(id, background_sleep_policy());
         CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
         if let Some(capture) = LAST_CAPTURE.with(|value| value.take()) {
             return (result, capture);
@@ -1273,7 +1276,7 @@ fn die_in_a_save(fixture: &Fixture, ids: &str) -> ! {
             });
             std::process::exit(72);
         });
-        while let Err(error) = node.sleep(ids[1], sleep_policy()) {
+        while let Err(error) = node.sleep(ids[1], background_sleep_policy()) {
             assert!(matches!(error, VmmError::SleepBusy), "{error}");
             thread::sleep(Duration::from_millis(250));
         }
@@ -1810,7 +1813,7 @@ fn a_large_guest_sleeps_if_what_must_be_saved_fits() {
     assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
     assert_eq!(sleep_and_wake(&node, id), Some(Capture::OnBase));
     vm.forget_sleep_base();
-    let refused = node.sleep(id, sleep_policy());
+    let refused = node.sleep(id, background_sleep_policy());
     assert!(
         matches!(refused, Err(VmmError::SleepTooSlow { mib: 2064 })),
         "{refused:?}"

@@ -121,10 +121,14 @@ ignore it.
 sandbox profile or type still decides whether its sandboxes sleep. See
 [Same-host sandbox sleep](sleep-wake.md).
 
-All three are off unless you set them, because they change the instance's user data.
-**On an existing deployment, setting any of them makes Terraform replace the server and
-delete its sandbox volume.** To keep the server, leave them out and create the same
-file on it by hand:
+All three are off unless you set them. Terraform passes them to a server only at its
+first boot. **On an existing server they change nothing**, and neither do a new module
+version, `runtime`, `pilot` or `max_sandboxes`: Terraform keeps the server and its
+sandboxes. Changing manual `guest_egress` or moving to or from the managed
+internet switch replaces the server. Using the managed switch on a running
+server keeps it. If you change egress while first upgrading to this module,
+review an explicit replacement plan. To change these three settings on an existing server, create the same file
+on it by hand:
 
 ```ini
 # /etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
@@ -135,8 +139,20 @@ Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=100
 Environment=PP_NODE_DISK_WRITE_IOPS=2400
 ```
 
-For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true`. Then run
+For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true` under `[Service]`.
+To save large sandbox memory in small steps during automatic sleep, add
+`Environment=PP_NODE_SLEEP_COPY_MEMORY=true`. Then run
 `systemctl daemon-reload && systemctl restart paperplanes-node paperplanes-server`.
+
+To replace the server, drain it and save a plan.
+
+```bash
+terraform plan -var-file=deployment.tfvars.json \
+  -replace=module.host.aws_instance.host -out=replace.tfplan
+```
+
+Review the plan before running `terraform apply replace.tfplan`. Applying it
+deletes the old server and its sandboxes.
 
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 

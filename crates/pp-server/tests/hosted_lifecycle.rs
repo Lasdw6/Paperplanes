@@ -72,6 +72,90 @@ async fn backup_self_test_is_local_and_requires_administration_credentials() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn last_backups_are_only_listed_and_only_with_administration_credentials() {
+    use axum::{Json, routing::post};
+    use std::{
+        os::unix::fs::MetadataExt,
+        sync::{Arc, Mutex},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.sock");
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    let uid = std::fs::metadata(&path).unwrap().uid();
+    let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&asked);
+    let node = Router::new().route(
+        "/node",
+        post(move |Json(frame): Json<Value>| async move {
+            let message = &frame["message"];
+            let value = match message["operation"].as_str().unwrap() {
+                "backup" => {
+                    seen.lock().unwrap().push(message["request"].clone());
+                    json!({"result": "backup", "value": {"kind": "final_backups", "value":
+                        {"waiting": 1, "sandbox_ids": [uuid::Uuid::nil()], "lost_sandbox_ids": []}}})
+                }
+                "describe" => json!({"result": "capabilities", "value": {
+                    "pause": false, "snapshots": false, "vmm_version": "fixture", "cpu_model": "fixture"}}),
+                "inventory" => {
+                    json!({"result": "inventory", "value": {"machines": [], "untracked_jails": []}})
+                }
+                _ => json!({"result": "error", "value": "not part of this test"}),
+            };
+            Json(json!({"node_protocol_version": frame["node_protocol_version"], "message": value}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, node).await.unwrap() });
+    let store = open_store(&dir.path().join("runtime.sqlite")).await;
+    let app = open_stop_capture_fixture(&path, uid, store, false)
+        .await
+        .unwrap();
+    asked.lock().unwrap().clear();
+    let url = "/hosted/v1/final-backups";
+    let host = json!({"account_id": "acme", "host_id": "host-1"});
+    let with = |more: Value| {
+        let mut body = host.clone();
+        let more = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(more);
+        body
+    };
+    let reply = request(&app, "POST", url, MANAGEMENT, host.clone()).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"waiting": 1, "sandbox_ids": [uuid::Uuid::nil()], "lost_sandbox_ids": []})
+    );
+    let sent = json!({"operation": "final_backups",
+        "owner": {"account": "acme", "host": "host-1"}});
+    let first = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(first.contains(&sent), "{first:?}");
+    // Giving up is only possible on the server itself. Nothing that is refused reaches the
+    // node.
+    for (token, body, status) in [
+        (DELETE, host.clone(), StatusCode::FORBIDDEN),
+        (
+            MANAGEMENT,
+            json!({"account_id": "acme", "host_id": "other"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            MANAGEMENT,
+            with(json!({"give_up": [uuid::Uuid::nil()]})),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let reply = request(&app, "POST", url, token, body).await;
+        assert_eq!(reply.status(), status);
+    }
+    let asked = asked.lock().unwrap();
+    let finals = |request: &Value| request["operation"] == "final_backups";
+    assert!(!asked.iter().any(finals), "{asked:?}");
+    server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn hosted_create_persists_generation_one_and_the_machine_boot() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runtime.sqlite");
@@ -1657,7 +1741,7 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
                     "inventory" => json!({"result":"inventory","value":{"machines":[],"untracked_jails":[],
                         "sleeping":captures.lock().unwrap().first().filter(|_| !stopped.load(Ordering::SeqCst))
                             .map(|saved| json!({saved["source"]["id"].as_str().unwrap():"asleep"})).unwrap_or(json!({})),
-                        "backup":[{"schedule_seconds":null,"on_pause":false,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
+                        "backup":[{"schedule_seconds":null,"on_pause":true,"on_stop":false,"hosted":true,"retention_days":7}, pp_api::BackupHealth::default()]}}),
                     "hosted_create" => json!({"result":"hosted_ready","value":{"ready_at_ms":budget().deadline_ms - 30_000}}),
                     "sleep" if disk_full.load(Ordering::SeqCst) => json!({
                         "result":"host_capacity", "value":{"limit":100,"current":100,"resource":"disk"}

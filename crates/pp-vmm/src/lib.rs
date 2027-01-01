@@ -520,6 +520,32 @@ pub fn hosted_memory_mib(resources: &pp_profile::Resources) -> u64 {
     guest + monitor + drive_cache
 }
 
+/// Names of the disks that are kept for a last backup, beside the snapshots.
+pub const FINAL_DISK_PREFIX: &str = "final-";
+
+/// See `Vmm::final_disks`.
+pub fn final_disks_in(snapshots: &std::path::Path, discard: bool) -> std::io::Result<u32> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(snapshots)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(FINAL_DISK_PREFIX)
+        {
+            continue;
+        }
+        if discard {
+            std::fs::remove_file(entry.path())?;
+        }
+        count += 1;
+    }
+    if discard {
+        std::fs::File::open(snapshots)?.sync_all()?;
+    }
+    Ok(count)
+}
+
 pub trait Vmm: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn prepare_image(&self, guest: &Guest) -> Result<PreparedImage, VmmError>;
@@ -811,6 +837,15 @@ pub trait Vmm: Send + Sync {
     }
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
+    }
+    /// Whether the volume with the sandboxes has its usual reserve free, and `mib` more.
+    fn has_free_disk(&self, _mib: u64) -> Result<bool, VmmError> {
+        Ok(true)
+    }
+    /// Counts the disks that are kept for the last backup of a deleted sandbox, and
+    /// removes them if `discard` is set.
+    fn final_disks(&self, _discard: bool) -> Result<u32, VmmError> {
+        Ok(0)
     }
     /// Everything on this node that could hold customer data. A driver that
     /// cannot check its storage must fail instead of reporting nothing.

@@ -210,7 +210,7 @@ The node shares verified guest kernels from a cache on the sandbox volume.
 Firecracker's jailer gives each process its own executable inode by copying
 the Firecracker binary into each jail. With the default binary on the system
 volume and jails on the sandbox volume, each executable copy crosses
-filesystems. [Firecracker jailer staging](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/src/jailer/src/env.rs#L430-L474)
+filesystems. [Firecracker jailer staging](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/src/jailer/src/env.rs#L504-L553)
 
 Each sandbox has a cgroup v2 CPU quota for its vCPUs plus a quarter of one
 host core for the monitor and I/O work. Its memory limit includes monitor
@@ -482,9 +482,9 @@ Plan a maintenance window and drain sandboxes using approved deletes before
 restarting the node. Editing a registered definition under its old ID prevents
 the API service from starting.
 
-Set `resources.vcpu` to 1 or an even integer from 2 through 32. Firecracker
-v1.14.1 caps a VM at 32 vCPUs and applies the parity rule when SMT is enabled.
-Paperplanes applies the rule to every profile. A valid count must still fit
+Set `resources.vcpu` to 1 or an even integer from 2 through 32. Paperplanes
+caps a VM at 32 vCPUs. Firecracker applies the parity rule when SMT is enabled,
+and Paperplanes applies it to every profile. A valid count must still fit
 the host and profile [capacity limits](#configure-host-and-workload-capacity).
 Create requests use the count from the installed profile selected by `profile_id`.
 
@@ -529,7 +529,7 @@ size exactly. [Linux OverlayFS](https://docs.kernel.org/filesystems/overlayfs.ht
 
 The clones share root-owned, read-only snapshot backing files. Firecracker
 maps guest memory privately, so writes belong to the individual clone.
-[Firecracker snapshot memory](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#overview)
+[Firecracker snapshot memory](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/snapshotting/snapshot-support.md#overview)
 Before serving commands, the clone reseeds its kernel RNG with 256 bits
 from the host, synchronizes UTC over vsock, and sets a unique machine ID
 and hostname. The bootstrap re-executes guest PID 1 and spawns a fresh guest
@@ -546,7 +546,7 @@ runs on each initialized clone while egress is blocked. Each command has
 30 seconds and must exit successfully. The node then applies the
 workload's egress rules.
 It rebuilds templates when the node restarts or the image, kernel, or
-workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
+workload definition changes. [Firecracker snapshot security](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/snapshotting/snapshot-support.md#snapshot-security-and-uniqueness)
 
 The node refills the idle pool in the background as host memory, disk, file
 descriptors and network slots allow. Host capacity errors report the profile's
@@ -578,6 +578,10 @@ profiles share an ID. Before upgrading a host with a custom profiles
 directory, check for duplicates with
 `jq -r .id "$profiles_dir"/*.json | sort | uniq -d`. Remove or rename
 any duplicate it prints.
+
+A release with another Firecracker version is not an upgrade. Install it on a fresh
+server. It cannot take over running sandboxes, saved memory or snapshots. The live path
+and the host upgrade from Pilot refuse it before they change anything.
 
 Install `v0.1.0-alpha.28` fresh; sandboxes from earlier alphas are not carried over.
 
@@ -763,8 +767,8 @@ privately and allocates private pages on guest writes. The node still charges
 the full commitment. Firecracker also supports guest-cooperative ballooning.
 Free page reporting depends on guest support, and hinting is a developer-preview
 feature. The capacity budget uses host-observed memory and disk swap.
-[Firecracker v1.14.1 snapshot design](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/snapshotting/snapshot-support.md)
-· [Firecracker v1.14.1 balloon device](https://github.com/firecracker-microvm/firecracker/blob/v1.14.1/docs/ballooning.md)
+[Firecracker v1.19.0 snapshot design](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/snapshotting/snapshot-support.md)
+· [Firecracker v1.19.0 balloon device](https://github.com/firecracker-microvm/firecracker/blob/v1.19.0/docs/ballooning.md)
 
 The authenticated node diagnostics response includes logical CPUs, physical
 RAM, committed vCPU and memory, effective host limits, remaining RAM and swap,
@@ -979,8 +983,10 @@ A schema-changing upgrade waits until retained disks are released. A required
 final backup that cannot finish can hold the disk indefinitely. Let the final
 backup finish and enable disk release. If the old bucket is unavailable, point
 backups at a working bucket and restart the runtime and node. The retained
-disk can be captured again before it is released. Deleting the sandbox gives
-up its final state. Disabling backups leaves any outstanding final backup
+disk can be captured again before it is released. If you delete the sandbox, its
+disk is released, and the server keeps a copy until the last backup is stored.
+[Give up that backup](state-backup.md#last-backups-that-are-not-stored-yet) if nobody
+needs it. Disabling backups leaves any outstanding final backup
 requirement in place. On a guided server provisioned through Pilot, disk
 release is enabled only when setup receives
 <code>PP_GUIDED_RELEASE_FINISHED_DISKS=1</code> or enrollment sets
@@ -1040,7 +1046,9 @@ active and does not satisfy `--enrollment-revoked`.
 On the runtime host, run `sudo paperplanes-uninstall --approved --enrollment-revoked`.
 If the installed release predates that command, run `sudo bash install/uninstall.sh
 --approved --enrollment-revoked` from a trusted checkout of this repository.
-The command refuses to proceed while sandbox jails exist.
+The command refuses to proceed while sandbox jails exist. It also stops and names the
+sandboxes if the [last backups](state-backup.md#last-backups-that-are-not-stored-yet)
+of deleted sandboxes are not stored yet. Add `--discard-last-backups` to delete those.
 
 Verify that `command -v pilot` and `command -v paperplanes` find no binary, that
 `systemctl list-unit-files 'paperplanes-*' 'pilot.service'` shows no installed

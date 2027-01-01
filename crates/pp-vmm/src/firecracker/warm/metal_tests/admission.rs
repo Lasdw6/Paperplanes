@@ -139,7 +139,7 @@ fn wake_reserved_slot_refusal_keeps_the_idle_pool() {
     let config = profile_machine_config(&profile, initial.image);
     let sleeper = Uuid::new_v4();
     setup_sleep_guest(&vmm, sleeper);
-    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    sleep_when_ready(&vmm, sleeper, background_sleep_policy());
     let pool = pool_for(&vmm, &profile, 4);
     for _ in 0..pool.target {
         assert!(matches!(

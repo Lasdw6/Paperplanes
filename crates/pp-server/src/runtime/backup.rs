@@ -123,7 +123,8 @@ impl Runtime {
         let policy = self.backup_policy();
         let interval = match policy.schedule_seconds {
             Some(interval) => interval.get(),
-            None if policy.retention_days.is_some() && self.sleep_enabled() => 30,
+            // Without a schedule, a sleeping sandbox is still backed up once.
+            None if policy.backs_up_sleepers() && self.sleep_enabled() => 30,
             None => return Ok(()),
         };
         let scheduled = policy.schedule_seconds.is_some();
@@ -208,6 +209,24 @@ impl Runtime {
             _ => BackupSelfTest::Failed {
                 reason: BackupSelfTestFailure::StorageUnreachable,
             },
+        }
+    }
+
+    pub(crate) fn final_backups(
+        &self,
+        account: String,
+        host: String,
+    ) -> Result<pp_api::FinalBackups, RuntimeError> {
+        let request = Request::FinalBackups {
+            owner: Some(crate::backup::Owner {
+                account: Some(account),
+                host: Some(host),
+            }),
+            give_up: None,
+        };
+        match self.backup_call(request)? {
+            Reply::FinalBackups(finals) => Ok(finals),
+            _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
         }
     }
 
@@ -545,6 +564,8 @@ impl Runtime {
                 placement,
                 reuse_unchanged,
                 remember,
+                // Only a delete asks for this distinction.
+                last: distinguish_capture_busy,
             },
             deadline,
         )? {

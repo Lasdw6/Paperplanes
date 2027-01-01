@@ -442,6 +442,25 @@ impl NodeClient {
         self.call_with_timeout(request, timeout)
     }
 
+    /// Shows all last backups of deleted sandboxes that are not stored yet or lost, after
+    /// those in `give_up` were recorded as lost.
+    pub fn final_backups(
+        &self,
+        give_up: Option<backup::GiveUp>,
+    ) -> Result<pp_api::FinalBackups, VmmError> {
+        let request = backup::Request::FinalBackups {
+            owner: None,
+            give_up,
+        };
+        match self.call(NodeRequest::Backup { request })? {
+            NodeReply::Backup(backup::Reply::FinalBackups(finals)) => Ok(finals),
+            NodeReply::Backup(backup::Reply::Error(error)) => {
+                Err(driver_error(format!("the node answered {error:?}")))
+            }
+            _ => Err(driver_error("unexpected node response")),
+        }
+    }
+
     pub(crate) fn placement_boot_id(&self) -> Option<Uuid> {
         match self.call_with_timeout(NodeRequest::PlacementBoot, Some(Duration::from_secs(3))) {
             Ok(NodeReply::PlacementBoot(boot)) => boot,
@@ -1191,6 +1210,9 @@ async fn handle_node(
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
+                None if let backup::Request::FinalBackups { owner, give_up } = &request => {
+                    backup::final_disks_without_backups(vmm, owner.as_ref(), give_up.as_ref())
+                }
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
             NodeRequest::RestoreDisk { id, lease, .. }

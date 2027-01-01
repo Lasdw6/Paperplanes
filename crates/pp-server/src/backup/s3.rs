@@ -28,9 +28,11 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub(super) mod gc;
+mod pending_deletes;
 pub(super) mod placement;
 mod publication_history;
 mod retention;
+use pending_deletes::{Batch, MAX_LISTS, PendingDeletes, signed_at};
 use publication_history::InventoryChange;
 mod self_test;
 mod sleep;
@@ -172,6 +174,10 @@ pub(super) struct Registrations {
     pub(super) transfers: Vec<BackupRegistration>,
     #[serde(skip)]
     pub(super) unconfirmed_gc: bool,
+    #[serde(skip)]
+    pub(super) unfinished_cleanups: usize,
+    #[serde(skip)]
+    pub(super) deletes_settle_at_ms: Option<u64>,
 }
 
 pub(super) struct Guard<'a> {
@@ -182,6 +188,9 @@ pub(super) struct Guard<'a> {
     unresolved_write: bool,
     change: Option<InventoryChange>,
     needs_inventory_rescan: bool,
+    /// By the clock of S3. Every delete of a cleanup is signed with it.
+    signed_at_ms: Option<u64>,
+    pending_deletes: PendingDeletes,
 }
 
 #[derive(Clone)]
@@ -600,6 +609,7 @@ impl S3 {
             verify(&entries[index])?;
             if cleanup {
                 state.gc = None;
+                state.leave_deletes(holder);
             } else {
                 state.transfers.swap_remove(index);
             }
@@ -636,7 +646,7 @@ impl S3 {
         expected: Option<Uuid>,
         retirement_proof: Option<&str>,
     ) -> Result<Guard<'_>, BackupError> {
-        self.acquire_with_deadline(gc, host_id, expected, retirement_proof, None)
+        self.acquire_with_deadline(gc, host_id, expected, retirement_proof, None, None)
             .await
     }
 
@@ -647,13 +657,16 @@ impl S3 {
         expected: Option<Uuid>,
         retirement_proof: Option<&str>,
         lock_window: Option<Duration>,
+        batch: Option<&Batch>,
     ) -> Result<Guard<'_>, BackupError> {
         let id = Uuid::new_v4();
         let now = pp_vmm::unix_millis().map_err(|_| BackupError::Unavailable)?;
+        // Without a coordination file there is no answer to read the time from.
         let storage_now = if lock_window.is_some() && expected == Some(Uuid::nil()) {
-            u64::try_from(self.cleanup_now().await?).map_err(|_| BackupError::Unavailable)?
+            let now = self.cleanup_now().await?;
+            Some(u64::try_from(now).map_err(|_| BackupError::Unavailable)?)
         } else {
-            now
+            None
         };
         let entry = Registration::Timed {
             holder: id,
@@ -670,7 +683,7 @@ impl S3 {
             extra: BTreeMap::new(),
         };
         // The cleanup CAS binds a read-only inventory to this exclusive batch.
-        tokio::time::timeout(
+        let (signed_at_ms, pending_deletes) = tokio::time::timeout(
             OP_TIMEOUT,
             self.claim_registration(id, gc, |state| {
                 if expected.is_some_and(|revision| revision != state.revision)
@@ -687,7 +700,8 @@ impl S3 {
                     {
                         let deadline = state
                             .storage_now_ms
-                            .unwrap_or(storage_now)
+                            .or(storage_now)
+                            .unwrap_or(now)
                             .saturating_add(u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
                         extra.insert(
                             "cleanup_deadline_ms".to_owned(),
@@ -695,15 +709,22 @@ impl S3 {
                         );
                     }
                     state.gc = Some(entry);
+                    let signed_at_ms = state.storage_now_ms.or(storage_now);
+                    if batch.is_some() && signed_at_ms.is_none() {
+                        return Err(BackupError::Unavailable);
+                    }
+                    state.list_deletes(id, signed_at_ms, batch)?;
                     state.begin_cleanup_history(id);
                     state.clear_cleanup_waiting();
                     if let Some(proof) = retirement_proof {
                         state.remember_cleanup_proof(proof);
                     }
+                    Ok((signed_at_ms, PendingDeletes::default()))
                 } else {
                     state.transfers.push(entry.clone());
+                    // Nobody can add to the lists while this is registered.
+                    Ok((None, state.pending_deletes()))
                 }
-                Ok(())
             }),
         )
         .await
@@ -718,19 +739,21 @@ impl S3 {
             unresolved_write: false,
             change: None,
             needs_inventory_rescan: false,
+            signed_at_ms,
+            pending_deletes,
         })
     }
 
-    async fn claim_registration(
+    async fn claim_registration<T>(
         &self,
         id: Uuid,
         gc: bool,
-        update: impl Fn(&mut Coordination) -> Result<(), BackupError>,
-    ) -> Result<(), BackupError> {
+        update: impl Fn(&mut Coordination) -> Result<T, BackupError>,
+    ) -> Result<T, BackupError> {
         let key = format!("{}{COORDINATION}", self.prefix);
         for _ in 0..COORDINATION_ATTEMPTS {
             let (mut state, etag) = self.read_coordination(&key).await?;
-            update(&mut state)?;
+            let claimed = update(&mut state)?;
             let body = state.encode_next_revision()?;
             match self
                 .conditional_put(
@@ -742,14 +765,14 @@ impl S3 {
                 )
                 .await
             {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(claimed),
                 Ok(false) | Err(MutationError::Conflict) => {}
                 Err(MutationError::Unconfirmed) => {
                     if self
                         .confirm_registration(&key, etag.as_deref(), &body, id, gc)
                         .await?
                     {
-                        return Ok(());
+                        return Ok(claimed);
                     }
                 }
                 Err(error) => return Err(error.backup_error()),
@@ -1262,7 +1285,7 @@ impl S3 {
     }
 
     async fn delete(&self, key: &str) -> Result<(), MutationError> {
-        self.conditional_delete(key, None)
+        self.conditional_delete(key, None, single_attempt())
             .await
             .and_then(|deleted| deleted.then_some(()).ok_or(MutationError::Conflict))
     }
@@ -1271,6 +1294,7 @@ impl S3 {
         &self,
         key: &str,
         etag: Option<&str>,
+        config: aws_sdk_s3::config::Builder,
     ) -> Result<bool, MutationError> {
         let mut backoff = MutationBackoff::default();
         loop {
@@ -1281,7 +1305,7 @@ impl S3 {
                 .key(key)
                 .set_if_match(etag.map(str::to_owned))
                 .customize()
-                .config_override(single_attempt())
+                .config_override(config.clone())
                 .send()
                 .await;
             match response {
@@ -1362,6 +1386,11 @@ impl Guard<'_> {
             "{}/{source}/{snapshot}",
             self.store.placement_key(PINS, placement)
         );
+        let manifest = self.store.manifest_key(snapshot, Some(source));
+        if self.pending_deletes.include(std::iter::once(manifest)) {
+            tracing::warn!(sandbox = %placement.sandbox_id, %snapshot,
+                "an unfinished cleanup wanted to delete the backup that this sandbox was restored from");
+        }
         // Repeating the same pin is harmless. Record the pin before releasing
         // the transfer so GC cannot delete the source between restore and pin.
         let result = self
@@ -1375,6 +1404,13 @@ impl Guard<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Whether a delete of an unfinished cleanup can still remove a block of this backup.
+    pub(super) fn may_lose_blocks(&self, manifest: &Manifest) -> bool {
+        let blocks = manifest.chunks.iter();
+        self.pending_deletes
+            .include(blocks.map(|chunk| self.store.chunk_key(&chunk.sha256)))
     }
 
     #[cfg(test)]
@@ -1397,6 +1433,11 @@ impl Guard<'_> {
         let json = serde_json::to_vec(manifest).map_err(|_| BackupError::Corrupt)?;
         if json.len() > MANIFEST_LIMIT {
             return Err(BackupError::Limit);
+        }
+        if self.may_lose_blocks(manifest) {
+            tracing::warn!(snapshot = %manifest.id, sandbox = %manifest.source.id,
+                "an unfinished cleanup may still delete a disk block of this backup; the backup has to wait");
+            return Err(BackupError::UnfinishedCleanup);
         }
         let put = self
             .store
@@ -1516,6 +1557,7 @@ impl Guard<'_> {
                     };
                     if self.gc {
                         state.gc = None;
+                        state.deletes_answered(self.id);
                     } else {
                         state.transfers.swap_remove(index);
                         if self.needs_inventory_rescan {
@@ -1895,6 +1937,8 @@ pub(super) mod tests {
                 gc: false,
                 unresolved_write: false,
                 needs_inventory_rescan: false,
+                signed_at_ms: None,
+                pending_deletes: PendingDeletes::default(),
                 change: None,
             };
             let placement = Placement {
@@ -1917,6 +1961,8 @@ pub(super) mod tests {
                 gc: false,
                 unresolved_write: false,
                 needs_inventory_rescan: false,
+                signed_at_ms: None,
+                pending_deletes: PendingDeletes::default(),
                 change: None,
             };
             assert_eq!(
@@ -1930,6 +1976,8 @@ pub(super) mod tests {
                 gc: true,
                 unresolved_write: false,
                 needs_inventory_rescan: false,
+                signed_at_ms: None,
+                pending_deletes: PendingDeletes::default(),
                 change: None,
             };
             assert_eq!(guard.delete("sample").await, Err(BackupError::Unavailable));
@@ -2039,6 +2087,7 @@ pub(super) mod tests {
                     placement: None,
                     reuse_unchanged: true,
                     remember: false,
+                    last: false,
                 },
             )
         };
@@ -2115,6 +2164,8 @@ pub(super) mod tests {
                 gc: false,
                 unresolved_write: false,
                 needs_inventory_rescan: false,
+                signed_at_ms: None,
+                pending_deletes: PendingDeletes::default(),
                 change: None,
             };
             let mut file = tempfile::tempfile().unwrap();
@@ -2244,6 +2295,8 @@ pub(super) mod tests {
                 gc: false,
                 unresolved_write: false,
                 needs_inventory_rescan: false,
+                signed_at_ms: None,
+                pending_deletes: PendingDeletes::default(),
                 change: None,
             };
             let mut file = tempfile::tempfile().unwrap();
@@ -2557,7 +2610,9 @@ pub(super) mod tests {
             let mut repeat = manifest();
             repeat.source = first.source.clone();
             repeat.captured_at_ms = first.captured_at_ms + 1;
-            service.upload(&mut disk, &mut repeat, None, None).unwrap();
+            service
+                .upload(&|| Ok(()), &mut disk, &mut repeat, None, None)
+                .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
@@ -2714,7 +2769,7 @@ pub(super) mod tests {
                 snapshot.source.id = sandbox;
                 snapshot.disk.bytes = source.metadata().unwrap().len();
                 let verified_at = service
-                    .upload(&mut disk, &mut snapshot, base, None)
+                    .upload(&|| Ok(()), &mut disk, &mut snapshot, base, None)
                     .unwrap();
 
                 let handle = tokio::runtime::Handle::current();

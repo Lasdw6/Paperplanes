@@ -295,6 +295,14 @@ pub struct SetDrain {
     pub draining: bool,
 }
 
+/// Asks for the last backups of deleted sandboxes that are not stored yet, or lost.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalBackupsRequest {
+    pub account_id: String,
+    pub host_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrainState {

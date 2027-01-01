@@ -72,9 +72,10 @@ impl SleepCopy {
         }
     }
 
-    /// S3 has the only copy, and nobody has begun to wake the sandbox from it.
+    /// S3 has the only copy, and no server has said that the sandbox runs again. A server
+    /// with a claim may still be downloading, or may need to begin again after a crash.
     fn only_copy(&self) -> bool {
-        self.has(CopyFile::Released) && !self.has(CopyFile::Claim)
+        self.has(CopyFile::Released) && !(self.has(CopyFile::Claim) && self.has(CopyFile::Used))
     }
 }
 

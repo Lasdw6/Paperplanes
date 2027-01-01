@@ -1265,7 +1265,7 @@ impl Runtime {
 
     fn backup_after_sleep(&self, sandbox: Sandbox, hosted: bool) {
         let backup = self.backup_policy();
-        if backup.retention_days.is_some()
+        if backup.backs_up_sleepers()
             && backup.hosted == hosted
             && self.capture_newly_parked(sandbox, hosted).is_err()
         {

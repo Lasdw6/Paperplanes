@@ -1321,11 +1321,12 @@ fn full_warm_profile_keeps_admitting_after_node_sigkill() {
     }
 }
 
+/// The default that customers get. Use it unless the guest keeps a program running.
 fn sleep_policy() -> pp_profile::SleepPolicy {
     pp_profile::SleepPolicy {
         enabled: true,
         idle_seconds: NonZeroU32::MIN,
-        allow_background: true,
+        allow_background: false,
         allow_connections: false,
         max_sleep_seconds: NonZeroU32::new(900).unwrap(),
     }
@@ -1342,6 +1343,13 @@ fn wake_when_ready(node: &Firecracker, id: Uuid, memory_loss: bool) -> Result<bo
             }
             result => return result,
         }
+    }
+}
+
+fn background_sleep_policy() -> pp_profile::SleepPolicy {
+    pp_profile::SleepPolicy {
+        allow_background: true,
+        ..sleep_policy()
     }
 }
 
@@ -1438,12 +1446,12 @@ fn sleep_cutover_fixture(test: &str, rollback: bool) {
                 setup_sleep_guest(&vmm, id);
                 vmm.install_hosted_lease(id, if expiring { 60 } else { 240 }, 300)
                     .unwrap();
-                sleep_when_ready(&vmm, id, sleep_policy());
+                sleep_when_ready(&vmm, id, background_sleep_policy());
             }
             "park-executor" => {
                 setup_sleep_guest(&vmm, id);
                 vmm.install_hosted_lease(id, 3600, 3600).unwrap();
-                let mut policy = sleep_policy();
+                let mut policy = background_sleep_policy();
                 policy.max_sleep_seconds = NonZeroU32::new(3600).unwrap();
                 sleep_when_ready(&vmm, id, policy);
             }
@@ -1451,7 +1459,7 @@ fn sleep_cutover_fixture(test: &str, rollback: bool) {
             "park-resleep" => {
                 setup_sleep_guest(&vmm, id);
                 vmm.install_hosted_lease(id, 3600, 3600).unwrap();
-                let mut policy = sleep_policy();
+                let mut policy = background_sleep_policy();
                 policy.max_sleep_seconds = NonZeroU32::new(3600).unwrap();
                 sleep_when_ready(&vmm, id, policy);
                 assert!(vmm.wake(id, false).unwrap());
@@ -1704,7 +1712,7 @@ mv /dev/shm/memory-digest /dev/shm/memory-expected
             );
         }
         for cycle in 1..=if patterns { 3 } else { 2 } {
-            sleep_when_ready(&vmm, id, sleep_policy());
+            sleep_when_ready(&vmm, id, background_sleep_policy());
             let stat = fs::metadata(vm.root().join("sleep-memory")).unwrap();
             assert_eq!(stat.len(), u64::from(memory_mib) * MIB);
             assert!(stat.blocks() * 512 < stat.len());
@@ -1856,7 +1864,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
 
     // A capture that runs out of time leaves the guest running.
     CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(600)));
-    let slow = node.sleep(cold, sleep_policy());
+    let slow = node.sleep(cold, background_sleep_policy());
     CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
     assert!(matches!(slow, Err(VmmError::SleepStorageBusy)), "{slow:?}");
     assert_eq!(node.power(cold).unwrap().power, SleepState::Awake);
@@ -1865,7 +1873,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     // A disk slower than the pause budget may use the time its lease leaves.
     node.install_hosted_lease(cold, 600, 660).unwrap();
     CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(60)));
-    sleep_when_ready(&node, cold, sleep_policy());
+    sleep_when_ready(&node, cold, background_sleep_policy());
     CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
     assert!(node.wake(cold, false).unwrap());
     exec(&node, cold, marker);
@@ -1885,7 +1893,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
         };
         captured();
         CAPTURE_TIME_USED.with(|value| value.set(Duration::from_secs(70)));
-        let result = node.idle_sleep(cold, sleep_policy(), attempt);
+        let result = node.idle_sleep(cold, background_sleep_policy(), attempt);
         CAPTURE_TIME_USED.with(|value| value.set(Duration::ZERO));
         // Only an attempt that reached the capture tests the cutoff.
         if captured().is_some() || Instant::now() > deadline {
@@ -1917,7 +1925,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
         .join("memory.swap.max");
     fs::write(&limit, "max").unwrap();
     captured();
-    sleep_when_ready(&node, cold, sleep_policy());
+    sleep_when_ready(&node, cold, background_sleep_policy());
     assert_eq!(captured(), Some(Capture::Full));
     assert!(node.wake(cold, true).unwrap());
     exec(&node, cold, marker);
@@ -1953,7 +1961,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
                 // Only an attempt that reaches the save tests this.
                 let deadline = Instant::now() + Duration::from_secs(35);
                 loop {
-                    let result = node.idle_sleep(cold, sleep_policy(), attempt);
+                    let result = node.idle_sleep(cold, background_sleep_policy(), attempt);
                     let busy = matches!(
                         result,
                         Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
@@ -1992,7 +2000,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
                     release: proceed,
                 })
             });
-            sleep_when_ready(&node, cold, sleep_policy());
+            sleep_when_ready(&node, cold, background_sleep_policy());
             captured()
         });
         saving.recv_timeout(Duration::from_secs(40)).unwrap();
@@ -2028,7 +2036,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     HOLD_SAVED_SOURCE.with(|value| value.set(true));
     let deadline = Instant::now() + Duration::from_secs(60);
     while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
-        node.sleep(cold, sleep_policy())
+        node.sleep(cold, background_sleep_policy())
     {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(250));
@@ -2052,7 +2060,7 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     let vm = node.machine(warm).unwrap();
     assert!(vm.alive().unwrap());
     captured();
-    sleep_when_ready(&node, warm, sleep_policy());
+    sleep_when_ready(&node, warm, background_sleep_policy());
     assert_eq!(captured(), Some(Capture::Full));
     assert!(node.wake(warm, false).unwrap());
     exec(&node, warm, marker);
@@ -2132,7 +2140,7 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
             id,
             pp_profile::SleepPolicy {
                 enabled: false,
-                ..sleep_policy()
+                ..background_sleep_policy()
             }
         ),
         Err(VmmError::SleepBusy)
@@ -2147,7 +2155,7 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
                     release: proceed,
                 });
             });
-            vmm.sleep(id, sleep_policy())
+            vmm.sleep(id, background_sleep_policy())
         });
         saving.recv_timeout(Duration::from_secs(20)).unwrap();
         let (reply, renewed) = std::sync::mpsc::channel();
@@ -2170,7 +2178,7 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     let disk_reservation = vm.reserved_disk_mib.load(Ordering::Acquire);
     thread::scope(|scope| {
         let other_capture = vmm.sleep_writer.lock().unwrap();
-        let explicit = scope.spawn(|| vmm.sleep(id, sleep_policy()));
+        let explicit = scope.spawn(|| vmm.sleep(id, background_sleep_policy()));
         wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Sleeping);
         // Both activity samples finish before this competing capture releases
         // the writer. Explicit sleep must wait instead of refusing.
@@ -2184,7 +2192,7 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     for attempt in 0..12 {
         let result = loop {
             crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(true));
-            let result = vmm.sleep(id, sleep_policy());
+            let result = vmm.sleep(id, background_sleep_policy());
             crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
             exec(&vmm, id, "echo ran >>/dev/shm/after-rollback");
             if !matches!(result, Err(VmmError::SleepBusy)) {
@@ -2202,24 +2210,18 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     }
     exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
     assert!(matches!(
-        vmm.sleep(
-            id,
-            pp_profile::SleepPolicy {
-                allow_background: false,
-                ..sleep_policy()
-            }
-        ),
+        vmm.sleep(id, sleep_policy()),
         Err(VmmError::SleepBusy)
     ));
     thread::scope(|scope| {
-        let capture = scope.spawn(|| vmm.sleep(id, sleep_policy()));
+        let capture = scope.spawn(|| vmm.sleep(id, background_sleep_policy()));
         wait_for(|| vmm.sandbox_power(id).unwrap().power == pp_api::power::SleepState::Sleeping);
         assert!(matches!(vmm.wake(id, false), Err(VmmError::SleepBusy)));
         assert!(matches!(capture.join().unwrap(), Err(VmmError::SleepBusy)));
     });
     assert!(vm.alive().unwrap());
     for _ in 0..2 {
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         assert!(!vm.alive().unwrap());
         assert_eq!(
             vm.reserved_disk_mib.load(Ordering::Acquire),
@@ -2279,7 +2281,7 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
 
     vmm.snapshot_disk_mib.store(u64::MAX / 2, Ordering::Release);
     assert!(matches!(
-        vmm.idle_sleep(id, sleep_policy(), attempt()),
+        vmm.idle_sleep(id, background_sleep_policy(), attempt()),
         Err(VmmError::IdleSleepRefused(IdleSleepRefusal::DiskSpace))
     ));
     vmm.snapshot_disk_mib.store(0, Ordering::Release);
@@ -2305,7 +2307,7 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
     };
     let stale = quiet(Box::new(|| {
         STALE_IDLE_REPORT.with(|value| value.set(true));
-        let stale = vmm.idle_sleep(id, sleep_policy(), attempt());
+        let stale = vmm.idle_sleep(id, background_sleep_policy(), attempt());
         STALE_IDLE_REPORT.with(|value| value.set(false));
         stale
     }));
@@ -2336,7 +2338,7 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
                 quiet(Box::new(|| {
                     let attempt = attempt();
                     running.store(attempt.number, Ordering::Release);
-                    vmm.idle_sleep(id, sleep_policy(), attempt)
+                    vmm.idle_sleep(id, background_sleep_policy(), attempt)
                 }))
             });
             if let Err(error) = capture_paused.recv_timeout(Duration::from_secs(70)) {
@@ -2366,7 +2368,9 @@ fn idle_sleep_refuses_disk_pressure_and_aborts_for_a_waiting_request() {
                     release: proceed,
                 })
             });
-            quiet(Box::new(|| vmm.idle_sleep(id, sleep_policy(), attempt())))
+            quiet(Box::new(|| {
+                vmm.idle_sleep(id, background_sleep_policy(), attempt())
+            }))
         });
         if let Err(error) = saving.recv_timeout(Duration::from_secs(70)) {
             drop(release);
@@ -2419,7 +2423,7 @@ fn older_guest_without_sleep_support_stays_awake() {
     vmm.install_hosted_lease(id, 180, 240).unwrap();
     for _ in 0..3 {
         assert!(matches!(
-            vmm.sleep(id, sleep_policy()),
+            vmm.sleep(id, background_sleep_policy()),
             Err(VmmError::SleepUnavailable)
         ));
         assert!(matches!(
@@ -2448,7 +2452,7 @@ fn sleep_wake_recovers_at_durable_boundaries() {
         ) {
             vmm.install_hosted_lease(id, 180, 240).unwrap();
         }
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         vmm.wake(id, false).unwrap();
         panic!("fault was not reached");
     }
@@ -2516,7 +2520,7 @@ fn sleep_wake_controls_cannot_resume_committed_source() {
     let vm = vmm.machine(id).unwrap();
 
     crate::firecracker::sleep::HOLD_SAVED_SOURCE.with(|held| held.set(true));
-    let capture = vmm.sleep(id, sleep_policy());
+    let capture = vmm.sleep(id, background_sleep_policy());
     crate::firecracker::sleep::HOLD_SAVED_SOURCE.with(|held| held.set(false));
     assert!(
         matches!(capture, Err(VmmError::Driver(message)) if message == "injected sleep teardown failure")
@@ -2633,7 +2637,7 @@ fn sleep_wake_expires_hosted_lease_and_retries_retirement() {
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     let started = vmm.install_hosted_lease(id, 60, 90).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     let vm = vmm.machine(id).unwrap();
     let inode = fs::metadata(vm.root().join(rootfs::UPPER)).unwrap().ino();
     if env::var_os("PP_SLEEP_XFS").is_some() {
@@ -2688,7 +2692,7 @@ fn sleep_wake_renewed_hosted_lease_survives_node_exit() {
         let vmm = sleep_enabled_fixture(&fixture);
         setup_sleep_guest(&vmm, id);
         let started = vmm.install_hosted_lease(id, 40, 180).unwrap();
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         assert!(vmm.wake(id, false).unwrap());
         let lease = VmLease {
             revision: 2,
@@ -2734,7 +2738,7 @@ fn sleep_wake_renews_a_lease_while_the_image_is_verified() {
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     let started = vmm.install_hosted_lease(id, 60, 180).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     let lease = VmLease {
         revision: 2,
         expires_at_ms: started + 170_000,
@@ -2767,7 +2771,7 @@ fn sleep_wake_unreadable_image_starts_from_disk() {
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     vmm.install_hosted_lease(id, 120, 180).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     FAIL_SLEEP_VERIFY.with(|fail| fail.set(true));
     let started = Instant::now();
     let restored = loop {
@@ -2784,7 +2788,7 @@ fn sleep_wake_unreadable_image_starts_from_disk() {
     assert!(started.elapsed() >= Duration::from_secs(20));
 
     // The next image starts with a new clock, so one read error is retried.
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     FAIL_SLEEP_VERIFY.with(|fail| fail.set(true));
     assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
     FAIL_SLEEP_VERIFY.with(|fail| fail.set(false));
@@ -2807,7 +2811,7 @@ fn sleep_wake_refuses_an_incompatible_or_expired_image() {
         ),
         ("/asleep_until_ms", serde_json::json!(1)),
     ] {
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         let path = vmm.machine(id).unwrap().directory.join("sleep.json");
         let mut journal: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -2834,7 +2838,7 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
         if hosted {
             vmm.install_hosted_lease(id, 120, 180).unwrap();
         }
-        sleep_when_ready(&vmm, id, sleep_policy());
+        sleep_when_ready(&vmm, id, background_sleep_policy());
         reboot::pretend_reboot(&vmm, id);
         if hosted {
             for allow_memory_loss in [false, true] {
@@ -2850,7 +2854,7 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
                 Err(VmmError::WakeMemoryLossRequired)
             ));
             assert!(!vmm.wake(id, true).unwrap());
-            sleep_when_ready(&vmm, id, sleep_policy());
+            sleep_when_ready(&vmm, id, background_sleep_policy());
             assert!(vmm.wake(id, false).unwrap());
         }
         vmm.delete(id).unwrap();
@@ -2867,7 +2871,7 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
     setup_sleep_guest(&vmm, id);
     vmm.install_hosted_lease(id, 600, 900).unwrap();
     exec(&vmm, id, "echo kept >/root/on-disk; sync");
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     let vm = vmm.machine(id).unwrap();
     fs::remove_file(vm.root().join("sleep-memory")).unwrap();
     crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(true));
@@ -2915,7 +2919,7 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
     assert_eq!(exec(&vmm, id, "cat /root/on-disk"), "kept\n");
 
     // An explicit wake does not wait for the pause. The count began again.
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     let vm = vmm.machine(id).unwrap();
     fs::remove_file(vm.root().join("sleep-memory")).unwrap();
     crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(true));
@@ -2947,7 +2951,7 @@ fn sleep_wake_preserves_hosted_disk_on_unresponsive_save_rollback() {
     let vm = vmm.machine(id).unwrap();
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|fault| fault.set(true));
     crate::firecracker::sleep::FAIL_SLEEP_ABORT.with(|fault| fault.set(true));
-    let result = vmm.sleep(id, sleep_policy());
+    let result = vmm.sleep(id, background_sleep_policy());
     crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|fault| fault.set(false));
     crate::firecracker::sleep::FAIL_SLEEP_ABORT.with(|fault| fault.set(false));
     assert!(result.is_err());
@@ -2972,7 +2976,7 @@ fn sleep_wake_archives_hosted_disk_with_a_corrupt_journal_at_startup() {
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
     vmm.install_hosted_lease(id, 180, 240).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     let vm = vmm.machine(id).unwrap();
     let marker = vm.directory.join("sleep.json");
     let mut journal: serde_json::Value = read_json(&marker).unwrap();
@@ -2989,7 +2993,7 @@ fn sleep_wake_archives_hosted_disk_with_a_corrupt_journal_at_startup() {
         pp_api::power::SleepState::Asleep
     );
     assert!(vmm.wake(id, false).unwrap());
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     let vm = vmm.machine(id).unwrap();
     fs::write(vm.directory.join("sleep.json"), b"bad journal").unwrap();
     let half_deleted = fixture.jails().join(Uuid::new_v4().to_string());
@@ -3633,7 +3637,7 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
         config.resources.vcpu = serde_json::from_value(serde_json::json!(vcpu)).unwrap();
         node.create(id, &config).unwrap();
         node.start(id).unwrap();
-        sleep_when_ready(&node, id, sleep_policy());
+        sleep_when_ready(&node, id, background_sleep_policy());
         assert!(node.wake(id, false).unwrap());
         exec(&node, id, &format!("({work}) >/dev/null 2>&1 &"));
         if let Some(quota) = quota {
@@ -3643,7 +3647,10 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
         }
         for _ in 0..4 {
             assert!(
-                matches!(node.sleep(id, sleep_policy()), Err(VmmError::SleepBusy)),
+                matches!(
+                    node.sleep(id, background_sleep_policy()),
+                    Err(VmmError::SleepBusy)
+                ),
                 "{vcpu} {quota:?} {work}"
             );
         }
@@ -3677,10 +3684,7 @@ fn only_a_background_program_keeps_an_idle_guest_awake_by_default() {
     let fixture = Fixture::from_env();
     let node = sleep_enabled_fixture(&fixture);
     let _reaper = node.start_exit_reaper().unwrap();
-    let policy = pp_profile::SleepPolicy {
-        allow_background: false,
-        ..sleep_policy()
-    };
+    let policy = sleep_policy();
     let attempt = || crate::IdleSleepAttempt {
         number: crate::create_clock_us(),
         lease_cutoff_ms: None,
@@ -3784,7 +3788,7 @@ fn small_disk_writes_do_not_keep_a_guest_awake() {
                 number: crate::create_clock_us(),
                 lease_cutoff_ms: None,
             };
-            match node.idle_sleep(id, sleep_policy(), attempt) {
+            match node.idle_sleep(id, background_sleep_policy(), attempt) {
                 Ok(()) => break,
                 // The image is written back now and then, which can be more.
                 Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy)) if refused < 2 => {
@@ -3930,7 +3934,7 @@ fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
     plain.placement = None;
     let sleeper = Uuid::new_v4();
     setup_sleep_guest(&vmm, sleeper);
-    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    sleep_when_ready(&vmm, sleeper, background_sleep_policy());
     let live = Uuid::new_v4();
     vmm.create(live, &plain).unwrap();
 
@@ -3974,7 +3978,7 @@ fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
             thread::sleep(Duration::from_millis(5));
         }
     }));
-    sleep_when_ready(&vmm, sleeper, sleep_policy());
+    sleep_when_ready(&vmm, sleeper, background_sleep_policy());
     ready.recv_timeout(Duration::from_secs(30)).unwrap();
     let before = failures();
     assert!(vmm.wake(sleeper, false).unwrap());

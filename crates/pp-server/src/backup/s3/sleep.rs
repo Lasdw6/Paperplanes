@@ -136,17 +136,13 @@ impl S3 {
         folder: &CopyFolder,
         host_id: &str,
     ) -> Result<SleepRecord, BackupError> {
-        // No cleanup holds the lock while this is registered, so no delete is on its way.
+        // No cleanup holds the lock while this is registered, and nothing on the list of an
+        // unfinished one is accepted. So no delete is on its way to what is checked here.
         let mut guard = self.transfer_as(Some(host_id)).await?;
         let released = guard.write_released(folder, host_id).await;
         // Once this is confirmed, every cleanup has to list the bucket again.
         guard.release().await?;
-        let record = released?;
-        // From here on a cleanup sees the mark. This one proves what came before.
-        if !self.sleep_copy_exists(folder, &record).await? {
-            return Err(BackupError::Corrupt);
-        }
-        Ok(record)
+        released
     }
 
     /// The sandbox ran again, so cleanup can remove this copy.
@@ -163,20 +159,21 @@ impl S3 {
 }
 
 impl S3 {
-    async fn sleep_copy_exists(
+    /// Everything that the record names, with the sizes.
+    fn sleep_files(
         &self,
         folder: &CopyFolder,
         record: &SleepRecord,
-    ) -> Result<bool, BackupError> {
+    ) -> impl Iterator<Item = (String, u64)> {
         let key = |file| format!("{}{}", self.prefix, folder.key(file));
-        let memory = record.memory.iter().flat_map(|memory| {
+        let mut files = Vec::new();
+        if let Some(memory) = &record.memory {
             let packs = (0..).zip(&memory.packs);
-            packs
-                .map(|(index, pack)| (key(CopyFile::Pack(index)), pack.bytes))
-                .chain([(key(CopyFile::State), memory.state.bytes)])
-        });
-        let disk = self.chunks_of(&record.disk);
-        self.all_exist(memory.chain(disk)).await
+            files.extend(packs.map(|(index, pack)| (key(CopyFile::Pack(index)), pack.bytes)));
+            files.push((key(CopyFile::State), memory.state.bytes));
+        }
+        files.extend(self.chunks_of(&record.disk));
+        files.into_iter()
     }
 }
 
@@ -188,7 +185,23 @@ impl Guard<'_> {
         folder: &CopyFolder,
         record: &SleepRecord,
     ) -> Result<bool, BackupError> {
-        self.store.sleep_copy_exists(folder, record).await
+        self.store
+            .all_exist(self.store.sleep_files(folder, record))
+            .await
+    }
+
+    fn sleep_key(&self, folder: &CopyFolder, file: CopyFile) -> String {
+        format!("{}{}", self.store.prefix, folder.key(file))
+    }
+
+    /// A backup can be made again. The only copy of a sleep cannot, so for that even the
+    /// deletes of cleanups before this version count.
+    async fn every_cleanup_listed_its_deletes(&self) -> Result<bool, BackupError> {
+        if self.pending_deletes.complete {
+            return Ok(true);
+        }
+        let marker = format!("{}{}", self.store.prefix, gc::CLEANUP_STARTED);
+        Ok(!self.store.cleanup_object_exists(&marker).await?)
     }
 
     async fn write_released(
@@ -201,9 +214,20 @@ impl Guard<'_> {
             .account
             .as_deref()
             .ok_or(BackupError::Unavailable)?;
-        let key = format!("{}{}", self.store.prefix, folder.key(CopyFile::Record));
+        let key = self.sleep_key(folder, CopyFile::Record);
         let stored = self.store.get_object(&key, RECORD_LIMIT).await?.data;
         let record = SleepRecord::decode(folder, account, &stored)?;
+        let marks = [CopyFile::Record, CopyFile::Released].map(|file| self.sleep_key(folder, file));
+        let files = self.store.sleep_files(folder, &record).map(|(key, _)| key);
+        if self.pending_deletes.include(files.chain(marks))
+            || !self.every_cleanup_listed_its_deletes().await?
+        {
+            tracing::warn!(
+                ?folder,
+                "an unfinished cleanup may still delete a file of this sleeping sandbox; it stays on this server"
+            );
+            return Err(BackupError::UnfinishedCleanup);
+        }
         if !self.sleep_copy_complete(folder, &record).await? {
             return Err(BackupError::Corrupt);
         }
