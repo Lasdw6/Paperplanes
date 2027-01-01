@@ -1075,6 +1075,26 @@ async fn a_lost_backup_does_not_hold_the_server_after_a_crash() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_record_does_not_end_an_accepted_backup() {
+    let mut server = Server::new().await;
+    server.bucket.lock().unwrap().gone_after = Some((0, false));
+    server.delete().await;
+    server.try_again().await;
+    let id = server.kept().manifest.id;
+    let name = id.to_string();
+    let accepted = server.dir.path().join("backup-checks/accepted").join(&name);
+    let record = server.service.finals_dir().unwrap().join(&name);
+    fs::write(record, "{").unwrap();
+    server.restart();
+    assert_eq!(server.counts(), (0, 1));
+    assert!(server.service.jobs().is_empty());
+    let service = Arc::clone(&server.service);
+    let unsettled = tokio::task::spawn_blocking(move || service.unsettled_accepted().unwrap());
+    assert_eq!(unsettled.await.unwrap(), 1);
+    assert!(accepted.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cleanup_that_was_never_seen_does_not_cost_a_day() {
     let server = Server::new().await;
     server.service.poll_coordination().await;
