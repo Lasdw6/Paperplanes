@@ -1237,13 +1237,38 @@ async fn recovery_health_reports_failure_streaks_without_changing_liveness() {
     // Run the usual maintenance entry point explicitly to control when each
     // health snapshot is taken.
     let state = thread::spawn(move || {
-        crate::runtime_state(
-            Store::in_memory("recovery-health").unwrap(),
-            &[],
-            Some(client(address)),
-            NonZeroU32::MIN,
-        )
-        .unwrap()
+        let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        let mut store = Store::in_memory("recovery-health").unwrap();
+        store
+            .register_catalog(
+                std::slice::from_ref(&profile),
+                &Node {
+                    id: REMOTE_NODE.into(),
+                    state: ApiNodeState::Ready,
+                    protocol_version: NODE_PROTOCOL_VERSION.into(),
+                },
+            )
+            .unwrap();
+        let sandbox = Sandbox {
+            id: orphan,
+            template_id: profile.id.clone(),
+            profile_id: profile.id,
+            node_id: REMOTE_NODE.into(),
+            state: SandboxState::Running,
+            labels: Default::default(),
+            created_at_ms: 1,
+        };
+        store
+            .reserve_sandbox(&PreparedReservation::new(&sandbox).unwrap(), None, 1, 1)
+            .unwrap();
+        store
+            .write_reservations([pp_store::ReservationWrite::Ready(orphan)])
+            .unwrap()
+            .results[0]
+            .as_ref()
+            .unwrap();
+        store.mark_sandbox_deleted(orphan).unwrap();
+        crate::runtime_state(store, &[], Some(client(address)), NonZeroU32::MIN).unwrap()
     })
     .join()
     .unwrap();
@@ -2520,8 +2545,10 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
                 .unwrap(),
             NodeReply::Ok
         ));
-        let orphan_jail = artifacts.path().join(Uuid::new_v4().to_string());
+        let orphan_disk_id = Uuid::new_v4();
+        let orphan_jail = artifacts.path().join(orphan_disk_id.to_string());
         fs::create_dir(&orphan_jail).unwrap();
+        fs::write(orphan_jail.join("disk"), b"kept").unwrap();
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
             NodeReply::Inventory { machines, .. } if machines == vec![orphan]
@@ -2530,9 +2557,17 @@ async fn timed_out_warm_create_is_joined_before_capacity_is_released() {
         assert!(matches!(
             client.call(NodeRequest::Inventory).unwrap(),
             NodeReply::Inventory { machines, untracked_jails, .. }
-                if machines.is_empty() && untracked_jails.is_empty()
+                if machines == vec![orphan] && untracked_jails.contains(&orphan_disk_id)
         ));
-        assert!(fs::read_dir(artifacts.path()).unwrap().next().is_none());
+        let health = runtime.recovery_health();
+        assert_eq!(health.missing_sandbox_records, 2);
+        assert!(health.degraded);
+        assert_eq!(fs::read(orphan_jail.join("disk")).unwrap(), b"kept");
+        // Exercise the next reservation after explicitly cleaning up the test artifacts.
+        client.call(NodeRequest::Delete { id: orphan }).unwrap();
+        client
+            .call(NodeRequest::Delete { id: orphan_disk_id })
+            .unwrap();
         let Ok(CreateOutcome::Ready(replacement, _)) =
             runtime.create(&request, None, Instant::now(), Instant::now())
         else {

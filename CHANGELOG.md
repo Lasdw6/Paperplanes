@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The node keeps and reports sandbox disks whose records are missing or unreadable.
+- An expired restore order leaves no launch record.
+
 - The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
   deployment's region as free. Before, such a plan had no estimate. Any other VPC
   endpoint still leaves the estimate unknown.

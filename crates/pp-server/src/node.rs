@@ -288,6 +288,8 @@ pub(crate) enum NodeReply {
         wake_reserve_slots: Option<u32>,
         untracked_jails: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sandbox_record_issues: Vec<pp_api::SandboxRecordIssue>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reattached_paused: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         warm_pools: BTreeMap<String, RecoveryCheck<WarmPoolStatus>>,
@@ -1501,6 +1503,7 @@ pub(crate) fn apply(
                 sleeping: inventory.sleeping,
                 wake_reserve_slots: vmm.wake_reserve_slots(),
                 untracked_jails: vmm.untracked_jails()?,
+                sandbox_record_issues: vmm.sandbox_record_issues(),
                 reattached_paused: vmm.reattached_paused()?,
                 warm_pools: vmm.warm_pool_health(),
                 backup: None,

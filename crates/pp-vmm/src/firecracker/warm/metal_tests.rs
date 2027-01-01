@@ -6,6 +6,7 @@ mod disk_sleep;
 mod on_wake;
 mod placement;
 mod reboot;
+mod record_recovery;
 mod resleep;
 mod start_request;
 

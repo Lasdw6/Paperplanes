@@ -470,6 +470,8 @@ impl Runtime {
         health.idle_sleep = self.idle_sleep.health();
         health.degraded = health.reconciliation.degraded
             || health.unexpected_paused_sandboxes > 0
+            || health.missing_sandbox_records > 0
+            || health.unreadable_sandbox_records > 0
             || health.warm_pools.values().any(|pool| pool.degraded)
             || health
                 .backup
@@ -547,6 +549,7 @@ impl Runtime {
             machines,
             sleeping,
             untracked_jails,
+            sandbox_record_issues,
             reattached_paused,
             warm_pools,
             backup,
@@ -578,15 +581,41 @@ impl Runtime {
             .chain(&pending)
             .map(|sandbox| sandbox.id)
             .collect();
+        let preserved: HashSet<_> = sandbox_record_issues
+            .iter()
+            .flat_map(|issue| {
+                [Some(issue.sandbox_id), issue.instance_id]
+                    .into_iter()
+                    .flatten()
+            })
+            .collect();
         let orphan_ids: HashSet<_> = machines
             .iter()
             .chain(&untracked_jails)
             .chain(sleeping.keys())
             .copied()
-            .filter(|id| !known.contains(id))
+            .filter(|id| !known.contains(id) && !preserved.contains(id))
             .collect();
         let orphans: Vec<_> = orphan_ids.iter().map(|&id| (id, ())).collect();
-        let orphan_error = self.reconcile_batch(&orphans, |id, ()| self.reconcile_orphan(id))?;
+        let missing_catalog = std::sync::atomic::AtomicUsize::new(0);
+        let orphan_error = self.reconcile_batch(&orphans, |id, ()| {
+            if self.reconcile_orphan(id)? {
+                missing_catalog.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        })?;
+        {
+            let mut health = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let missing = sandbox_record_issues
+                .iter()
+                .filter(|issue| issue.problem == pp_api::SandboxRecordProblem::MissingRecord)
+                .count();
+            health.missing_sandbox_records = missing + missing_catalog.into_inner();
+            health.unreadable_sandbox_records = sandbox_record_issues.len() - missing;
+        }
         let machines: HashSet<_> = machines
             .into_iter()
             .chain(sleeping.keys().copied())
@@ -597,6 +626,7 @@ impl Runtime {
             .map(|sandbox| (sandbox, false));
         let stale: Vec<_> = missing
             .chain(pending.iter().map(|sandbox| (sandbox, true)))
+            .filter(|(sandbox, _)| !preserved.contains(&sandbox.id))
             .map(|(sandbox, pending)| (sandbox.id, (sandbox, pending)))
             .collect();
         let stale_error = self.reconcile_batch(&stale, |_, &(sandbox, pending)| {
@@ -604,6 +634,7 @@ impl Runtime {
         })?;
         let unpublished: Vec<_> = unpublished
             .iter()
+            .filter(|sandbox| !preserved.contains(&sandbox.id))
             .map(|sandbox| (sandbox.id, sandbox))
             .collect();
         let unpublished_error = self.reconcile_batch(&unpublished, |_, sandbox| {
@@ -712,31 +743,33 @@ impl Runtime {
         Ok(())
     }
 
-    fn reconcile_orphan(&self, id: Uuid) -> Result<(), RuntimeError> {
+    fn reconcile_orphan(&self, id: Uuid) -> Result<bool, RuntimeError> {
         let lock = self.sandbox_lock(id, "reconcile_orphan")?;
         let Ok(_guard) = lock.try_lock() else {
-            return Ok(());
+            return Ok(false);
         };
-        let orphan = {
-            let store = self.read_store()?;
-            match store.reservation_result(id)? {
-                None => true,
-                Some((sandbox, ready)) => {
-                    // A guest request can record a VM exit before the reaper removes its jail.
-                    ready
-                        && !sandbox.labels.contains_key(PROTECTED_LABEL)
-                        && (store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
-                            || (sandbox.state == SandboxState::Dead
-                                && sandbox.node_id == self.backend.id()
-                                && !store.sandbox_is_hosted(id)?))
-                }
+        let store = self.read_store()?;
+        let Some((sandbox, ready)) = store.reservation_result(id)? else {
+            if let Ok(mut errors) = self.reconciliation_errors.lock()
+                && should_log_reconciliation_error(&mut errors, id, Instant::now())
+            {
+                tracing::error!(sandbox = %id, "sandbox catalog record is missing; kept its files");
             }
+            return Ok(true);
         };
-        if orphan {
+        // A guest request can record a VM exit before the reaper removes its jail.
+        let remove = ready
+            && !sandbox.labels.contains_key(PROTECTED_LABEL)
+            && (store.sandbox(id)?.is_some_and(|(_, deleted)| deleted)
+                || (sandbox.state == SandboxState::Dead
+                    && sandbox.node_id == self.backend.id()
+                    && !store.sandbox_is_hosted(id)?));
+        drop(store);
+        if remove {
             self.backend.delete(id)?;
             tracing::warn!(sandbox = %id, "removed orphaned node resources");
         }
-        Ok(())
+        Ok(false)
     }
 
     fn reconcile_sandbox(&self, sandbox: &Sandbox, pending: bool) -> Result<(), RuntimeError> {

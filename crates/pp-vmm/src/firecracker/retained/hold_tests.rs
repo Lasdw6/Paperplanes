@@ -96,6 +96,7 @@ pub(in crate::firecracker) fn fixture_driver(path: &Path) -> Firecracker {
         retained_dir: path.join("retained"),
         retained: Mutex::new(()),
         retained_disk_mib: Arc::new(AtomicU64::new(1)),
+        sandbox_record_issues: Vec::new(),
         network_setups: NetworkSetups::new(NonZeroUsize::MIN),
         network_pool: NetworkPool::new(Arc::clone(&host_network), 1, UID_BASE),
         host_network,
@@ -442,26 +443,37 @@ fn held_template_delete_never_falls_through_to_archive_removal() {
 }
 
 #[test]
-fn node_startup_recovers_after_the_damaged_archive_is_moved_aside() {
+fn damaged_archive_does_not_hide_a_healthy_disk() {
     let root = tempfile::tempdir().unwrap();
     let retained = root.path().join("retained");
-    let quarantine = root.path().join("retained-recovery");
-    fs::create_dir(&quarantine).unwrap();
-    let damaged = retained.join(Uuid::new_v4().to_string());
-    fs::create_dir_all(&damaged).unwrap();
+    let id = Uuid::new_v4();
+    let damaged = retained.join(id.to_string());
+    let disk = damaged.join("root").join(rootfs::UPPER);
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
     fs::write(damaged.join(MARKER), b"corrupt").unwrap();
+    fs::write(&disk, DISK).unwrap();
     let good = Uuid::new_v4();
     let good_archive = retained.join(good.to_string());
     seed_archive(&good_archive, good);
-    assert!(recover_retained(root.path(), &retained, Uuid::nil(), &[]).is_err());
-    let moved = quarantine.join(damaged.file_name().unwrap());
-    fs::rename(&damaged, &moved).unwrap();
-    assert_eq!(
-        recover_retained(root.path(), &retained, Uuid::nil(), &[]).unwrap(),
-        1
-    );
-    assert_eq!(fs::read(moved.join(MARKER)).unwrap(), b"corrupt");
-    assert_eq!(fs::read(good_archive.join("disk")).unwrap(), DISK);
+    for _ in 0..2 {
+        let mut issues = Vec::new();
+        assert_eq!(
+            recover_retained(root.path(), &retained, Uuid::nil(), &[], &mut issues).unwrap(),
+            1
+        );
+        assert_eq!(
+            issues,
+            [pp_api::SandboxRecordIssue {
+                sandbox_id: id,
+                instance_id: None,
+                problem: pp_api::SandboxRecordProblem::UnreadableRecord,
+                disk_mib: Some(1),
+            }]
+        );
+        assert_eq!(fs::read(damaged.join(MARKER)).unwrap(), b"corrupt");
+        assert_eq!(fs::read(&disk).unwrap(), DISK);
+        assert_eq!(fs::read(good_archive.join("disk")).unwrap(), DISK);
+    }
 }
 
 #[test]

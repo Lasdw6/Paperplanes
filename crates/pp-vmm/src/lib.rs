@@ -144,6 +144,8 @@ pub struct Capabilities {
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct NodeDiagnostics {
     pub instances: Vec<InstanceDiagnostics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_record_issues: Vec<pp_api::SandboxRecordIssue>,
     pub launch_credits: Option<LaunchCreditDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<CapacityDiagnostics>,
@@ -803,6 +805,9 @@ pub trait Vmm: Send + Sync {
     }
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
         Ok(NodeDiagnostics::default())
+    }
+    fn sandbox_record_issues(&self) -> Vec<pp_api::SandboxRecordIssue> {
+        Vec::new()
     }
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         Ok(Vec::new())
