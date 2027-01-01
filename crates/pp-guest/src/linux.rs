@@ -605,7 +605,8 @@ fn handle(request: Request, accepted: Instant, stream: &UnixStream) -> Reply {
                 // The host also fsyncs the writable drive once the vCPUs stop.
                 unsafe { libc::sync() };
             }
-            let background_processes = background_processes().ok();
+            let background_processes =
+                background_processes(Path::new("/proc"), std::process::id()).ok();
             let network_may_be_active = tcp_may_be_active().ok();
             let samples = activity_samples();
             Ok(Reply::SleepActivity {
@@ -689,15 +690,20 @@ fn vmgenid_requires_a_bound_acpi_or_platform_device() {
     }
 }
 
-fn background_processes() -> io::Result<usize> {
-    let itself = std::process::id();
+/// Counts the customer's processes. A program that PID 1 adopted is one of them.
+fn background_processes(proc: &Path, agent: u32) -> io::Result<usize> {
+    // The kernel always starts pp-guest as PID 1. It only supervises the agent.
+    const SUPERVISOR: u32 = 1;
+    // The kernel also runs programs of its own, such as bpfilter_umh. They belong to
+    // kthreadd. A customer's program never does, because PID 1 adopts orphans.
+    const KTHREADD: &str = "2";
     let mut count = 0;
-    for entry in fs::read_dir("/proc")? {
+    for entry in fs::read_dir(proc)? {
         let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        if pid == itself {
+        if pid == agent || pid == SUPERVISOR {
             continue;
         }
         let stat = match fs::read(entry.path().join("stat")) {
@@ -709,16 +715,41 @@ fn background_processes() -> io::Result<usize> {
         let (_, fields) = stat.rsplit_once(')').ok_or(io::ErrorKind::InvalidData)?;
         let mut fields = fields.split_ascii_whitespace();
         let state = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+        let parent = fields.next().ok_or(io::ErrorKind::InvalidData)?;
         let flags: u32 = fields
-            .nth(5)
+            .nth(4)
             .and_then(|flags| flags.parse().ok())
             .ok_or(io::ErrorKind::InvalidData)?;
         const PF_KTHREAD: u32 = 0x0020_0000;
-        if state != "Z" && flags & PF_KTHREAD == 0 {
+        if state != "Z" && parent != KTHREADD && flags & PF_KTHREAD == 0 {
             count += 1;
         }
     }
     Ok(count)
+}
+
+#[test]
+fn only_customer_processes_count_as_background_work() {
+    let proc = tempfile::tempdir().unwrap();
+    let add = |pid: u32, stat: &str| {
+        let directory = proc.path().join(pid.to_string());
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("stat"), format!("{pid} {stat}")).unwrap();
+    };
+    let count = || background_processes(proc.path(), 180).unwrap();
+    fs::create_dir(proc.path().join("sys")).unwrap();
+    add(1, "(pp-guest) S 0 1 1 0 -1 4194560 0 0");
+    add(2, "(kthreadd) S 0 0 0 0 -1 2129984 0 0");
+    add(174, "(bpfilter_umh) S 2 0 0 0 -1 4194304 30 0");
+    add(180, "(pp-guest) S 1 1 1 0 -1 4194560 0 0");
+    add(190, "(sh) Z 1 190 190 0 -1 4194564 0 0");
+    assert_eq!(count(), 0);
+    // A daemon whose parent ended belongs to PID 1, and is still the customer's.
+    add(200, "(my daemon) 1) S 1 200 200 0 -1 4194304 0 0");
+    assert_eq!(count(), 1);
+    // A customer can start a program with our name too.
+    add(201, "(pp-guest) S 200 200 200 0 -1 4194304 0 0");
+    assert_eq!(count(), 2);
 }
 
 struct ActivitySample {
