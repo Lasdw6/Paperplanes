@@ -67,7 +67,7 @@ fn sleep_hosted(vmm: &Firecracker, id: Uuid) {
     setup_sleep_guest(vmm, id);
     exec(vmm, id, "echo kept >/root/on-disk; sync");
     vmm.install_hosted_lease(id, 600, 900).unwrap();
-    sleep_when_ready(vmm, id, sleep_policy());
+    sleep_when_ready(vmm, id, background_sleep_policy());
 }
 
 fn check_disk_start(vmm: &Firecracker, id: Uuid) {
@@ -102,7 +102,7 @@ fn check_disk_start(vmm: &Firecracker, id: Uuid) {
         "kept\n"
     );
     // The next sleep saves memory again.
-    sleep_when_ready(vmm, id, sleep_policy());
+    sleep_when_ready(vmm, id, background_sleep_policy());
     assert!(wake_when_ready(vmm, id, false).unwrap());
 }
 
@@ -133,7 +133,7 @@ fn a_confirmed_sleeper_starts_from_disk_after_a_reboot() {
     // A sandbox that is awake is not kept, and one asleep in this boot keeps
     // its memory.
     assert!(!vmm.keep_sleeping_placement(id, first()).unwrap());
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     assert!(vmm.keep_sleeping_placement(id, first()).unwrap());
     assert!(wake_when_ready(&vmm, id, false).unwrap());
     vmm.delete(id).unwrap();
@@ -155,7 +155,7 @@ fn on_wake_runs_for_the_disk_start_after_a_reboot() {
         wait_ms: 5_000,
     };
     vmm.set_on_wake(id, Some(command)).unwrap();
-    sleep_when_ready(&vmm, id, sleep_policy());
+    sleep_when_ready(&vmm, id, background_sleep_policy());
     pretend_reboot(&vmm, id);
     drop(vmm);
 
@@ -299,7 +299,7 @@ fn a_sandbox_that_was_awake_starts_from_disk_after_a_reboot() {
         exec(&vmm, id, "echo kept >/root/on-disk; sync");
         vmm.install_hosted_lease(id, 600, 900).unwrap();
     }
-    sleep_when_ready(&vmm, woken, sleep_policy());
+    sleep_when_ready(&vmm, woken, background_sleep_policy());
     assert!(vmm.wake(woken, false).unwrap());
     shut_down(vmm, reaper, &[fresh, woken]);
 
