@@ -31,6 +31,9 @@
   stay visible and can wake, also with sleep off. The new `sandbox_sleep_enabled` says
   whether sleep is on. With sleep off, a hosted sleep order is refused with 409
   `sleep_unavailable`.
+- Sleep can be turned on when a server is installed: `install.sh --sleep-enabled`, or
+  `sleep_enabled` in the AWS Terraform module. Both are off by default. Later installs
+  and upgrades keep the installer's setting. Existing AWS servers keep their user data.
 - The log says why a requested sleep was refused: CPU or disk use, a background
   process or an open connection.
 - An idle sandbox falls asleep by itself with the default sleep settings. Its image counted

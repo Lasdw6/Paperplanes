@@ -186,6 +186,9 @@ fit. To supply a set of workload profiles at install, pass
 <code>--profiles-dir</code>. The installed profiles are in
 <code>/etc/paperplanes/profiles</code>.
 
+Use <code>--sleep-enabled</code> to let the server put idle sandboxes to sleep.
+It is off by default. See [Same-host sandbox sleep](sleep-wake.md).
+
 Use <code>--sandbox-dir</code> for a different mount path.
 <code>--memory-reserve-mib</code> and <code>--disk-reserve-mib</code> set
 headroom and default to 2048 MiB and 1024 MiB. Admission reserves guest RAM

@@ -33,6 +33,7 @@
         "pin_agent_capacity": { "type": "boolean" },
         "sandbox_disk_limits": { "type": "boolean" },
         "sleep_copy_memory": { "type": "boolean" },
+        "sleep_enabled": { "type": "boolean" },
         "max_sandboxes": { "type": "integer", "minimum": 1, "maximum": 4096 },
         "management_egress": { "const": "outbound-https" },
         "guest_egress": { "enum": ["runtime-profile", "internet"] },

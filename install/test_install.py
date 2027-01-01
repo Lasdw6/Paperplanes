@@ -533,6 +533,34 @@ durable_install 0751 "$2" "$3"
             instance = r"paperplanes-state-fsck@dev-disk-by\x2duuid-" + uuid.replace("-", r"\x2d") + ".service"
             self.assertEqual(dropin, f"[Unit]\nRequires={instance}\nAfter={instance}\n")
 
+    def test_sleep_setting_is_written_only_when_chosen_and_kept_later(self):
+        script = (Path(__file__).parent / "install.sh").read_text()
+        cut = lambda start, end: script[script.index(start):script.index(end, script.index(start)) + len(end)]  # noqa: E731
+        read = cut("previous() {", "\n}\n") + cut('sleep_enabled="${sleep_enabled:-', "\nfi\n")
+        write = cut("write_node_env() {", "\n}\n")
+        setup = "sandbox_dir=/s memory_reserve=1 disk_reserve=1 network_pool_size= network_setup_concurrency= node_network_args=()\n"
+        for before, option, after in (
+            (None, "", None), ("", "", None), (None, "true", "true"), ("true", "", "true"),
+            ("false", "", "false"), ("false", "true", "true"), ("yes", "", "refused"),
+        ):
+            with self.subTest(before=before, option=option), tempfile.TemporaryDirectory() as directory:
+                env = Path(directory, "node.env")
+                if before is not None:
+                    env.write_text("SANDBOX_DIR=/s\n" + (f"PP_NODE_SLEEP_ENABLED={before}\n" if before else ""))
+                done = subprocess.run(
+                    ["bash", "-c", f'set -euo pipefail\nconfig="$1" sleep_enabled="$2"\n{setup}{read}{write}write_node_env > "$1/new"', "_", directory, option],
+                    capture_output=True, text=True,
+                )
+                if after == "refused":
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("must be true or false", done.stderr)
+                    continue
+                self.assertEqual(done.returncode, 0, done.stderr)
+                lines = Path(directory, "new").read_text().splitlines()
+                found = [line for line in lines if "SLEEP" in line]
+                self.assertEqual(found, [f"PP_NODE_SLEEP_ENABLED={after}"] if after else [])
+                self.assertIn("SANDBOX_DIR=/s", lines)
+
     def test_recovery_checks_exact_device_and_mount_options(self):
         helper = Path(__file__).with_name("state-mount.sh").resolve()
         script = ('source "$1"; state=/var/lib/paperplanes/server; uuid=test; device_id=253:0; '
