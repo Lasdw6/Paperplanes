@@ -1894,7 +1894,7 @@ async fn a_damaged_image_is_reported_until_it_is_repaired() {
     eprintln!("create on a damaged image: {status} {body}");
     assert_eq!(
         (status, &body["state"], &body["reason"]),
-        (StatusCode::OK, &json!("failed"), &json!("readiness_failed")),
+        (StatusCode::OK, &json!("failed"), &json!("image_unusable")),
         "{body}"
     );
     assert!(body["released_at"].is_string(), "{body}");

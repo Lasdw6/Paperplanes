@@ -338,6 +338,7 @@ pub(crate) enum NodeReply {
     ImageUnchecked,
     ImageUnusable,
     RestoreNotStarted,
+    RegistrationExpired,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -1045,9 +1046,7 @@ async fn handle_node(
         {
             let now = create_clock_us();
             if *register_by_us <= now || *register_by_us > now + REQUEST_WINDOW_US {
-                return Ok(Json(Envelope::new(NodeReply::Backup(
-                    backup::Reply::Error(BackupError::Unavailable),
-                ))));
+                return Ok(Json(Envelope::new(NodeReply::RegistrationExpired)));
             }
         }
         match ClaimGuard::register(&state.creates, *id, *expires_at_us, window) {

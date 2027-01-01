@@ -609,6 +609,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_placement_failures_survive_node_restart() {
+        const STATE_DIR: &str = "PP_TEST_PLACEMENT_FAILURE_STATE_DIR";
+        let lease = PlacementLease {
+            generation: 2,
+            boot_id: Uuid::nil(),
+            lease: crate::VmLease {
+                revision: 1,
+                expires_at_ms: u64::MAX,
+            },
+            maximum_expires_at_ms: u64::MAX,
+        };
+        let attempts = [
+            (
+                Uuid::from_u128(1),
+                PlacementFailure::NewerSnapshot(Uuid::from_u128(3)),
+            ),
+            (
+                Uuid::from_u128(2),
+                PlacementFailure::UnreadableSnapshot(Uuid::from_u128(4)),
+            ),
+        ];
+        if let Some(directory) = std::env::var_os(STATE_DIR) {
+            let node = retained::hold_tests::fixture_driver(Path::new(&directory));
+            fs::create_dir_all(node.instances()).unwrap();
+            for (id, _) in attempts {
+                assert!(matches!(
+                    node.prepare_placement(id, lease, false).unwrap(),
+                    PlacementPreparation::New
+                ));
+            }
+            // Exit after settlement for the first refusal and before settlement for the second.
+            let [(first, first_failure), (second, second_failure)] = attempts;
+            node.fail_placement(first, lease.generation, first_failure)
+                .unwrap();
+            node.record_placement_failure(second, lease.generation, second_failure)
+                .unwrap();
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "firecracker::placement::tests::terminal_placement_failures_survive_node_restart",
+            ])
+            .env(STATE_DIR, directory.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let node = retained::hold_tests::fixture_driver(directory.path());
+        for (id, failure) in attempts {
+            let replay = node.prepare_placement(id, lease, false).unwrap();
+            assert!(
+                matches!(replay, PlacementPreparation::Failed(saved) if saved == failure),
+                "placement {id} lost its failure reason {failure:?}"
+            );
+            assert!(node.confirm_hosted_disk_missing(id).unwrap());
+        }
+    }
+
+    #[test]
     fn only_fenced_and_settled_deletes_outside_the_registration_window_are_pruned() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();

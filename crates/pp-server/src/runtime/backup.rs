@@ -821,6 +821,9 @@ impl Runtime {
             NodeReply::Backup(Reply::Error(error)) => Err(RuntimeError::Backup(error)),
             NodeReply::ImageUnchecked => Err(RuntimeError::ImageUnchecked),
             NodeReply::ImageUnusable => Err(RuntimeError::ImageUnusable),
+            NodeReply::RegistrationExpired => Err(RuntimeError::Conflict(
+                "The restore request ran out of time before it could start.",
+            )),
             _ => Err(VmmError::Driver("unexpected node restore response".into()).into()),
         }
     }
