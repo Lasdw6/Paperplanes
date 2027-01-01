@@ -79,6 +79,8 @@ pub(crate) struct IdleSleepFixture {
     disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
     waking: Mutex<std::collections::HashSet<Uuid>>,
     pub(crate) sleep_reply: Mutex<Option<NodeReply>>,
+    /// Why the files of the sandbox do not come back from the storage.
+    pub(crate) not_back: Mutex<Option<pp_vmm::ReturnFailure>>,
     pub(crate) wake_gate: Mutex<Option<IdleSleepGate>>,
     quiescence_gate: Mutex<Option<IdleSleepGate>>,
     backup_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
@@ -637,6 +639,9 @@ impl Vmm for TestVmm {
                 .is_ok()
             {
                 return Err(VmmError::SleepBusy);
+            }
+            if let Some(failure) = *fixture.not_back.lock().unwrap() {
+                return Err(VmmError::SleepReturn(failure));
             }
             if fixture.full.load(Ordering::Acquire) {
                 return Err(VmmError::HostCapacity {

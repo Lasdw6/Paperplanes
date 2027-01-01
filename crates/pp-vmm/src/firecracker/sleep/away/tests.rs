@@ -395,26 +395,45 @@ fn an_abandoned_download_leaves_nothing_behind() {
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 }
 
-#[test]
-fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
-    const CASE: &str =
-        "firecracker::sleep::away::tests::a_crash_before_the_last_step_leaves_the_sandbox_away";
+/// What a server finds that stopped at `point` while it finished a download.
+fn crashed(case: &str, point: &str, state: Option<&[u8]>) -> Sleeper {
     if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
         let sleeper = sent_away(SLEEP_CHECKPOINT_FORMAT);
         let arriving = open(&sleeper).unwrap();
         download(&*arriving);
-        let _ = arriving.finish(Some(STATE));
+        let _ = arriving.finish(state);
         panic!("fault was not reached");
     }
     let directory = disk_dir();
+    let case = format!("firecracker::sleep::away::tests::{case}");
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", CASE, "--nocapture"])
-        .env("PP_SLEEP_TEST_FAULT", "arrived_files")
+        .args(["--exact", &case, "--nocapture"])
+        .env("PP_SLEEP_TEST_FAULT", point)
         .env("PP_BACKUP_TEST_XFS_DIR", directory.path())
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(72));
-    let sleeper = Sleeper::reopen(directory);
+    Sleeper::reopen(directory)
+}
+
+/// From the journal entry on, the sandbox can wake and sleep again. So useless memory must be
+/// gone by then, or its removal could hit the memory of the next sleep.
+#[test]
+fn useless_memory_is_gone_before_the_sandbox_counts_as_back() {
+    let case = "useless_memory_is_gone_before_the_sandbox_counts_as_back";
+    let sleeper = crashed(case, "arrived_saved", None);
+    let journal = journal(&sleeper);
+    assert!(journal.disk_only() && journal.away.is_none());
+    assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));
+    for name in [SLEEP_MEMORY, SLEEP_VMSTATE] {
+        assert!(!sleeper.vm.root().join(name).exists());
+    }
+}
+
+#[test]
+fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
+    let case = "a_crash_before_the_last_step_leaves_the_sandbox_away";
+    let sleeper = crashed(case, "arrived_files", Some(STATE));
     let id = sleeper.vm.record.id;
     // The files are complete, but that is not written down.
     assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));

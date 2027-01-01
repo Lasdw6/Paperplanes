@@ -396,6 +396,34 @@ async fn a_request_waits_for_room_on_a_full_server() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_that_cannot_come_back_is_not_a_full_queue() {
+    use pp_vmm::ReturnFailure::{Claimed, Damaged, StorageUnavailable};
+
+    let client = Client::new().await;
+    client.sleep(1).await;
+    let exec = || Body::from(json!({"argv":["true"]}).to_string());
+    for (failure, status, code) in [
+        (Damaged, StatusCode::CONFLICT, "conflict"),
+        (Claimed, StatusCode::CONFLICT, "conflict"),
+        (
+            StorageUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backup_unavailable",
+        ),
+    ] {
+        *client.fixture.control.not_back.lock().unwrap() = Some(failure);
+        for request in [client.send("wake"), client.request("POST", "exec", exec())] {
+            let answer = request.await.unwrap();
+            assert_eq!(answer.status, status, "{}", answer.body);
+            assert_eq!(answer.body["code"], code);
+            assert!(!answer.headers.contains_key("x-paperplanes-queue-reason"));
+        }
+    }
+    *client.fixture.control.not_back.lock().unwrap() = None;
+    check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sleep_finishes_after_its_client_leaves() {
     let client = Client::new().await;
     let id = client.target.sandbox_id;
