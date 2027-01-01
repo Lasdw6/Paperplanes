@@ -159,8 +159,9 @@ through completion and check the sandbox inventory if a response is lost.
 - With automatic backups off, the status in <code>recovery.backup</code> is
   <code>off</code>, and the server counts as healthy. It becomes <code>failed</code> and
   degrades the server if a backup or restore that someone asked for fails, if the
-  storage does not take a copy of a sleeping sandbox, or if the storage cannot be read.
-  It is <code>off</code> again after the next success.
+  storage does not take a copy of a sleeping sandbox or give it back, or if the storage
+  cannot be read. It is <code>off</code> again after the next success. For a sleeping
+  sandbox, that is its own next success, or when it runs again or is gone.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
@@ -443,7 +444,8 @@ cleanup neither lists this folder nor reports it.
 The server keeps its own files and wakes sandboxes from them, unless you also turn on
 [waking from the bucket](#waking-from-the-bucket). A copy uses at most the restore
 rate, pauses while a backup or restore runs, and ends when the sandbox wakes. Failed
-copies are in the log and are tried again. They do not change backup health. If you
+copies are in the log and are tried again. Backup health shows <code>failed</code>
+until the copy succeeds, or the sandbox runs again or is gone. If you
 turn copies off later, the server makes no new ones. Each sandbox's last copy stays in
 the bucket until that sandbox runs again, is deleted or expires. Saved memory can contain passwords and
 keys, and anyone who can read the bucket can read it.
