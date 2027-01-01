@@ -1070,6 +1070,43 @@ async fn deleting_an_old_copy_leaves_the_pending_placement_retryable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_superseded_restore_still_removes_its_disk() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.restore_busy.store(true, Ordering::SeqCst);
+    let old = target(2);
+    let order = place(&old);
+    let place_again =
+        || async { signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order).await };
+    assert_eq!(place_again().await.1["state"], "pending");
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..old.clone()
+    };
+    for _ in 0..2 {
+        let reply = signed(
+            app,
+            &signer,
+            SUPERSEDE,
+            &header(wire_placement::SUPERSEDE),
+            &claims(&old, json!({"successor":successor})),
+        )
+        .await;
+        assert_eq!(reply.0, StatusCode::OK, "{reply:?}");
+    }
+    node.restore_busy.store(false, Ordering::SeqCst);
+    assert_eq!(place_again().await.0, StatusCode::CONFLICT);
+    assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+    for _ in 0..2 {
+        let deleted = delete_target(app, &old, "remove-superseded").await;
+        assert_eq!(deleted.1["state"], "absent", "{deleted:?}");
+    }
+    assert_eq!(node.deletes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supersede_refuses_unconfirmed_retirement_before_a_successful_retry() {
     for problem in ["refused", "timeout", "down"] {
         let (routers, signer, node, _dir) = placement_fixture().await;
