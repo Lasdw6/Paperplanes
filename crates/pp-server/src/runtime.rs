@@ -1514,6 +1514,7 @@ impl Runtime {
             active: machines.len() + sleeping.len() - asleep,
             asleep,
             wake_reserve: asleep.min(wake_reserve_slots.unwrap_or_default() as usize),
+            in_storage: asleep.min(self.read_store()?.count_disks_in_storage()?),
         })
     }
 

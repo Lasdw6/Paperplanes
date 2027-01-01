@@ -1187,6 +1187,24 @@ impl Store {
             .query_row([IN_STORAGE], |row| row.get(0))?)
     }
 
+    /// Sandboxes that were not stopped and have their disk only in the backup storage.
+    pub fn count_disks_in_storage(&self) -> Result<usize, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT count(*) FROM hosted_enrollment e
+                 JOIN hosted_mutations m
+                     ON m.account_id=e.account_id AND m.host_id=e.host_id AND m.purpose=?2
+                 JOIN hosted_attempts a
+                     ON a.runtime_account_id=?1 AND lower(hex(a.sandbox_id))=m.resource_id
+                 JOIN sandboxes s ON s.account_id=a.runtime_account_id AND s.id=a.sandbox_id
+                 WHERE s.deleted=0 AND s.dead=0",
+            )?
+            .query_row(params![self.account_id, IN_STORAGE], |row| {
+                row.get::<_, u32>(0)
+            })? as usize)
+    }
+
     pub fn disk_in_storage(&self, id: Uuid) -> Result<bool, StoreError> {
         Ok(disk_in_storage(&self.db, &self.account_id, id)?.is_some())
     }

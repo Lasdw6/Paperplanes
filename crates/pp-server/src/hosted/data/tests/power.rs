@@ -544,6 +544,7 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
             ("sandbox_cannot_sleep", true),
             ("sandbox_sleep_enabled", on),
             ("sandbox_type_sleep", on),
+            ("sandbox_sleep_storage", false),
         ] {
             assert_eq!(listed.contains(&json!(name)), expected, "{name}");
         }
@@ -580,6 +581,39 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
             assert!(control.parked.lock().unwrap().is_empty());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_capacity_report_says_how_many_sleepers_take_no_room() {
+    use std::sync::atomic::Ordering;
+
+    let policy = crate::backup::Policy {
+        hosted: true,
+        sleep_copies: true,
+        sleep_release: true,
+        ..Default::default()
+    };
+    let client = Client::with_runtime(IdleTestRuntime::new(Some(policy), false).await).await;
+    let control = &client.fixture.control;
+    control.reports_capacity.store(true, Ordering::Release);
+    let features = ask(&client.host, "features").await;
+    let listed = features["capabilities"].as_array().unwrap();
+    assert!(listed.contains(&json!("sandbox_sleep_storage")));
+
+    client.sleep(1).await;
+    let capacity = ask(&client.host, "capacity?power=1").await;
+    assert_eq!(capacity["power"]["asleep"], 1, "{capacity}");
+    assert!(capacity["power"].get("in_storage").is_none(), "{capacity}");
+    let runtime = &client.fixture.state.runtime;
+    let id = client.target.sandbox_id;
+    runtime.store().unwrap().set_disk_in_storage(id).unwrap();
+    let capacity = ask(&client.host, "capacity?power=1").await;
+    assert_eq!(capacity["power"]["asleep"], 1, "{capacity}");
+    assert_eq!(capacity["power"]["in_storage"], 1, "{capacity}");
+
+    check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+    let capacity = ask(&client.host, "capacity?power=1").await;
+    assert!(capacity["power"].get("in_storage").is_none(), "{capacity}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

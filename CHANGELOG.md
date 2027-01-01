@@ -34,7 +34,8 @@
   Only one server can wake it. In the meantime its space on the server and under
   `retained_disk_limit_mib` is free for other sandboxes. `PP_BACKUP_SLEEP_RELEASE` turns this on and needs `PP_BACKUP_SLEEP_COPIES`.
   Both are off by default. Backups of such a sandbox are made from its copy in the
-  storage.
+  storage. The capacity report says how many there are in `power.in_storage`, and the
+  features list `sandbox_sleep_storage`.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

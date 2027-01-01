@@ -121,6 +121,10 @@
         "wake_reserve": {
           "type": "integer",
           "minimum": 0
+        },
+        "in_storage": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [

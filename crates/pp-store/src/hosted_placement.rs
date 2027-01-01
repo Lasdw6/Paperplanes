@@ -1025,6 +1025,7 @@ mod tests {
         let mut store = Store::open(&path, "local").unwrap();
         assert!(store.disks_in_storage().unwrap());
         assert!(store.disk_in_storage(first).unwrap());
+        assert_eq!(store.count_disks_in_storage().unwrap(), 1);
         let second = admit(&mut store, 1).unwrap();
         assert!(!store.disk_in_storage(second).unwrap());
 
@@ -1047,6 +1048,7 @@ mod tests {
         // A stopped one never needs its disk here again.
         store.mark_sandbox_dead(first).unwrap();
         assert_eq!(store.count_disks_not_in_storage(&[]).unwrap(), 0);
+        assert_eq!(store.count_disks_in_storage().unwrap(), 0);
         assert_eq!(disk_mib(&store), 1);
         store.mark_sandbox_dead(second).unwrap();
         store.set_disk_in_storage(second).unwrap();
