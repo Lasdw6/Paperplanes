@@ -447,7 +447,7 @@ impl NodeClient {
         give_up: Option<backup::GiveUp>,
     ) -> Result<pp_api::FinalBackups, VmmError> {
         let request = backup::Request::FinalBackups {
-            account: None,
+            owner: None,
             give_up,
         };
         match self.call(NodeRequest::Backup { request })? {
@@ -1208,9 +1208,8 @@ async fn handle_node(
             }
             NodeRequest::Backup { request } => NodeReply::Backup(match state.backup {
                 Some(backup) => backup.call(vmm, request),
-                None if let backup::Request::FinalBackups { account, give_up } = &request => {
-                    let account = account.as_deref();
-                    backup::final_disks_without_backups(vmm, account, give_up.as_ref())
+                None if let backup::Request::FinalBackups { owner, give_up } = &request => {
+                    backup::final_disks_without_backups(vmm, owner.as_ref(), give_up.as_ref())
                 }
                 None => backup::Reply::Error(BackupError::Disabled),
             }),
