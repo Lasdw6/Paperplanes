@@ -1236,7 +1236,7 @@ impl Runtime {
 
     fn backup_after_sleep(&self, sandbox: Sandbox, hosted: bool) {
         let backup = self.backup_policy();
-        if backup.retention_days.is_some()
+        if backup.backs_up_sleepers()
             && backup.hosted == hosted
             && self.capture_newly_parked(sandbox, hosted).is_err()
         {
@@ -1503,6 +1503,7 @@ impl Runtime {
         let NodeReply::Inventory {
             machines,
             sleeping,
+            away,
             wake_reserve_slots,
             ..
         } = self.backend.call(NodeRequest::Inventory)?
@@ -1510,11 +1511,14 @@ impl Runtime {
             return Err(VmmError::Driver("unexpected power inventory response".into()).into());
         };
         let asleep = sleeping.values().filter(|state| is_parked(**state)).count();
+        let in_storage = sleeping.iter().filter(|(id, state)| {
+            is_parked(**state) && away.get(id) == Some(&pp_vmm::AwayStage::Removed)
+        });
         Ok(pp_api::power::PowerCapacity {
             active: machines.len() + sleeping.len() - asleep,
             asleep,
             wake_reserve: asleep.min(wake_reserve_slots.unwrap_or_default() as usize),
-            in_storage: asleep.min(self.read_store()?.count_disks_in_storage()?),
+            in_storage: in_storage.count(),
         })
     }
 

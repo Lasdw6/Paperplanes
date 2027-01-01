@@ -57,7 +57,7 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
 const WAKE_BACKGROUND_WAIT: Duration = Duration::from_secs(2);
 const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 // Bump when the retained clone, snapshot, or initialization contract changes.
-// Version 2 hides AMX. Machines prepared before that are replaced, see `amx.rs`.
+// Version 2 came with alpha.28. Machines prepared before it are replaced.
 const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
 
 impl ProfileSlot {
@@ -182,6 +182,10 @@ pub(super) enum CapacityRequest<'a> {
         template: bool,
     },
     Wake(&'a Machine),
+    /// A wake that first brings the files back.
+    Return {
+        disk: u64,
+    },
     Snapshot {
         disk: u64,
         internal: bool,
@@ -275,7 +279,7 @@ impl CapacityRequest<'_> {
                     )
                     .is_ok());
             }
-            Self::Snapshot { disk, .. } => disk,
+            Self::Snapshot { disk, .. } | Self::Return { disk } => disk,
         };
         let (total, free) = super::disk_budget_mib(&vmm.jails, vmm.limits.disk_reserve_mib)
             .map_err(driver_error)?;
@@ -735,7 +739,7 @@ impl WarmStarts {
                 Recovery::Full => return Err(error),
                 Recovery::Wait(id) => {
                     let timeout = match request {
-                        CapacityRequest::Wake(_) => {
+                        CapacityRequest::Wake(_) | CapacityRequest::Return { .. } => {
                             // Wakes have few slots, so none waits for a
                             // template. The build starts again later.
                             let background = self.background.lock().map_err(lock_error)?;
@@ -2227,6 +2231,7 @@ mod tests {
             idle_sleep_cancelled: Mutex::new(0),
             reserved_disk_mib: AtomicU64::new(0),
             sleep_image_mib: AtomicU64::new(0),
+            away: Mutex::new(None),
             verified_sleep_image: Mutex::new(None),
             anonymous_sleep_memory: AtomicBool::new(false),
             sleep_base: Mutex::new(None),

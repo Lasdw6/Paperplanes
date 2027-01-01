@@ -130,14 +130,20 @@ impl S3 {
         }
     }
 
-    /// The digest of the record of a finished copy.
-    pub(in crate::backup) async fn sleep_record_digest(
+    /// The record with exactly this digest. The digest and the record come from one answer,
+    /// because a second one could have another content.
+    pub(in crate::backup) async fn released_record(
         &self,
         folder: &CopyFolder,
-    ) -> Result<String, BackupError> {
+        record_sha256: &str,
+    ) -> Result<SleepRecord, BackupError> {
+        let account = self.account.as_deref().ok_or(BackupError::Unavailable)?;
         let key = format!("{}{}", self.prefix, folder.key(CopyFile::Record));
-        let record = self.get_object(&key, RECORD_LIMIT).await?;
-        Ok(crate::backup::checksum(&record.data))
+        let data = self.get_object(&key, RECORD_LIMIT).await?.data;
+        if crate::backup::checksum(&data) != record_sha256 {
+            return Err(BackupError::Corrupt);
+        }
+        SleepRecord::decode(folder, account, &data)
     }
 
     /// Lets this server, and no other, wake the sandbox from a copy. It can be asked again
