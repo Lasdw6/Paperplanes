@@ -289,21 +289,21 @@ def check_running_server_is_kept(root, deployment):
     entry.write_text(entry.read_text(encoding="utf-8").replace('"./.."', f'"{root.parent.as_posix()}"'), encoding="utf-8")
     state = work / "terraform.tfstate"
 
-    def plan(wanted, *options):
+    def plan(wanted, *options, refusal=None):
         (work / "kept.tfvars.json").write_text(json.dumps({"deployment": wanted}), encoding="utf-8")
-        run(work, "terraform", "plan", "-input=false", "-refresh=false", "-no-color", "-var-file=kept.tfvars.json", "-out=kept.tfplan", *options)
+        args = ("terraform", "plan", "-input=false", "-refresh=false", "-no-color", "-var-file=kept.tfvars.json", "-out=kept.tfplan", *options)
+        if refusal:
+            failed = subprocess.run(args, cwd=work, capture_output=True, text=True)
+            assert failed.returncode == 1 and refusal in " ".join(failed.stderr.split()), failed.stderr
+            return
+        run(work, *args)
         return json.loads(run(work, "terraform", "show", "-json", "kept.tfplan"))
 
     def host(shown):
         return next(row["change"] for row in shown["resource_changes"] if row["address"] == "module.host.aws_instance.host")
 
-    run(work, "terraform", "init", "-input=false", "-no-color")
-    # Write what an apply would leave behind. An ID can show up in other resources, so go on until the server misses nothing.
-    for serial in range(1, 9):
-        shown = plan(deployment)
-        if host(shown)["actions"] == ["no-op"]:
-            break
-        rows = [row for row in shown["resource_changes"] if row["mode"] == "managed"]
+    def save_state(shown, serial):
+        rows = [row for row in shown["resource_changes"] if row["mode"] == "managed" and row["change"]["after"] is not None]
         versions = {row["address"]: row["schema_version"] for row in shown["planned_values"]["root_module"]["child_modules"][0]["resources"]}
         resources = {}
         for row in rows:
@@ -318,12 +318,23 @@ def check_running_server_is_kept(root, deployment):
             resource = resources.setdefault((row["type"], row["name"]), {
                 "module": row["module_address"], "mode": "managed", "type": row["type"], "name": row["name"],
                 "provider": f'provider["{row["provider_name"]}"]', "instances": []})
+            if row["type"] == "terraform_data":
+                mode = {"value": values["input"], "type": "string"}
+                values.update(input=mode, output=mode)
             instance = {"schema_version": versions[row["address"]], "attributes": values}
             resource["instances"].append(instance if "index" not in row else {"index_key": row["index"], **instance})
             if "index" in row:
                 resource["each"] = "list" if isinstance(row["index"], int) else "map"
         state.write_text(json.dumps({"version": 4, "terraform_version": "1.0.0", "serial": serial, "lineage": "fixture",
                                      "outputs": {}, "resources": list(resources.values())}), encoding="utf-8")
+
+    run(work, "terraform", "init", "-input=false", "-no-color")
+    # Write what an apply would leave behind. An ID can show up in other resources, so go on until the server misses nothing.
+    for serial in range(1, 9):
+        shown = plan(deployment)
+        if host(shown)["actions"] == ["no-op"]:
+            break
+        save_state(shown, serial)
     assert host(shown)["actions"] == ["no-op"], (host(shown)["actions"], host(shown).get("replace_paths"))
     old = host(shown)["before"]["user_data_base64"]
     other = {**deployment, "sleep_enabled": True, "pilot": {**deployment["pilot"], "tag": "v9.9.9"}}
@@ -332,6 +343,46 @@ def check_running_server_is_kept(root, deployment):
     change = host(plan(other, "-replace=module.host.aws_instance.host"))
     assert "create" in change["actions"] and "delete" in change["actions"] and change["after"]["user_data_base64"] != old
     print("Other user data keeps a running server. A replacement on request gets the new user data.")
+
+    def assert_replacement(shown):
+        assert host(shown)["actions"] == ["delete", "create"], host(shown)["actions"]
+
+    internet = {**deployment, "guest_egress": "internet"}
+    managed = {**deployment, "managed_guest_egress": True}
+    replacement = plan(internet)
+    assert_replacement(replacement)
+    assert_replacement(plan(managed))
+
+    def aws_changes(shown):
+        return {r["address"]: r["change"]["actions"] for r in shown["resource_changes"] if r["type"].startswith("aws_")}
+
+    # Exercise upgrade from state created before the trigger existed.
+    before_upgrade = plan(deployment)
+    legacy = json.loads(state.read_text(encoding="utf-8"))
+    legacy["resources"] = [r for r in legacy["resources"] if r["type"] != "terraform_data"]
+    state.write_text(json.dumps(legacy), encoding="utf-8")
+    upgrade = plan(deployment)
+    assert host(upgrade)["actions"] == ["no-op"]
+    assert aws_changes(upgrade) == aws_changes(before_upgrade), aws_changes(upgrade)
+    trigger, = (r for r in upgrade["resource_changes"] if r["type"] == "terraform_data")
+    assert trigger["change"]["actions"] == ["create"]
+    refusal = "running server was set up with different sandbox internet settings"
+    plan(internet, refusal=refusal)
+    plan({**internet, "test_expires_at": "2027-01-02T00:00:00Z"}, refusal=refusal)
+    assert_replacement(plan(internet, "-replace=module.host.aws_instance.host"))
+
+    save_state(replacement, serial + 1)
+    assert_replacement(plan(deployment))
+    to_managed = plan(managed)
+    assert_replacement(to_managed)
+    save_state(to_managed, serial + 2)
+    assert_replacement(plan(internet))
+    assert_replacement(plan(deployment))
+    managed_same = plan({**managed, "guest_egress": "internet"})
+    assert host(managed_same)["actions"] == ["no-op"]
+    assert aws_changes(managed_same) == aws_changes(plan(managed))
+    assert host(plan(managed, "-destroy"))["actions"] == ["delete"]
+    print("Boot-time egress changes replace the server. A legacy upgrade and equivalent managed settings keep it.")
 
 
 def main():

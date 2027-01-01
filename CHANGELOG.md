@@ -61,8 +61,8 @@
   server keeps its own files, and nothing wakes from a copy yet.
 - The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
   because its setup script or a setting for the first boot has changed. Those changes reach
-  new servers only. See [the AWS guide](docs/aws-hosted.md) for how to change a setting on an
-  existing server.
+  new servers only. Changing manual sandbox internet or moving to or from the
+  managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
 
 ## v0.1.0-alpha.28
 

@@ -120,7 +120,10 @@ sandbox profile or type still decides whether its sandboxes sleep. See
 All three are off unless you set them. Terraform passes them to a server only at its
 first boot. **On an existing server they change nothing**, and neither do a new module
 version, `runtime`, `pilot` or `max_sandboxes`: Terraform keeps the server and its
-sandboxes. To change these three settings on an existing server, create the same file
+sandboxes. Changing manual `guest_egress` or moving to or from the managed
+internet switch replaces the server. Using the managed switch on a running
+server keeps it. If you change egress while first upgrading to this module,
+review an explicit replacement plan. To change these three settings on an existing server, create the same file
 on it by hand:
 
 ```ini

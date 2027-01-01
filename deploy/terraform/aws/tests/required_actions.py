@@ -122,7 +122,7 @@ def check_plan_actions(resource_types, data_sources, deployment):
     for case in fixture["cases"]:
         if case.get("allowed", True) and applies(case, deployment):
             available[case.get("role", "pilot")].update(case["actions"])
-    for kind in sorted(resource_types):
+    for kind in sorted(resource_types - {"terraform_data"}):
         required = fixture["resource_actions"].get(kind)
         assert required, f"Review the pinned provider calls and add a permission entry for {kind}."
         if kind == "aws_instance" and deployment.get("purchase") == "spot":
@@ -135,7 +135,7 @@ def check_plan_actions(resource_types, data_sources, deployment):
     pilot_reads = {action for case in fixture["cases"]
                    if case.get("allowed", True) and case.get("role", "pilot") == "pilot"
                    for action in case["actions"]}
-    for source in sorted(data_sources):
+    for source in sorted(data_sources - {"data.external.host_boot_egress"}):
         required = fixture["resource_actions"].get(source)
         assert required, f"Review the AWS calls and add a permission entry for {source}."
         assert set(required) <= pilot_reads, f"Missing Pilot permission cases for {source}: {set(required) - pilot_reads}"
