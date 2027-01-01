@@ -144,6 +144,7 @@ impl From<RuntimeError> for HttpError {
             RuntimeError::WakeCapacity => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,
+                // Pilot compares this text.
                 "not enough room to wake the sandbox",
             ),
             RuntimeError::HostedBusy => Self::new(

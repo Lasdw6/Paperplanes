@@ -87,9 +87,17 @@ hosted disks and create outcomes.
 ### Runtime capabilities
 
 Call `GET /hosted/v1/features` on the private management listener with the
-lifecycle credential. It lists `backup_self_test`, plus `sandbox_sleep_wake`
-when the node supports sleep. A 404 from an earlier runtime indicates no
-optional capabilities.
+lifecycle credential. The list depends on the server's version and configuration
+only. It does not change when a sandbox sleeps or wakes. A 404 from an earlier
+runtime indicates no optional capabilities.
+
+| Capability | Meaning |
+| --- | --- |
+| `sandbox_sleep_wake` | The server reports which sandboxes sleep and accepts wake orders, also with sleep off. |
+| `sandbox_sleep_enabled` | Sleep is on: the server also accepts sleep orders and sleep policies. |
+| `sandbox_type_sleep` | Sleep is on, and sandbox types can have a sleep policy. |
+
+With sleep off, a sleep order or sleep policy is refused with 409 `sleep_unavailable`.
 
 ### Finished sandbox disks
 

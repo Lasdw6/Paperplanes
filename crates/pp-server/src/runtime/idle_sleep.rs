@@ -243,6 +243,10 @@ impl IdleSleep {
         }
     }
 
+    pub(super) fn ready(&self) -> bool {
+        self.status() == IdleSleepStatus::Ready
+    }
+
     pub(super) fn enabled(&self) -> bool {
         self.status() != IdleSleepStatus::Disabled
     }

@@ -1389,6 +1389,25 @@ impl Runtime {
         }
     }
 
+    /// Whether this server puts sandboxes to sleep. Only its configuration and build
+    /// decide that, so the answer stays the same while sandboxes sleep and wake.
+    pub(crate) fn offers_sleep(&self) -> bool {
+        self.idle_sleep.ready()
+    }
+
+    /// Whether this server knows the power state of sandboxes and takes wake orders, also
+    /// with sleep off.
+    pub(crate) fn understands_sleep(&self) -> bool {
+        matches!(self.backend, Backend::Node(_))
+    }
+
+    /// Whether the node can be asked for the power state now.
+    pub(crate) fn reports_power(&self) -> bool {
+        self.understands_sleep() && self.check_sleep_support(Duration::from_secs(2)).is_ok()
+    }
+
+    /// Whether a sandbox can be asleep. Also true on a server with sleep off while it
+    /// still has a sleeping sandbox.
     pub(crate) fn sleep_enabled(&self) -> bool {
         self.check_sleep_support(Duration::from_secs(2))
             .unwrap_or(false)

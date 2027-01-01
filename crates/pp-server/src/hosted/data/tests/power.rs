@@ -1,7 +1,8 @@
 //! Sleep and wake through the customer data API, with a real proof for every request.
 use super::*;
 use crate::node::lifecycle_tests::{
-    IdleSleepFixture, IdleTestRuntime, idle_enrollment, try_create_idle_hosted_bound,
+    FixtureSleepSupport, IdleSleepFixture, IdleTestRuntime, idle_enrollment,
+    try_create_idle_hosted_bound,
 };
 
 struct Client {
@@ -52,7 +53,10 @@ impl Client {
     }
 
     async fn with_backups(policy: Option<crate::backup::Policy>) -> Self {
-        let fixture = IdleTestRuntime::new(policy, false).await;
+        Self::with_runtime(IdleTestRuntime::new(policy, false).await).await
+    }
+
+    async fn with_runtime(fixture: IdleTestRuntime) -> Self {
         let (_, key, jwk) = new_key();
         let binding = wire::BindingRequest {
             grant_id: "grant-1".into(),
@@ -488,6 +492,86 @@ async fn manage(host: &HostedState, path: &str, body: Value) -> (StatusCode, Val
         .await
         .unwrap();
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn ask(host: &HostedState, path: &str) -> Value {
+    let request = Request::get(format!("/hosted/v1/{path}"))
+        .header(header::AUTHORIZATION, "Bearer lifecycle")
+        .body(Body::empty())
+        .unwrap();
+    let response = management_router(host.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
+    use std::sync::atomic::Ordering;
+
+    let list = json!({"account_id": "acct", "host_id": "host", "limit": 10});
+    for (support, on) in [
+        (FixtureSleepSupport::Off, false),
+        (FixtureSleepSupport::Enabled, true),
+    ] {
+        let client =
+            Client::with_runtime(IdleTestRuntime::with_support(None, false, support).await).await;
+        let id = client.target.sandbox_id;
+        let control = &client.fixture.control;
+        control.reports_capacity.store(true, Ordering::Release);
+        // It went to sleep before the switch was turned off.
+        control.before_off.store(true, Ordering::Release);
+        let runtime = Arc::clone(&client.fixture.state.runtime);
+        tokio::task::spawn_blocking(move || runtime.sleep(id, true))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let features = ask(&client.host, "features").await;
+        let listed = features["capabilities"].as_array().unwrap();
+        for (name, expected) in [
+            ("sandbox_sleep_wake", true),
+            ("sandbox_on_wake", true),
+            ("sandbox_cannot_sleep", true),
+            ("sandbox_sleep_enabled", on),
+            ("sandbox_type_sleep", on),
+        ] {
+            assert_eq!(listed.contains(&json!(name)), expected, "{name}");
+        }
+        let capacity = ask(&client.host, "capacity?power=1").await;
+        assert_eq!(capacity["power"]["asleep"], 1, "{capacity}");
+        let (_, before) = manage(&client.host, "list?power=1", list.clone()).await;
+        assert_eq!(before["items"][0]["power"], "asleep", "{before}");
+
+        let order = json!({"target": client.target, "allow_memory_loss": false});
+        let (status, woken) = manage(&client.host, "wake", order).await;
+        assert_eq!(status, StatusCode::OK, "{woken}");
+        assert!(control.parked.lock().unwrap().is_empty());
+
+        // The server remembers the node's answer for two seconds.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert_eq!(ask(&client.host, "features").await, features);
+        let capacity = ask(&client.host, "capacity?power=1").await;
+        assert_eq!(capacity["power"]["asleep"], 0, "{capacity}");
+        assert_eq!(capacity["power"]["wake_reserve"], 0, "{capacity}");
+        let (_, after) = manage(&client.host, "list?power=1", list.clone()).await;
+        assert_eq!(after["items"][0]["power"], "awake", "{after}");
+
+        let (status, answer) =
+            manage(&client.host, "sleep", json!({"target": client.target})).await;
+        if on {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["code"], "sleep_unavailable", "{answer}");
+            assert!(control.parked.lock().unwrap().is_empty());
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

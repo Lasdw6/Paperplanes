@@ -420,7 +420,7 @@ async fn without_the_switch_the_routes_do_not_exist() {
     assert_eq!(
         String::from_utf8(bytes).unwrap(),
         format!(
-            r#"{{"capabilities":["backup_self_test","sandbox_types","hosted.placement.v1"],"boot_id":"{}","sandbox_types":{{"restore_source_revision":true}}}}"#,
+            r#"{{"capabilities":["backup_self_test","sandbox_sleep_wake","sandbox_types","sandbox_on_wake","sandbox_cannot_sleep","hosted.placement.v1"],"boot_id":"{}","sandbox_types":{{"restore_source_revision":true}}}}"#,
             crate::machine_boot_id().unwrap()
         )
     );
@@ -435,7 +435,10 @@ async fn elastic_http_rejects_each_untrusted_order_field() {
         features(app).await["capabilities"],
         json!([
             "backup_self_test",
+            "sandbox_sleep_wake",
             "sandbox_types",
+            "sandbox_on_wake",
+            "sandbox_cannot_sleep",
             "hosted.placement.v1",
             "hosted.elastic.v1"
         ])
