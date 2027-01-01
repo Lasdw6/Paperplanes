@@ -50,6 +50,8 @@ async fn node_reply(node: Arc<Node>, request: Value) -> Json<Value> {
             away: Default::default(),
             wake_reserve_slots: None,
             untracked_jails: Vec::new(),
+            sandbox_record_issues: Vec::new(),
+            unused_pool_vms: Vec::new(),
             reattached_paused: Vec::new(),
             warm_pools: Default::default(),
             backup: None,

@@ -693,7 +693,7 @@ async fn files_stay_here_while_s3_does_not_answer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn files_stay_here_while_the_sandbox_comes_back() {
-    let mut server = left_with_files(Sleep::new()).await;
+    let server = left_with_files(Sleep::new()).await;
     let id = server.source.id;
     let running = Progress::Running;
     server.service.sleep_returns().insert(id, running);
