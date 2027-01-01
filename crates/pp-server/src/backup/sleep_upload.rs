@@ -145,7 +145,9 @@ impl BackupService {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let started = Instant::now();
-            match release(&service, &*vmm) {
+            let released = release(&service, &*vmm);
+            service.record_sleep_storage(released);
+            match released {
                 Ok(()) => tracing::info!(
                     sandbox = %id,
                     elapsed_ms = started.elapsed().as_millis() as u64,

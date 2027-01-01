@@ -1191,3 +1191,46 @@ async fn a_disk_without_a_readable_journal_still_gets_its_last_backup() {
     assert_eq!(server.stored().await.len(), 1);
     assert_eq!(server.counts(), (0, 0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_by_hand_that_fails_before_its_upload_shows_in_the_health() {
+    use pp_api::BackupHealthStatus;
+
+    let server = Server::new().await;
+    let health = || server.service.status(false).1.check;
+    assert_eq!(health().status, BackupHealthStatus::Off);
+    // The old record of the last check cannot be removed.
+    let id = server.source.id;
+    let record = server.dir.path().join("backup-checks").join(id.to_string());
+    fs::create_dir_all(&record).unwrap();
+    let Reply::Snapshot(accepted) = server.capture_of(id, false).await else {
+        panic!("not accepted");
+    };
+    let failed = || {
+        let jobs = server.service.jobs();
+        let job = jobs.iter().find(|job| job.id == accepted.id).unwrap();
+        job.status == BackupStatus::Failed
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !failed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(health().status, BackupHealthStatus::Failed);
+    assert_eq!(health().consecutive_failures, 1);
+
+    fs::remove_dir(&record).unwrap();
+    // The failed one may not have given back its turn yet.
+    drop(server.service.transfer.acquire().await.unwrap());
+    let accepted = server.capture_of(id, false).await;
+    assert!(matches!(accepted, Reply::Snapshot(_)), "{accepted:?}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while health().status != BackupHealthStatus::Off {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

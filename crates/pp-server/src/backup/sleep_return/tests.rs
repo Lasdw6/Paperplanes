@@ -688,6 +688,7 @@ async fn files_stay_here_while_any_part_in_s3_is_missing() {
         for _ in 0..2 {
             server.ask_to_leave().await;
             assert_eq!(server.vmm.sleep.stage(), Some(Away), "{file}");
+            assert!(server.service.status(false).1.check.degraded, "{file}");
         }
         // Another size is another file.
         let mut short = lost.clone();

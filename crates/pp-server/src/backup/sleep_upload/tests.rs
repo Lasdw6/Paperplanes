@@ -853,6 +853,32 @@ async fn a_storage_that_does_not_take_copies_shows_in_the_health() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_record_in_the_storage_shows_in_the_health() {
+    use pp_api::BackupHealthStatus;
+
+    // The server stopped before it took note of the finished copy.
+    let server = Server::new(Sleep::new()).await;
+    server.vmm.sleep.saves.store(1, Ordering::Release);
+    server.upload().await.unwrap_err();
+    server.vmm.sleep.saves.store(9, Ordering::Release);
+    let record = server.records()[0].key(CopyFile::Record);
+    let mut bucket = server.bucket.lock().unwrap();
+    let stored = bucket.objects.get_mut(&format!("test/{record}")).unwrap();
+    stored.1 = b"{".to_vec();
+    drop(bucket);
+    let status = || server.service.status(false).1.check.status;
+    assert_eq!(status(), BackupHealthStatus::Off);
+    server.ask_for_copy().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while status() != BackupHealthStatus::Failed {
+            tokio::time::sleep(WAIT / 4).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_storage_that_refuses_for_a_moment_does_not_break_the_copy() {
     for fault in [Fault::SlowDown, Fault::LoseReply, Fault::LoseBeforeCommit] {
         let server = Server::with_fault(Sleep::new(), Write::SleepFile, fault).await;

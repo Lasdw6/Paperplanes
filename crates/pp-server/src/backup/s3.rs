@@ -2677,7 +2677,14 @@ pub(super) mod tests {
             repeat.source = first.source.clone();
             repeat.captured_at_ms = first.captured_at_ms + 1;
             service
-                .upload(&|| Ok(()), Disk::File(&mut disk), &mut repeat, None, None)
+                .upload(
+                    &|| Ok(()),
+                    Disk::File(&mut disk),
+                    &mut repeat,
+                    None,
+                    None,
+                    &mut Ok(()),
+                )
                 .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
@@ -2848,7 +2855,14 @@ pub(super) mod tests {
                 snapshot.source.id = sandbox;
                 snapshot.disk.bytes = source.metadata().unwrap().len();
                 let verified_at = service
-                    .upload(&|| Ok(()), Disk::File(&mut disk), &mut snapshot, base, None)
+                    .upload(
+                        &|| Ok(()),
+                        Disk::File(&mut disk),
+                        &mut snapshot,
+                        base,
+                        None,
+                        &mut Ok(()),
+                    )
                     .unwrap();
 
                 let handle = tokio::runtime::Handle::current();

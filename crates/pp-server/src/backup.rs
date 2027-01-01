@@ -977,7 +977,8 @@ impl BackupService {
         }
     }
 
-    /// Only a storage that does not work. A copy can also end because the sandbox woke.
+    /// A copy can also end because the sandbox woke, or because its own files are damaged.
+    /// Anything else is a storage that does not work, or something wrong in it.
     fn record_sleep_storage(&self, result: Result<(), BackupError>) {
         let mut recovery = self
             .recovery
@@ -985,10 +986,8 @@ impl BackupService {
             .unwrap_or_else(|error| error.into_inner());
         match result {
             Ok(()) => recovery.sleep_failures = 0,
-            Err(BackupError::Unavailable) => {
-                recovery.sleep_failures = recovery.sleep_failures.saturating_add(1);
-            }
-            Err(_) => {}
+            Err(BackupError::Busy | BackupError::Capture) => {}
+            Err(_) => recovery.sleep_failures = recovery.sleep_failures.saturating_add(1),
         }
     }
 
@@ -1600,32 +1599,55 @@ impl BackupService {
     fn complete_capture_while(
         &self,
         may_go_on: &dyn Fn() -> Result<(), BackupError>,
-        mut disk: Disk<'_>,
+        disk: Disk<'_>,
         manifest: &mut Manifest,
         base: Option<&Base>,
         placement: Option<&CapturePlacement>,
         reuse_unchanged: bool,
     ) -> Result<Instant, BackupError> {
+        let mut released = Ok(());
+        let result = self.store_capture(
+            may_go_on,
+            disk,
+            manifest,
+            base,
+            placement,
+            reuse_unchanged,
+            &mut released,
+        );
+        // The only place that tells the health how a capture ended, so none is missed.
+        self.record(result.map(drop).and(released), RecoveryErrorClass::Backup);
+        result
+    }
+
+    /// `released` says whether the storage knows that the upload is over.
+    #[allow(clippy::too_many_arguments)]
+    fn store_capture(
+        &self,
+        may_go_on: &dyn Fn() -> Result<(), BackupError>,
+        mut disk: Disk<'_>,
+        manifest: &mut Manifest,
+        base: Option<&Base>,
+        placement: Option<&CapturePlacement>,
+        reuse_unchanged: bool,
+        released: &mut Result<(), BackupError>,
+    ) -> Result<Instant, BackupError> {
         let attempt = manifest.id;
         let at = manifest.captured_at_ms;
         if reuse_unchanged {
-            let checked = self.confirm_unchanged(may_go_on, &mut disk, manifest, base, placement);
-            if let Ok(Some((canonical, verified_at, verified_at_ms))) = checked {
+            let checked =
+                self.confirm_unchanged(may_go_on, &mut disk, manifest, base, placement)?;
+            if let Some((canonical, verified_at, verified_at_ms)) = checked {
                 self.save_check(attempt, &canonical, at, verified_at_ms)?;
                 *manifest = canonical;
-                self.record(Ok(()), RecoveryErrorClass::Backup);
                 tracing::info!(%attempt, snapshot = %manifest.id, checked_at_ms = at, "backup checked unchanged");
                 return Ok(verified_at);
-            }
-            if let Err(error) = checked {
-                self.record(Err(error), RecoveryErrorClass::Backup);
-                return Err(error);
             }
         }
         if let Some(dir) = &self.checks_dir {
             Checked::clear(dir, manifest.source.id)?;
         }
-        let verified_at = self.upload(may_go_on, disk, manifest, base, placement)?;
+        let verified_at = self.upload(may_go_on, disk, manifest, base, placement, released)?;
         let verified_at_ms = pp_vmm::unix_millis()
             .unwrap_or(at)
             .saturating_sub(verified_at.elapsed().as_millis() as u64);
@@ -1848,20 +1870,13 @@ impl BackupService {
         manifest: &mut Manifest,
         base: Option<&Base>,
         placement: Option<&CapturePlacement>,
+        released: &mut Result<(), BackupError>,
     ) -> Result<Instant, BackupError> {
         let started = Instant::now();
         let handle = Handle::current();
         let store = self.store()?;
-        let mut guard = match handle
-            .block_on(self.register_upload(store, placement.map(|p| p.host_id.as_str())))
-        {
-            Ok(guard) => guard,
-            Err(BackupError::Busy) => return Err(BackupError::Busy),
-            Err(error) => {
-                self.record(Err(error), RecoveryErrorClass::Backup);
-                return Err(error);
-            }
-        };
+        let mut guard =
+            handle.block_on(self.register_upload(store, placement.map(|p| p.host_id.as_str())))?;
         let changes = base
             .filter(|base| base.manifest.disk == manifest.disk)
             .and_then(|base| {
@@ -1972,8 +1987,7 @@ impl BackupService {
             );
             Ok(reuse.map_or(started, |(base, _)| base.verified_at))
         });
-        let release = handle.block_on(guard.release());
-        self.record(result.map(drop).and(release), RecoveryErrorClass::Backup);
+        *released = handle.block_on(guard.release());
         // The manifest is already discoverable if publication succeeded.
         result
     }

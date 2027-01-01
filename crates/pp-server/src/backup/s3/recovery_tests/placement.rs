@@ -122,6 +122,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                         generation: NonZeroU64::new(2).unwrap(),
                         host_id: DEAD_HOST.into(),
                     }),
+                    &mut Ok(()),
                 )
                 .unwrap();
             vmm.delete(id).unwrap();
