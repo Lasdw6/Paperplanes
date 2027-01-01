@@ -457,6 +457,20 @@ pub(super) fn digest<E>(
     check: &impl Fn() -> Result<(), E>,
     map_error: &impl Fn(io::Error) -> E,
 ) -> Result<(String, u64), E> {
+    digest_visiting(file, &mut |_| check(), &mut |_, _| Ok(()), map_error)
+}
+
+/// Receives an offset and the data there.
+type Visit<'a, E> = dyn FnMut(u64, &[u8]) -> Result<(), E> + 'a;
+
+/// The same digest. It also hands over the data that it covers, in order, and says
+/// before each read how much it will read.
+pub(super) fn digest_visiting<E>(
+    file: &File,
+    before: &mut dyn FnMut(usize) -> Result<(), E>,
+    visit: &mut Visit<'_, E>,
+    map_error: &impl Fn(io::Error) -> E,
+) -> Result<(String, u64), E> {
     let len = file.metadata().map_err(map_error)?.len();
     let first = Fiemap::at(file, 0).map_err(map_error)?;
     let mut hash = Sha256::new();
@@ -471,11 +485,12 @@ pub(super) fn digest<E>(
         bytes_read += length;
         let mut offset = range.start;
         while offset < range.end {
-            check()?;
             let size = (range.end - offset).min(buffer.len() as u64) as usize;
+            before(size)?;
             file.read_exact_at(&mut buffer[..size], offset)
                 .map_err(map_error)?;
             hash.update(&buffer[..size]);
+            visit(offset, &buffer[..size])?;
             offset += size as u64;
         }
         Ok(())

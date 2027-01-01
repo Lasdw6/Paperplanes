@@ -102,6 +102,10 @@ pub(crate) struct IdleSleepFixture {
     /// Runs once after the node kept a sleeping placement, before its answer.
     pub(crate) after_keep: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(crate) placement_boot: AtomicBool,
+    /// Copies that were asked for, and the answers to them in turn.
+    pub(crate) copies: Mutex<Vec<backup::CopySleep>>,
+    pub(crate) copy_answers: Mutex<std::collections::VecDeque<backup::Reply>>,
+    pub(crate) settled: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1104,6 +1108,21 @@ async fn idle_fixture_node(
                 .unwrap()
                 .insert(snapshot.id, snapshot.clone());
             return reply(NodeReply::Backup(backup::Reply::Snapshot(snapshot)));
+        }
+        Ok(NodeRequest::Backup {
+            request: backup::Request::CopySleep(copy),
+        }) => {
+            control.copies.lock().unwrap().push(*copy);
+            let answer = control.copy_answers.lock().unwrap().pop_front();
+            return reply(NodeReply::Backup(answer.unwrap()));
+        }
+        Ok(NodeRequest::Backup {
+            request: backup::Request::SettleSleepCopies,
+        }) => {
+            control.settled.fetch_add(1, Ordering::AcqRel);
+            return reply(NodeReply::Backup(backup::Reply::SleepCopy(
+                backup::SleepCopied::Done,
+            )));
         }
         Ok(NodeRequest::Backup {
             request: backup::Request::Get { id, .. },
@@ -3808,7 +3827,7 @@ async fn create_idle_hosted(fixture: &IdleTestRuntime) -> hosted::Target {
     create_idle_hosted_attempt(fixture, "op".into()).await
 }
 
-async fn create_idle_hosted_attempt(
+pub(crate) async fn create_idle_hosted_attempt(
     fixture: &IdleTestRuntime,
     operation: String,
 ) -> hosted::Target {

@@ -1942,6 +1942,22 @@ impl Vmm for Firecracker {
         self.capture_backup_disk(id)
     }
 
+    fn sleep_image(&self, id: Uuid, parked_at_ms: u64) -> Result<crate::SleepImage, VmmError> {
+        self.open_sleep_image(id, parked_at_ms)
+    }
+
+    fn ended_sleep_copies(&self) -> Result<Vec<(Uuid, Vec<crate::SleepCopyNote>)>, VmmError> {
+        self.notes_of_ended_sleeps()
+    }
+
+    fn forget_sleep_copies(
+        &self,
+        id: Uuid,
+        notes: &[crate::SleepCopyNote],
+    ) -> Result<(), VmmError> {
+        self.forget_sleep_notes(id, notes)
+    }
+
     fn has_failed_backup_resume(&self) -> bool {
         self.machines
             .lock()

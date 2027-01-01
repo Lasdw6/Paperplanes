@@ -18,11 +18,11 @@ const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const RECENT_HTTP_DATE: &str = "Thu, 29 Oct 2015 07:28:00 GMT";
 const RECENT_DATE: &str = "2015-10-29T07:28:00.000Z";
 const LIST_DATE: &str = "2015-10-21T07:28:00.000Z";
-pub(super) const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
-const ACCOUNT: &str = "fault-fixture";
+pub(in crate::backup) const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
+pub(in crate::backup) const ACCOUNT: &str = "fault-fixture";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Write {
+pub(in crate::backup) enum Write {
     Lock,
     Transfer,
     Started,
@@ -35,11 +35,12 @@ pub(super) enum Write {
     Release,
     Health,
     Waiting,
+    SleepFile,
     Other,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Fault {
+pub(in crate::backup) enum Fault {
     SlowDown,
     LoseReply,
     LoseBeforeCommit,
@@ -50,31 +51,47 @@ pub(super) enum Fault {
 
 #[derive(Default)]
 pub(super) struct ScanPause {
-    reached: Notify,
+    pub(super) reached: Notify,
     pub(super) resume: Notify,
 }
 
-pub(super) struct MemoryBucket {
+pub(in crate::backup) struct MemoryBucket {
     target: Write,
     fault: Fault,
     hits: usize,
     writes: Vec<Write>,
-    pub(super) objects: BTreeMap<String, (String, Vec<u8>)>,
+    pub(in crate::backup) objects: BTreeMap<String, (String, Vec<u8>)>,
     first_refusal: Option<Instant>,
     list_delay: Duration,
     chunk_scans: usize,
     locked_inventory_pages: usize,
     list_pages: usize,
-    storage_date: &'static str,
+    pub(in crate::backup) storage_date: &'static str,
     recent_manifests: std::collections::HashSet<String>,
     pub(super) list_dates: BTreeMap<String, &'static str>,
     pause_chunks: Option<Arc<ScanPause>>,
+    /// Holds the first delete of data, before it takes effect.
+    pub(super) pause_delete: Option<Arc<ScanPause>>,
+    /// A method and the start of the keys for which the role has no right.
+    pub(super) deny: Option<(&'static str, &'static str)>,
     drop_on_get: Option<String>,
     refused_coordination_reads: usize,
     refuse_reads: Option<(StatusCode, Instant, usize)>,
+    /// Writes until S3 cannot be reached any more, and whether it still stores the last.
+    pub(in crate::backup) gone_after: Option<(usize, bool)>,
+    gone: bool,
 }
 
 impl MemoryBucket {
+    pub(in crate::backup) fn writes(&self) -> &[Write] {
+        &self.writes
+    }
+
+    pub(in crate::backup) fn come_back(&mut self) {
+        self.gone = false;
+        self.gone_after = None;
+    }
+
     pub(super) fn put(&mut self, key: String, data: Vec<u8>) {
         if key.starts_with("test/manifests/")
             && serde_json::from_slice::<Manifest>(&data)
@@ -116,6 +133,7 @@ impl MemoryBucket {
             (&Method::PUT, "test/maintenance/cleanup-chunks-v1.json") => Write::Journal,
             (&Method::DELETE, "test/maintenance/cleanup-chunks-v1.json") => Write::ClearJournal,
             (&Method::PUT, key) if key.starts_with("test/manifests/") => Write::ManifestPut,
+            (&Method::PUT, key) if key.starts_with("test/sleep/") => Write::SleepFile,
             (&Method::DELETE, key) if key.starts_with("test/manifests/") => Write::Snapshot,
             (&Method::DELETE, key) if key.starts_with("test/chunks/") => Write::Chunk,
             _ => Write::Other,
@@ -146,6 +164,18 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     let (request, body) = request.into_parts();
     let body = to_bytes(body, 36 * 1024 * 1024).await.unwrap();
     let path = request.uri.path();
+    let deny = state.lock().unwrap().deny;
+    if deny.is_some_and(|(method, prefix)| match method {
+        "LIST" => request.uri.query().is_some_and(|query| {
+            query.contains("list-type=2") && query.replace("%2F", "/").contains(prefix)
+        }),
+        method => request.method == method && path.contains(prefix),
+    }) {
+        return error(StatusCode::FORBIDDEN, "AccessDenied");
+    }
+    if state.lock().unwrap().gone {
+        return error(StatusCode::FORBIDDEN, "AccessDenied");
+    }
     if let Some(query) = request
         .uri
         .query()
@@ -233,8 +263,15 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             )))
             .unwrap();
     }
-    let mut bucket = state.lock().unwrap();
     let key = path.strip_prefix("/local-bucket/").unwrap();
+    if request.method == Method::DELETE && !key.starts_with("test/maintenance/") {
+        let pause = state.lock().unwrap().pause_delete.take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+    let mut bucket = state.lock().unwrap();
     if request.method == Method::GET {
         if bucket.drop_on_get.as_deref() == Some(key) {
             bucket.drop_on_get = None;
@@ -289,6 +326,18 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     let write = bucket.write(key, &request.method, &body);
     bucket.writes.push(write);
     let mut fault = None;
+    if let Some((left, stored)) = &mut bucket.gone_after {
+        if *left == 0 {
+            fault = Some(if *stored {
+                Fault::LoseReply
+            } else {
+                Fault::LoseBeforeCommit
+            });
+            bucket.gone = true;
+        } else {
+            *left -= 1;
+        }
+    }
     if write == bucket.target {
         match bucket.fault {
             Fault::RefuseFor(duration) => {
@@ -341,7 +390,7 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     reply(status, Body::empty())
 }
 
-pub(super) async fn bucket(
+pub(in crate::backup) async fn bucket(
     target: Write,
     fault: Fault,
 ) -> (S3, Arc<Mutex<MemoryBucket>>, tokio::task::JoinHandle<()>) {
@@ -363,9 +412,13 @@ pub(super) async fn bucket(
         recent_manifests: std::collections::HashSet::new(),
         list_dates: BTreeMap::new(),
         pause_chunks: None,
+        pause_delete: None,
+        deny: None,
         drop_on_get: None,
         refused_coordination_reads: 0,
         refuse_reads: None,
+        gone_after: None,
+        gone: false,
     }));
     {
         let mut bucket = state.lock().unwrap();

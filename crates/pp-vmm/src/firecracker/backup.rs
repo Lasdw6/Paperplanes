@@ -303,7 +303,7 @@ pub(super) fn clear_capture_pause(directory: &Path) -> io::Result<()> {
     }
 }
 
-fn open_writable_disk(root: &Path, layout: &DiskLayout) -> Result<File, VmmError> {
+pub(super) fn open_writable_disk(root: &Path, layout: &DiskLayout) -> Result<File, VmmError> {
     let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -316,7 +316,7 @@ fn open_writable_disk(root: &Path, layout: &DiskLayout) -> Result<File, VmmError
     Ok(source)
 }
 
-fn capture_writable_disk(source: &File, disk: &BackupDisk) -> Result<u64, VmmError> {
+pub(super) fn capture_writable_disk(source: &File, disk: &BackupDisk) -> Result<u64, VmmError> {
     if !host::reflink(source, disk.file.as_file()).map_err(driver_error)? {
         return Err(VmmError::Driver(
             "portable disk capture requires a reflink-enabled sandbox filesystem".into(),

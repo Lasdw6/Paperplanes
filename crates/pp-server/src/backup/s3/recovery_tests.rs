@@ -25,7 +25,7 @@ async fn open_store(bucket: String, host_id: &str) -> S3 {
     S3::new(config).await
 }
 
-pub(super) async fn create_bucket() -> S3 {
+pub(in crate::backup) async fn create_bucket() -> S3 {
     let store = open_store(
         format!("generations-{}", Uuid::new_v4().simple()),
         "replacement",

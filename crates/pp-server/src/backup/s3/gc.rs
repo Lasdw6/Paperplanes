@@ -2114,7 +2114,7 @@ async fn sleep_until_next_batch(deadline: Instant) {
 }
 
 #[cfg(test)]
-pub(super) struct TestGcReport {
+pub(in crate::backup) struct TestGcReport {
     pub(super) expired_manifests: u64,
     pub(super) unreferenced_chunks: u64,
     pub(super) registrations: Option<Registrations>,
@@ -2123,7 +2123,7 @@ pub(super) struct TestGcReport {
 
 #[cfg(test)]
 impl S3 {
-    pub(super) async fn gc(
+    pub(in crate::backup) async fn gc(
         &self,
         now: i64,
         retention_days: u16,

@@ -7,9 +7,10 @@ mod extents;
 mod fence;
 mod incremental;
 mod s3;
-// The copy to S3 and the wake from it use the parts that the cleaner does not need.
+// The wake from S3 uses the marks that nothing else writes.
 #[allow(dead_code)]
 mod sleep_copy;
+mod sleep_upload;
 
 use checks::{Checked, Publication};
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
@@ -26,6 +27,7 @@ use s3::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub(crate) use sleep_upload::{CopySleep, SleepCopied};
 use std::{
     collections::{HashMap, VecDeque},
     env,
@@ -68,6 +70,9 @@ pub(crate) struct Policy {
     pub retention_days: Option<NonZeroU16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_revision: Option<u64>,
+    /// Copy sleeping hosted sandboxes to the backup storage, with their memory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleep_copies: bool,
 }
 
 struct Config {
@@ -181,6 +186,7 @@ impl Config {
                 on_stop: boolean("PP_BACKUP_ON_STOP", true)?,
                 hosted: account.is_some(),
                 destination_revision: None,
+                sleep_copies: boolean("PP_BACKUP_SLEEP_COPIES", false)? && account.is_some(),
                 retention_days: Some(
                     NonZeroU16::new(
                         number("PP_BACKUP_RETENTION_DAYS", 7)?
@@ -251,6 +257,9 @@ pub(crate) enum Request {
         sandbox_id: Uuid,
         paused_at_ms: u64,
     },
+    CopySleep(Box<CopySleep>),
+    /// Tells the storage which copies are not needed, because the sandbox ran again.
+    SettleSleepCopies,
     MarkDeleted {
         account: String,
         placement: Placement,
@@ -320,6 +329,7 @@ pub(crate) enum Reply {
     Snapshot(StateSnapshot),
     List(StateSnapshots),
     Checked(bool),
+    SleepCopy(SleepCopied),
     Deleted,
     CaptureBusy,
     Error(BackupError),
@@ -505,6 +515,9 @@ pub struct BackupService {
     restore_rate: u64,
     full_verify: Duration,
     transfer: Arc<Semaphore>,
+    /// Apart from `transfer`, so that a backup or restore never finds the slot taken by
+    /// a copy of a sleeping sandbox. The copy waits for them instead.
+    sleep_copy: Arc<Semaphore>,
     disk_access: Mutex<DiskAccess>,
     delete_finished: Condvar,
     upload_finished: Condvar,
@@ -639,6 +652,7 @@ impl BackupService {
             restore_rate,
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
+            sleep_copy: Arc::new(Semaphore::new(1)),
             disk_access: Mutex::default(),
             delete_finished: Condvar::new(),
             upload_finished: Condvar::new(),
@@ -898,6 +912,10 @@ impl BackupService {
                         .is_some_and(|checked| checked.at_ms > paused_at_ms),
                 )
             }),
+            Request::CopySleep(request) => self.copy_sleep(vmm, *request).map(Reply::SleepCopy),
+            Request::SettleSleepCopies => self
+                .settle_sleep_copies(vmm)
+                .map(|()| Reply::SleepCopy(SleepCopied::Done)),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)
             }
@@ -1584,6 +1602,8 @@ impl BackupService {
             file,
             manifest,
             reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
+            self.rate,
+            &|| Ok(()),
         ).and_then(|scanned_bytes| {
             if reuse.is_none()
                 && let Some((base, changed)) = &changes
@@ -1677,6 +1697,8 @@ impl BackupService {
         file: &mut File,
         manifest: &mut Manifest,
         reuse: Option<(&[Chunk], &[bool])>,
+        rate: u64,
+        before_chunk: &dyn Fn() -> Result<(), BackupError>,
     ) -> Result<u64, BackupError> {
         let _priority = DiskPriority::idle();
         advise_read(file);
@@ -1685,13 +1707,14 @@ impl BackupService {
             &self.stopping,
             pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
         );
-        let mut io = Pacer::new(self.rate, check);
-        let mut network = Pacer::new(self.rate, check);
+        let mut io = Pacer::new(rate, check);
+        let mut network = Pacer::new(rate, check);
         let mut previous = reuse.into_iter().flat_map(|(chunks, _)| chunks).peekable();
         let mut scanned_bytes = 0;
         let mut next_data_offset = 0;
         for index in 0..manifest.disk.bytes.div_ceil(CHUNK) {
             io.check()?;
+            before_chunk()?;
             let old = previous.next_if(|chunk| chunk.index == index);
             if reuse.is_some_and(|(_, changed)| !changed[index as usize]) {
                 if let Some(old) = old {

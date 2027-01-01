@@ -11,7 +11,7 @@ use pp_profile::{Guest, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -400,6 +400,68 @@ pub enum LeaseStatus {
     Missing,
 }
 
+/// What must match before a server may load saved memory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SleepNeeds {
+    pub firecracker_version: String,
+    pub firecracker_sha256: String,
+    pub snapshot_format: String,
+    pub checkpoint_format: u32,
+    pub guest_kernel_sha256: String,
+    pub guest_protocol: u32,
+    pub cpu_model: String,
+    pub cpu_signature: String,
+    pub host_kernel: String,
+}
+
+/// A copy of a sleep that this server has begun to make elsewhere.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SleepCopyNote {
+    pub copy: Uuid,
+    /// The name of this server at that time.
+    pub host_id: String,
+    pub generation: NonZeroU64,
+    pub parked_at_ms: u64,
+    /// The copy is complete.
+    pub recorded: bool,
+}
+
+/// One sleep of a sandbox, to copy it elsewhere. The sandbox can wake at any time.
+pub struct SleepImage {
+    pub boot: u64,
+    pub disk: BackupDisk,
+    pub layout: DiskLayout,
+    pub captured_at_ms: u64,
+    /// Missing when the sandbox sleeps without its memory.
+    pub memory: Option<SleepMemory>,
+    pub sleep: Box<dyn SleepSource>,
+}
+
+pub struct SleepMemory {
+    /// Size of the whole memory file.
+    pub bytes: u64,
+    pub needs: SleepNeeds,
+}
+
+/// Receives saved memory in order. An error ends the reading.
+pub trait SleepReader {
+    /// Before each read from the disk.
+    fn pace(&mut self, bytes: usize) -> Result<(), VmmError>;
+    /// A piece that is not all zero.
+    fn piece(&mut self, index: u64, data: &[u8]) -> Result<(), VmmError>;
+}
+
+pub trait SleepSource: Send {
+    /// Whether the sandbox still sleeps this sleep, and nobody is waking or deleting it.
+    fn goes_on(&self) -> bool;
+    /// Fails unless everything it read is what the sandbox fell asleep with.
+    fn read_memory(&self, piece: usize, reader: &mut dyn SleepReader) -> Result<(), VmmError>;
+    fn read_state(&self) -> Result<Vec<u8>, VmmError>;
+    fn notes(&self) -> Result<Vec<SleepCopyNote>, VmmError>;
+    /// Fails if the sandbox is being woken or deleted.
+    fn save_notes(&self, notes: &[SleepCopyNote]) -> Result<(), VmmError>;
+}
+
 /// Resolve the current host boot from the kernel's boot ID.
 pub fn machine_boot_id() -> std::io::Result<Uuid> {
     #[cfg(target_os = "linux")]
@@ -559,6 +621,18 @@ pub trait Vmm: Send + Sync {
         Err(VmmError::Driver(
             "portable disk capture is unavailable".into(),
         ))
+    }
+    /// Opens the sleep that began at `parked_at_ms`, if this server could wake the
+    /// sandbox from it now.
+    fn sleep_image(&self, _id: Uuid, _parked_at_ms: u64) -> Result<SleepImage, VmmError> {
+        Err(VmmError::SleepUnavailable)
+    }
+    /// Copies of sleeps that are over, because the sandbox ran again.
+    fn ended_sleep_copies(&self) -> Result<Vec<(Uuid, Vec<SleepCopyNote>)>, VmmError> {
+        Ok(Vec::new())
+    }
+    fn forget_sleep_copies(&self, _id: Uuid, _notes: &[SleepCopyNote]) -> Result<(), VmmError> {
+        Ok(())
     }
     fn has_failed_backup_resume(&self) -> bool {
         false

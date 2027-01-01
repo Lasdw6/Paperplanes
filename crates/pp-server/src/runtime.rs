@@ -4,6 +4,7 @@ pub(crate) mod hosted;
 mod idle_sleep;
 pub(crate) mod placement;
 pub(crate) mod sandbox_types;
+mod sleep_copies;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
@@ -137,6 +138,7 @@ pub(crate) struct Runtime {
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     recovery: Mutex<RecoveryHealth>,
     backup: Mutex<backup::Schedule>,
+    sleep_copies: Mutex<sleep_copies::SleepCopies>,
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
@@ -376,6 +378,7 @@ impl Runtime {
             reconciliation_errors: Mutex::new(HashMap::new()),
             recovery: Mutex::new(RecoveryHealth::default()),
             backup: Mutex::new(backup::Schedule::default()),
+            sleep_copies: Mutex::default(),
             reconciliation_failure_threshold: pp_vmm::recovery_failure_threshold(
                 "PP_API_RECONCILIATION_FAILURE_THRESHOLD",
             ),
