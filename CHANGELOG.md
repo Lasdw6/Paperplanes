@@ -8,6 +8,9 @@
 - With backups turned off, an expired sandbox also gets no last backup, even if someone
   asked for a backup of it before. The next cleanup removes its whole copy from the
   sleep storage, not only the memory.
+- With backups turned off, `/v0/healthz` shows the backup status `off`. Before, it showed
+  `pending` or `complete`. Failures still show as `failed`. This includes a storage that
+  does not take copies of sleeping sandboxes, which was only in the log before.
 - The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
   deployment's region as free. Before, such a plan had no estimate. Any other VPC
   endpoint still leaves the estimate unknown.

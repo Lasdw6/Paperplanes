@@ -1912,7 +1912,7 @@ pub(super) mod tests {
         http::{StatusCode, header::ETAG},
         routing::get,
     };
-    use pp_api::{BackupStatus, RecoveryErrorClass};
+    use pp_api::{BackupHealthStatus, BackupStatus, RecoveryErrorClass};
     use pp_vmm::CreateCheck;
     use serde_json::json;
     use std::{
@@ -2125,7 +2125,7 @@ pub(super) mod tests {
         use std::time::Instant;
         let service = Arc::new(BackupService::new(
             Some(test_store("127.0.0.1:0".parse().unwrap())),
-            Policy::default(),
+            crate::backup::tests::with_backups(),
             MIB,
             MIB,
             DEFAULT_FULL_VERIFY,
@@ -2157,12 +2157,12 @@ pub(super) mod tests {
             Some((now - Duration::from_secs(7), now - Duration::from_secs(6)));
         assert!(matches!(capture(false), Reply::Error(BackupError::Busy)));
         let (_, healthy) = service.status(false);
-        assert_eq!(healthy.check.status, BackupStatus::Complete);
+        assert_eq!(healthy.check.status, BackupHealthStatus::Complete);
         assert!(!healthy.check.degraded);
         assert_eq!(healthy.check.consecutive_failures, 0);
         assert!(matches!(capture(true), Reply::Error(BackupError::Busy)));
         let (_, missed) = service.status(false);
-        assert_eq!(missed.check.status, BackupStatus::Failed);
+        assert_eq!(missed.check.status, BackupHealthStatus::Failed);
         assert_eq!(
             missed.check.last_error_class,
             Some(RecoveryErrorClass::Capacity)
@@ -2551,6 +2551,8 @@ pub(super) mod tests {
         service.poll_coordination().await;
         let (_, health) = service.status(false);
         assert!(health.check.degraded);
+        // Automatic backups are off, but what uses the storage cannot work.
+        assert_eq!(health.check.status, BackupHealthStatus::Failed);
         assert_eq!(health.coordination_error, Some(BackupError::Unavailable));
         assert!(health.coordination.is_none());
 
@@ -2558,6 +2560,7 @@ pub(super) mod tests {
         service.poll_coordination().await;
         let (_, health) = service.status(false);
         assert!(!health.check.degraded);
+        assert_eq!(health.check.status, BackupHealthStatus::Off);
         assert!(health.coordination_error.is_none());
     }
 
@@ -2761,15 +2764,26 @@ pub(super) mod tests {
             handle
                 .block_on(store.mark_retired(&placement, None))
                 .unwrap();
+            // The grace period starts at the time in the list, which MinIO gives in
+            // milliseconds. The storage's clock only has whole seconds.
+            let listed = handle.block_on(store.retired_placements(i64::MAX)).unwrap();
+            let marked = listed.standalone_deleted[&placement.sandbox_id];
             let now = handle.block_on(store.cleanup_now()).unwrap();
-            assert!(
-                !handle
-                    .block_on(store.retired_placements(now - ORPHAN_GRACE_MS))
-                    .unwrap()
-                    .contains(placement.sandbox_id, placement.generation)
-            );
+            assert!(marked / 1000 <= now / 1000, "{marked} {now}");
+            for (cutoff, ended) in [
+                (now - ORPHAN_GRACE_MS, false),
+                (marked - 1, false),
+                (marked, true),
+            ] {
+                let retired = handle.block_on(store.retired_placements(cutoff)).unwrap();
+                assert_eq!(
+                    retired.contains(placement.sandbox_id, placement.generation),
+                    ended,
+                    "{cutoff}"
+                );
+            }
             let grace = handle
-                .block_on(store.gc(now + ORPHAN_GRACE_MS - 1, 1, true))
+                .block_on(store.gc(marked + ORPHAN_GRACE_MS - 1, 1, true))
                 .unwrap();
             assert_eq!(grace.expired_manifests, 0);
             let retired = handle

@@ -752,6 +752,73 @@ async fn damaged_memory_is_not_recorded_and_no_backup_failure_is_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_storage_that_does_not_take_copies_shows_in_the_health() {
+    use pp_api::BackupHealthStatus;
+
+    // These servers make no backups. Copies are all they use the storage for.
+    let status = |server: &Server| server.service.status(false).1.check.status;
+    let without_storage = || async {
+        let server = Server::new(Sleep::new()).await;
+        server.http.abort();
+        while !server.http.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(status(&server), BackupHealthStatus::Off);
+        server
+    };
+    let server = without_storage().await;
+    server.ask_for_copy().await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while status(&server) != BackupHealthStatus::Failed {
+            tokio::time::sleep(WAIT / 4).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let server = without_storage().await;
+    server.vmm.sleep.awake.store(true, Ordering::Release);
+    server.vmm.sleep.notes.lock().unwrap().push(SleepCopyNote {
+        copy: Uuid::new_v4(),
+        host_id: "host-1".into(),
+        generation: GENERATION,
+        parked_at_ms: PARKED_AT_MS,
+        recorded: true,
+        claim: None,
+    });
+    let reply = server.ask(Request::SettleSleepCopies).await;
+    assert!(
+        matches!(reply, Reply::Error(BackupError::Unavailable)),
+        "{reply:?}"
+    );
+    assert_eq!(status(&server), BackupHealthStatus::Failed);
+
+    // A copy or a mark that arrives ends the failure.
+    let server = Server::new(Sleep::new()).await;
+    let fail = || {
+        let failed = Err(BackupError::Unavailable);
+        server.service.record_sleep_storage(failed);
+        assert_eq!(status(&server), BackupHealthStatus::Failed);
+    };
+    fail();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(
+            server.ask_for_copy().await,
+            Reply::SleepCopy(SleepCopied::Done)
+        ) {
+            tokio::time::sleep(WAIT / 4).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status(&server), BackupHealthStatus::Off);
+    fail();
+    server.vmm.sleep.awake.store(true, Ordering::Release);
+    server.ask(Request::SettleSleepCopies).await;
+    assert_eq!(status(&server), BackupHealthStatus::Off);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_storage_that_refuses_for_a_moment_does_not_break_the_copy() {
     for fault in [Fault::SlowDown, Fault::LoseReply, Fault::LoseBeforeCommit] {
         let server = Server::with_fault(Sleep::new(), Write::SleepFile, fault).await;

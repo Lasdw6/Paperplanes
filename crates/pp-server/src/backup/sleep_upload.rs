@@ -119,7 +119,9 @@ impl BackupService {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let started = Instant::now();
-            match service.upload_sleep(image, request, notes) {
+            let copied = service.upload_sleep(image, request, notes);
+            service.record_sleep_storage(copied.as_ref().map(|_| ()).map_err(|error| *error));
+            match copied {
                 Ok(record) => tracing::info!(
                     sandbox = %id,
                     copy = %record.copy,
@@ -310,6 +312,7 @@ impl BackupService {
                 // Also for a copy that was not finished: its record may still arrive.
                 Handle::current().block_on(store.mark_sleep_used(&folder, &used))
             });
+            self.record_sleep_storage(marked);
             if let Err(error) = marked {
                 failed.push(error);
                 continue;
