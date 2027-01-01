@@ -35,12 +35,24 @@ struct Kept {
     manifest: Manifest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placement: Option<CapturePlacement>,
-    reuse_unchanged: bool,
     /// Missing if the sandbox slept in the storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     away: Option<SleepAway>,
+}
+
+impl Kept {
+    fn owner(&self) -> Owner {
+        owner(&self.manifest, self.placement.as_ref())
+    }
+}
+
+fn owner(manifest: &Manifest, placement: Option<&CapturePlacement>) -> Owner {
+    Owner {
+        account: manifest.account_id.clone(),
+        host: placement.map(|placement| placement.host_id.clone()),
+    }
 }
 
 /// Saved before the disk of a backup is given up. After a restart this counts, and not the
@@ -49,12 +61,11 @@ struct Kept {
 struct Lost {
     at_ms: u64,
     backup: StateSnapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    account: Option<String>,
+    owner: Owner,
 }
 
 impl Lost {
-    fn new(backup: &StateSnapshot, account: Option<&str>, error: BackupError) -> Self {
+    fn new(backup: &StateSnapshot, owner: &Owner, error: BackupError) -> Self {
         let at_ms = pp_vmm::unix_millis().unwrap_or(backup.captured_at_ms);
         let mut backup = StateSnapshot {
             status: BackupStatus::Failed,
@@ -68,7 +79,7 @@ impl Lost {
         Self {
             at_ms,
             backup,
-            account: account.map(str::to_owned),
+            owner: owner.clone(),
         }
     }
 
@@ -94,7 +105,7 @@ struct Shown {
     at_ms: u64,
     /// Unknown if the record of the kept disk is damaged.
     sandbox: Option<Uuid>,
-    account: Option<String>,
+    owner: Owner,
     /// It was given up, but an upload of it may have reached the storage before.
     may_be_stored: bool,
 }
@@ -104,7 +115,7 @@ type Unfinished = (u32, Option<u64>);
 
 struct Waiting {
     sandbox: Uuid,
-    account: Option<String>,
+    owner: Owner,
     /// Its disk is only in the storage.
     away: bool,
     /// The cleanups of which one may still delete a block of this backup.
@@ -121,7 +132,7 @@ impl Waiting {
     fn new(kept: &Kept, sent: bool) -> Self {
         Self {
             sandbox: kept.manifest.source.id,
-            account: kept.manifest.account_id.clone(),
+            owner: kept.owner(),
             away: kept.away.is_some(),
             refused_for: None,
             stopped: stopped(&kept.manifest, kept.placement.as_ref()),
@@ -200,6 +211,10 @@ impl BackupService {
         (finals.waiting.len() as u32, finals.lost.len() as u32)
     }
 
+    pub(super) fn lost_final(&self, id: Uuid) -> bool {
+        self.finals().lost.contains_key(&id)
+    }
+
     pub(super) fn keeps_final(&self, id: Uuid) -> bool {
         self.finals().waiting.contains_key(&id)
     }
@@ -231,8 +246,7 @@ impl BackupService {
         options: &CaptureOptions,
     ) -> Result<Reply, BackupError> {
         let (id, sandbox) = (manifest.id, manifest.source.id);
-        let account = manifest.account_id.clone();
-        let account = account.as_deref();
+        let owner = owner(&manifest, placement.as_ref());
         {
             let access = self
                 .disk_access
@@ -263,12 +277,12 @@ impl BackupService {
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
                 tracing::error!(%sandbox, %error, "could not copy the disk for the final backup");
-                self.final_backup_lost(&manifest.summary(), account, BackupError::Capture);
+                self.final_backup_lost(&manifest.summary(), &owner, BackupError::Capture);
                 return Err(BackupError::Capture);
             }
         };
         if layout.bytes > MAX_DISK_BYTES {
-            self.final_backup_lost(&manifest.summary(), account, BackupError::Limit);
+            self.final_backup_lost(&manifest.summary(), &owner, BackupError::Limit);
             return Err(BackupError::Limit);
         }
         (manifest.disk, manifest.captured_at_ms) = (layout, captured_at_ms);
@@ -283,7 +297,7 @@ impl BackupService {
             Ok(true) => {}
             Ok(false) => {
                 tracing::error!(%sandbox, "no room to keep the disk for the final backup");
-                self.final_backup_lost(&summary, account, BackupError::Capture);
+                self.final_backup_lost(&summary, &owner, BackupError::Capture);
                 return Err(BackupError::Capture);
             }
             // Better too many copies than a lost one.
@@ -304,7 +318,6 @@ impl BackupService {
             away,
             manifest,
             placement,
-            reuse_unchanged: options.reuse_unchanged,
         };
         let service = Arc::clone(self);
         let files = self.final_files();
@@ -400,7 +413,7 @@ impl BackupService {
                     let shown = Shown {
                         at_ms: pp_vmm::unix_millis().unwrap_or(u64::MAX),
                         sandbox: None,
-                        account: None,
+                        owner: Owner::default(),
                         may_be_stored: false,
                     };
                     let id = name.parse().unwrap_or_else(|_| Uuid::new_v4());
@@ -427,6 +440,10 @@ impl BackupService {
             self.finals().waiting.insert(kept.manifest.id, waiting);
         }
         for (name, record) in lost {
+            // The process stopped before it could do this.
+            if let Ok(id) = name.parse() {
+                self.forget_accepted(id);
+            }
             if let Some(record) = record.filter(|lost| recent(lost.at_ms)) {
                 self.show_loss(record);
             } else if self.finals().leftovers.is_empty() {
@@ -463,7 +480,7 @@ impl BackupService {
             let finals = self.finals();
             let unsure = finals.lost.iter().filter(|(_, lost)| lost.may_be_stored);
             unsure
-                .filter_map(|(id, lost)| Some((*id, lost.account.clone(), lost.sandbox?)))
+                .filter_map(|(id, lost)| Some((*id, lost.owner.account.clone(), lost.sandbox?)))
                 .collect()
         };
         for (id, account, sandbox) in unsure {
@@ -620,26 +637,24 @@ impl BackupService {
     }
 
     /// What is waiting or lost, after the last backups in `give_up` were recorded as lost.
-    /// With an account, only what belongs to it.
+    /// The list has only what belongs to `asked`, if that is given.
     pub(super) fn list_final_backups(
         &self,
         vmm: &dyn Vmm,
-        account: Option<&str>,
+        asked: Option<&Owner>,
         give_up: Option<&GiveUp>,
     ) -> Result<FinalBackups, BackupError> {
         let given_up = match give_up {
-            Some(which) => self.give_up_finals(vmm, account, which)?,
+            Some(which) => self.give_up_finals(vmm, which)?,
             None => 0,
         };
-        let visible = |owner: &Option<String>| {
-            account.is_none_or(|account| owner.as_deref() == Some(account))
-        };
+        let visible = |owner: &Owner| asked.is_none_or(|asked| asked == owner);
         let mut sandbox_ids: Vec<_> = {
             let finals = self.finals();
             finals
                 .waiting
                 .values()
-                .filter(|final_| visible(&final_.account))
+                .filter(|final_| visible(&final_.owner))
                 .map(|final_| final_.sandbox)
                 .collect()
         };
@@ -647,7 +662,7 @@ impl BackupService {
         let mut lost_sandbox_ids: Vec<_> = {
             let finals = self.finals();
             let lost = finals.lost.values();
-            lost.filter(|lost| recent(lost.at_ms) && visible(&lost.account))
+            lost.filter(|lost| recent(lost.at_ms) && visible(&lost.owner))
                 .filter_map(|lost| lost.sandbox)
                 .collect()
         };
@@ -661,26 +676,18 @@ impl BackupService {
         })
     }
 
-    fn give_up_finals(
-        &self,
-        vmm: &dyn Vmm,
-        account: Option<&str>,
-        which: &GiveUp,
-    ) -> Result<u32, BackupError> {
+    fn give_up_finals(&self, vmm: &dyn Vmm, which: &GiveUp) -> Result<u32, BackupError> {
         let _files = self.change_final_files();
         let chosen: Vec<_> = {
             let finals = self.finals();
-            let chosen = finals.waiting.iter().filter(|(_, waiting)| {
-                account.is_none_or(|account| waiting.account.as_deref() == Some(account))
-                    && match which {
-                        GiveUp::All => true,
-                        GiveUp::Sandboxes(ids) => ids.contains(&waiting.sandbox),
-                    }
+            let chosen = finals.waiting.iter().filter(|(_, waiting)| match which {
+                GiveUp::All => true,
+                GiveUp::Sandboxes(ids) => ids.contains(&waiting.sandbox),
             });
-            let chosen = chosen.map(|(id, waiting)| (*id, waiting.account.clone()));
+            let chosen = chosen.map(|(id, waiting)| (*id, waiting.owner.clone()));
             chosen.collect()
         };
-        for (id, account) in &chosen {
+        for (id, owner) in &chosen {
             let kept = self.load_final(&id.to_string());
             let job = self.jobs().iter().find(|job| job.id == *id).cloned();
             let summary = job.or_else(|| Some(kept.as_ref().ok()?.manifest.summary()));
@@ -691,7 +698,7 @@ impl BackupService {
             if let Some(summary) = summary {
                 // First of all, so that no restart uploads it. An upload that is running
                 // ends at its next block.
-                let lost = Lost::new(&summary, account.as_deref(), BackupError::GivenUp);
+                let lost = Lost::new(&summary, owner, BackupError::GivenUp);
                 self.save_loss(&lost).map_err(|error| {
                     tracing::error!(snapshot = %id, %error, "could not record that a final backup was given up; it stays");
                     BackupError::Capture
@@ -783,7 +790,9 @@ impl BackupService {
         may_go_on()?;
         let base = self.bases().take(manifest.source.id);
         let placement = kept.placement.as_ref();
-        let reuse = kept.reuse_unchanged;
+        // An unchanged disk gets its own backup too. An older one can be deleted before
+        // this disk is, or soon after.
+        let reuse = false;
         let manifest = &mut manifest;
         match (file, &kept.away) {
             (Some(file), _) => {
@@ -806,8 +815,7 @@ impl BackupService {
             Ok(()) => self.final_backup_found(id),
             Err(error) => {
                 if !self.finals().lost.contains_key(&id) {
-                    let account = kept.manifest.account_id.as_deref();
-                    self.final_backup_lost(&kept.manifest.summary(), account, error);
+                    self.final_backup_lost(&kept.manifest.summary(), &kept.owner(), error);
                 }
             }
         }
@@ -830,12 +838,16 @@ impl BackupService {
 
     /// `unfinished`: the cleanups that did not finish, as known before the upload.
     fn try_later(&self, id: Uuid, error: BackupError, unfinished: Option<Unfinished>) {
+        // It can have ended already, also between two looks at the storage.
+        let nothing_open = self
+            .unfinished_cleanups()
+            .is_some_and(|(open, _)| open == 0);
         let mut finals = self.finals();
         let Some(waiting) = finals.waiting.get_mut(&id) else {
             return;
         };
         let pause = match error {
-            BackupError::UnfinishedCleanup => WAIT_FOR_CLEANUP,
+            BackupError::UnfinishedCleanup if !nothing_open => WAIT_FOR_CLEANUP,
             BackupError::Incompatible => LAST_RETRY,
             _ => (FIRST_RETRY * (1 << waiting.tries.min(4))).min(LAST_RETRY),
         };
@@ -854,8 +866,8 @@ impl BackupService {
     }
 
     /// The customer sees this in the list of backups and in backup health.
-    fn final_backup_lost(&self, backup: &StateSnapshot, account: Option<&str>, error: BackupError) {
-        let lost = Lost::new(backup, account, error);
+    fn final_backup_lost(&self, backup: &StateSnapshot, owner: &Owner, error: BackupError) {
+        let lost = Lost::new(backup, owner, error);
         if let Err(error) = self.save_loss(&lost) {
             tracing::error!(%error, "could not record a lost final backup; a restart hides it");
         }
@@ -872,13 +884,13 @@ impl BackupService {
         let Lost {
             at_ms,
             backup,
-            account,
+            owner,
         } = lost;
         tracing::error!(sandbox = %backup.source.id, snapshot = %backup.id, error = ?backup.error, "final backup lost");
         let shown = Shown {
             at_ms,
             sandbox: Some(backup.source.id),
-            account,
+            owner,
             may_be_stored: backup.error == Some(BackupError::GivenUp),
         };
         self.finals().lost.insert(backup.id, shown);

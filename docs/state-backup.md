@@ -191,12 +191,9 @@ that were stored before stay. If backups are turned off on the server, only
 The command also names the sandboxes whose last backup was lost or given up in the last
 seven days.
 
-The same over the local management API is
-<code>POST /hosted/v1/final-backups</code> with <code>account_id</code> and
-<code>host_id</code>. To give up last backups, name their sandboxes in
-<code>give_up</code>, up to 1,000 IDs. There is no way to give up all at once here. The
-answer has <code>waiting</code>, <code>given_up</code>, <code>sandbox_ids</code> and
-<code>lost_sandbox_ids</code>. It only knows the sandboxes of this account, and it needs
+<code>POST /hosted/v1/final-backups</code> on the local management API, with
+<code>account_id</code> and <code>host_id</code>, only shows what belongs to them:
+<code>waiting</code>, <code>sandbox_ids</code> and <code>lost_sandbox_ids</code>. It needs
 backups to be on.
 
 If the account of the backup storage has changed, a last backup of the old account is not
@@ -234,7 +231,8 @@ and snapshot detail reports <code>checked_at_ms</code> separately from
 S3. After a restart or loss of the private reflink, the node compares the
 captured contents against the committed chunk digests. A missing check
 record or an unavailable manifest takes the normal export path. Explicit
-capture requests still publish a new snapshot ID.
+capture requests and the last backup of a deleted sandbox still publish a
+new snapshot ID.
 
 The periodic scheduler selects running disks and standalone paused disks
 that still need a check after pausing. Pausing records the pending check

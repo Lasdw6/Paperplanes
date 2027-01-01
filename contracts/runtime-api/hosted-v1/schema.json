@@ -913,14 +913,6 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
-        },
-        "give_up": {
-          "type": "array",
-          "maxItems": 1000,
-          "items": {
-            "type": "string",
-            "format": "uuid"
-          }
         }
       },
       "additionalProperties": false
@@ -929,16 +921,11 @@
       "type": "object",
       "required": [
         "waiting",
-        "given_up",
         "sandbox_ids",
         "lost_sandbox_ids"
       ],
       "properties": {
         "waiting": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "given_up": {
           "type": "integer",
           "minimum": 0
         },
