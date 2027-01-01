@@ -12,7 +12,7 @@ mod start_request;
 use super::*;
 use crate::firecracker::{
     DiskBudget, HostLimits, MIB, WARM_PROFILE_SLOTS,
-    host::{LaunchCredits, cgroup_root, remove_cgroup_at},
+    host::{LaunchCredits, available_disk_mib, cgroup_root, remove_cgroup_at},
     rootfs,
 };
 use crate::{LeaseStatus, VmLease};
@@ -555,6 +555,26 @@ fn concurrent_warm_launches_can_persist_ownership_independently() {
     second_cleanup.unwrap();
 }
 
+/// `refill_one` hides the reason, so ask for the same sandbox once more. Eight
+/// sandboxes reserve about 33 GB, so a shared test drive can run out.
+fn refill_refusal(vmm: &Firecracker, pool: &PoolProfile) -> String {
+    let free = available_disk_mib(&vmm.jails, 0, 0);
+    let Some(base) = pool.slot.cache.lock().unwrap().base.clone() else {
+        return format!("There is no template. Free disk: {free:?} MiB.");
+    };
+    let again = vmm.restore_at(
+        Uuid::new_v4(),
+        &base.config,
+        SnapshotFiles::Template(&base.directory, &pool.id, None),
+        true,
+        CreateCheck::default(),
+    );
+    format!(
+        "Free disk: {free:?} MiB. A second try: {:?}.",
+        again.map(|_| "it worked")
+    )
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn concurrent_pool_adoption_stress() {
@@ -578,13 +598,22 @@ fn concurrent_pool_adoption_stress() {
         slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
         target: width,
     };
+    // Says why a clone was discarded. Each start runs on its own thread.
+    let warnings = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
     let mut failures = 0;
     let mut latencies = Vec::with_capacity(rounds * width);
     for round in 1..=rounds {
-        for _ in 0..width {
+        for slot in 1..=width {
             assert!(
                 matches!(refill_one(&vmm, &pool, false).unwrap(), Refill::Added),
-                "round {round}"
+                "round {round}: prepared sandbox {slot} of {width} was refused. {}",
+                refill_refusal(&vmm, &pool)
             );
         }
         let pooled: HashSet<_> = pool
@@ -604,13 +633,9 @@ fn concurrent_pool_adoption_stress() {
                         let id = Uuid::new_v4();
                         barrier.wait();
                         let started = Instant::now();
-                        let result = vmm.start_warm(
-                            id,
-                            &profile.id,
-                            warmup,
-                            &config,
-                            CreateCheck::default(),
-                        );
+                        let result = tracing::dispatcher::with_default(&warnings, || {
+                            vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+                        });
                         (id, started.elapsed(), result)
                     })
                 })
