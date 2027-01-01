@@ -30,7 +30,7 @@ pub enum BackupError {
     GivenUp,
 }
 
-/// The last backups of deleted sandboxes that are not stored yet.
+/// The last backups of deleted sandboxes that are not stored yet, or lost.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FinalBackups {
     pub waiting: u32,
@@ -38,6 +38,8 @@ pub struct FinalBackups {
     pub given_up: u32,
     /// The sandboxes that are still waiting.
     pub sandbox_ids: Vec<Uuid>,
+    /// The sandboxes whose last backup was lost or given up in the last seven days.
+    pub lost_sandbox_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
