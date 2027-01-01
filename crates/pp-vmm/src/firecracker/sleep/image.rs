@@ -181,11 +181,17 @@ impl Firecracker {
             let Ok(Some(journal)) = read_journal(&vm.directory) else {
                 continue;
             };
+            // A damaged journal is replaced after a reboot, and the new one does not know that
+            // only the storage has the disk. Then its time of sleep proves nothing.
+            let drive = rootfs::writable_drive(vm.record.config.image.rootfs_sha256.is_some());
+            let known =
+                journal.away.is_some() || matches!(vm.root().join(drive).try_exists(), Ok(true));
             // While a wake is under way, the sandbox can still fall back into this sleep.
             let over: Vec<_> = notes
                 .into_iter()
                 .filter(|note| {
-                    journal.phase == Phase::Awake || journal.parked_at_ms != Some(note.parked_at_ms)
+                    journal.phase == Phase::Awake
+                        || (known && journal.parked_at_ms != Some(note.parked_at_ms))
                 })
                 .collect();
             if !over.is_empty() {

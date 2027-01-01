@@ -762,3 +762,26 @@ fn a_delete_during_a_download_removes_what_arrived() {
         assert!(!kept.join(name).exists(), "{name}");
     }
 }
+
+#[test]
+fn a_replaced_journal_does_not_end_a_sleep_whose_disk_is_only_in_the_storage() {
+    let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
+    let id = sleeper.vm.record.id;
+    let ended = || sleeper.node.notes_of_ended_sleeps().unwrap();
+    assert!(ended().is_empty());
+    // As after a reboot that found the journal damaged.
+    let mut replaced = journal(&sleeper);
+    replaced.forget_memory();
+    replaced.away = None;
+    replaced.parked_at_ms = None;
+    replaced.invalidate_backup_epoch(PARKED + 1000);
+    replaced.save(&sleeper.vm.directory).unwrap();
+    assert!(ended().is_empty());
+    // With its disk here, it has slept again.
+    fs::write(disk(&sleeper), LOCAL).unwrap();
+    let [(sandbox, notes)] = &ended()[..] else {
+        panic!("one sleep ended");
+    };
+    assert_eq!((*sandbox, notes.len()), (id, 1));
+    assert!(notes[0].claim.is_some());
+}

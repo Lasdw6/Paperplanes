@@ -277,6 +277,9 @@ fn notes_are_over_only_once_the_sandbox_ran_again() {
     let (_, source) = sleeper.open().unwrap();
     assert_eq!(source.notes().unwrap(), []);
     assert!(sleeper.node.notes_of_ended_sleeps().unwrap().is_empty());
+    let shared = sleeper.vm.record.config.image.rootfs_sha256.is_some();
+    let disk = sleeper.vm.root().join(rootfs::writable_drive(shared));
+    fs::write(disk, b"disk").unwrap();
     let (old, now) = (note(PARKED - 1, false), note(PARKED, true));
     let both = [old.clone(), now.clone()];
     source.save_notes(&both).unwrap();

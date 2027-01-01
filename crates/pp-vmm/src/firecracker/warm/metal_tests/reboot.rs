@@ -587,3 +587,50 @@ fn signal_exit(vmm: &Firecracker, id: Uuid) {
     fs::write(group.join("cgroup.kill"), "1").unwrap();
     wait_for(|| vm.process_exited().unwrap());
 }
+
+/// Only the storage has the files of a sandbox, and its journal is damaged. After a reboot
+/// nothing here may say that the copy has been used.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_damaged_journal_does_not_give_up_the_only_copy() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let reaper = vmm.start_exit_reaper().unwrap();
+    let id = Uuid::new_v4();
+    sleep_hosted(&vmm, id);
+    let parked_at_ms = vmm.sandbox_power(id).unwrap().parked_at_ms.unwrap();
+    let away = crate::SleepAway {
+        copy: Uuid::new_v4(),
+        host_id: "host".into(),
+        generation: 1.try_into().unwrap(),
+        record_sha256: "1".repeat(64),
+        claim: Uuid::new_v4(),
+        stage: crate::AwayStage::Leaving,
+    };
+    let note = crate::SleepCopyNote {
+        copy: away.copy,
+        host_id: away.host_id.clone(),
+        generation: away.generation,
+        parked_at_ms,
+        recorded: true,
+        claim: None,
+    };
+    let image = vmm.sleep_image(id, parked_at_ms).unwrap();
+    image.sleep.save_notes(&[note]).unwrap();
+    drop(image);
+    vmm.leave_sleep(id, parked_at_ms, &away).unwrap();
+    vmm.confirm_sleep_left(id, away.copy).unwrap();
+    vmm.remove_left_files(id, away.copy).unwrap();
+    let jail = vmm.machine(id).unwrap().directory.clone();
+    shut_down(vmm, reaper, &[id]);
+    fs::write(jail.join("sleep.json"), b"{").unwrap();
+
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    assert!(vmm.power_inventory().unwrap().sleeping.contains_key(&id));
+    assert!(vmm.ended_sleep_copies().unwrap().is_empty());
+    assert!(vmm.keep_sleeping_placement(id, first()).unwrap());
+    assert!(wake_when_ready(&vmm, id, true).is_err());
+    assert!(vmm.ended_sleep_copies().unwrap().is_empty());
+    vmm.delete(id).unwrap();
+}
