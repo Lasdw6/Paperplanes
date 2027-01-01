@@ -148,3 +148,49 @@ fn a_sleep_without_memory_survives_a_node_that_dies() {
         vmm.delete(id).unwrap();
     }
 }
+
+/// The memory of a sleeping sandbox can only be read by the Firecracker that saved
+/// it. After an upgrade nothing is dropped until the owner accepts a start from disk.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_sleeper_from_an_older_firecracker_starts_from_disk_with_consent() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    exec(&vmm, id, "echo kept >/root/on-disk; sync");
+    sleep_when_ready(&vmm, id, background_sleep_policy());
+    let path = vmm.machine(id).unwrap().directory.join("sleep.json");
+    drop(vmm);
+    let mut journal: serde_json::Value = super::super::read_json(&path).unwrap();
+    journal["compatibility"]["vmm"]["vmm_version"] = "v1.14.1".into();
+    super::super::write_json(&path, &journal).unwrap();
+
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            vmm.wake(id, false),
+            Err(VmmError::WakeMemoryLossRequired)
+        ));
+        let power = vmm.sandbox_power(id).unwrap();
+        assert_eq!(power.power, SleepState::Asleep);
+        assert!(power.snapshot_bytes > 0);
+    }
+    assert!(!vmm.wake(id, true).unwrap());
+    let power = vmm.sandbox_power(id).unwrap();
+    assert_eq!((power.power, power.boot), (SleepState::Awake, 2));
+    assert_eq!(
+        power.wake_reason.as_deref(),
+        Some("memory_checkpoint_unavailable")
+    );
+    exec(
+        &vmm,
+        id,
+        "grep -qx kept /root/on-disk && test ! -e /dev/shm/sleep-marker",
+    );
+    // The next sleep keeps memory again.
+    sleep_when_ready(&vmm, id, background_sleep_policy());
+    assert!(vmm.wake(id, false).unwrap());
+    vmm.delete(id).unwrap();
+}
