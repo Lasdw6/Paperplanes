@@ -280,3 +280,54 @@ async fn a_damaged_copy_is_never_taken_for_a_backup() {
         assert!(backups(&server).await.is_empty(), "{broken}");
     }
 }
+
+/// Backups were turned off after the sandbox expired and before its last backup was stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_with_backups_off_waits_for_a_last_backup_that_needs_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = away(dir.path()).await;
+    assert!(!server.service.policy.captures_enabled());
+    let placement = Placement {
+        sandbox_id: server.source.id,
+        generation: server.vmm.sleep.away().unwrap().generation,
+    };
+    let expire = || {
+        server.ask(Request::MarkExpired {
+            account: ACCOUNT.into(),
+            placement: placement.clone(),
+            expired_at_ms: 1,
+        })
+    };
+    // Nothing can be uploaded yet.
+    let turn = Arc::clone(&server.service.transfer)
+        .try_acquire_owned()
+        .unwrap();
+    let reply = capture(&server, SandboxState::Dead, true).await;
+    assert!(matches!(reply, Reply::Snapshot(_)), "{reply:?}");
+    let waiting = || server.service.status(false).1.final_backups_waiting;
+    assert_eq!(waiting(), 1);
+    let reply = expire().await;
+    assert!(
+        matches!(reply, Reply::Error(BackupError::Busy)),
+        "{reply:?}"
+    );
+    let copy = server.keys("sleep/");
+    clean_up(&server).await;
+    assert_eq!(server.keys("sleep/"), copy);
+
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while waiting() != 0 {
+            let service = Arc::clone(&server.service);
+            tokio::task::spawn_blocking(move || service.upload_finals())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(backups(&server).await.len(), 1);
+    let reply = expire().await;
+    assert!(matches!(reply, Reply::Deleted), "{reply:?}");
+}

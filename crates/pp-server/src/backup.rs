@@ -1163,7 +1163,8 @@ impl BackupService {
         Ok(Reply::Deleted)
     }
 
-    /// The disk is gone by now, and no last backup is owed any more.
+    /// The disk is gone by now. A last backup can still be owed from the time when backups
+    /// were on, and it may need the copy.
     fn mark_expired(
         &self,
         account: &str,
@@ -1174,6 +1175,10 @@ impl BackupService {
             return self.mark_retired(account, placement, Some(expired_at_ms));
         }
         self.check_account(Some(account))?;
+        // After the mark, a cleanup can remove the copy. The runtime asks again.
+        if self.final_needs_copy(placement.sandbox_id) {
+            return Err(BackupError::Busy);
+        }
         let store = self.store()?;
         Handle::current().block_on(store.mark_expired_without_backups(placement, expired_at_ms))?;
         Ok(Reply::Deleted)
