@@ -1,0 +1,719 @@
+//! A sleeping sandbox goes to the backup storage and comes back, with the real program for
+//! the server and the node, a real VM, and a local S3-compatible server. The test may kill
+//! the program and the storage at any moment.
+//!
+//! Besides the warm pool fixture it needs `PP_TEST_RUNTIME`, the `paperplanes` program, and
+//! `PP_TEST_MINIO`. A sandbox has to sleep for five minutes before it may leave, so one run
+//! takes a quarter of an hour. Only one VM runs at a time.
+#![cfg(target_os = "linux")]
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    net::TcpStream,
+    os::{fd::OwnedFd, unix::fs::MetadataExt, unix::net::UnixListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const STANDALONE: &str = "127.0.0.1:18080";
+const MANAGEMENT: &str = "127.0.0.1:18081";
+const DATA: &str = "127.0.0.1:18082";
+const STORAGE: &str = "127.0.0.1:18083";
+const ORIGIN: &str = "https://host.example.test";
+const ACCOUNT: &str = "test-account";
+const MIB: u64 = 1024 * 1024;
+/// Five minutes of sleep, then one copy after the other, with pauses after a kill.
+const LEAVES_WITHIN: Duration = Duration::from_secs(15 * 60);
+
+fn required(name: &str) -> PathBuf {
+    PathBuf::from(env::var_os(name).unwrap_or_else(|| panic!("{name} is not set")))
+}
+
+fn now() -> u64 {
+    pp_vmm::unix_millis().unwrap()
+}
+
+fn until<T>(what: &str, time: Duration, mut look: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + time;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "waited too long: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Key(EcdsaKeyPair, Vec<u8>);
+
+impl Key {
+    fn new() -> Self {
+        let (random, kind) = (SystemRandom::new(), &ECDSA_P256_SHA256_FIXED_SIGNING);
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(kind, &random).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(kind, pkcs8.as_ref(), &random).unwrap();
+        Self(key, pkcs8.as_ref().to_vec())
+    }
+
+    fn jwk(&self) -> Value {
+        let point = self.0.public_key().as_ref();
+        json!({"kty": "EC", "crv": "P-256",
+            "x": B64.encode(&point[1..33]), "y": B64.encode(&point[33..])})
+    }
+
+    fn thumbprint(&self) -> String {
+        let jwk = self.jwk();
+        digest(&format!(
+            r#"{{"crv":"P-256","kty":"EC","x":{},"y":{}}}"#,
+            jwk["x"], jwk["y"]
+        ))
+    }
+
+    fn sign(&self, head: &Value, claims: &Value) -> String {
+        let (head, claims) = (head.to_string(), claims.to_string());
+        let input = format!("{}.{}", B64.encode(head), B64.encode(claims));
+        let signature = self.0.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
+        format!("{input}.{}", B64.encode(signature.as_ref()))
+    }
+}
+
+fn digest(text: &str) -> String {
+    B64.encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()))
+}
+
+fn call(
+    address: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(180)))
+        .unwrap();
+    let body = body.to_string();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        head += &format!("{name}: {value}\r\n");
+    }
+    let _ = stream.write_all(format!("{head}\r\n{body}").as_bytes());
+    let mut answer = Vec::new();
+    // A killed server ends the connection in the middle.
+    let _ = stream.read_to_end(&mut answer);
+    let answer = String::from_utf8_lossy(&answer);
+    let Some((head, body)) = answer.split_once("\r\n\r\n") else {
+        return (0, Value::Null);
+    };
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+fn kill(child: &mut Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+struct Sandbox {
+    target: Value,
+    id: String,
+    /// What the guest answers to `PRINT`.
+    contents: String,
+}
+
+/// A hash of a file that is only in memory, one of a file on the disk, and the boot.
+const PRINT: &str = "sha256sum /dev/shm/only-memory /root/on-disk | cut -c1-64; \
+                     cat /proc/sys/kernel/random/boot_id";
+const FILL: &str = "dd if=/dev/urandom of=/dev/shm/only-memory bs=1M count=64 2>&1 && \
+                    dd if=/dev/urandom of=/root/on-disk bs=1M count=64 2>&1 && sync";
+
+struct Host {
+    node: Child,
+    server: Child,
+    storage: Child,
+    session: Key,
+    client: Key,
+    directory: PathBuf,
+    work: tempfile::TempDir,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        for child in [&mut self.server, &mut self.node, &mut self.storage] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // A failed test leaves its VMs to the outer process namespace.
+    }
+}
+
+impl Host {
+    fn start() -> Self {
+        let directory = required("PP_WARM_POOL_TEST_DIR");
+        let work = tempfile::Builder::new()
+            .prefix("ss-")
+            .tempdir_in(&directory)
+            .unwrap();
+        let (path, root, signer) = (work.path(), Key::new(), Key::new());
+        let (session, client) = (Key::new(), Key::new());
+        for name in ["db", "state", "profiles", "storage/test-bucket"] {
+            fs::create_dir_all(path.join(name)).unwrap();
+        }
+        let write = |name: &str, bytes: &[u8]| fs::write(path.join(name), bytes).unwrap();
+        for name in ["standalone", "lifecycle", "delete", "signers", "operator"] {
+            let hash = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+            let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            let token = json!([{"sha256": hash, "scope": "admin"}]).to_string();
+            write(name, token.as_bytes());
+        }
+        write("node", b"kvm-sleep-storage-node");
+        write("session", &session.1);
+        let mut agent = pp_profile::built_in_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.id == "agent")
+            .unwrap();
+        agent.resources.memory_mb = 256_u32.try_into().unwrap();
+        agent.admission.max_per_node = 10_u32.try_into().unwrap();
+        agent.start = pp_profile::StartMode::Cold;
+        write("profiles/agent.json", &serde_json::to_vec(&agent).unwrap());
+        let config = json!({
+            "management_bind": MANAGEMENT, "data_bind": DATA,
+            "enrollment": {
+                "account_id": ACCOUNT, "host_id": "host", "data_origin": ORIGIN,
+                "trust_root_id": "root",
+                "profiles": {"agent": {"revision": "rev-1",
+                    "lease": {"default_seconds": 7200, "maximum_seconds": 86400}}}
+            },
+            "bootstrap_issuer": "https://paperplanes.sh", "root_public_jwk": root.jwk(),
+            "session_issuer": ORIGIN, "session_kid": "local-session",
+            "session_key_file": "session", "lifecycle_token_file": "lifecycle",
+            "customer_delete_token_file": "delete", "trust_admin_token_file": "signers",
+            "local_operator_token_file": "operator"
+        });
+        write("hosted.json", config.to_string().as_bytes());
+        let key = B64.encode([7; 32]).replace('-', "+").replace('_', "/") + "=";
+        write("storage-key", format!("paperplanes-test:{key}").as_bytes());
+
+        let storage = start_storage(path);
+        let node = start_node(&directory, path);
+        let host = Self {
+            server: start_server(path),
+            node,
+            storage,
+            session,
+            client,
+            directory,
+            work,
+        };
+        let set = signer_set(&root, &signer);
+        host.ok("PUT", "signer-set", json!({"signed_set": set}));
+        let policy = json!({"enabled": true, "idle_seconds": 3600, "allow_background": true,
+            "allow_connections": false, "max_sleep_seconds": 86400});
+        let policy = json!({"profile_id": "agent", "policy": policy});
+        host.ok("PUT", "sleep-policy", policy);
+        host
+    }
+
+    /// As after a crash of the whole program. No VM runs at that time.
+    fn kill(&mut self) {
+        kill(&mut self.node);
+        kill(&mut self.server);
+    }
+
+    fn restart(&mut self) {
+        self.node = start_node(&self.directory, self.work.path());
+        self.server = start_server(self.work.path());
+    }
+
+    fn manage(&self, method: &str, path: &str, mut body: Value) -> (u16, Value) {
+        let bearer = match path {
+            "sandboxes/delete" => "Bearer delete",
+            "signer-set" => "Bearer signers",
+            _ => "Bearer lifecycle",
+        };
+        if ["target", "attempt", "create"]
+            .iter()
+            .all(|name| body[name].is_null())
+            && method != "GET"
+        {
+            body["account_id"] = json!(ACCOUNT);
+            body["host_id"] = json!("host");
+        }
+        let path = format!("/hosted/v1/{path}");
+        call(
+            MANAGEMENT,
+            method,
+            &path,
+            &[("authorization", bearer)],
+            &body,
+        )
+    }
+
+    fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, answer) = self.manage(method, path, body);
+        assert_eq!(status, 200, "{path}: {answer}");
+        answer
+    }
+
+    fn run(&self, sandbox: &Value, command: &str) -> String {
+        let id = sandbox["sandbox_id"].as_str().unwrap();
+        let seconds = now() / 1000;
+        let token = self.session.sign(
+            &json!({"alg": "ES256", "typ": "pp-session+jwt", "kid": "local-session"}),
+            &json!({"iss": ORIGIN, "aud": "paperplanes.runtime.data.v1", "account_id": ACCOUNT,
+                "host_id": "host", "sub": id, "generation": sandbox["generation"],
+                "operations": ["exec"], "cnf": {"jkt": self.client.thumbprint()},
+                "grant_id": fs::read_to_string(self.grant(id)).unwrap(), "jti": Uuid::new_v4(), "iat": seconds,
+                "nbf": seconds, "exp": seconds + 60}),
+        );
+        let path = format!("/data/v1/sandboxes/{id}/exec");
+        let proof = self.client.sign(
+            &json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.client.jwk()}),
+            &json!({"jti": Uuid::new_v4(), "htm": "POST", "htu": format!("{ORIGIN}{path}"),
+                "iat": seconds, "ath": digest(&token)}),
+        );
+        let (status, answer) = call(
+            DATA,
+            "POST",
+            &path,
+            &[
+                ("authorization", &format!("DPoP {token}")),
+                ("dpop", &proof),
+            ],
+            &json!({"argv": ["bash", "-c", command], "timeout_ms": 60_000}),
+        );
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["exit_code"], 0, "{answer}");
+        answer["stdout"].as_str().unwrap().to_owned()
+    }
+
+    /// A new sandbox, or one with the disk of a backup.
+    fn create(&self, backup: Option<Value>) -> Value {
+        // The image is still being checked right after a start.
+        until("a new sandbox", Duration::from_secs(90), || {
+            let (id, grant) = (Uuid::new_v4(), Uuid::new_v4());
+            let binding = json!({"grant_id": grant, "originating_key_id": "signer",
+                "client_key_thumbprint": self.client.thumbprint(), "operations": ["exec"]});
+            let create = json!({
+                "attempt": {"account_id": ACCOUNT, "host_id": "host", "attempt_key": id,
+                    "operation_id": id}, "budget": budget(), "profile_id": "agent",
+                "profile_revision": "rev-1", "metadata": {}, "binding": binding});
+            let (_, answer) = match &backup {
+                None => self.manage("POST", "sandboxes", create),
+                Some(source) => {
+                    let restore = json!({"create": create, "source": source});
+                    self.manage("POST", "snapshots/restore", restore)
+                }
+            };
+            if answer["state"] != "ready" {
+                eprintln!("not created yet: {answer}");
+                std::thread::sleep(Duration::from_secs(1));
+                return None;
+            }
+            let target = answer["sandbox"]["target"].clone();
+            let id = target["sandbox_id"].as_str().unwrap();
+            fs::write(self.grant(id), grant.to_string()).unwrap();
+            Some(target)
+        })
+    }
+
+    /// Writes to its memory and its disk, and sleeps.
+    fn sleeper(&self) -> Sandbox {
+        let target = self.create(None);
+        let id = target["sandbox_id"].as_str().unwrap().to_owned();
+        self.run(&target, FILL);
+        let contents = self.run(&target, PRINT);
+        assert_eq!(contents.lines().count(), 3, "{contents}");
+        until("its sleep", Duration::from_secs(60), || {
+            let asked = self.manage("POST", "sandboxes/sleep", json!({"target": target}));
+            (asked.0 == 200).then_some(())
+        });
+        let sandbox = Sandbox {
+            target,
+            id,
+            contents,
+        };
+        assert!(!self.large_files(&sandbox).is_empty());
+        sandbox
+    }
+
+    fn grant(&self, id: &str) -> PathBuf {
+        self.work.path().join(format!("grant-{id}"))
+    }
+
+    fn wake(&self, sandbox: &Sandbox) -> (u16, Value) {
+        let target = json!({"target": sandbox.target});
+        self.manage("POST", "sandboxes/wake", target)
+    }
+
+    /// Nothing of its memory or its disk was lost, and it did not start again.
+    fn comes_back(&self, sandbox: &Sandbox) {
+        let answer = until("its wake", Duration::from_secs(120), || {
+            let (status, answer) = self.wake(sandbox);
+            if status != 200 {
+                eprintln!("wake of {}: {status} {answer}", sandbox.id);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            (status == 200).then_some(answer)
+        });
+        eprintln!("{} woke: {answer}", sandbox.id);
+        assert_eq!(self.run(&sandbox.target, PRINT), sandbox.contents);
+        assert_eq!(self.stage(sandbox), None);
+        self.delete(sandbox);
+    }
+
+    fn delete(&self, sandbox: &Sandbox) {
+        until("its deletion", Duration::from_secs(120), || {
+            let (status, answer) = self.manage(
+                "POST",
+                "sandboxes/delete",
+                json!({"target": sandbox.target, "operation_id": format!("delete-{}", sandbox.id),
+                    "originating_key_id": "signer", "budget": budget()}),
+            );
+            (status == 200 && answer["state"] == "absent").then_some(())
+        });
+    }
+
+    fn in_storage(&self) -> Value {
+        let answer = self.ok("GET", "capacity?power=1", Value::Null);
+        answer["power"]["in_storage"].clone()
+    }
+
+    /// Its folder on the server, found without the code under test.
+    fn folder(&self, sandbox: &Sandbox) -> Option<PathBuf> {
+        let jails = fs::read_dir(self.directory.join("s/jails")).unwrap();
+        jails
+            .map(|build| build.unwrap().path().join(&sandbox.id))
+            .find(|folder| folder.exists())
+    }
+
+    fn stage(&self, sandbox: &Sandbox) -> Option<String> {
+        let journal = fs::read(self.folder(sandbox)?.join("sleep.json")).ok()?;
+        let journal: Value = serde_json::from_slice(&journal).unwrap();
+        journal["away"]["stage"].as_str().map(str::to_owned)
+    }
+
+    /// Its disk and its memory.
+    fn large_files(&self, sandbox: &Sandbox) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut folders: Vec<_> = self.folder(sandbox).into_iter().collect();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                match entry.metadata() {
+                    Ok(file) if file.is_dir() => folders.push(entry.path()),
+                    // The program of its VM stays.
+                    Ok(_) if entry.file_name() == "firecracker" => {}
+                    Ok(file) if file.blocks() * 512 >= MIB && file.nlink() == 1 => {
+                        found.push(entry.path());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    /// The names of its files in the storage.
+    fn stored(&self, sandbox: &Sandbox) -> Vec<String> {
+        let base = format!(
+            "storage/test-bucket/paperplanes/hosted/{ACCOUNT}/v1/sleep/{}",
+            sandbox.id
+        );
+        let mut found = Vec::new();
+        let mut folders = vec![self.work.path().join(base)];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if entry.file_name() == "xl.meta" {
+                    let name = folder.file_name().unwrap();
+                    found.push(name.to_str().unwrap().to_owned());
+                } else if entry.path().is_dir() {
+                    folders.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// The cleanup as the manager runs it, with its preview first.
+    fn clean(&self) {
+        let preview = self.work.path().join("preview.json");
+        for apply in [false, true] {
+            let mut command = Command::new(required("PP_TEST_RUNTIME"));
+            command.args(["backup-gc", "--retain-days", "7"]);
+            if apply {
+                command.args(["--apply", "--preview"]).arg(&preview);
+            }
+            let result = with_storage(&mut command).output().unwrap();
+            let answer = String::from_utf8_lossy(&result.stdout);
+            if apply {
+                eprintln!("cleanup: {answer}");
+                // A backup that is running now goes first.
+                assert!(matches!(result.status.code(), Some(0 | 4)), "{answer}");
+            } else {
+                assert!(result.status.success(), "{answer}");
+                fs::write(&preview, &result.stdout).unwrap();
+            }
+        }
+    }
+
+    fn has_left(&self, sandbox: &Sandbox) {
+        until("it is only in the storage", LEAVES_WITHIN, || {
+            (self.stage(sandbox)? == "removed").then_some(())
+        });
+        let left = self.large_files(sandbox);
+        assert!(left.is_empty(), "{left:?}");
+        let stored = self.stored(sandbox);
+        for name in ["record.json", "released.json", "state"] {
+            assert!(stored.iter().any(|found| found == name), "{stored:?}");
+        }
+    }
+}
+
+fn budget() -> Value {
+    json!({"deadline_ms": now() + 60_000, "remaining_ms": 60_000})
+}
+
+fn signer_set(root: &Key, signer: &Key) -> String {
+    root.sign(
+        &json!({"alg": "ES256", "typ": "pp-signers+jwt", "kid": "root"}),
+        &json!({"account_id": ACCOUNT, "root_id": "root", "version": 1,
+            "signers": [{"kid": "signer", "public_jwk": signer.jwk()}]}),
+    )
+}
+
+fn start_storage(work: &Path) -> Child {
+    let mut child = Command::new(required("PP_TEST_MINIO"))
+        .args(["server", "--address", STORAGE, "--console-address"])
+        .arg("127.0.0.1:18084")
+        .arg(work.join("storage"))
+        .env("MINIO_ROOT_USER", "minioadmin")
+        .env("MINIO_ROOT_PASSWORD", "minioadmin")
+        .env(
+            "MINIO_KMS_SECRET_KEY",
+            fs::read_to_string(work.join("storage-key")).unwrap(),
+        )
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the storage", Duration::from_secs(30), || {
+        assert!(child.try_wait().unwrap().is_none(), "the storage stopped");
+        TcpStream::connect(STORAGE).ok()
+    });
+    child
+}
+
+fn with_storage(command: &mut Command) -> &mut Command {
+    command
+        .env("PP_BACKUP_BUCKET", "test-bucket")
+        .env("PP_BACKUP_ENDPOINT", format!("http://{STORAGE}"))
+        .env("PP_BACKUP_HOSTED_ACCOUNT", ACCOUNT)
+        .env("PP_BACKUP_HOST_ID", "host")
+        .env("PP_BACKUP_PREFIX", "paperplanes")
+        .env("PP_BACKUP_SLEEP_COPIES", "true")
+        .env("PP_BACKUP_SLEEP_RELEASE", "true")
+        .env("AWS_ACCESS_KEY_ID", "minioadmin")
+        .env("AWS_SECRET_ACCESS_KEY", "minioadmin")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+}
+
+fn start_node(directory: &Path, work: &Path) -> Child {
+    // A network command of a killed node can hold this lock for a moment.
+    until("the host lock", Duration::from_secs(30), || {
+        let Ok(lock) = fs::File::open("/run/paperplanes-host") else {
+            return Some(());
+        };
+        lock.try_lock().ok()
+    });
+    let socket = work.join("n.sock");
+    let _ = fs::remove_file(&socket);
+    // Like systemd, which hands over the socket as file 3.
+    let listener = UnixListener::bind(&socket).unwrap();
+    let start = "exec 3<&0 </dev/null; LISTEN_PID=$$ exec \"$0\" \"$@\"";
+    let ready = work.join("ready.sock");
+    let _ = fs::remove_file(&ready);
+    let notified = std::os::unix::net::UnixDatagram::bind(&ready).unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", start])
+        .arg(required("PP_TEST_RUNTIME"))
+        .args(["node", "--sleep-enabled", "--max-sandboxes", "10"])
+        .args(["--memory-reserve-mib", "0", "--disk-reserve-mib", "0"])
+        .args(["--network-pool-size", "0", "--token-file"])
+        .arg(work.join("node"))
+        .arg("--assets")
+        .arg(directory.join("assets"))
+        .arg("--state")
+        .arg(work.join("state"))
+        .arg("--sandbox-dir")
+        .arg(directory.join("s"))
+        .arg("--database-dir")
+        .arg(work.join("db"))
+        .arg("--profiles-dir")
+        .arg(work.join("profiles"))
+        .arg("--jailer")
+        .arg(required("PP_WARM_POOL_TEST_JAILER"))
+        .arg("--firecracker")
+        .arg(required("PP_WARM_POOL_TEST_FIRECRACKER"))
+        .env("LISTEN_FDS", "1")
+        .env("LISTEN_FDNAMES", "node")
+        .env("NOTIFY_SOCKET", &ready)
+        .stdin(Stdio::from(OwnedFd::from(listener)));
+    let mut child = with_storage(&mut command).spawn().unwrap();
+    notified.set_nonblocking(true).unwrap();
+    until("the node", Duration::from_secs(120), || {
+        assert!(child.try_wait().unwrap().is_none(), "the node stopped");
+        notified.recv(&mut [0; 16]).ok()
+    });
+    child
+}
+
+fn start_server(work: &Path) -> Child {
+    let mut child = Command::new(required("PP_TEST_RUNTIME"))
+        .args(["server", "--bind", STANDALONE, "--node-uid", "0"])
+        .args(["--max-sandboxes", "10", "--database"])
+        .arg(work.join("db/runtime.sqlite"))
+        .arg("--token-file")
+        .arg(work.join("standalone"))
+        .arg("--hosted-config")
+        .arg(work.join("hosted.json"))
+        .arg("--profiles-dir")
+        .arg(work.join("profiles"))
+        .arg("--node-socket")
+        .arg(work.join("n.sock"))
+        .arg("--node-token-file")
+        .arg(work.join("node"))
+        .spawn()
+        .unwrap();
+    until("the server", Duration::from_secs(60), || {
+        assert!(child.try_wait().unwrap().is_none(), "the server stopped");
+        TcpStream::connect(MANAGEMENT).ok()
+    });
+    child
+}
+
+#[test]
+#[ignore = "requires KVM, the warm pool fixture, the paperplanes program and MinIO"]
+fn a_sleeping_sandbox_survives_the_way_to_the_storage_and_back() {
+    let mut host = Host::start();
+    let sleepers: Vec<_> = (0..4).map(|_| host.sleeper()).collect();
+    let [plain, uploading, removing, deleted] = &sleepers[..] else {
+        unreachable!();
+    };
+    assert_eq!(host.in_storage(), 0);
+
+    // The program dies in the middle of an upload.
+    let deadline = Instant::now() + LEAVES_WITHIN;
+    while host.stored(uploading).is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    host.kill();
+    let stored = host.stored(uploading);
+    eprintln!("killed during an upload, with {stored:?} in the storage");
+    assert!(!stored.iter().any(|name| name == "record.json"));
+    host.restart();
+
+    // The program dies while it removes the files on the server.
+    let files = host.large_files(removing);
+    assert!(files.len() > 1, "{files:?}");
+    let deadline = Instant::now() + LEAVES_WITHIN;
+    while files.iter().all(|file| file.exists()) {
+        assert!(Instant::now() < deadline);
+        std::hint::spin_loop();
+    }
+    host.kill();
+    let left: Vec<_> = files.iter().filter(|file| file.exists()).collect();
+    let stage = host.stage(removing);
+    eprintln!("killed during a removal: {stage:?}, with {left:?} on the server");
+    // Its room still counts.
+    assert_eq!(stage.as_deref(), Some("away"), "it had ended already");
+    host.restart();
+
+    for sleeper in &sleepers {
+        host.has_left(sleeper);
+    }
+    assert_eq!(host.in_storage(), 4);
+
+    // The program dies during the download. No last backup may run then: a killed one stays
+    // registered and keeps cleanups out.
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| host.wake(removing));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while host.large_files(removing).is_empty() {
+            assert!(Instant::now() < deadline);
+        }
+        let pid = host.node.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-9", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (status, answer) = asked.join().unwrap();
+        eprintln!("killed during a download: {status} {answer}");
+        assert_ne!(status, 200);
+    });
+    assert_eq!(host.stage(removing).as_deref(), Some("removed"));
+    host.kill();
+    host.restart();
+    host.comes_back(removing);
+    host.comes_back(plain);
+
+    // The storage is gone for a while.
+    kill(&mut host.storage);
+    // The first answers can say that it is still trying.
+    let refused = until("the answer", Duration::from_secs(180), || {
+        let (status, answer) = host.wake(uploading);
+        eprintln!("without the storage: {status} {answer}");
+        assert_ne!(status, 200);
+        std::thread::sleep(Duration::from_millis(500));
+        (answer["code"] == "backup_unavailable").then_some(status)
+    });
+    assert_eq!(refused, 503);
+    assert_eq!(host.stage(uploading).as_deref(), Some("removed"));
+    assert_eq!(host.in_storage(), 2);
+    host.storage = start_storage(host.work.path());
+    host.comes_back(uploading);
+
+    // Deleted while only the storage has it. Its last backup is made from there.
+    let backups = || {
+        let list = json!({"sandbox_id": deleted.id});
+        let (status, answer) = host.manage("POST", "snapshots/list", list);
+        assert_eq!(status, 200, "{answer}");
+        answer["items"].as_array().unwrap().clone()
+    };
+    let before = backups();
+    host.delete(deleted);
+    assert_eq!(host.in_storage(), 0);
+    let last = until("its last backup", Duration::from_secs(120), || {
+        backups().into_iter().find(|id| !before.contains(id))
+    });
+    let source = json!({"sandbox_id": deleted.id, "snapshot_id": last});
+    let restored = host.create(Some(source));
+    let on_disk = host.run(&restored, "sha256sum /root/on-disk | cut -c1-64");
+    assert_eq!(on_disk.lines().next(), deleted.contents.lines().nth(1));
+
+    // The woken and the deleted ones leave nothing behind.
+    assert!(!host.stored(deleted).is_empty());
+    until("the cleanup", Duration::from_secs(300), || {
+        host.clean();
+        let left: Vec<_> = sleepers.iter().flat_map(|old| host.stored(old)).collect();
+        eprintln!("left after a cleanup: {left:?}");
+        std::thread::sleep(Duration::from_secs(5));
+        left.is_empty().then_some(())
+    });
+}
