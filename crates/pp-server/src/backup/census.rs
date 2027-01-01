@@ -1,5 +1,5 @@
 //! Backup work that would be lost if this server went away now.
-use super::{BackupService, accepted::DIRECTORY, checks::Publication, fence};
+use super::{BackupService, accepted::DIRECTORY, checks::Publication, fence, final_backup};
 use pp_api::{
     BackupStatus,
     elastic::{BlockReason, Blockers},
@@ -25,6 +25,7 @@ impl BackupService {
                 access.deleting.len(),
             )
         };
+        let pending = pending.max(self.final_backups().0 as usize);
         let interrupted = self.live_publications()?;
         blockers.add(
             BlockReason::BackupUnfinished,
@@ -49,14 +50,21 @@ impl BackupService {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error),
         };
+        let folders = [
+            DIRECTORY,
+            final_backup::DIRECTORY,
+            final_backup::LOST_DIRECTORY,
+        ];
         let mut live = 0;
         for entry in entries {
             let name = entry?.file_name();
-            // Accepted backups are counted above. Completed checks are named by
-            // sandbox. Dotfiles are the unsaved
-            // half of an atomic write. Neither describes an upload.
+            // The folders with accepted and final backups are counted above. Completed
+            // checks are named by sandbox, and dotfiles are the unsaved half of an atomic
+            // write. Neither describes an upload.
             let Some(key) = name.to_str().filter(|name| {
-                !name.starts_with('.') && *name != DIRECTORY && name.parse::<uuid::Uuid>().is_err()
+                !name.starts_with('.')
+                    && !folders.contains(name)
+                    && name.parse::<uuid::Uuid>().is_err()
             }) else {
                 continue;
             };

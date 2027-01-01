@@ -1144,7 +1144,7 @@ async fn minio_state_backup_round_trip_exact_key_cleaner_recovers_after_crash() 
     );
     // Its rights are enough to find out that old deletes can no longer arrive.
     let long_ago = cleaner.cleanup_now().await.unwrap() as u64 - 86_400_000;
-    assert!(cleaner.refuses_deletes_signed_at(long_ago).await.unwrap());
+    assert!(cleaner.refuses_requests_signed_at(long_ago).await.unwrap());
 
     let policy = cleanup_policy(7, false);
     let first = placement(Uuid::new_v4(), 1);

@@ -1,19 +1,22 @@
 //! What a cleanup is about to delete, written down with its lock.
 //!
-//! An operator can clear the lock of a cleanup whose process is gone, but not its last
-//! deletes. Such a delete can reach S3 late, and a block that was uploaded again can have
-//! the ETag that it asks for. So until no delete can arrive any more, no backup may
-//! depend on a block that an unfinished cleanup wanted to delete.
+//! The process of a cleanup can be gone, but not its last deletes. Such a delete can reach
+//! S3 late, and a block that was uploaded again can have the ETag that it asks for. So
+//! until no delete can arrive any more, no backup may depend on a block that an unfinished
+//! cleanup wanted to delete.
 //!
 //! How long that can take is known because every delete is signed with the time at which
 //! S3 answered just before the lock was taken, also when it is repeated. S3 refuses a
 //! request that was signed more than 15 minutes before it arrives, by its own clock. The
 //! clock of the cleaner plays no part, so this also holds if its process stands still for
-//! days and then goes on. A list is forgotten only after a whole day, by the next cleanup,
-//! and only if the storage refuses a test delete with the same signing time. Every backup
-//! looks for its blocks itself, so one that is gone by then is uploaded again.
+//! days and then goes on.
+//!
+//! Servers and cleanups ask S3 for the proof: they read a file with the same old signing
+//! time. Only if S3 refuses that as too old do they clear the lock of a dead cleanup, and
+//! after a whole day forget its list. Every backup looks for its blocks itself, so one that
+//! is gone by then is uploaded again.
 
-use super::{BackupError, Coordination, S3, Uuid, single_attempt};
+use super::{BackupError, COORDINATION, Coordination, S3, Uuid, single_attempt};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_smithy_async::time::StaticTimeSource;
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,9 @@ use std::{
 const FIELD: &str = "cleanup_deletes";
 /// With this many lists left behind, cleanup stops. No list is dropped to make room.
 pub(super) const MAX_LISTS: usize = 8;
+/// S3 refuses the deletes after 15 minutes, and its servers do not have exactly the same
+/// time. A cleanup that is alive gives its lock back long before this.
+const LOCK_ENDS_AFTER_MS: u64 = 30 * 60 * 1000;
 /// 15 minutes are enough for S3. The rest is a margin for deletes that it accepted in time.
 const SETTLED_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -52,8 +58,6 @@ pub(super) struct Batch {
     pub(super) keys: Vec<String>,
     /// No cleanup has deleted anything in this bucket before.
     pub(super) first: bool,
-    /// The storage refuses deletes that were signed then or before.
-    pub(super) refused_ms: Option<u64>,
 }
 
 // Short, because two keys with the same hash only make a backup wait.
@@ -84,9 +88,6 @@ impl Coordination {
         let mut deletes = self.deletes()?;
         if let Some(batch) = batch {
             deletes.complete |= batch.first;
-            deletes
-                .lists
-                .retain(|list| list.signed_at_ms.is_none() || list.signed_at_ms > batch.refused_ms);
         }
         if deletes.lists.len() >= MAX_LISTS {
             return Err(BackupError::Limit);
@@ -120,30 +121,67 @@ impl Coordination {
         }
     }
 
-    /// The signing time of the latest deletes that are old enough to be forgotten.
-    pub(super) fn settled_deletes_ms(&self) -> Option<u64> {
-        let now = self.storage_now_ms?;
-        let deletes = self.deletes().ok()?;
-        let signed = deletes.lists.iter().filter_map(|list| list.signed_at_ms);
-        signed
-            .filter(|signed| signed.saturating_add(SETTLED_AFTER_MS) <= now)
-            .max()
+    /// Whether the lock or the list of this cleanup is old enough to end.
+    fn old_enough(&self, list: &List) -> bool {
+        let Some((signed, now)) = list.signed_at_ms.zip(self.storage_now_ms) else {
+            return false;
+        };
+        let holds_lock = self.gc.as_ref().map(super::Registration::holder) == Some(list.cleanup);
+        let after = match &list.files {
+            // Only a cleanup that said what it deletes signs as described above.
+            None if holds_lock => return false,
+            _ if holds_lock => LOCK_ENDS_AFTER_MS,
+            _ => SETTLED_AFTER_MS,
+        };
+        signed.saturating_add(after) <= now
     }
 
-    /// Lists that a cleanup left behind, without those that it may forget.
-    pub(super) fn unfinished_cleanups(&self, refused_ms: Option<u64>) -> usize {
+    /// The signing time for which the storage has to prove that it refuses deletes, so that
+    /// something can end here.
+    pub(super) fn needs_proof_for_ms(&self) -> Option<u64> {
+        let deletes = self.deletes().ok()?;
+        let old = deletes.lists.iter().filter(|list| self.old_enough(list));
+        old.filter_map(|list| list.signed_at_ms).max()
+    }
+
+    /// The storage refuses every delete that was signed at `refused_ms` or before. Says
+    /// whether anything ended.
+    fn end_dead_cleanups(&mut self, refused_ms: u64) -> bool {
+        let Ok(mut deletes) = self.deletes() else {
+            return false;
+        };
+        let ends = |state: &Self, list: &List| {
+            list.signed_at_ms.is_some_and(|signed| signed <= refused_ms) && state.old_enough(list)
+        };
+        let holder = self.gc.as_ref().map(super::Registration::holder);
+        let lock = deletes
+            .lists
+            .iter()
+            .any(|list| Some(list.cleanup) == holder && ends(self, list));
+        if lock {
+            // The list stays, and ends like any other.
+            self.gc = None;
+            self.invalidate_inventory();
+        }
+        let before = deletes.lists.len();
+        deletes.lists.retain(|list| !ends(self, list));
+        let forgotten = deletes.lists.len() != before;
+        if forgotten {
+            self.set_deletes(&deletes);
+        }
+        lock || forgotten
+    }
+
+    /// Lists that a cleanup left behind.
+    pub(super) fn unfinished_cleanups(&self) -> usize {
         let holder = self.gc.as_ref().map(super::Registration::holder);
         self.deletes().map_or(0, |deletes| {
-            deletes
-                .lists
-                .iter()
-                .filter(|list| Some(list.cleanup) != holder)
-                .filter(|list| list.signed_at_ms.is_none() || list.signed_at_ms > refused_ms)
-                .count()
+            let lists = deletes.lists.iter();
+            lists.filter(|list| Some(list.cleanup) != holder).count()
         })
     }
 
-    /// From when on a cleanup can forget every list that is there now.
+    /// From when on every list that is there now can be forgotten.
     pub(super) fn deletes_settle_at_ms(&self) -> Option<u64> {
         let holder = self.gc.as_ref().map(super::Registration::holder);
         let deletes = self.deletes().ok()?;
@@ -203,27 +241,59 @@ pub(super) fn signed_at(signed_at_ms: u64) -> aws_sdk_s3::config::Builder {
 }
 
 impl S3 {
-    /// Whether the storage refuses a delete because it was signed at this time. Without
-    /// that, as some S3-compatible stores may do it, a list is never forgotten.
-    pub(super) async fn refuses_deletes_signed_at(
+    /// Whether the storage refuses a request because it was signed at this time. This one
+    /// only reads, so a server can send it that has no right to delete.
+    pub(super) async fn refuses_requests_signed_at(
         &self,
         signed_at_ms: u64,
     ) -> Result<bool, BackupError> {
         let answer = self
             .client
-            .delete_object()
+            .get_object()
             .bucket(&self.bucket)
-            // A name that no block has, where a cleanup may delete.
-            .key(self.chunk_key("no-such-block"))
+            .key(format!("{}{COORDINATION}", self.prefix))
+            .range("bytes=0-0")
             .customize()
             .config_override(signed_at(signed_at_ms))
             .send()
             .await;
         match answer {
+            Ok(_) => Ok(false),
             Err(error) if error.code() == Some("RequestTimeTooSkewed") => Ok(true),
-            // Without an answer about the request itself, the next cleanup asks again.
-            Err(error) if error.as_service_error().is_none() => Err(BackupError::Unavailable),
-            _ => Ok(false),
+            // Any other refusal says nothing about the signing time.
+            Err(_) => Err(BackupError::Unavailable),
+        }
+    }
+
+    /// Clears the lock of a cleanup that cannot delete anything any more, and forgets lists
+    /// that are old enough. Several servers can do this at the same time. `false` means that
+    /// the storage accepts old requests, as some S3-compatible stores may do it.
+    pub(in crate::backup) async fn end_dead_cleanups(&self) -> Result<bool, BackupError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        let (state, _) = self.read_coordination(&key).await?;
+        let Some(signed_at_ms) = state.needs_proof_for_ms() else {
+            return Ok(true);
+        };
+        if !self.refuses_requests_signed_at(signed_at_ms).await? {
+            tracing::error!(
+                "the storage accepts old requests, so the deletes of an unfinished cleanup never expire"
+            );
+            return Ok(false);
+        }
+        let ended = self.update_coordination::<BackupError>(|state| {
+            state
+                .end_dead_cleanups(signed_at_ms)
+                .then_some(())
+                .ok_or(BackupError::Busy)
+        });
+        match ended.await {
+            Ok(()) => {
+                tracing::warn!("cleared what a cleanup left behind that did not finish");
+                Ok(true)
+            }
+            // Another server was first.
+            Err(BackupError::Busy) => Ok(true),
+            Err(error) => Err(error),
         }
     }
 }

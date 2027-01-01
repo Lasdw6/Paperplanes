@@ -45,6 +45,13 @@ pub struct BackupHealth {
     /// Whether this node stores hosted snapshots.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hosted: bool,
+    /// Deleted sandboxes whose last backup is not stored yet. The server keeps their disks
+    /// and tries again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub final_backups_waiting: u32,
+    /// Deleted sandboxes whose last backup could not be made, in the last seven days.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub final_backups_lost: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]
@@ -72,7 +79,7 @@ pub struct BackupCoordination {
     /// block on their lists wait. At eight, cleanup stops as well.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unfinished_cleanups: u32,
-    /// Unix milliseconds. The first cleanup after this time ends the wait.
+    /// Unix milliseconds. A server ends the wait soon after this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletes_settle_at_ms: Option<u64>,
 }

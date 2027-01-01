@@ -545,6 +545,8 @@ impl Runtime {
                 placement,
                 reuse_unchanged,
                 remember,
+                // Only a delete asks for this distinction.
+                last: distinguish_capture_busy,
             },
             deadline,
         )? {

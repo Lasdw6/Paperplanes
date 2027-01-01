@@ -59,7 +59,7 @@ pub(in crate::backup) struct MemoryBucket {
     target: Write,
     fault: Fault,
     hits: usize,
-    writes: Vec<Write>,
+    pub(in crate::backup) writes: Vec<Write>,
     pub(in crate::backup) objects: BTreeMap<String, (String, Vec<u8>)>,
     first_refusal: Option<Instant>,
     list_delay: Duration,
@@ -80,8 +80,12 @@ pub(in crate::backup) struct MemoryBucket {
     pub(super) held: Vec<HeldDelete>,
     /// As an S3-compatible store might do it.
     pub(super) ignores_signing_time: bool,
-    /// The signing times of all deletes of data.
+    /// What it answers to requests that are signed with an old time, instead of a check.
+    pub(super) old_request_error: Option<&'static str>,
+    /// The signing times of all deletes.
     pub(super) signing_times: Vec<i64>,
+    /// Data that went although it was not on the list of the cleanup with the lock.
+    pub(super) unlisted: Vec<String>,
     refused_coordination_reads: usize,
     refuse_reads: Option<(StatusCode, Instant, usize)>,
     /// Writes until S3 cannot be reached any more, and whether it still stores the last.
@@ -122,6 +126,15 @@ impl MemoryBucket {
         self.gone_after = None;
     }
 
+    fn lock_lists(&self, key: &str) -> bool {
+        let Some((_, data)) = self.objects.get("test/coordination.json") else {
+            return false;
+        };
+        serde_json::from_slice::<Coordination>(data)
+            .unwrap()
+            .lock_lists(key)
+    }
+
     /// S3 compares the signing time with its own clock when a request arrives.
     fn refuses_signing_time(&self, signed_at_ms: i64) -> bool {
         !self.ignores_signing_time
@@ -129,7 +142,7 @@ impl MemoryBucket {
     }
 
     /// The held deletes reach S3 now. Returns how many of them remove something.
-    pub(super) fn deliver_held(&mut self) -> usize {
+    pub(in crate::backup) fn deliver_held(&mut self) -> usize {
         let held = std::mem::take(&mut self.held);
         held.into_iter()
             .filter(|delete| {
@@ -315,14 +328,24 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             .unwrap();
     }
     let key = path.strip_prefix("/local-bucket/").unwrap();
+    let signed_at_ms = signing_time(&request.headers);
+    // The bucket is years behind, which only matters for requests with a signing time of
+    // their own. A read has one if it asks for a proof, and then it asks for one byte.
+    if request.method == Method::DELETE || request.headers.contains_key(header::RANGE) {
+        let bucket = state.lock().unwrap();
+        if let Some(code) = bucket.old_request_error {
+            return error(StatusCode::SERVICE_UNAVAILABLE, code);
+        }
+        if bucket.refuses_signing_time(signed_at_ms) {
+            return error(StatusCode::FORBIDDEN, "RequestTimeTooSkewed");
+        }
+    }
+    if request.method == Method::DELETE {
+        state.lock().unwrap().signing_times.push(signed_at_ms);
+    }
     if request.method == Method::DELETE && !key.starts_with("test/maintenance/cleanup-") {
-        let signed_at_ms = signing_time(&request.headers);
         let hold = {
             let mut bucket = state.lock().unwrap();
-            if bucket.refuses_signing_time(signed_at_ms) {
-                return error(StatusCode::FORBIDDEN, "RequestTimeTooSkewed");
-            }
-            bucket.signing_times.push(signed_at_ms);
             let hold = bucket.hold_delete.take();
             if hold.is_some() {
                 bucket.held.push(HeldDelete {
@@ -341,6 +364,9 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
         if let Some(pause) = pause {
             pause.reached.notify_one();
             pause.resume.notified().await;
+            if state.lock().unwrap().refuses_signing_time(signed_at_ms) {
+                return error(StatusCode::FORBIDDEN, "RequestTimeTooSkewed");
+            }
         }
     }
     let mut bucket = state.lock().unwrap();
@@ -445,6 +471,9 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
         bucket.put(key.to_owned(), body.to_vec());
     } else if request.method == Method::DELETE {
         bucket.objects.remove(key);
+        if !key.starts_with("test/maintenance/") && !bucket.lock_lists(key) {
+            bucket.unlisted.push(key.to_owned());
+        }
     } else {
         panic!("unexpected method {}", request.method);
     }
@@ -490,7 +519,9 @@ pub(in crate::backup) async fn bucket(
         hold_delete: None,
         held: Vec::new(),
         ignores_signing_time: false,
+        old_request_error: None,
         signing_times: Vec::new(),
+        unlisted: Vec::new(),
         refused_coordination_reads: 0,
         refuse_reads: None,
         gone_after: None,

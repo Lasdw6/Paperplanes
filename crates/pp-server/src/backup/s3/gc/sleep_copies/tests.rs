@@ -708,9 +708,11 @@ async fn lose_cleanup(fixture: &Fixture) {
         .unwrap();
     apply.abort();
     let _ = apply.await;
-    let holder = fixture.store.registrations().await.unwrap().gc.unwrap();
-    let clear = fixture.store.clear_holder(holder.holder, true, |_| Ok(()));
-    clear.await.unwrap();
+    // Nobody does anything by hand. A server ends the lock.
+    fixture.state.lock().unwrap().storage_date = "Wed, 21 Oct 2015 07:58:02 GMT";
+    assert_eq!(fixture.store.end_dead_cleanups().await, Ok(true));
+    let seen = fixture.store.registrations().await.unwrap();
+    assert!(seen.gc.is_none() && seen.unfinished_cleanups == 1);
 }
 
 #[tokio::test]
@@ -739,7 +741,7 @@ async fn after_a_lost_cleanup_a_sleep_is_released_once_no_delete_can_hit_it() {
 
         if reuses_block {
             fixture.state.lock().unwrap().storage_date = "Thu, 22 Oct 2015 07:28:02 GMT";
-            fixture.clean().await;
+            assert_eq!(fixture.store.end_dead_cleanups().await, Ok(true));
             release().await.unwrap();
             assert_eq!(fixture.state.lock().unwrap().deliver_held(), 0);
         } else {

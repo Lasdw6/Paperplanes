@@ -5,6 +5,7 @@ mod census;
 mod checks;
 mod extents;
 mod fence;
+mod final_backup;
 mod incremental;
 mod s3;
 // The wake from S3 uses the marks that nothing else writes.
@@ -252,6 +253,9 @@ pub(crate) enum Request {
         /// Remember this backup across a restart until it has ended.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remember: bool,
+        /// The sandbox is being deleted. Keep the copy of its disk until it is stored.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        last: bool,
     },
     StandaloneChecked {
         sandbox_id: Uuid,
@@ -445,6 +449,7 @@ struct CaptureOptions {
     sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
     remember: bool,
+    last: bool,
 }
 
 #[derive(Default)]
@@ -532,6 +537,11 @@ pub struct BackupService {
     recovery: Mutex<Recovery>,
     coordination_stale_seconds: NonZeroU32,
     stopping: AtomicBool,
+    finals: Mutex<final_backup::Finals>,
+    /// Held by the thread that uploads final backups.
+    final_worker: Mutex<()>,
+    /// The storage accepts old requests, so there is nothing to ask before this.
+    next_proof: Mutex<Option<Instant>>,
 }
 
 impl BackupService {
@@ -609,6 +619,9 @@ impl BackupService {
             stale_seconds,
         );
         service.checks_dir = Some(state_dir.join("backup-checks"));
+        if let Err(error) = service.find_final_backups() {
+            tracing::error!(%error, "could not look for final backups that are not stored yet");
+        }
         let service = Arc::new(service);
         if service.store.is_none() {
             service.record(
@@ -631,6 +644,9 @@ impl BackupService {
                     let cleanup = Arc::clone(&service);
                     let _ = tokio::task::spawn_blocking(move || cleanup.bases().expire()).await;
                     service.poll_coordination().await;
+                    // Apart from this loop, because an upload can take hours.
+                    let finals = Arc::clone(&service);
+                    tokio::task::spawn_blocking(move || finals.upload_finals());
                 }
             });
         }
@@ -667,6 +683,9 @@ impl BackupService {
             recovery: Mutex::new(Recovery::default()),
             coordination_stale_seconds,
             stopping: AtomicBool::new(false),
+            finals: Mutex::default(),
+            final_worker: Mutex::default(),
+            next_proof: Mutex::default(),
         }
     }
 
@@ -702,9 +721,35 @@ impl BackupService {
         self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    async fn end_dead_cleanups(&self, store: &S3) {
+        let next = |next: Option<Instant>| {
+            let mut slot = self
+                .next_proof
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::replace(&mut *slot, next)
+        };
+        let wait = next(None);
+        if wait.is_some_and(|at| Instant::now() < at) {
+            next(wait);
+            return;
+        }
+        match store.end_dead_cleanups().await {
+            Ok(true) => {}
+            Ok(false) => {
+                next(Some(Instant::now() + Duration::from_secs(60 * 60)));
+            }
+            Err(error) => {
+                tracing::debug!(?error, "could not check what a cleanup left behind");
+            }
+        }
+    }
+
     async fn poll_coordination(&self) {
         let result = async {
-            let registrations = self.store()?.registrations().await?;
+            let store = self.store()?;
+            self.end_dead_cleanups(store).await;
+            let registrations = store.registrations().await?;
             Ok(BackupCoordination {
                 gc_blocks_transfers: registrations.gc.is_some(),
                 gc_unconfirmed_write: registrations.unconfirmed_gc,
@@ -762,6 +807,7 @@ impl BackupService {
                 RecoveryErrorClass::Backup
             });
         }
+        let (final_backups_waiting, final_backups_lost) = self.final_backups();
         let (coordination, coordination_error) = match &recovery.coordination {
             Some(Ok(coordination)) => (Some(coordination.clone()), None),
             Some(Err(error)) => (None, Some(*error)),
@@ -780,6 +826,8 @@ impl BackupService {
                     retention_days: days.get(),
                 }),
                 hosted: self.policy.hosted,
+                final_backups_waiting,
+                final_backups_lost,
             },
         )
     }
@@ -877,6 +925,7 @@ impl BackupService {
                 placement,
                 reuse_unchanged,
                 remember,
+                last,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
                     self.capture(
@@ -886,6 +935,7 @@ impl BackupService {
                         account,
                         placement,
                         CaptureOptions {
+                            last,
                             sandbox_type,
                             reuse_unchanged,
                             remember,
@@ -966,6 +1016,24 @@ impl BackupService {
         options: CaptureOptions,
     ) -> Result<Reply, BackupError> {
         self.store()?;
+        if options.last {
+            let manifest = Manifest {
+                version: 1,
+                id: Uuid::new_v4(),
+                account_id: account,
+                source,
+                sandbox_type: options.sandbox_type.clone(),
+                guest,
+                captured_at_ms: 0,
+                disk: pp_vmm::DiskLayout {
+                    bytes: 0,
+                    base_sha256: None,
+                },
+                chunks: Vec::new(),
+                uploaded_bytes: 0,
+            };
+            return self.capture_final(vmm, manifest, placement, &options);
+        }
         let (upload, reading) = {
             let mut access = self
                 .disk_access
@@ -1490,7 +1558,9 @@ impl BackupService {
                         .manifest_for_generation(previous.id, source, generation)
                         .await;
                     match current {
-                        Ok((current, _)) if current == previous => {
+                        Ok((current, _))
+                            if current == previous && !transfer.may_lose_blocks(&previous) =>
+                        {
                             transfer.verify_manifest_chunks(&previous).await
                         }
                         Ok(_) | Err(BackupError::Missing) => Ok(false),

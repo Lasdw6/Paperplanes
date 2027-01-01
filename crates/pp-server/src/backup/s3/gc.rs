@@ -27,7 +27,7 @@ mod sleep_copies;
 
 const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;
-const BATCH_OBJECTS: usize = 128;
+pub(super) const BATCH_OBJECTS: usize = 128;
 const DELETE_CONCURRENCY: usize = 8;
 const PROOF_FIELD: &str = "cleanup_retirement_proofs";
 const PROOF_LIMIT: usize = 8;
@@ -1292,7 +1292,7 @@ impl S3 {
         let mut policy_committed = false;
         let mut started_recorded = false;
         let mut started_before = false;
-        let mut refused_ms = None;
+        let mut ended_dead = false;
         let mut journal_committed = false;
         let mut blocked_since = None;
         let mut attempts = 0;
@@ -1313,6 +1313,19 @@ impl S3 {
                     }
                     Err(_) => break,
                 };
+            if !ended_dead && coordination.needs_proof_for_ms().is_some() {
+                ended_dead = true;
+                match timeout_at(total_deadline, self.end_dead_cleanups()).await {
+                    Ok(Ok(_)) => continue,
+                    _ => {
+                        result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        );
+                        return result;
+                    }
+                }
+            }
             if coordination.gc.is_some() {
                 let blocked = *blocked_since.get_or_insert_with(Instant::now);
                 let until = (blocked + timing.lock_limit).min(total_deadline);
@@ -1327,28 +1340,7 @@ impl S3 {
                 continue;
             }
             result.registrations = None;
-            if let Some(settled) = coordination
-                .settled_deletes_ms()
-                .filter(|_| refused_ms.is_none())
-            {
-                match timeout_at(total_deadline, self.refuses_deletes_signed_at(settled)).await {
-                    Ok(Ok(true)) => {
-                        tracing::info!("the deletes of an unfinished cleanup have expired");
-                        refused_ms = Some(settled);
-                    }
-                    Ok(Ok(false)) => tracing::error!(
-                        "the storage accepts old deletes, so those of an unfinished cleanup never expire"
-                    ),
-                    _ => {
-                        result.stop(
-                            CleanupStatus::StorageError,
-                            CleanupStopReason::StorageUnavailable,
-                        );
-                        return result;
-                    }
-                }
-            }
-            if coordination.unfinished_cleanups(refused_ms) >= MAX_LISTS {
+            if coordination.unfinished_cleanups() >= MAX_LISTS {
                 result.stop(
                     CleanupStatus::Blocked,
                     CleanupStopReason::TooManyUnfinishedCleanups,
@@ -1528,15 +1520,24 @@ impl S3 {
                     .map(|entry| entry.object.key.clone())
                     .collect(),
                 first: false,
-                refused_ms,
             };
-            let acquired = timeout_at(work_end, async {
-                // Nobody else can have started since, or the revision of the lock is new.
-                if !started_before {
-                    let marker = format!("{}{CLEANUP_STARTED}", self.prefix);
-                    started_before = self.cleanup_object_exists(&marker).await?;
-                    batch.first = !started_before;
+            // Nobody else can have started since, or the revision of the lock is new.
+            if !started_before {
+                let marker = format!("{}{CLEANUP_STARTED}", self.prefix);
+                match timeout_at(work_end, self.cleanup_object_exists(&marker)).await {
+                    Ok(Ok(exists)) => started_before = exists,
+                    _ => {
+                        result.stop(
+                            CleanupStatus::StorageError,
+                            CleanupStopReason::StorageUnavailable,
+                        );
+                        return result;
+                    }
                 }
+                batch.first = !started_before;
+            }
+            let acquired = timeout_at(
+                work_end,
                 self.acquire_with_deadline(
                     true,
                     None,
@@ -1544,9 +1545,8 @@ impl S3 {
                     certify,
                     Some(window),
                     Some(&batch),
-                )
-                .await
-            })
+                ),
+            )
             .await;
             let mut guard = match acquired {
                 Ok(Ok(guard)) => guard,
@@ -1964,7 +1964,7 @@ impl Coordination {
         // recorded and checked against the storage clock.
         let lease_clock = self.storage_now_ms.unwrap_or(now);
         Registrations {
-            unfinished_cleanups: self.unfinished_cleanups(None),
+            unfinished_cleanups: self.unfinished_cleanups(),
             deletes_settle_at_ms: self.deletes_settle_at_ms(),
             unconfirmed_gc: self
                 .gc
@@ -2120,7 +2120,7 @@ impl Guard<'_> {
         Ok(())
     }
 
-    async fn save_chunk_journal(
+    pub(super) async fn save_chunk_journal(
         &mut self,
         entries: &HashMap<CleanupObject, CleanupReason>,
     ) -> Result<(), BackupError> {
@@ -2130,9 +2130,10 @@ impl Guard<'_> {
         }
         let key = format!("{}{CHUNK_JOURNAL}", self.store.prefix);
         if entries.is_empty() {
+            let signature = self.signed_at_ms.map_or_else(single_attempt, signed_at);
             let result = self
                 .store
-                .conditional_delete(&key, etag.as_deref(), single_attempt())
+                .conditional_delete(&key, etag.as_deref(), signature)
                 .await;
             return self
                 .finish_mutation(result)?

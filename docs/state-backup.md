@@ -158,7 +158,7 @@ through completion and check the sandbox inventory if a response is lost.
 
 | Teardown | Final backup and disk behavior |
 | --- | --- |
-| Customer delete | The final backup is best effort. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
+| Customer delete | The delete does not wait for the upload. The server copies the disk first and keeps that copy until the backup is stored, also over a restart. It tries again after 1 to 10 minutes, or every hour while the backup waits for an unfinished cleanup. Backup health shows these as <code>final_backups_waiting</code>. If the disk cannot be copied, for example because the server has no room, the delete goes on without a backup. The list of backups then shows a failed one, and backup health counts it in <code>final_backups_lost</code> for seven days. If policy or a capture result is unavailable, the runtime warns and asks the node to delete. A capture that still reads the disk makes the node return a retryable error. For an expired sandbox, the runtime can wait up to 30 seconds for an existing upload. A staged upload can finish after deletion. The runtime checks object storage before trusting a completion reported by the node's local index. |
 | Hosted stop, lease or lifetime expiry | The node stops the VM on time. The runtime keeps undecided disks until the first sweep that can read backup policy. If stop backups are off at that sweep, nothing is owed. An already recorded final backup stays owed until upload is confirmed. A busy worker can be retried on the next sweep. A failed or unconfirmed attempt increases the retry delay up to five minutes. Success or a policy change resets the delay. |
 | Failed create | Cleans up the unpublished sandbox. No final backup is required. |
 | Drain and upgrade | Retains admission fences. During the cutover hold, an expired sleeper stays parked and automatic disk cleanup waits. The runtime records the undecided disk for the sweep after the hold. |
@@ -522,16 +522,26 @@ fails with <code>unfinished_cleanup</code> and is tried again on schedule. All
 other backups and every restore go on. Backup health shows the number of such
 cleanups as <code>unfinished_cleanups</code>.
 
-Every delete is signed with the time at which S3 answered just before the
-cleanup took its lock. S3 refuses a request that was signed more than 15
-minutes ago. The first cleanup after 24 hours checks this with a test delete for a
-name that does not exist, and removes the list. Backup health shows that time as
-<code>deletes_settle_at_ms</code>. Run <code>paperplanes backup-gc</code> then if you do not want
-to wait for the next scheduled cleanup. With eight lists, cleanup stops with
-<code>too_many_unfinished_cleanups</code> until the first of them can go.
+Nobody has to clear any of this by hand. Every delete is signed with the time at
+which S3 answered just before the cleanup took its lock, and S3 refuses a request that
+was signed more than 15 minutes ago. Every server checks this once a minute by reading
+<code>coordination.json</code> with the same old signing time. Only if S3 refuses that as
+too old does the server do the following:
+
+- It clears the registration of a cleanup that took its lock more than 30 minutes
+  ago. A cleanup never holds its lock for longer than 10 minutes, and one that was
+  paused can no longer delete anything.
+- It removes a list after 24 hours. Backup health shows that time as
+  <code>deletes_settle_at_ms</code>.
+
+If a cleanup stops in the middle, backups therefore wait for 30 minutes at most, and
+those that need one of its blocks for about a day. With eight lists, cleanup
+stops with <code>too_many_unfinished_cleanups</code> until the first of them can go.
 
 Amazon S3 documents the limit of 15 minutes. If another S3-compatible store accepts
-the test delete, the list stays and the cleanup log says so.
+old requests, the registration and the lists stay and the server log says so. The
+registration of an older version, which did not list its files, also stays. Clear
+such a registration as described above.
 
 Install the raw 32-byte Ed25519 public key in the root-owned regular file
 <code>/etc/paperplanes/backup-fence.pub</code> with no group or world write
@@ -568,14 +578,11 @@ For a terminated instance use <code>{"kind":"terminated"}</code>.
 Clearing is conditional on the current registration and removes only the
 named holder. If the registration belongs to a node process that is
 still running, restart that node first. Then use the exact local exit
-proof for the previous process, or a signed receipt if its boot ended. For entries without trustworthy ownership, stop all nodes
-and maintenance processes using the prefix. After observing them stopped,
-wait at least 15 minutes before removing the current
-<code>coordination.json</code> object with the maintenance credential.
-Keep <code>maintenance/cleanup-policy.json</code> and
-<code>maintenance/cleanup-started</code> in place. They preserve the
-approved retention policy and evidence of earlier cleanup when
-coordination is recovered. Restart the nodes after clearing the record.
+proof for the previous process, or a signed receipt if its boot ended.
+
+Do not delete <code>coordination.json</code>. It also holds the lists of files that
+unfinished cleanups may still delete. For an entry without trustworthy ownership,
+contact Paperplanes.
 
 GC removes current objects. On a versioned bucket, space is freed only
 when the bucket lifecycle policy expires the noncurrent versions.

@@ -1386,6 +1386,11 @@ impl Guard<'_> {
             "{}/{source}/{snapshot}",
             self.store.placement_key(PINS, placement)
         );
+        let manifest = self.store.manifest_key(snapshot, Some(source));
+        if self.pending_deletes.include(std::iter::once(manifest)) {
+            tracing::warn!(sandbox = %placement.sandbox_id, %snapshot,
+                "an unfinished cleanup wanted to delete the backup that this sandbox was restored from");
+        }
         // Repeating the same pin is harmless. Record the pin before releasing
         // the transfer so GC cannot delete the source between restore and pin.
         let result = self
@@ -1399,6 +1404,13 @@ impl Guard<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Whether a delete of an unfinished cleanup can still remove a block of this backup.
+    pub(super) fn may_lose_blocks(&self, manifest: &Manifest) -> bool {
+        let blocks = manifest.chunks.iter();
+        self.pending_deletes
+            .include(blocks.map(|chunk| self.store.chunk_key(&chunk.sha256)))
     }
 
     #[cfg(test)]
@@ -1422,9 +1434,7 @@ impl Guard<'_> {
         if json.len() > MANIFEST_LIMIT {
             return Err(BackupError::Limit);
         }
-        let blocks = manifest.chunks.iter();
-        let blocks = blocks.map(|chunk| self.store.chunk_key(&chunk.sha256));
-        if self.pending_deletes.include(blocks) {
+        if self.may_lose_blocks(manifest) {
             tracing::warn!(snapshot = %manifest.id, sandbox = %manifest.source.id,
                 "an unfinished cleanup may still delete a disk block of this backup; the backup has to wait");
             return Err(BackupError::UnfinishedCleanup);
@@ -2077,6 +2087,7 @@ pub(super) mod tests {
                     placement: None,
                     reuse_unchanged: true,
                     remember: false,
+                    last: false,
                 },
             )
         };

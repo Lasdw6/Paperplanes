@@ -102,6 +102,7 @@ impl BackupService {
         let id = snapshot.id;
         let ours = |job: &StateSnapshot| job.id == id;
         if self.jobs().iter().any(ours)
+            || self.keeps_final(id)
             || !fence::publication_writer_quiesced(
                 record.writer.boot,
                 record.writer.process.as_ref(),

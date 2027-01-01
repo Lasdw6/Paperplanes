@@ -1347,7 +1347,7 @@ components:
           - integer
           - 'null'
           format: int64
-          description: Unix milliseconds. The first cleanup after this time ends the wait.
+          description: Unix milliseconds. A server ends the wait soon after this time.
           minimum: 0
         gc_blocks_transfers:
           type: boolean
@@ -1393,6 +1393,18 @@ components:
             - type: 'null'
             - $ref: '#/components/schemas/BackupError'
               description: Error from the most recent probe, if it failed.
+          final_backups_lost:
+            type: integer
+            format: int32
+            description: Deleted sandboxes whose last backup could not be made, in the last seven days.
+            minimum: 0
+          final_backups_waiting:
+            type: integer
+            format: int32
+            description: |-
+              Deleted sandboxes whose last backup is not stored yet. The server keeps their disks
+              and tries again.
+            minimum: 0
           hosted:
             type: boolean
             description: Whether this node stores hosted snapshots.
