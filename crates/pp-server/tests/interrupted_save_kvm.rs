@@ -151,7 +151,7 @@ async fn die_in_a_save(directory: &Path) -> ! {
         }
     });
     let policy = serde_json::from_value(json!({
-        "enabled": true, "idle_seconds": 60, "max_sleep_seconds": 3600, "allow_background": true, "allow_connections": true
+        "enabled": true, "idle_seconds": 60, "max_sleep_seconds": 3600, "allow_background": false, "allow_connections": true
     }))
     .unwrap();
     let vmm = node.vmm.clone();
