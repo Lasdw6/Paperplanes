@@ -45,7 +45,9 @@
   Both are off by default. Backups of such a sandbox are made from its copy in the
   storage. The capacity report says how many there are in `power.in_storage`. Servers
   with a backup bucket list the feature `sandbox_sleep_storage`. After the switches are
-  turned off, the sandboxes that are still there wake as before.
+  turned off, the sandboxes that are still there wake as before. `paperplanes version
+  --sleep-storage` prints a number if `backup-gc` of that version can clean up such a
+  storage. An older version refuses the option and must not be used for it.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with

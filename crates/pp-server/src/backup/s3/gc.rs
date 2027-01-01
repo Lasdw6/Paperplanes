@@ -24,6 +24,7 @@ use tokio::{
 };
 
 mod sleep_copies;
+pub use sleep_copies::SLEEP_STORAGE_VERSION;
 
 const SELF_TEST_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 const INVENTORY_CONCURRENCY: usize = 16;

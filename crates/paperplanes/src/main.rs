@@ -257,6 +257,12 @@ enum Command {
         sleep_cutover: bool,
         #[arg(long)]
         sleep_recovery: bool,
+        /// Report what backup-gc of this build knows about sleeping sandboxes in the storage.
+        #[arg(
+            long,
+            conflicts_with_all = ["upgrade_compat", "retained_cutover_hold", "sleep_cutover", "sleep_recovery"]
+        )]
+        sleep_storage: bool,
     },
 }
 
@@ -746,7 +752,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             retained_cutover_hold,
             sleep_cutover,
             sleep_recovery,
+            sleep_storage,
         } => {
+            if sleep_storage {
+                println!("{}", pp_server::SLEEP_STORAGE_VERSION);
+                return Ok(());
+            }
             if sleep_recovery || sleep_cutover {
                 // Installed host executors expect a capability flag. The
                 // cutover reader checks each journal's checkpoint format.

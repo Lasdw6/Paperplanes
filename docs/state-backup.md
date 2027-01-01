@@ -514,6 +514,16 @@ this or the copies off, sandboxes that are already in the bucket still wake from
 no others are moved. Do not install an older version while sandboxes are in the bucket: it does
 not know that their files on the server are out of date or removed.
 
+An older cleanup could remove disk blocks that only sleeping sandboxes need. Before you
+turn on the copies, ask the program that runs <code>backup-gc</code> what it knows:
+
+~~~sh
+paperplanes version --sleep-storage
+~~~
+
+It must print <code>1</code> or a higher number. A version that refuses the option is too
+old and must not clean up this bucket.
+
 Use an S3-compatible endpoint that implements conditional PUT and DELETE
 atomically. Keep current-key object lifecycle rules disabled and upgrade
 every server and maintenance binary sharing the bucket before applying

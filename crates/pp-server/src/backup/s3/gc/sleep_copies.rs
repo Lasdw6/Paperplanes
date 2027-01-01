@@ -9,6 +9,15 @@ use crate::backup::sleep_copy::{
 };
 use std::collections::BTreeMap;
 
+/// What this cleaner knows about sleeping sandboxes in the storage. A manager asks for it
+/// before a server may send its first one there, because an older cleaner could remove disk
+/// blocks that only they need. Raise it with every change after which an older cleaner must
+/// not touch the storage any more.
+///
+/// 1: copies, releases and claims, the locks of stopped cleaners, and expiry marks of
+/// servers without backups.
+pub const SLEEP_STORAGE_VERSION: u32 = 1;
+
 pub(super) struct SleepCopy {
     folder: CopyFolder,
     files: BTreeMap<CopyFile, CleanupObject>,

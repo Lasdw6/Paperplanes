@@ -2449,6 +2449,7 @@ impl Drop for DiskPriority {
 
 pub use s3::gc::{
     CleanupPolicy, CleanupPreview, CleanupResult, CleanupStatus, CleanupStopReason, CleanupTiming,
+    SLEEP_STORAGE_VERSION,
 };
 
 pub async fn preview_backup_garbage(policy: CleanupPolicy) -> Result<CleanupPreview, BackupError> {
