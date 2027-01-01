@@ -196,13 +196,13 @@ fn placement_deletes_a_sleeping_second_generation() {
     let config = vmm.machine(id).unwrap().record.config.clone();
     vmm.retire(id).unwrap();
     start_retained(&vmm, id, &config, order(&vmm, id, 2));
-    let mut slept = vmm.sleep(id, sleep_policy());
+    let mut slept = vmm.sleep(id, background_sleep_policy());
     for _ in 0..20 {
         if slept.is_ok() {
             break;
         }
         thread::sleep(Duration::from_millis(500));
-        slept = vmm.sleep(id, sleep_policy());
+        slept = vmm.sleep(id, background_sleep_policy());
     }
     slept.unwrap();
     // NodeRequest::DeletePlacement runs exactly fence_placement, then delete.
@@ -224,12 +224,12 @@ fn placement_retires_through_sleep_transitions() {
         setup_sleep_guest(&vmm, id);
         vmm.install_hosted_lease(id, 180, 240).unwrap();
         if state == pp_api::power::SleepState::Waking {
-            sleep_when_ready(&vmm, id, sleep_policy());
+            sleep_when_ready(&vmm, id, background_sleep_policy());
         }
         thread::scope(|scope| {
             let transition = scope.spawn(|| {
                 if state == pp_api::power::SleepState::Sleeping {
-                    vmm.sleep(id, sleep_policy())
+                    vmm.sleep(id, background_sleep_policy())
                 } else {
                     vmm.wake(id, false).map(|_| ())
                 }
