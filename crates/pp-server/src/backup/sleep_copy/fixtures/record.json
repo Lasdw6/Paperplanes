@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "copy": "0b9f7f6e-aaaa-4bbb-8ccc-ddddeeeeffff",
+  "generation": 3,
+  "host_id": "host-1",
+  "boot": 2,
+  "parked_at_ms": 1767225600000,
+  "disk": {
+    "version": 1,
+    "id": "9a1b2c3d-1234-4abc-8def-0123456789ab",
+    "account_id": "123456789012",
+    "source": {
+      "id": "5d3c8f0a-1111-4222-8333-444455556666",
+      "profile_id": "agent",
+      "template_id": "agent",
+      "node_id": "node-1",
+      "state": "running",
+      "labels": {},
+      "created_at_ms": 1767000000000
+    },
+    "sandbox_type": {
+      "id": "agent",
+      "revision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "guest": {
+      "image_ref": "ubuntu-24.04",
+      "kernel_ref": "vmlinux-6.1",
+      "kernel_args": [
+        "console=ttyS0"
+      ]
+    },
+    "captured_at_ms": 1767225660000,
+    "disk": {
+      "bytes": 4294967296,
+      "base_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "chunks": [
+      {
+        "index": 0,
+        "sha256": "c756100d738b97b9535069044e02c5a92cb0f62c4aecd7a92016feb1192d2f6f"
+      },
+      {
+        "index": 5,
+        "sha256": "ec8968487f0bab0495975a927c3aedef0dbed10010ec9a55723d4a8c835446c5"
+      }
+    ],
+    "uploaded_bytes": 8388608
+  },
+  "memory": {
+    "bytes": 10485760,
+    "encoding": "zstd",
+    "packs": [
+      {
+        "bytes": 1827,
+        "sha256": "e2e60e792300a032bd47fa253f3ae8407d52dd1852a1c6a2a30ceff8b2ca21d5"
+      }
+    ],
+    "pieces": [
+      {
+        "index": 0,
+        "pack": 0,
+        "offset": 0,
+        "bytes": 412,
+        "sha256": "1c21f19d9ec938455d092136dd7f9fb0e3389376f1e265a1b56ea9d6d61a7bd7"
+      },
+      {
+        "index": 2,
+        "pack": 0,
+        "offset": 412,
+        "bytes": 1415,
+        "sha256": "815fbca794278730c3550d2b86c7f7fd5334415ba6d33abe6ae850cef70e3c8a"
+      }
+    ],
+    "state": {
+      "bytes": 20,
+      "sha256": "ace54553c74fb04970ec879a0f04b3e255d10b64a3d88406a57cc5bbbf40b3aa"
+    },
+    "needs": {
+      "firecracker_version": "1.14.1",
+      "firecracker_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "snapshot_format": "8.0.0",
+      "checkpoint_format": 2,
+      "guest_kernel_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "guest_protocol": 4,
+      "cpu_model": "Example CPU",
+      "cpu_signature": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "host_kernel": "6.8.0-1021-aws"
+    }
+  }
+}

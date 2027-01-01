@@ -33,6 +33,7 @@ mod publication_history;
 mod retention;
 use publication_history::InventoryChange;
 mod self_test;
+mod sleep;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const PUBLICATION_GRACE: Duration = OP_TIMEOUT;

@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "copy": "0b9f7f6e-aaaa-4bbb-8ccc-ddddeeeeffff",
+  "generation": 3,
+  "host_id": "host-1",
+  "boot": 2,
+  "parked_at_ms": 1767225600000,
+  "disk": {
+    "version": 1,
+    "id": "9a1b2c3d-1234-4abc-8def-0123456789ab",
+    "account_id": "123456789012",
+    "source": {
+      "id": "5d3c8f0a-1111-4222-8333-444455556666",
+      "profile_id": "agent",
+      "template_id": "agent",
+      "node_id": "node-1",
+      "state": "running",
+      "labels": {},
+      "created_at_ms": 1767000000000
+    },
+    "sandbox_type": {
+      "id": "agent",
+      "revision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "guest": {
+      "image_ref": "ubuntu-24.04",
+      "kernel_ref": "vmlinux-6.1",
+      "kernel_args": [
+        "console=ttyS0"
+      ]
+    },
+    "captured_at_ms": 1767225660000,
+    "disk": {
+      "bytes": 4294967296,
+      "base_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "chunks": [
+      {
+        "index": 0,
+        "sha256": "c756100d738b97b9535069044e02c5a92cb0f62c4aecd7a92016feb1192d2f6f"
+      },
+      {
+        "index": 5,
+        "sha256": "ec8968487f0bab0495975a927c3aedef0dbed10010ec9a55723d4a8c835446c5"
+      }
+    ],
+    "uploaded_bytes": 8388608
+  }
+}
