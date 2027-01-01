@@ -635,6 +635,25 @@ async fn files_stay_here_while_any_part_in_s3_is_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a reflink XFS mount at PP_BACKUP_TEST_XFS_DIR"]
+async fn a_disk_kept_for_the_next_backup_goes_with_the_files() {
+    let server = left_with_files(Sleep::new()).await;
+    let keep = || {
+        let mut backup = crate::backup::tests::manifest();
+        backup.source = server.source.clone();
+        let directory = std::env::var_os("PP_BACKUP_TEST_XFS_DIR").unwrap();
+        let disk = tempfile::tempfile_in(directory).unwrap();
+        server.service.bases().retain(disk, backup, Instant::now());
+    };
+    keep();
+    assert!(server.service.bases().take(server.source.id).is_some());
+    keep();
+    server.ask_to_leave().await;
+    assert_eq!(server.vmm.sleep.stage(), Some(Removed));
+    assert!(server.service.bases().take(server.source.id).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_stay_here_while_s3_does_not_answer() {
     let server = left_with_files(Sleep::new()).await;
     for request in [("GET", "/record.json"), ("HEAD", "chunks/")] {

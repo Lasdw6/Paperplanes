@@ -310,22 +310,24 @@ fn memory_that_this_server_cannot_use_is_not_downloaded() {
 
 #[test]
 fn a_sandbox_still_comes_back_after_its_memory_has_expired() {
-    let mut sleeper = sent_away(SLEEP_CHECKPOINT_FORMAT);
-    sleeper.journal = journal(&sleeper);
-    sleeper.journal.asleep_until_ms = 1;
-    sleeper.save();
-    // The server looks for expired memory all the time.
-    for _ in 0..2 {
-        sleeper.node.expire_sleep(&sleeper.vm).unwrap();
+    for prepare in [sent_away, removed] {
+        let mut sleeper = prepare(SLEEP_CHECKPOINT_FORMAT);
+        sleeper.journal = journal(&sleeper);
+        sleeper.journal.asleep_until_ms = 1;
+        sleeper.save();
+        // The server looks for expired memory all the time.
+        for _ in 0..2 {
+            sleeper.node.expire_sleep(&sleeper.vm).unwrap();
+        }
+        assert_eq!(journal(&sleeper).phase, Phase::Asleep);
+        let arriving = open(&sleeper).unwrap();
+        assert_eq!(arriving.memory_bytes(), None);
+        download(&*arriving);
+        arriving.finish(None).unwrap();
+        drop(arriving);
+        assert!(journal(&sleeper).disk_only() && journal(&sleeper).away.is_none());
+        assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));
     }
-    assert_eq!(journal(&sleeper).phase, Phase::Asleep);
-    let arriving = open(&sleeper).unwrap();
-    assert_eq!(arriving.memory_bytes(), None);
-    download(&*arriving);
-    arriving.finish(None).unwrap();
-    drop(arriving);
-    assert!(journal(&sleeper).disk_only() && journal(&sleeper).away.is_none());
-    assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));
 }
 
 #[test]

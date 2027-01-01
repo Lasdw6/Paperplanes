@@ -153,7 +153,10 @@ impl BackupService {
         if let Err(error) = vmm.remove_left_files(sandbox, away.copy) {
             // A wake or a delete came first.
             tracing::debug!(%sandbox, %error, "the files of a sandbox that left stay for now");
+            return Ok(());
         }
+        // A disk that is kept to compare the next backup with would hold the same blocks.
+        drop(self.bases().take(sandbox));
         Ok(())
     }
 
