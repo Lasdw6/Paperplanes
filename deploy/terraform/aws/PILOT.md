@@ -113,8 +113,9 @@ rejects a stale saved plan under the state lock. Review any changed plan
 before applying it.
 
 The versioned `handoff` output reports the host and network IDs, data origin,
-certificate provisioning state, release pins, SSM transport, and the
-profile/build references. Pilot resumes installation using the fixed
+certificate provisioning state, SSM transport, and profile/build references.
+The `requested_releases` pins apply to new servers. Check a running server for
+its installed versions. Pilot resumes installation using the fixed
 `paperplanes-enroll` entrypoint and the independently verified hosted trust
 digest. Keep the Pilot bundle, trust file and private TLS material out of
 Terraform. Use the [enrollment procedure](../../../docs/aws-hosted.md#4-enroll-in-the-console)

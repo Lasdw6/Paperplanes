@@ -62,6 +62,10 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
+  because its setup script or a setting for the first boot has changed. Those changes reach
+  new servers only. Changing manual sandbox internet or moving to or from the
+  managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
 
 ## v0.1.0-alpha.28
 

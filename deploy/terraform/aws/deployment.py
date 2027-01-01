@@ -27,6 +27,7 @@ NO_BASE_CHARGE = {
     "aws_network_interface", "aws_route53_record", "aws_route_table", "aws_route_table_association",
     "aws_security_group", "aws_subnet", "aws_vpc",
     "aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule",
+    "terraform_data",
 }
 PRICES = json.loads(Path(__file__).with_name("prices.json").read_text(), parse_float=Decimal)
 
@@ -304,7 +305,7 @@ def summary(args):
         report["delete_targets"] = [
             {"address": row["address"], "id": row["change"]["before"]["id"]}
             for row in plan.get("resource_changes", [])
-            if row["mode"] == "managed" and "delete" in row["change"]["actions"]
+            if row["mode"] == "managed" and row["type"] != "terraform_data" and "delete" in row["change"]["actions"]
         ]
     print(json.dumps(report, indent=2))
 
@@ -383,6 +384,7 @@ EC2_INVENTORY = {
     "aws_key_pair": ("describe-key-pairs", "KeyPairs", "KeyPairId", "key-pair-id"),
 }
 NON_OBJECT_RESOURCES = {
+    "terraform_data",
     "aws_acm_certificate_validation", "aws_iam_role_policy",
     "aws_lb_listener_certificate", "aws_lb_target_group_attachment", "aws_route53_record",
 }
