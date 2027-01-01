@@ -416,7 +416,7 @@ to remove it:
 | Copy | Cleanup |
 | --- | --- |
 | The sandbox ran again, or has a finished copy of a later sleep | Removed at the next run |
-| <code>released.json</code> without <code>claim.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
+| <code>released.json</code> without both <code>claim.json</code> and <code>used.json</code> | Kept, whatever the other files say, until the sandbox is deleted or expires |
 | The sandbox was deleted | Removed at the next run |
 | The sandbox expired | Memory is removed at the next run, the record after the retention period |
 | No <code>record.json</code>, and nothing was added for 24 hours | Removed. A server gives up a copy after six hours and starts a new one |

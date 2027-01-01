@@ -180,7 +180,9 @@ async fn every_delete_is_signed_with_the_time_of_the_lock_on_the_clock_of_s3() {
     let store = fixture.store.clone();
     let cleanup =
         tokio::spawn(async move { store.apply_gc(NOW, preview, CleanupTiming::default()).await });
-    held.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), held.notified())
+        .await
+        .unwrap();
     // The clock of this computer is years ahead of the bucket, which does not matter.
     let started = millis(fixture.state.lock().unwrap().storage_date);
     let listed = fixture.coordination().await.deletes().unwrap();
