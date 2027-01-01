@@ -100,6 +100,10 @@
   because its setup script or a setting for the first boot has changed. Those changes reach
   new servers only. Changing manual sandbox internet or moving to or from the
   managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
+- Sandboxes run on Firecracker 1.19.0. AMX is available again on Intel processors
+  that have it, and keeps its data after a prepared start, a wake and a restore.
+  Guest clocks no longer jump or run backwards after a wake.
+- Install fresh; servers with Firecracker 1.14.1 are not upgraded.
 
 ## v0.1.0-alpha.28
 
