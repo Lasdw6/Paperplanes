@@ -69,12 +69,8 @@ impl BackupService {
             generation: away.generation,
             copy: away.copy,
         };
-        let (store, handle) = (self.store()?, Handle::current());
-        if handle.block_on(store.sleep_record_digest(&folder))? != away.record_sha256 {
-            return Err(BackupError::Corrupt);
-        }
-        let record = handle.block_on(store.sleep_record(&folder))?;
-        record.ok_or(BackupError::Missing)
+        let store = self.store()?;
+        Handle::current().block_on(store.released_record(&folder, &away.record_sha256))
     }
 }
 
