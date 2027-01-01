@@ -36,8 +36,6 @@ pub(crate) struct CopySleep {
 pub(crate) enum SleepCopied {
     /// S3 has a complete copy of this sleep.
     Done,
-    /// Only S3 has this sleep, and it takes no room on this server.
-    InStorage,
     /// The copy is being made or checked. Ask again later.
     Started,
     /// The sandbox does not sleep this sleep now, or this server could not wake it.
@@ -50,9 +48,6 @@ impl BackupService {
         vmm: &Arc<dyn Vmm>,
         request: CopySleep,
     ) -> Result<SleepCopied, BackupError> {
-        if !self.policy.sleep_copies {
-            return Err(BackupError::Disabled);
-        }
         self.check_account(Some(&request.account))?;
         let Ok(permit) = Arc::clone(&self.sleep_copy).try_acquire_owned() else {
             return Err(BackupError::Busy);
@@ -60,18 +55,10 @@ impl BackupService {
         let id = request.sandbox.id;
         match vmm.sleep_away(id) {
             Ok(None) => {}
+            Ok(Some(away)) if away.stage == AwayStage::Removed => return Ok(SleepCopied::Done),
+            // Whatever the switches say now, what began is finished. Otherwise the sandbox
+            // has its room here and a copy that no cleanup removes for as long as it sleeps.
             Ok(Some(away)) => {
-                if away.stage == AwayStage::Removed {
-                    // A wake that is downloading now has taken the room again.
-                    return Ok(if self.is_returning(id) {
-                        SleepCopied::NotNow
-                    } else {
-                        SleepCopied::InStorage
-                    });
-                }
-                if !self.policy.sleep_release {
-                    return Ok(SleepCopied::Done);
-                }
                 return Ok(
                     self.release_in_background(vmm, id, permit, move |service, vmm| {
                         service.finish_leaving(vmm, id, &away)
@@ -79,6 +66,9 @@ impl BackupService {
                 );
             }
             Err(_) => return Ok(SleepCopied::NotNow),
+        }
+        if !self.policy.sleep_copies {
+            return Err(BackupError::Disabled);
         }
         if vmm
             .check_placement_capture(id, request.placement.generation.get())

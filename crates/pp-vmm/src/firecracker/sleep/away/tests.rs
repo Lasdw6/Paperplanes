@@ -42,7 +42,7 @@ fn hosted(format: u32) -> Sleeper {
     });
     write_json(&sleeper.vm.directory.join("retain.json"), &record).unwrap();
     fs::write(disk(&sleeper), LOCAL).unwrap();
-    sleeper.vm.reserve_files(&sleeper.journal);
+    sleeper.vm.follow(&sleeper.journal).unwrap();
     sleeper
 }
 
@@ -437,26 +437,45 @@ fn an_abandoned_download_leaves_nothing_behind() {
     assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
 }
 
-#[test]
-fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
-    const CASE: &str =
-        "firecracker::sleep::away::tests::a_crash_before_the_last_step_leaves_the_sandbox_away";
+/// What a server finds that stopped at `point` while it finished a download.
+fn crashed(case: &str, point: &str, state: Option<&[u8]>) -> Sleeper {
     if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
         let sleeper = sent_away(SLEEP_CHECKPOINT_FORMAT);
         let arriving = open(&sleeper).unwrap();
         download(&*arriving);
-        let _ = arriving.finish(Some(STATE));
+        let _ = arriving.finish(state);
         panic!("fault was not reached");
     }
     let directory = disk_dir();
+    let case = format!("firecracker::sleep::away::tests::{case}");
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", CASE, "--nocapture"])
-        .env("PP_SLEEP_TEST_FAULT", "arrived_files")
+        .args(["--exact", &case, "--nocapture"])
+        .env("PP_SLEEP_TEST_FAULT", point)
         .env("PP_BACKUP_TEST_XFS_DIR", directory.path())
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(72));
-    let sleeper = Sleeper::reopen(directory);
+    Sleeper::reopen(directory)
+}
+
+/// From the journal entry on, the sandbox can wake and sleep again. So useless memory must be
+/// gone by then, or its removal could hit the memory of the next sleep.
+#[test]
+fn useless_memory_is_gone_before_the_sandbox_counts_as_back() {
+    let case = "useless_memory_is_gone_before_the_sandbox_counts_as_back";
+    let sleeper = crashed(case, "arrived_saved", None);
+    let journal = journal(&sleeper);
+    assert!(journal.disk_only() && journal.away.is_none());
+    assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));
+    for name in [SLEEP_MEMORY, SLEEP_VMSTATE] {
+        assert!(!sleeper.vm.root().join(name).exists());
+    }
+}
+
+#[test]
+fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
+    let case = "a_crash_before_the_last_step_leaves_the_sandbox_away";
+    let sleeper = crashed(case, "arrived_files", Some(STATE));
     let id = sleeper.vm.record.id;
     // The files are complete, but that is not written down.
     assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));
@@ -637,4 +656,92 @@ fn a_crash_while_files_are_removed_loses_no_room_and_no_sandbox() {
         assert_returned(&sleeper);
         assert_eq!(room(&sleeper.vm), counted);
     }
+}
+
+#[test]
+fn the_inventory_says_where_the_files_are() {
+    let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
+    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    sleeper.vm.set_sleep_state(Some(SleepState::Asleep));
+    let stage = || {
+        let inventory = node.power_inventory().unwrap();
+        assert!(inventory.sleeping.contains_key(&id));
+        inventory.away.get(&id).copied()
+    };
+    assert_eq!(stage(), None);
+    let away = away(&sleeper);
+    node.leave(id, PARKED, &away).unwrap();
+    assert_eq!(stage(), Some(AwayStage::Leaving));
+    node.confirm_left(id, away.copy).unwrap();
+    assert_eq!(stage(), Some(AwayStage::Away));
+    node.remove_left(id, away.copy).unwrap();
+    assert_eq!(stage(), Some(AwayStage::Removed));
+    let arriving = open(&sleeper).unwrap();
+    download(&*arriving);
+    assert_eq!(stage(), Some(AwayStage::Removed));
+    arriving.finish(Some(STATE)).unwrap();
+    assert_eq!(stage(), None);
+}
+
+/// The last backup needs only the disk.
+#[test]
+#[ignore = "requires a reflink XFS mount at PP_BACKUP_TEST_XFS_DIR"]
+fn the_disk_can_be_read_without_a_readable_journal() {
+    for ended in [false, true] {
+        let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
+        let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+        let bytes = u64::from(sleeper.vm.record.config.resources.disk_mb.get()) * MIB;
+        let file = File::options().write(true).open(disk(&sleeper)).unwrap();
+        file.set_len(bytes).unwrap();
+        fs::create_dir_all(&node.snapshots).unwrap();
+        write_json(
+            &sleeper.vm.directory.join("vm.json"),
+            &serde_json::to_value(&sleeper.vm.record).unwrap(),
+        )
+        .unwrap();
+        fs::write(sleeper.vm.directory.join(JOURNAL), b"{").unwrap();
+        if ended {
+            fs::create_dir_all(&node.retained_dir).unwrap();
+            let retained = node.retained_dir.join(id.to_string());
+            fs::rename(&sleeper.vm.directory, retained).unwrap();
+            node.machines().unwrap().remove(&id);
+        }
+        assert!(node.away(id).is_err(), "{ended}");
+        let (copy, layout, _) = node.capture_backup_disk(id).unwrap();
+        assert_eq!(layout.bytes, bytes);
+        let mut start = [0; LOCAL.len()];
+        copy.file.as_file().read_exact_at(&mut start, 0).unwrap();
+        assert_eq!(start, LOCAL);
+    }
+}
+
+/// A spare that waits for the next create.
+fn idle_spare(sleeper: &Sleeper, mib: u64) -> Uuid {
+    let directory = sleeper.node.instances().join("spare");
+    fs::create_dir_all(directory.join("root")).unwrap();
+    let process = crate::firecracker::Process::new(Command::new("true").spawn().unwrap()).unwrap();
+    let mut spare = crate::firecracker::tests::test_machine_with_process(&directory, process);
+    spare.internal.store(true, Ordering::Release);
+    spare.idle_warm.store(true, Ordering::Release);
+    spare.warm_profile = Some("agent".into());
+    spare.record.config.resources.disk_mb = u32::try_from(mib).unwrap().try_into().unwrap();
+    spare.reserved_disk_mib.store(mib, Ordering::Release);
+    let id = spare.record.id;
+    sleeper.node.machines().unwrap().insert(id, Arc::new(spare));
+    id
+}
+
+#[test]
+fn a_spare_gives_its_room_to_a_sandbox_that_comes_back() {
+    let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
+    let node = &sleeper.node;
+    let budget = crate::firecracker::disk_budget_mib(&node.jails, node.limits.disk_reserve_mib);
+    // It took the room that the sleeper gave back, and all other room.
+    let spare = idle_spare(&sleeper, budget.unwrap().0);
+    let arriving = open(&sleeper).unwrap();
+    assert!(!node.machines().unwrap().contains_key(&spare));
+    download(&*arriving);
+    arriving.finish(Some(STATE)).unwrap();
+    drop(arriving);
+    assert_returned(&sleeper);
 }

@@ -29,8 +29,12 @@ pub(in crate::backup) struct Sleep {
     /// The file for which the disk has no room in the middle of a download.
     pub(in crate::backup) no_room_for: Mutex<Option<&'static str>>,
     unfinished: std::sync::atomic::AtomicUsize,
+    /// A way back waits until the node looks where the files are, and ends before it answers.
+    pub(in crate::backup) returns_during_a_look: AtomicBool,
     /// Its files cannot be removed right now.
     pub(in crate::backup) keeps_files: AtomicBool,
+    /// Its files leave right before its disk is read.
+    pub(in crate::backup) leaves_during_capture: AtomicBool,
     /// As in the journal.
     away: Mutex<Option<SleepAway>>,
     arrived: Mutex<Option<Arrived>>,
@@ -94,7 +98,9 @@ impl Sleep {
             full: AtomicBool::new(false),
             no_room_for: Mutex::default(),
             unfinished: std::sync::atomic::AtomicUsize::new(0),
+            returns_during_a_look: AtomicBool::new(false),
             keeps_files: AtomicBool::new(false),
+            leaves_during_capture: AtomicBool::new(false),
             away: Mutex::default(),
             arrived: Mutex::default(),
             damaged: AtomicBool::new(false),
@@ -223,6 +229,9 @@ impl SleepReturn for Return {
         Ok(())
     }
     fn finish(&self, state: Option<&[u8]>) -> Result<(), VmmError> {
+        while self.sleep.returns_during_a_look.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let left = &self.sleep.unfinished;
         if left
             .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
@@ -347,8 +356,33 @@ impl Vmm for Sleeper {
         entry.stage = AwayStage::Removed;
         Ok(())
     }
+    fn capture_disk(&self, _: Uuid) -> Result<(pp_vmm::BackupDisk, DiskLayout, u64), VmmError> {
+        if self.sleep.leaves_during_capture.load(Ordering::Acquire) {
+            self.sleep.away.lock().unwrap().as_mut().unwrap().stage = AwayStage::Away;
+        }
+        Err(VmmError::Driver("No such file or directory".into()))
+    }
     fn sleep_away(&self, _: Uuid) -> Result<Option<SleepAway>, VmmError> {
         Ok(self.sleep.away())
+    }
+    fn power_inventory(&self) -> Result<pp_vmm::PowerInventory, VmmError> {
+        let stage = self.sleep.stage();
+        let looked = &self.sleep.returns_during_a_look;
+        if looked.swap(false, Ordering::AcqRel) {
+            while self.sleep.away().is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Time to end completely, if nothing holds it back.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(pp_vmm::PowerInventory {
+            awake: Vec::new(),
+            sleeping: [(self.sandbox, pp_api::power::SleepState::Asleep)].into(),
+            away: stage
+                .map(|stage| (self.sandbox, stage))
+                .into_iter()
+                .collect(),
+        })
     }
     fn open_sleep_return(&self, _: Uuid) -> Result<Option<Box<dyn SleepReturn>>, VmmError> {
         let Some(away) = self.sleep.away() else {

@@ -137,13 +137,7 @@ pub struct PowerCapacity {
     pub asleep: usize,
     pub wake_reserve: usize,
     /// How many of `asleep` are only in the backup storage and take no disk space here.
-    /// Left out if there are none.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub in_storage: usize,
-}
-
-fn is_zero(count: &usize) -> bool {
-    *count == 0
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ToSchema)]

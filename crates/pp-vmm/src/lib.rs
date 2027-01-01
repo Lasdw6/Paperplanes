@@ -577,6 +577,8 @@ pub type GuestFuture<'a> = std::pin::Pin<
 pub struct PowerInventory {
     pub awake: Vec<Uuid>,
     pub sleeping: BTreeMap<Uuid, pp_api::power::SleepState>,
+    /// Those of `sleeping` whose files here do not count any more, or are gone.
+    pub away: BTreeMap<Uuid, AwayStage>,
 }
 
 /// Per-sandbox memory commitment, including the monitor and drive cache.
@@ -706,6 +708,7 @@ pub trait Vmm: Send + Sync {
         Ok(PowerInventory {
             awake: self.inventory()?,
             sleeping: BTreeMap::new(),
+            away: BTreeMap::new(),
         })
     }
     /// Takes a snapshot while the VM is paused.

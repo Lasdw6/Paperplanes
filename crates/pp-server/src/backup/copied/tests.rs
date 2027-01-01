@@ -125,6 +125,29 @@ async fn a_sandbox_in_the_storage_is_backed_up_from_there() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_backup_has_the_blocks_of_the_record_that_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = away(dir.path()).await;
+    let record = server
+        .folder(server.vmm.sleep.away().unwrap().copy)
+        .key(CopyFile::Record);
+    let mut other: serde_json::Value = serde_json::from_slice(&server.object(&record)).unwrap();
+    // Valid too, but without one block of the disk.
+    other["disk"]["chunks"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let other = serde_json::to_vec(&other).unwrap();
+    server.bucket.lock().unwrap().changes_after_get = Some((format!("test/{record}"), other));
+    let backup = capture(&server, SandboxState::Running, false).await;
+    assert_eq!(ended(&server, backup).await.status, BackupStatus::Complete);
+    // This also checks that it has all blocks.
+    assert_eq!(backups(&server).await.len(), 1);
+    assert!(server.bucket.lock().unwrap().changes_after_get.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_later_sleep_gets_a_backup_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let server = away(dir.path()).await;
@@ -164,6 +187,21 @@ async fn until_it_has_left_its_own_files_are_backed_up() {
     let reply = capture(&server, SandboxState::Running, false).await;
     assert!(matches!(reply, Reply::Error(BackupError::Capture)));
     assert!(backups(&server).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_that_leaves_during_its_last_backup_is_backed_up_from_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = away(dir.path()).await;
+    let mut leaving = server.vmm.sleep.away().unwrap();
+    leaving.stage = AwayStage::Leaving;
+    server.vmm.sleep.set_away(leaving);
+    let sleep = &server.vmm.sleep;
+    sleep.leaves_during_capture.store(true, Ordering::Release);
+    let last = capture(&server, SandboxState::Running, true).await;
+    assert_eq!(ended(&server, last).await.status, BackupStatus::Complete);
+    assert_eq!(backups(&server).await.len(), 1);
+    assert_eq!(server.service.status(false).1.final_backups_lost, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
