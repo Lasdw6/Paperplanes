@@ -27,8 +27,8 @@
   is still busy, it answers `lifecycle_busy` with `Retry-After`.
 - The list of supported features depends only on the server's version and
   configuration. Before, a server with sleep off listed sleep for as long as one
-  sandbox was asleep. Now `sandbox_sleep_wake` is always listed: sleeping sandboxes
-  stay visible and can wake, also with sleep off. The new `sandbox_sleep_enabled` says
+  sandbox was asleep. Now every server with a node lists `sandbox_sleep_wake`: sleeping
+  sandboxes stay visible and can wake, also with sleep off. The new `sandbox_sleep_enabled` says
   whether sleep is on. With sleep off, a hosted sleep order is refused with 409
   `sleep_unavailable`.
 - Sleep can be turned on when a server is installed: `install.sh --sleep-enabled`, or

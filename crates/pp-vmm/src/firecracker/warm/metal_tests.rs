@@ -2078,6 +2078,33 @@ fn sleep_image_refuses_zero_data_written_into_a_hole() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_sleeper_survives_a_restart_with_sleep_off() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    sleep_when_ready(&vmm, id, sleep_policy());
+    drop(vmm);
+
+    let mut vmm = fixture.open();
+    Arc::get_mut(&mut vmm).unwrap().set_sleep_options(false, 1);
+    // The server asks this before it offers a request the way to wake a sandbox.
+    assert!(vmm.sleep_available());
+    let asleep = pp_api::power::SleepState::Asleep;
+    assert_eq!(vmm.sandbox_power(id).unwrap().power, asleep);
+    assert_eq!(vmm.power_inventory().unwrap().sleeping[&id], asleep);
+    assert!(vmm.wake(id, false).unwrap());
+    assert_eq!(
+        exec(&vmm, id, "cat /dev/shm/sleep-marker").trim(),
+        "present"
+    );
+    assert!(!vmm.sleep_available());
+    assert!(vmm.sleep(id, sleep_policy()).is_err());
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_preserves_memory_identity_and_disk() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);

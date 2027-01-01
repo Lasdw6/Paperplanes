@@ -515,9 +515,10 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
     use std::sync::atomic::Ordering;
 
     let list = json!({"account_id": "acct", "host_id": "host", "limit": 10});
-    for (support, on) in [
-        (FixtureSleepSupport::Off, false),
-        (FixtureSleepSupport::Enabled, true),
+    for (support, on, through_its_address) in [
+        (FixtureSleepSupport::Off, false, false),
+        (FixtureSleepSupport::Off, false, true),
+        (FixtureSleepSupport::Enabled, true, false),
     ] {
         let client =
             Client::with_runtime(IdleTestRuntime::with_support(None, false, support).await).await;
@@ -531,6 +532,9 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
             .await
             .unwrap()
             .unwrap();
+        // The server may still remember the node's answer from before that, for two seconds.
+        // A real server with sleep off has known its sleeping sandboxes since it started.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
 
         let features = ask(&client.host, "features").await;
         let listed = features["capabilities"].as_array().unwrap();
@@ -548,9 +552,13 @@ async fn with_sleep_off_a_sleeping_sandbox_stays_visible_and_can_wake() {
         let (_, before) = manage(&client.host, "list?power=1", list.clone()).await;
         assert_eq!(before["items"][0]["power"], "asleep", "{before}");
 
-        let order = json!({"target": client.target, "allow_memory_loss": false});
-        let (status, woken) = manage(&client.host, "wake", order).await;
-        assert_eq!(status, StatusCode::OK, "{woken}");
+        if through_its_address {
+            check_wake(&client.send("wake").await.unwrap(), 1, false, false);
+        } else {
+            let order = json!({"target": client.target, "allow_memory_loss": false});
+            let (status, woken) = manage(&client.host, "wake", order).await;
+            assert_eq!(status, StatusCode::OK, "{woken}");
+        }
         assert!(control.parked.lock().unwrap().is_empty());
 
         // The server remembers the node's answer for two seconds.
