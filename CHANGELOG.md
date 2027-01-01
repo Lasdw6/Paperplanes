@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
+  deployment's region as free. Before, such a plan had no estimate. Any other VPC
+  endpoint still leaves the estimate unknown.
 - `GET /hosted/v1/capacity?image=1` also says whether the server is still checking its
   sandbox image after a start, or whether that check failed. Before, a server that was
   checking looked like a full one. A failed check is repeated after five minutes.
@@ -82,6 +85,17 @@
 - A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
   and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
   server keeps its own files, and nothing wakes from a copy yet.
+- A server set up by the AWS Terraform module with `guest_egress = "internet"` starts again
+  after a restart. Setup changed the `agent` sandbox type after the server had stored it,
+  and the server refuses a changed type. Setup now writes it before the first start, also
+  for servers with the switch for sandbox internet.
+- AWS bootstrap and this release's installer wait for the package install and
+  archive locks. The installer also waits for the package index lock. Each
+  allows up to 10 minutes total for these locks.
+- The AWS Terraform module no longer replaces a running server, and deletes its sandboxes,
+  because its setup script or a setting for the first boot has changed. Those changes reach
+  new servers only. Changing manual sandbox internet or moving to or from the
+  managed switch still replaces the server. See [the AWS guide](docs/aws-hosted.md).
 
 ## v0.1.0-alpha.28
 

@@ -8,6 +8,36 @@ usage() {
     echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--sleep-enabled] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
+# Share one deadline across the index, package archive and dpkg locks.
+install_packages() {
+    local deadline=$((SECONDS + 600)) output remaining
+    until output="$(LC_ALL=C apt-get update -qq -o APT::Update::Error-Mode=any 2>&1)"; do
+        remaining=$((deadline - SECONDS))
+        if [[ "$output" != *"E: Could not get lock /var/lib/apt/lists/lock. It is held by process "* ]] ||
+            (( remaining <= 0 )); then
+            printf '%s\n' "$output" "Could not update the package index." >&2
+            return 1
+        fi
+        sleep "$((remaining < 3 ? remaining : 3))"
+    done
+    [[ -z "$output" ]] || printf '%s\n' "$output"
+    while :; do
+        remaining=$((deadline - SECONDS))
+        if output="$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get \
+            -o DPkg::Lock::Timeout="$((remaining > 0 ? remaining : 0))" install -y --no-install-recommends "$@" 2>&1)"; then
+            [[ -z "$output" ]] || printf '%s\n' "$output"
+            return 0
+        fi
+        remaining=$((deadline - SECONDS))
+        if [[ "$output" != *"E: Could not get lock /var/cache/apt/archives/lock. It is held by process "* ]] ||
+            (( remaining <= 0 )); then
+            printf '%s\n' "$output" "Could not install the packages." >&2
+            return 1
+        fi
+        sleep "$((remaining < 3 ? remaining : 3))"
+    done
+}
+
 install_storage_dropins() {
     local unit_dir="$1" sandbox_dir="$2" state_dir="$3"
     local node_dropin="$unit_dir/paperplanes-node.service.d"
@@ -359,8 +389,7 @@ if [[ -n "$managed_staging" ]]; then
         fi
     done
 elif (( ! live_upgrade )); then
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    install_packages "${packages[@]}"
 fi
 
 work="$(mktemp -d)"

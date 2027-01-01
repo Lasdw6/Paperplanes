@@ -292,7 +292,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 pp_profile::SleepPolicy {
                     enabled: true,
                     idle_seconds: NonZeroU32::MIN,
-                    allow_background: true,
+                    allow_background: false,
                     allow_connections: false,
                     max_sleep_seconds: NonZeroU32::new(900).unwrap(),
                 },

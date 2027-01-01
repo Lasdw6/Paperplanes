@@ -10,6 +10,26 @@ source /usr/local/lib/paperplanes/durable_files.sh
 # shellcheck source=deploy/terraform/aws/host/ebs-device.sh
 source /usr/local/lib/paperplanes/ebs-device.sh
 
+# Apt waits for dpkg locks itself. Retry its separate package archive lock here.
+install_packages() {
+    local deadline=$((SECONDS + 600)) output remaining
+    while :; do
+        remaining=$((deadline - SECONDS))
+        if output="$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get \
+            -o DPkg::Lock::Timeout="$((remaining > 0 ? remaining : 0))" install -y --no-install-recommends "$@" 2>&1)"; then
+            [[ -z "$output" ]] || printf '%s\n' "$output"
+            return 0
+        fi
+        remaining=$((deadline - SECONDS))
+        if [[ "$output" != *"E: Could not get lock /var/cache/apt/archives/lock. It is held by process "* ]] ||
+            (( remaining <= 0 )); then
+            printf '%s\n' "$output" "Could not install the packages." >&2
+            return 1
+        fi
+        sleep "$((remaining < 3 ? remaining : 3))"
+    done
+}
+
 # Use the signed Ubuntu archives over HTTPS in both guest egress modes.
 apt_sources=/etc/apt/sources.list.d/ubuntu.sources
 durable_write preserve "$apt_sources" sed -E \
@@ -27,8 +47,7 @@ until apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o
     fi
     sleep 3
 done
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
+install_packages ca-certificates curl git jq nginx nvme-cli openssl xfsprogs
 if systemctl cat snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1; then
     systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
 else
@@ -37,7 +56,7 @@ fi
 sync
 
 if jq -e '.spot_log_group != null' "$config" >/dev/null; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip
+    install_packages unzip
     # shellcheck source=deploy/terraform/aws/host/aws-cli.sh
     source /usr/local/lib/paperplanes/aws-cli.sh
     install_aws_cli_v2
@@ -115,6 +134,20 @@ case "$guest_egress" in
             echo 'Sandbox internet requires a runtime release that supports internet profiles.' >&2
             exit 1
         fi
+        # Verify the bundled image before the installer can save profiles or start the runtime.
+        release_url="https://github.com/Lasdw6/Paperplanes/releases/download/$runtime_tag"
+        curl -fsSL --retry 3 --proto '=https' "$release_url/SHA256SUMS" -o "$stage/SHA256SUMS"
+        if ! printf '%s  %s\n' "$runtime_sha" "$stage/SHA256SUMS" | sha256sum --check --strict --status; then
+            echo 'The runtime release checksums do not match the pinned digest.' >&2
+            exit 1
+        fi
+        if ! curl -fsSL --retry 3 --proto '=https' "$release_url/guest-protocol" -o "$stage/guest-protocol" ||
+            ! awk '$2 == "guest-protocol" {print; n++} END {if (n != 1) exit 1}' "$stage/SHA256SUMS" |
+                (cd "$stage" && sha256sum --check --strict --status -) ||
+            ! [[ $(<"$stage/guest-protocol") =~ ^([7-9]|[1-9][0-9]+)$ ]]; then
+            echo 'Sandbox internet requires a verified guest image that supports public DNS.' >&2
+            exit 1
+        fi
         ;;
     *) echo 'Unknown sandbox egress mode.' >&2; exit 1 ;;
 esac
@@ -146,32 +179,27 @@ durable_write preserve "$node_dropin/10-sandbox-mount.conf" printf '[Unit]\nRequ
 durable_write preserve "$node_dropin/20-fd-budget.conf" printf '[Service]\nLimitNOFILE=65536\n'
 sync -- /etc/systemd/system
 slots="$(jq -er .max_sandboxes "$config")"
-profile_args=()
+# The API stores the profiles at its first start and refuses changed ones later.
+# So they must be complete before the installer starts it.
+profile_dir="$stage/host-profiles"
+install -d -m 0700 "$profile_dir"
+cp -- "$stage/runtime/profiles/"*.json "$profile_dir/"
+if [[ "$guest_egress" = internet ]]; then
+    jq '.egress = {"mode":"internet","allowlist":[]}' "$stage/runtime/profiles/agent.json" > "$profile_dir/agent.json"
+fi
 if [[ "$(jq -r '.pin_agent_capacity // false' "$config")" == true ]]; then
-    profile_dir="$stage/host-profiles"
-    install -d -m 0700 "$profile_dir"
-    cp -- "$stage/runtime/profiles/"*.json "$profile_dir/"
     jq -e --argjson slots "$slots" '
       if .id == "agent" and .start.mode == "warm" and
         .resources.vcpu == 1 and .resources.memory_mb == 1024 and .resources.disk_mb == 4096
       then .admission.max_per_node = $slots | .start.pool_size = ([$slots, 2] | min)
       else error("the pinned agent profile differs from the capacity catalog")
       end
-    ' "$stage/runtime/profiles/agent.json" > "$profile_dir/agent.json"
-    profile_args=(--profiles-dir "$profile_dir")
+    ' "$profile_dir/agent.json" > "$stage/agent.json"
+    mv -- "$stage/agent.json" "$profile_dir/agent.json"
 fi
 bash "$stage/runtime/install/install.sh" --release "$runtime_tag" \
     --release-checksums-sha256 "$runtime_sha" --token-config "$stage/tokens.json" \
-    --max-sandboxes "$slots" "${profile_args[@]}"
-if [[ "$guest_egress" = internet ]]; then
-    image_protocol="$(cat /var/lib/paperplanes/assets/agent-rootfs.pp-guest)"
-    if ! [[ "$image_protocol" =~ ^[0-9]+$ ]] || (( image_protocol < 7 )); then
-        echo 'Sandbox internet requires a guest image that supports public DNS.' >&2
-        exit 1
-    fi
-    profile=/etc/paperplanes/profiles/agent.json
-    durable_write preserve "$profile" jq '.egress = {"mode":"internet","allowlist":[]}' "$profile"
-fi
+    --max-sandboxes "$slots" --profiles-dir "$profile_dir"
 paperplanes server --help | grep -F -- --hosted-config >/dev/null
 durable_install 0755 "$stage/pilot-linux-x86_64/pilot" /usr/local/bin/pilot
 durable_remove /etc/nginx/sites-enabled/default
