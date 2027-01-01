@@ -91,6 +91,8 @@ pub enum ImageCheck {
     Checking,
     /// The image is missing, damaged or unreadable. The check is repeated.
     Failed,
+    /// The first check does not end. The disk may hang. It keeps running.
+    TimedOut,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

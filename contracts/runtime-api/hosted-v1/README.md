@@ -49,6 +49,7 @@ After a start, a server reads that image once before it takes new sandboxes.
 | `checking` | New sandboxes have to wait. Slot headroom is zero. |
 | `ready` | The image is good. |
 | `failed` | The image is missing, damaged or unreadable, so no new sandbox can start. The check is repeated after five minutes, when somebody asks again. |
+| `timed_out` | The check has run for five minutes, so the disk may hang. No new sandbox can start until it ends. |
 
 Sandboxes that are already on the server are not affected. The field is missing
 when the node does not know the state. It describes the image of the same profile

@@ -1738,7 +1738,10 @@ impl Vmm for Firecracker {
         }
         // A create reports an error with the image itself.
         self.managed_base(config)
-            .and_then(|(path, digest)| self.verified_bases.state(&path, &digest))
+            .and_then(|(path, digest)| {
+                self.verified_bases
+                    .state(&path, &digest, IMAGE_CHECK_IS_SLOW)
+            })
             .unwrap_or(ImageCheck::Failed)
     }
 
