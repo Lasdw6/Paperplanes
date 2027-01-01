@@ -8,6 +8,10 @@
 - `POST /v0/sandboxes` waits for that check too. On a server whose sandbox image is
   missing or damaged it answers 503 `image_unusable` and creates nothing. Before, it
   answered 500 `internal`.
+- A restore no longer fails when the backup storage does not answer for a while. It
+  reads the missing parts again, with pauses of 1 to 30 seconds, until the time of the
+  restore itself ends. Every part is still checked against its checksum. Wrong data
+  and refused access end the restore at once, as before.
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
 - The AWS Terraform module can prepare one extra On-Demand server for peaks with
