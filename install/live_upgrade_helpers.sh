@@ -530,13 +530,20 @@ rootfs_base_stamp() {
 }
 
 verify_rootfs_base() (
-    local image=$1 expected=$2 stamp fd opened digest
+    local image=$1 expected=$2 while_serving=${3:-} stamp same fd opened digest
     stamp="$(rootfs_base_stamp "$image")" || return 1
+    same="$(stat -c '%u:%a:%d:%i:%s:%y' -- "$image")" || return 1
     exec {fd}<"$image" || return 1
     opened="/proc/$BASHPID/fd/$fd"
-    [[ "$(stat -Lc '%u:%a:%d:%i:%s:%y:%z' -- "$opened")" == "$stamp" ]] || return 1
+    [[ "$(stat -Lc '%u:%a:%d:%i:%s:%y' -- "$opened")" == "$same" ]] || return 1
     digest="$(sha256sum <&"$fd")" || return 1
-    [[ "${digest%% *}" == "$expected" && "$(rootfs_base_stamp "$image")" == "$stamp" ]] || return 1
+    [[ "${digest%% *}" == "$expected" ]] || return 1
+    if [[ "$(rootfs_base_stamp "$image")" != "$stamp" ]]; then
+        # A running node links the image into each new sandbox, which changes only the
+        # change time. The old stamp is returned, so the image is hashed once more after
+        # the node has stopped.
+        [[ -n "$while_serving" && "$(stat -c '%u:%a:%d:%i:%s:%y' -- "$image")" == "$same" ]] || return 1
+    fi
     printf '%s\n' "$stamp"
 )
 
