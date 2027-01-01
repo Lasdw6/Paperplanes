@@ -294,18 +294,29 @@ impl Client {
         )
     }
 
+    /// Like a real client, tries again while the node still checks its image after a start.
     async fn create(&self, seconds: u32) -> Value {
-        let operation = Uuid::new_v4();
-        self.call(
-            "POST",
-            "/hosted/v1/sandboxes",
-            json!({"attempt": {"account_id": "account", "host_id": "host",
-                    "attempt_key": operation, "operation_id": operation},
-                "budget": budget(60_000), "profile_id": "agent", "profile_revision": "rev-1",
-                "metadata": {}, "timeout_seconds": seconds}),
-        )
-        .await
-        .1
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let operation = Uuid::new_v4();
+            let (_, answer) = self
+                .call(
+                    "POST",
+                    "/hosted/v1/sandboxes",
+                    json!({"attempt": {"account_id": "account", "host_id": "host",
+                            "attempt_key": operation, "operation_id": operation},
+                        "budget": budget(60_000), "profile_id": "agent", "profile_revision": "rev-1",
+                        "metadata": {}, "timeout_seconds": seconds}),
+                )
+                .await;
+            let checking = answer["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("still checking its sandbox image"));
+            if !checking || Instant::now() > deadline {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     async fn ready(&self) -> Value {
