@@ -822,6 +822,16 @@ impl Server {
         receipt
     }
 
+    /// The census says `sleeping` already while the memory is being saved.
+    fn memory_saved(&self) -> bool {
+        self.sandbox_files().iter().any(|path| {
+            fs::read(path.join("sleep.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|journal| journal["phase"] == "asleep")
+        })
+    }
+
     async fn becomes_empty(&self) -> elastic::Receipt {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -1249,6 +1259,100 @@ async fn a_node_or_reply_lost_before_the_commit_leaves_a_clean_retry() {
     assert!(last.blockers.is_empty(), "{:?}", last.blockers);
     assert!(!server.node_takes_work().await);
     assert!(server.sandbox_files().is_empty());
+}
+
+/// A sleeping sandbox is work that only this server has, like a running one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Firecracker, KVM and the isolated root-owned warm pool fixture"]
+async fn a_sandbox_that_falls_asleep_while_the_server_closes_still_blocks() {
+    let mut server = Server::start(false).await;
+    server.open().await;
+    for round in 0..4_u64 {
+        let client = server.client();
+        // In the last round the saved memory expires, and only the disk is left.
+        let expires = round == 3;
+        let (status, body) = client
+            .call(
+                "PUT",
+                "/hosted/v1/sleep-policy",
+                json!({"account_id": "account", "host_id": "host", "profile_id": "agent",
+                    "policy": {"enabled": true, "idle_seconds": 1, "allow_background": true,
+                        "allow_connections": false,
+                        "max_sleep_seconds": if expires { 2 } else { 86400 }}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let target = client.ready().await;
+        // Nobody sends a sleep order. The server closes before, while or after
+        // the sandbox falls asleep by itself.
+        tokio::time::sleep(Duration::from_millis(900 * round)).await;
+        server.close().await;
+        let census = json!({"operation": "retirement_census"});
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let (mut awake, mut asleep) = (0, 0);
+        while asleep < 20 || !server.memory_saved() {
+            // The node alone has to see it. The runtime's catalog is a second check.
+            let node = server.ask_node(census.clone()).await.to_string();
+            assert!(
+                node.contains("\"awake\"") || node.contains("\"sleeping\""),
+                "{node}"
+            );
+            let receipt = server.checked_receipt().await;
+            let found = reasons(&receipt);
+            if found.contains(&BlockReason::Sleeping) {
+                asleep += 1;
+            } else {
+                assert!(found.contains(&BlockReason::Awake), "{found:?}");
+                awake += 1;
+            }
+            if (awake + asleep) % 10 == 0 {
+                server
+                    .refuses_to_retire(&receipt, elastic::Refusal::ReceiptStale)
+                    .await;
+            }
+            assert!(Instant::now() < deadline, "never fell asleep: {found:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eprintln!("round {round}: {awake} receipts awake, then asleep");
+        drop(client);
+
+        // It stays here through a restart and can only wake here, also now.
+        server.kill_node();
+        server.start_node().await;
+        server.restart_runtime().await;
+        if expires {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last = Vec::new();
+        loop {
+            let found = reasons(&server.checked_receipt().await);
+            assert!(!found.is_empty(), "empty after {last:?}");
+            if found != last {
+                eprintln!("round {round}: after the restart {found:?}");
+            }
+            if found.contains(&BlockReason::Sleeping) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no longer asleep: {found:?}");
+            last = found;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let client = server.client();
+        let (status, woken) = client
+            .call(
+                "POST",
+                "/hosted/v1/sandboxes/wake",
+                json!({"target": target, "allow_memory_loss": expires}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{woken}");
+        assert_eq!(woken["memory_restored"], !expires, "{woken}");
+        assert!(!reasons(&server.checked_receipt().await).is_empty());
+        client.deleted(&target).await;
+        server.becomes_empty().await;
+        server.open().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
