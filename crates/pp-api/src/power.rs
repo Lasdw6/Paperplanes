@@ -152,6 +152,8 @@ pub enum IdleSleepRefusal {
     Request,
     AlreadyParked,
     AbortTooSlow,
+    /// The disk was too slow in a recent save. This passes by itself.
+    DiskSlow,
     CaptureFailed,
     Failed,
 }
@@ -205,6 +207,7 @@ impl IdleSleepRefusal {
             Self::Request => "request",
             Self::AlreadyParked => "already_parked",
             Self::AbortTooSlow => "abort_too_slow",
+            Self::DiskSlow => "disk_slow",
             Self::CaptureFailed => "capture_failed",
             Self::Failed => "failed",
         }
