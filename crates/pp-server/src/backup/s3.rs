@@ -2683,15 +2683,26 @@ pub(super) mod tests {
             handle
                 .block_on(store.mark_retired(&placement, None))
                 .unwrap();
+            // The grace period starts at the time in the list, which MinIO gives in
+            // milliseconds. The storage's clock only has whole seconds.
+            let listed = handle.block_on(store.retired_placements(i64::MAX)).unwrap();
+            let marked = listed.standalone_deleted[&placement.sandbox_id];
             let now = handle.block_on(store.cleanup_now()).unwrap();
-            assert!(
-                !handle
-                    .block_on(store.retired_placements(now - ORPHAN_GRACE_MS))
-                    .unwrap()
-                    .contains(placement.sandbox_id, placement.generation)
-            );
+            assert!(marked / 1000 <= now / 1000, "{marked} {now}");
+            for (cutoff, ended) in [
+                (now - ORPHAN_GRACE_MS, false),
+                (marked - 1, false),
+                (marked, true),
+            ] {
+                let retired = handle.block_on(store.retired_placements(cutoff)).unwrap();
+                assert_eq!(
+                    retired.contains(placement.sandbox_id, placement.generation),
+                    ended,
+                    "{cutoff}"
+                );
+            }
             let grace = handle
-                .block_on(store.gc(now + ORPHAN_GRACE_MS - 1, 1, true))
+                .block_on(store.gc(marked + ORPHAN_GRACE_MS - 1, 1, true))
                 .unwrap();
             assert_eq!(grace.expired_manifests, 0);
             let retired = handle
