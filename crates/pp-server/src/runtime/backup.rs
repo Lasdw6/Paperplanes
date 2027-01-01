@@ -554,6 +554,8 @@ impl Runtime {
         } else {
             (None, None)
         };
+        // Read before the call: the store must stay free during the backup.
+        let remember = self.read_store()?.elastic_state()?.is_some();
         match self.backup_call_until(
             Request::Capture {
                 sandbox,
@@ -564,7 +566,7 @@ impl Runtime {
                 account,
                 placement,
                 reuse_unchanged,
-                remember: self.read_store()?.elastic_state()?.is_some(),
+                remember,
             },
             deadline,
         )? {
