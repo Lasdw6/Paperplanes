@@ -10,6 +10,7 @@ mod network;
 mod numa;
 mod placement;
 mod reaper;
+mod record_recovery;
 mod retained;
 mod rootfs;
 mod sleep;
@@ -168,6 +169,7 @@ pub struct Firecracker {
     retained_dir: PathBuf,
     retained: Mutex<()>,
     retained_disk_mib: Arc<AtomicU64>,
+    sandbox_record_issues: Vec<pp_api::SandboxRecordIssue>,
     network_setups: NetworkSetups,
     network_pool: NetworkPool,
     host_network: Arc<HostNetwork>,
@@ -588,10 +590,18 @@ impl Firecracker {
             vmm_version: version,
             cpu_model,
         };
-        let mut sleepers =
-            fence_inventory_error(sleep::recover(&instances, &cgroups, boot_id), || {
+        let mut sandbox_record_issues =
+            fence_inventory_error(record_recovery::scan_jails(&instances, &cgroups), || {
                 host_network.fence_inventory_links()
             })?;
+        let excluded_jails: HashSet<_> = sandbox_record_issues
+            .iter()
+            .filter_map(|issue| issue.instance_id)
+            .collect();
+        let mut sleepers = fence_inventory_error(
+            sleep::recover(&instances, &cgroups, boot_id, &excluded_jails),
+            || host_network.fence_inventory_links(),
+        )?;
         let (handoff, previous_boot, rebooted, (survivors, departed)) = fence_inventory_error(
             (|| {
                 let handoff = UpgradeHandoff::for_startup(&state, boot_id, &upgrade_fence)?;
@@ -606,7 +616,8 @@ impl Firecracker {
                 if let Some(hook) = sleep::AFTER_RECOVER.with(std::cell::RefCell::take) {
                     hook();
                 }
-                let mut inventory = startup_inventory(&instances, &cgroups, cohort, rebooted)?;
+                let mut inventory =
+                    startup_inventory(&instances, &cgroups, cohort, rebooted, &excluded_jails)?;
                 if rebooted {
                     let slots = sleepers.iter().map(|(record, _)| record.slot).collect();
                     sleep::park_after_reboot(
@@ -622,6 +633,7 @@ impl Firecracker {
                     .iter()
                     .map(|(record, _)| record.id)
                     .chain(inventory.0.iter().map(|(_, record, _)| record.id))
+                    .chain(excluded_jails.iter().copied())
                     .collect();
                 sleepers.extend(sleep::recover_departed(
                     &instances, &cgroups, boot_id, &known,
@@ -645,8 +657,17 @@ impl Firecracker {
                 result => result,
             }
         })?;
-        let retained_disk_mib =
-            retained::recover_retained(&instances, &retained_dir, boot_id, &departed)?;
+        let retained_disk_mib = retained::recover_retained(
+            &instances,
+            &retained_dir,
+            boot_id,
+            &departed,
+            &mut sandbox_record_issues,
+        )?;
+        let preserved_disk_mib = sandbox_record_issues
+            .iter()
+            .filter_map(|issue| issue.disk_mib)
+            .sum::<u64>();
         cleanup_parallel(&departed, |id| {
             remove_jail(&instances.join(id.to_string()), *id, None)
         })?;
@@ -689,7 +710,10 @@ impl Firecracker {
             snapshot_disk_mib: Arc::new(AtomicU64::new(0)),
             retained_dir,
             retained: Mutex::new(()),
-            retained_disk_mib: Arc::new(AtomicU64::new(retained_disk_mib)),
+            retained_disk_mib: Arc::new(AtomicU64::new(
+                retained_disk_mib.saturating_add(preserved_disk_mib),
+            )),
+            sandbox_record_issues,
             network_setups: NetworkSetups::new(limits.network_setup_concurrency),
             network_pool,
             host_network,
@@ -854,6 +878,12 @@ impl Firecracker {
     fn instances(&self) -> PathBuf {
         self.jails
             .join(self.binary.file_name().expect("validated binary name"))
+    }
+
+    fn has_record_issue(&self, id: Uuid) -> bool {
+        self.sandbox_record_issues
+            .iter()
+            .any(|issue| issue.sandbox_id == id || issue.instance_id == Some(id))
     }
 
     fn machine(&self, id: Uuid) -> Result<Arc<Machine>, VmmError> {
@@ -1288,6 +1318,12 @@ impl Firecracker {
     }
 
     fn remove_vm(&self, id: Uuid, stop: bool, protect_retained: bool) -> Result<(), VmmError> {
+        if self.has_record_issue(id) {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "remove storage with a missing or unreadable record",
+            });
+        }
         let machine = match self.machine(id) {
             Err(VmmError::NotFound(_)) if stop => {
                 let machines = self.machines()?;
@@ -1583,6 +1619,9 @@ impl Firecracker {
     }
 
     fn require_resource_admission(&self, id: Uuid) -> Result<(), VmmError> {
+        if self.has_record_issue(id) {
+            return Err(VmmError::AlreadyExists(id));
+        }
         let started = Instant::now();
         let allowed = upgrade_handoff::admit_resources(
             &self.upgrade_state,
@@ -2124,10 +2163,20 @@ impl Vmm for Firecracker {
     }
 
     fn hosted_lease_status(&self, id: Uuid) -> Result<LeaseStatus, VmmError> {
-        self.retained_status(id)
+        match self.retained_status(id) {
+            // Startup stopped this sandbox and kept its files. Missing would say
+            // that its disk is gone.
+            Ok(LeaseStatus::Missing) | Err(_) if self.has_record_issue(id) => {
+                Ok(LeaseStatus::Quarantined { expired: false })
+            }
+            status => status,
+        }
     }
 
     fn confirm_hosted_disk_missing(&self, id: Uuid) -> Result<bool, VmmError> {
+        if self.has_record_issue(id) {
+            return Ok(false);
+        }
         Ok(self.retained_status_with_untracked_jails(id, true)? == LeaseStatus::Missing)
     }
 
@@ -2136,6 +2185,9 @@ impl Vmm for Firecracker {
     }
 
     fn release_hosted_disk(&self, id: Uuid) -> Result<bool, VmmError> {
+        if self.has_record_issue(id) {
+            return Ok(false);
+        }
         self.release_retained_hosted_disk(id)
     }
 
@@ -2389,6 +2441,7 @@ impl Vmm for Firecracker {
             .diagnostics(Instant::now());
         Ok(NodeDiagnostics {
             instances,
+            sandbox_record_issues: self.sandbox_record_issues(),
             launch_credits: Some(launch_credits),
             capacity: Some(capacity),
             numa_nodes,
@@ -2409,6 +2462,10 @@ impl Vmm for Firecracker {
         self.retirement_census()
     }
 
+    fn sandbox_record_issues(&self) -> Vec<pp_api::SandboxRecordIssue> {
+        self.sandbox_record_issues.clone()
+    }
+
     fn untracked_jails(&self) -> Result<Vec<Uuid>, VmmError> {
         let mut jails = Vec::new();
         for entry in fs::read_dir(self.instances()).map_err(driver_error)? {
@@ -2424,6 +2481,21 @@ impl Vmm for Firecracker {
             .collect();
         jails.retain(|id| !tracked.contains(id));
         Ok(jails)
+    }
+
+    fn unused_pool_vms(&self) -> Result<Vec<Uuid>, VmmError> {
+        // An adopted VM is registered under the ID of its sandbox instead.
+        Ok(self
+            .machines()?
+            .iter()
+            .filter(|(id, vm)| {
+                **id == vm.record.id
+                    && vm.record.owner == Some(MachineOwner::Internal)
+                    && vm.removing.load(Ordering::Acquire)
+                    && !vm.internal.load(Ordering::Acquire)
+            })
+            .map(|(id, _)| *id)
+            .collect())
     }
 
     fn guest_concurrency_limit(&self, id: Uuid) -> Result<NonZeroUsize, VmmError> {
@@ -2973,6 +3045,11 @@ impl Machine {
         record.owner = Some(MachineOwner::Sandbox(id));
         if record.warm_profile.is_some() {
             record.clone_initialized = Some(false);
+        }
+        // Warm adoption keeps its original jail ID. Save the logical ID before
+        // publishing ownership so storage remains identifiable if vm.json is lost.
+        if id != record.id {
+            write_json(&self.directory.join(record_recovery::OWNER), &id)?;
         }
         write_json(&self.directory.join("vm.json"), &record)
     }
@@ -4509,6 +4586,7 @@ fn startup_inventory(
     cgroups: &Path,
     cohort: Option<&[Survivor]>,
     rebooted: bool,
+    excluded_jails: &HashSet<Uuid>,
 ) -> io::Result<(AttachedInstances, Vec<Uuid>)> {
     let expected: HashMap<_, _> = cohort
         .into_iter()
@@ -4540,6 +4618,14 @@ fn startup_inventory(
     let mut survivors = Vec::new();
     let mut departed = Vec::new();
     for physical in ids {
+        if excluded_jails.contains(&physical) {
+            if expected.contains_key(&physical) {
+                return Err(io::Error::other(format!(
+                    "upgrade survivor {physical} has a missing or unreadable record"
+                )));
+            }
+            continue;
+        }
         let jail = instances.join(physical.to_string());
         let populated = survivor_populated(cgroups, physical)?;
         if sleep::keeps_jail(&jail)? && !(populated && sleep::returns_at_startup(&jail)?) {
@@ -4705,7 +4791,9 @@ fn remove_jail(dir: &Path, id: Uuid, host_network: Option<&HostNetwork>) -> io::
                 record.network.remove(host_network)?;
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && record_recovery::disk_charge(dir) == Some(0) => {}
         _ => return Err(io::Error::other(format!("invalid VM record for {id}"))),
     }
     delete_jail_directory(dir)

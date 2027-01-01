@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The node keeps and reports sandbox disks whose records are missing or unreadable.
+- An expired restore order leaves no launch record.
 - With backups turned off, sleeping sandboxes are no longer backed up. Before, a server
   with no schedule and with the backups on pause and on stop both off still backed up
   every sandbox that fell asleep.
