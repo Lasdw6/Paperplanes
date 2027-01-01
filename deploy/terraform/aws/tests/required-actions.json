@@ -58,6 +58,37 @@
         "public_zone_id": "ZPUBLIC1"
       }
     },
+    "extra-private": {
+      "contract_version": 1,
+      "extra_server": {"types": {"c8i.2xlarge": {"max_sandboxes": 7, "sandbox_volume_gib": 89}}},
+      "name": "iam-extra-private",
+      "owner": "fixture",
+      "account_id": "123456789012",
+      "region": "us-east-2",
+      "ami_id": "ami-0123456789abcdef0",
+      "purchase": "on-demand",
+      "endpoint": {
+        "mode": "private",
+        "certificate_mode": "customer-tls",
+        "hostname": "private.runtime.example.com"
+      }
+    },
+    "extra-public": {
+      "contract_version": 1,
+      "extra_server": {"types": {"c8i.2xlarge": {"max_sandboxes": 7, "sandbox_volume_gib": 89}}},
+      "name": "iam-extra-public",
+      "owner": "fixture",
+      "account_id": "123456789012",
+      "region": "us-east-2",
+      "ami_id": "ami-0123456789abcdef0",
+      "purchase": "on-demand",
+      "endpoint": {
+        "mode": "public",
+        "certificate_mode": "acm-dns",
+        "hostname": "public.runtime.example.com",
+        "public_zone_id": "ZPUBLIC1"
+      }
+    },
     "public-existing-spot": {
       "name": "iam-public-spot",
       "account_id": "123456789012",
@@ -77,6 +108,28 @@
     }
   },
   "cases": [
+    {"extra": true, "actions": ["ec2:CreateNetworkInterface"], "resource": "{eni}", "tags": "request"},
+    {"extra": true, "actions": ["ec2:CreateNetworkInterface"], "resource": "{eni}", "allowed": false},
+    {"extra": true, "actions": ["ec2:CreateNetworkInterface"], "resource": "{subnet}", "tags": "resource"},
+    {"extra": true, "actions": ["ec2:CreateNetworkInterface"], "resource": "{sg}", "tags": "resource"},
+    {"extra": true, "actions": ["ec2:CreateNetworkInterface"], "resource": "{sg}", "allowed": false},
+    {"extra": true, "actions": ["ec2:CreateTags"], "resource": "{eni}", "tags": "request", "context": {"ec2:CreateAction": "CreateNetworkInterface"}},
+    {"extra": true, "actions": ["ec2:DeleteNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute"], "resource": "{eni}", "tags": "resource"},
+    {"extra": true, "actions": ["ec2:DeleteNetworkInterface"], "resource": "{eni}", "allowed": false},
+    {"extra": true, "actions": ["ec2:DescribeNetworkInterfaces"], "resource": "*"},
+    {"extra": false, "actions": ["ec2:CreateNetworkInterface"], "resource": "{eni}", "tags": "request", "allowed": false},
+    {"extra": false, "actions": ["ec2:DeleteNetworkInterface"], "resource": "{eni}", "tags": "resource", "allowed": false},
+    {"extra": true, "actions": ["route53:ChangeResourceRecordSets"], "resource": "{zone}", "context": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": ["{extra_hostname}"], "route53:ChangeResourceRecordSetsRecordTypes": ["A"], "route53:ChangeResourceRecordSetsActions": ["CREATE"]}},
+    {"extra": true, "modes": ["public"], "actions": ["route53:ChangeResourceRecordSets"], "resource": "{zone}", "context": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": ["_abc.{extra_hostname}"], "route53:ChangeResourceRecordSetsRecordTypes": ["CNAME"]}},
+    {"extra": false, "actions": ["route53:ChangeResourceRecordSets"], "resource": "{zone}", "context": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": ["{extra_hostname}"], "route53:ChangeResourceRecordSetsRecordTypes": ["A"], "route53:ChangeResourceRecordSetsActions": ["CREATE"]}, "allowed": false},
+    {"extra": true, "modes": ["public"], "actions": ["elasticloadbalancing:CreateTargetGroup"], "resource": "{extra_group}", "tags": "request"},
+    {"extra": true, "modes": ["public"], "actions": ["elasticloadbalancing:AddTags"], "resource": "{extra_group}", "tags": "request", "context": {"elasticloadbalancing:CreateAction": "CreateTargetGroup"}},
+    {"extra": true, "modes": ["public"], "actions": ["elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets", "elasticloadbalancing:DeleteTargetGroup"], "resource": "{extra_group}", "tags": "resource"},
+    {"extra": true, "modes": ["public"], "actions": ["elasticloadbalancing:AddListenerCertificates", "elasticloadbalancing:RemoveListenerCertificates"], "resource": "{listener}", "tags": "resource"},
+    {"extra": true, "modes": ["public"], "actions": ["elasticloadbalancing:AddListenerCertificates"], "resource": "{listener}", "allowed": false},
+    {"extra": true, "modes": ["public"], "actions": ["elasticloadbalancing:DescribeListenerCertificates"], "resource": "*"},
+    {"extra": true, "modes": ["public"], "phase": "provision", "actions": ["acm:RequestCertificate"], "resource": "*", "tags": "request", "context": {"acm:DomainNames": ["{extra_hostname}"], "acm:ValidationMethod": "DNS", "aws:RequestTag/Name": "{name}", "aws:RequestTag/ppr.owner": "{owner}", "aws:TagKeys": ["Name", "ppr.owner", "PaperplanesDeployment"]}},
+    {"extra": false, "managed_endpoint": "certificate", "actions": ["acm:RequestCertificate"], "resource": "*", "tags": "request", "context": {"acm:DomainNames": ["{extra_hostname}"], "acm:ValidationMethod": "DNS", "aws:RequestTag/Name": "{name}", "aws:RequestTag/ppr.owner": "{owner}", "aws:TagKeys": ["Name", "ppr.owner", "PaperplanesDeployment"]}, "allowed": false},
     {"actions": ["s3:ListBucket"], "resource": "{bucket}", "context": {"s3:prefix": "{key}"}},
     {"actions": ["s3:ListBucket"], "resource": "{bucket}", "context": {"s3:prefix": "{workspace}/"}},
     {"actions": ["s3:ListBucket"], "resource": "{bucket}", "allowed": false},
@@ -241,6 +294,8 @@
     "aws_iam_instance_profile": ["iam:CreateInstanceProfile", "iam:GetInstanceProfile", "iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"],
     "aws_key_pair": ["ec2:ImportKeyPair", "ec2:DescribeKeyPairs", "ec2:DeleteKeyPair"],
     "aws_instance": ["ec2:RunInstances", "ec2:DescribeInstances", "ec2:DescribeVolumes", "iam:PassRole", "ec2:TerminateInstances"],
+    "aws_network_interface": ["ec2:CreateNetworkInterface", "ec2:CreateTags", "ec2:DescribeNetworkInterfaces", "ec2:ModifyNetworkInterfaceAttribute", "ec2:DeleteNetworkInterface"],
+    "aws_lb_listener_certificate": ["elasticloadbalancing:AddListenerCertificates", "elasticloadbalancing:DescribeListenerCertificates", "elasticloadbalancing:RemoveListenerCertificates"],
     "aws_launch_template": ["ec2:CreateLaunchTemplate", "ec2:DescribeLaunchTemplates", "ec2:DescribeLaunchTemplateVersions", "ec2:DeleteLaunchTemplate"],
     "aws_cloudwatch_log_group": ["logs:CreateLogGroup", "logs:DescribeLogGroups", "logs:PutRetentionPolicy", "logs:TagResource", "logs:ListTagsForResource", "logs:DeleteLogGroup"],
     "aws_cloudwatch_log_stream": ["logs:CreateLogStream", "logs:DescribeLogStreams", "logs:DeleteLogStream"],

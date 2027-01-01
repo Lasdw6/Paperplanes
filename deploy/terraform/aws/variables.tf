@@ -34,6 +34,14 @@ variable "deployment" {
     availability_zones               = optional(list(string), [])
     vpc_cidr                         = optional(string, "10.74.0.0/16")
     test_expires_at                  = optional(string)
+    extra_server = optional(object({
+      types = map(object({
+        max_sandboxes             = number
+        sandbox_volume_gib        = number
+        sandbox_volume_iops       = optional(number)
+        sandbox_volume_throughput = optional(number)
+      }))
+    }))
     existing_network = optional(object({
       vpc_id            = string
       host_subnet_id    = string
@@ -214,5 +222,30 @@ variable "deployment" {
       can(regex("^[0-9a-f]{64}$", var.deployment.pilot.archive_sha256))
     )
     error_message = "Supply exact release tags, a runtime commit, and independently verified SHA-256 digests."
+  }
+
+  validation {
+    condition = var.deployment.extra_server == null ? true : (
+      length(var.deployment.extra_server.types) >= 1 && length(var.deployment.extra_server.types) <= 12 &&
+      alltrue([for type, server in var.deployment.extra_server.types : (
+        can(regex("^[cmr]8i(-flex)?\\.([0-9]*xlarge|large)$", type)) &&
+        server.max_sandboxes >= 1 && server.max_sandboxes <= 4096 && floor(server.max_sandboxes) == server.max_sandboxes &&
+        server.sandbox_volume_gib >= (var.deployment.pin_agent_capacity ? ceil(server.max_sandboxes * 8200 / 1024 + 32) : server.max_sandboxes * 4 + 16) &&
+        server.sandbox_volume_gib <= 16384 && floor(server.sandbox_volume_gib) == server.sandbox_volume_gib &&
+        coalesce(server.sandbox_volume_iops, 3000) >= 3000 &&
+        coalesce(server.sandbox_volume_iops, 3000) <= min(80000, max(3000, server.sandbox_volume_gib * 500)) &&
+        coalesce(server.sandbox_volume_throughput, 125) >= 125 &&
+        coalesce(server.sandbox_volume_throughput, 125) <= min(2000, coalesce(server.sandbox_volume_iops, 3000) / 4)
+      )])
+    )
+    error_message = "Extra servers support 1 to 12 C8i, M8i or R8i types, each with a sandbox count and a gp3 volume that fit together."
+  }
+
+  validation {
+    condition = var.deployment.extra_server == null ? true : (
+      var.deployment.contract_version == 1 && var.deployment.endpoint.public_certificate_arn == null &&
+      length(var.deployment.endpoint.hostname) <= (var.deployment.endpoint.mode == "public" ? 58 : 247)
+    )
+    error_message = "An extra server needs contract v1, a certificate that this module requests, and a hostname short enough to put extra. in front."
   }
 }

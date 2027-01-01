@@ -4,6 +4,10 @@
 
 - Restores that are refused because a backup is running hold back scheduled backups
   for 60 seconds at most. Then the next backup that is due has its turn.
+- The AWS Terraform module can prepare one extra On-Demand server for peaks with
+  `extra_server`: its address, network interface and a launch template for each server
+  type. It does not start the server. It is off by default, and existing servers
+  keep their user data.
 - A hosted wake order no longer fails with `conflict` when it arrives during the short
   backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
   is still busy, it answers `lifecycle_busy` with `Retry-After`.

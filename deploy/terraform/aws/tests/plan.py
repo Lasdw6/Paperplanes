@@ -210,6 +210,73 @@ def check_pilot_plan(root, manifest, case):
     print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
 
 
+def check_extra_plan(root, manifest, case):
+    """Terraform prepares the extra server and never starts it."""
+    path, tfvars, plan_path = (root / f"extra-{case}.{end}" for end in ("json", "tfvars.json", "tfplan"))
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    tfvars.write_text(run(root, sys.executable, str(CLI), "compile-manifest", str(path)), encoding="utf-8")
+    run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color", f"-var-file={tfvars}", f"-out={plan_path}")
+    plan = json.loads(run(root, "terraform", "show", "-json", str(plan_path)))
+    deployment = manifest["deployment"]
+    name, types = deployment["name"], deployment["extra_server"]["types"]
+    rows = [row for row in plan["resource_changes"] if row["mode"] == "managed"]
+    check_plan_actions({row["type"] for row in rows}, set(configured_reads(plan["configuration"]["root_module"])), deployment)
+    planned = {row["address"].removeprefix("module.host."): row["change"]["after"] for row in rows}
+    main, = (value for key, value in planned.items() if key.startswith("aws_instance."))
+    assert main["instance_type"] == deployment["instance_type"]
+    interface = planned["aws_network_interface.extra[0]"]
+    assert interface["tags"]["PaperplanesElasticSlot"] == name and interface["tags"]["PaperplanesDeployment"] == name
+    templates = {key: value for key, value in planned.items() if key.startswith("aws_launch_template.extra[")}
+    assert {template["instance_type"] for template in templates.values()} == set(types)
+    for template in templates.values():
+        size = types[template["instance_type"]]
+        assert template["instance_initiated_shutdown_behavior"] == "terminate"
+        assert not template.get("instance_market_options")
+        assert template["cpu_options"][0]["nested_virtualization"] == "enabled"
+        assert template["metadata_options"][0]["http_tokens"] == "required"
+        assert template["metadata_options"][0]["instance_metadata_tags"] == "enabled"
+        network, = template["network_interfaces"]
+        assert (network["device_index"], network["delete_on_termination"]) == (0, "false")
+        disks = [row["ebs"][0] for row in template["block_device_mappings"]]
+        assert [disk["volume_size"] for disk in disks] == [24, size["sandbox_volume_gib"]]
+        assert all(disk["encrypted"] == disk["delete_on_termination"] == "true" for disk in disks)
+        assert [tags["resource_type"] for tags in template["tag_specifications"]] == ["instance", "volume"]
+        assert all(tags["tags"]["PaperplanesElasticSlot"] == name for tags in template["tag_specifications"])
+        cloud_config = gzip.decompress(base64.b64decode(template["user_data"])).decode()
+        commands = cloud_config[cloud_config.index('"runcmd"'):cloud_config.index('"write_files"')]
+        assert commands.index("paperplanes-extra") < commands.index("prepare") < commands.index("paperplanes-bootstrap")
+        settings = cloud_config.replace(r'\"', '"')
+        assert f'"max_sandboxes":{size["max_sandboxes"]}' in settings
+        assert f'"sandbox_gib":{size["sandbox_volume_gib"]}' in settings
+        assert f'"hostname":"extra.{deployment["endpoint"]["hostname"]}"' in settings
+        assert "/usr/local/sbin/paperplanes-spot" not in cloud_config
+        # The volume speed belongs to the type, not to the main server.
+        shared = {key: value for key, value in deployment.items() if not key.startswith("sandbox_volume_")}
+        check_disk_limits(cloud_config, {**shared, **size})
+        assert len(template["user_data"]) <= 21844
+    main_data = gzip.decompress(base64.b64decode(main["user_data_base64"])).decode()
+    assert "paperplanes-extra" not in main_data and "extra." + deployment["endpoint"]["hostname"] not in main_data
+    if case == "public":
+        assert planned["aws_lb_target_group.extra[0]"]["target_type"] == "ip"
+        assert planned["aws_acm_certificate.extra[0]"]["domain_name"] == "extra." + deployment["endpoint"]["hostname"]
+        assert planned["aws_route53_record.extra_public[0]"]["name"] == "extra." + deployment["endpoint"]["hostname"]
+        assert planned["aws_lb_listener_rule.extra[0]"]["priority"] == 11
+        assert "aws_lb_listener_certificate.extra[0]" in planned
+    else:
+        assert "aws_route53_record.extra_private[0]" in planned and "aws_lb" not in {row["type"] for row in rows}
+    assert set(plan["output_changes"]["handoff"]["after"]["extra_server"]["types"]) == set(types)
+    report = json.loads(run(root, sys.executable, str(CLI), "summary", str(plan_path)))
+    extra = [row for row in report["resources"] if ".extra" in row["address"]]
+    assert extra and all(row["monthly_usd"] == {"on_demand": 0.0, "spot": 0.0} for row in extra), extra
+    for kind in ("provisioner", "public_endpoint", "runtime_boundary"):
+        if kind == "public_endpoint" and case == "private":
+            continue
+        run(root, sys.executable, str(CLI), "provisioning-policy", str(tfvars), "--kind", kind)
+    sizes = sorted(len(template["user_data"]) for template in templates.values())
+    print(f"Extra server, {case}: {len(templates)} types, {len(extra)} resources without a base charge, "
+          f"up to {sizes[-1]} characters of user data")
+
+
 def released_deployments():
     """Settings that deployments of the last release can have. Do not follow the examples."""
     private = {
@@ -377,6 +444,15 @@ def main():
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["guest_egress"] = "internet"
         check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["extra_server"] = {"types": {
+            "c8i.2xlarge": {"max_sandboxes": 7, "sandbox_volume_gib": 89},
+            "m8i.4xlarge": {"max_sandboxes": 16, "sandbox_volume_gib": 161, "sandbox_volume_iops": 3200,
+                            "sandbox_volume_throughput": 267},
+        }}
+        check_extra_plan(root, pilot, "public")
+        private = json.loads((module / "deployment-v1.example.json").read_text())
+        private["deployment"]["extra_server"] = pilot["deployment"].pop("extra_server")
+        check_extra_plan(root, private, "private")
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"
         tfvars.write_text(json.dumps(pilot), encoding="utf-8")
