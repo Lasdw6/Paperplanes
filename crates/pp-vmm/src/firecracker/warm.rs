@@ -57,7 +57,8 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
 const WAKE_BACKGROUND_WAIT: Duration = Duration::from_secs(2);
 const IDLE_CLONE_RECORD: &str = "warm-clone.json";
 // Bump when the retained clone, snapshot, or initialization contract changes.
-const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 1;
+// Version 2 hides AMX. Machines prepared before that are replaced, see `amx.rs`.
+const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
 
 impl ProfileSlot {
     fn available_cache(&self) -> Option<std::sync::MutexGuard<'_, ProfileCache>> {
@@ -1754,9 +1755,10 @@ fn confirm_initialization(
 ) -> io::Result<()> {
     let nonce = recoverable.then(|| Uuid::new_v4().simple().to_string());
     // The guest listener survives but the snapshot resets the transport.
-    // Once an initialization write may have reached the guest, reconnect only
-    // to retrieve the proof. The fresh listener must never learn the nonce
-    // from the confirmation request.
+    // Once an initialization write may have reached the guest, reconnect to
+    // retrieve the proof, and send it again only if the guest never got it.
+    // The fresh listener must never learn the nonce from the confirmation
+    // request.
     let started = Instant::now();
     let mut attempts = 0_u64;
     let mut request_started = false;
@@ -1770,7 +1772,8 @@ fn confirm_initialization(
                 Ok(timeout) => timeout,
                 Err(error) => return Ok(Err(error)),
             };
-            let request = if recoverable && request_started {
+            let confirming = recoverable && request_started;
+            let request = if confirming {
                 Request::ConfirmClone {
                     machine_id: machine_id.clone(),
                 }
@@ -1783,6 +1786,14 @@ fn confirm_initialization(
                 }
             };
             match rpc(request, timeout, &mut request_started) {
+                // The write can time out before its first byte. A guest that
+                // never got the request still waits for it, so send it again.
+                // It serves connections in order, so the first one is over by
+                // now. A guest that did start refuses a second request.
+                Ok(Reply::Invalid) if confirming => {
+                    request_started = false;
+                    Err(io::Error::other("guest did not get the start request"))
+                }
                 Ok(reply) => Ok(require_initialized(reply, &machine_id, nonce.as_deref())),
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                     Err(io::Error::new(io::ErrorKind::ConnectionReset, error))
@@ -1963,6 +1974,93 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// Runs one initialization against scripted answers. Returns its result and
+    /// the requests it sent: `true` for a start request, `false` for a question.
+    fn scripted_initialization(
+        timeout: Duration,
+        mut answer: impl FnMut(usize, Option<&str>, &str) -> io::Result<Reply>,
+    ) -> (io::Result<()>, Vec<bool>) {
+        let id = Uuid::new_v4();
+        let (identity, seed) = clone_identity(id).unwrap();
+        let mut sent = Vec::new();
+        let mut first_nonce = None;
+        let result = confirm_initialization(
+            id,
+            identity.clone(),
+            seed,
+            true,
+            timeout,
+            CreateCheck::default(),
+            |request, _, request_started| {
+                *request_started = true;
+                let nonce = match request {
+                    Request::InitializeClone {
+                        machine_id,
+                        seed: sent_seed,
+                        nonce: Some(nonce),
+                        ..
+                    } => {
+                        assert_eq!((machine_id, sent_seed), (identity.clone(), seed));
+                        assert_eq!(first_nonce.get_or_insert_with(|| nonce.clone()), &nonce);
+                        Some(nonce)
+                    }
+                    Request::ConfirmClone { machine_id } => {
+                        assert_eq!(machine_id, identity);
+                        None
+                    }
+                    _ => panic!("unexpected clone initialization request"),
+                };
+                sent.push(nonce.is_some());
+                answer(sent.len(), nonce.as_deref(), &identity)
+            },
+        );
+        (result, sent)
+    }
+
+    #[test]
+    fn a_start_request_that_never_arrived_is_sent_again() {
+        let (result, sent) = scripted_initialization(
+            Duration::from_secs(5),
+            |attempt, nonce, identity| match attempt {
+                1 => Err(io::ErrorKind::TimedOut.into()),
+                2 => Ok(Reply::Invalid),
+                _ => Ok(Reply::CloneInitConfirmed {
+                    machine_id: identity.into(),
+                    nonce: nonce.expect("the start request is sent again").into(),
+                }),
+            },
+        );
+        result.unwrap();
+        assert_eq!(sent, [true, false, true]);
+    }
+
+    #[test]
+    fn a_guest_that_refuses_the_start_request_is_given_up_at_once() {
+        let started = Instant::now();
+        let (result, sent) =
+            scripted_initialization(Duration::from_secs(30), |attempt, _, _| match attempt {
+                1 => Err(io::ErrorKind::TimedOut.into()),
+                _ => Ok(Reply::Invalid),
+            });
+        assert!(result.is_err());
+        assert_eq!(sent, [true, false, true]);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_guest_that_never_gets_the_start_request_is_given_up_in_time() {
+        let started = Instant::now();
+        let (result, sent) =
+            scripted_initialization(Duration::from_millis(200), |_, nonce, _| match nonce {
+                Some(_) => Err(io::ErrorKind::TimedOut.into()),
+                None => Ok(Reply::Invalid),
+            });
+        assert!(result.is_err());
+        assert!(sent.len() > 3);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

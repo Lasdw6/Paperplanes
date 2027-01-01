@@ -181,7 +181,7 @@ impl Publication {
     }
 }
 
-fn write_record(dir: &Path, key: &str, record: &impl Serialize) -> io::Result<()> {
+pub(super) fn write_record(dir: &Path, key: &str, record: &impl Serialize) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(file.as_file_mut(), record)?;

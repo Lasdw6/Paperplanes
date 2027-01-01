@@ -1,10 +1,16 @@
 //! Cross-node recovery of sandbox disks and catalog metadata.
 
+mod accepted;
+mod census;
 mod checks;
 mod extents;
 mod fence;
 mod incremental;
 mod s3;
+// The wake from S3 uses the marks that nothing else writes.
+#[allow(dead_code)]
+mod sleep_copy;
+mod sleep_upload;
 
 use checks::{Checked, Publication};
 pub use fence::{clear_backup_registration, clear_local_backup_registration};
@@ -21,6 +27,7 @@ use s3::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub(crate) use sleep_upload::{CopySleep, SleepCopied};
 use std::{
     collections::{HashMap, VecDeque},
     env,
@@ -42,6 +49,8 @@ const MIB: u64 = 1024 * 1024;
 const CHUNK: u64 = 4 * MIB;
 const IO_BLOCK: usize = 256 * 1024;
 const RESTORE_DOWNLOADS: usize = 4;
+/// The pause before a chunk is read again doubles from the first to the last.
+const RESTORE_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(30)];
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
@@ -61,6 +70,9 @@ pub(crate) struct Policy {
     pub retention_days: Option<NonZeroU16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_revision: Option<u64>,
+    /// Copy sleeping hosted sandboxes to the backup storage, with their memory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sleep_copies: bool,
 }
 
 struct Config {
@@ -174,6 +186,7 @@ impl Config {
                 on_stop: boolean("PP_BACKUP_ON_STOP", true)?,
                 hosted: account.is_some(),
                 destination_revision: None,
+                sleep_copies: boolean("PP_BACKUP_SLEEP_COPIES", false)? && account.is_some(),
                 retention_days: Some(
                     NonZeroU16::new(
                         number("PP_BACKUP_RETENTION_DAYS", 7)?
@@ -236,11 +249,17 @@ pub(crate) enum Request {
         placement: Option<CapturePlacement>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reuse_unchanged: bool,
+        /// Remember this backup across a restart until it has ended.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remember: bool,
     },
     StandaloneChecked {
         sandbox_id: Uuid,
         paused_at_ms: u64,
     },
+    CopySleep(Box<CopySleep>),
+    /// Tells the storage which copies are not needed, because the sandbox ran again.
+    SettleSleepCopies,
     MarkDeleted {
         account: String,
         placement: Placement,
@@ -310,6 +329,7 @@ pub(crate) enum Reply {
     Snapshot(StateSnapshot),
     List(StateSnapshots),
     Checked(bool),
+    SleepCopy(SleepCopied),
     Deleted,
     CaptureBusy,
     Error(BackupError),
@@ -424,6 +444,7 @@ struct Recovery {
 struct CaptureOptions {
     sandbox_type: Option<SnapshotType>,
     reuse_unchanged: bool,
+    remember: bool,
 }
 
 #[derive(Default)]
@@ -494,6 +515,9 @@ pub struct BackupService {
     restore_rate: u64,
     full_verify: Duration,
     transfer: Arc<Semaphore>,
+    /// Apart from `transfer`, so that a backup or restore never finds the slot taken by
+    /// a copy of a sleeping sandbox. The copy waits for them instead.
+    sleep_copy: Arc<Semaphore>,
     disk_access: Mutex<DiskAccess>,
     delete_finished: Condvar,
     upload_finished: Condvar,
@@ -628,6 +652,7 @@ impl BackupService {
             restore_rate,
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
+            sleep_copy: Arc::new(Semaphore::new(1)),
             disk_access: Mutex::default(),
             delete_finished: Condvar::new(),
             upload_finished: Condvar::new(),
@@ -667,6 +692,10 @@ impl BackupService {
             return BackupSelfTest::Failed { reason: Busy };
         };
         store.test_backup().await
+    }
+
+    fn jobs(&self) -> std::sync::MutexGuard<'_, VecDeque<StateSnapshot>> {
+        self.jobs.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     fn bases(&self) -> std::sync::MutexGuard<'_, Bases> {
@@ -845,6 +874,7 @@ impl BackupService {
                 account,
                 placement,
                 reuse_unchanged,
+                remember,
             } => {
                 let result = self.check_account(account.as_deref()).and_then(|()| {
                     self.capture(
@@ -856,6 +886,7 @@ impl BackupService {
                         CaptureOptions {
                             sandbox_type,
                             reuse_unchanged,
+                            remember,
                         },
                     )
                 });
@@ -881,6 +912,10 @@ impl BackupService {
                         .is_some_and(|checked| checked.at_ms > paused_at_ms),
                 )
             }),
+            Request::CopySleep(request) => self.copy_sleep(vmm, *request).map(Reply::SleepCopy),
+            Request::SettleSleepCopies => self
+                .settle_sleep_copies(vmm)
+                .map(|()| Reply::SleepCopy(SleepCopied::Done)),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)
             }
@@ -985,10 +1020,10 @@ impl BackupService {
             uploaded_bytes: None,
             error: None,
         };
-        self.jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push_front(summary.clone());
+        if options.remember {
+            self.record_accepted(&summary, account.is_some())?;
+        }
+        self.jobs().push_front(summary.clone());
         // Publication uses the staged file. A delete can now remove the original disk.
         drop(reading);
         let service = Arc::clone(self);
@@ -1040,6 +1075,10 @@ impl BackupService {
                     job.id != id
                         && (job.source.id != source_id || job.status == BackupStatus::Pending)
                 });
+            }
+            drop(jobs);
+            if options.remember {
+                service.forget_accepted(id);
             }
         });
         Ok(Reply::Snapshot(summary))
@@ -1563,6 +1602,8 @@ impl BackupService {
             file,
             manifest,
             reuse.map(|(base, changed)| (base.manifest.chunks.as_slice(), changed.as_slice())),
+            self.rate,
+            &|| Ok(()),
         ).and_then(|scanned_bytes| {
             if reuse.is_none()
                 && let Some((base, changed)) = &changes
@@ -1656,6 +1697,8 @@ impl BackupService {
         file: &mut File,
         manifest: &mut Manifest,
         reuse: Option<(&[Chunk], &[bool])>,
+        rate: u64,
+        before_chunk: &dyn Fn() -> Result<(), BackupError>,
     ) -> Result<u64, BackupError> {
         let _priority = DiskPriority::idle();
         advise_read(file);
@@ -1664,13 +1707,14 @@ impl BackupService {
             &self.stopping,
             pp_vmm::create_clock_us() + MAX_TRANSFER.as_micros() as u64,
         );
-        let mut io = Pacer::new(self.rate, check);
-        let mut network = Pacer::new(self.rate, check);
+        let mut io = Pacer::new(rate, check);
+        let mut network = Pacer::new(rate, check);
         let mut previous = reuse.into_iter().flat_map(|(chunks, _)| chunks).peekable();
         let mut scanned_bytes = 0;
         let mut next_data_offset = 0;
         for index in 0..manifest.disk.bytes.div_ceil(CHUNK) {
             io.check()?;
+            before_chunk()?;
             let old = previous.next_if(|chunk| chunk.index == index);
             if reuse.is_some_and(|(_, changed)| !changed[index as usize]) {
                 if let Some(old) = old {
@@ -1726,7 +1770,10 @@ impl BackupService {
         placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
-        let _permit = self.transfer.try_acquire().map_err(|_| BackupError::Busy)?;
+        let _permit = self
+            .transfer
+            .try_acquire()
+            .map_err(|_| RestoreError::NotStarted)?;
         let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check, placement);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
@@ -1753,8 +1800,13 @@ impl BackupService {
     ) -> Result<(), RestoreError> {
         let store = self.store()?;
         let handle = Handle::current();
-        let mut guard =
-            handle.block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))?;
+        let mut guard = handle
+            .block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))
+            .map_err(|error| match error {
+                // The store registered nothing, for example during a cleanup.
+                BackupError::Busy => RestoreError::NotStarted,
+                error => error.into(),
+            })?;
         let source = hosted.map(|host| host.sandbox_id);
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = match placement {
@@ -1877,6 +1929,14 @@ impl BackupService {
         let mut downloads = JoinSet::new();
         let started = Instant::now();
         let mut bytes = 0;
+        let mut retries = 0_u32;
+        let read = |offset: u64, len: usize, digest: String, pause: Duration| {
+            let download = transfer.download_chunk(digest.clone(), len);
+            async move {
+                tokio::time::sleep(pause).await;
+                (offset, len, digest, pause, download.await)
+            }
+        };
         let result = (|| {
             loop {
                 if self.stopping.load(Ordering::Acquire) {
@@ -1890,9 +1950,7 @@ impl BackupService {
                     let offset = chunk.index * CHUNK;
                     let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
                     network.charge(len)?;
-                    let digest = chunk.sha256.clone();
-                    let download = transfer.download_chunk(digest.clone(), len);
-                    downloads.spawn(async move { Ok((offset, len, digest, download.await?)) });
+                    downloads.spawn(read(offset, len, chunk.sha256.clone(), Duration::ZERO));
                 }
                 if downloads.is_empty() {
                     break;
@@ -1903,8 +1961,28 @@ impl BackupService {
                 let Ok(Some(completed)) = completed else {
                     continue;
                 };
-                let (offset, len, digest, data) =
-                    completed.map_err(|_| BackupError::Unavailable)??;
+                let (offset, len, digest, pause, data) =
+                    completed.map_err(|_| BackupError::Unavailable)?;
+                let data = match data {
+                    Ok(data) => data,
+                    Err(s3::ReadFailure::Final(error)) => return Err(error),
+                    // The storage was away for a moment. The time of the restore
+                    // itself limits how often the same chunk is read again.
+                    Err(s3::ReadFailure::Interrupted) => {
+                        let [first, last] = RESTORE_RETRY_PAUSES;
+                        let pause = (pause * 2).clamp(first, last);
+                        retries += 1;
+                        tracing::warn!(
+                            snapshot = %manifest.id,
+                            offset,
+                            pause_ms = pause.as_millis() as u64,
+                            "state backup storage did not answer; the restore will read this part again"
+                        );
+                        network.charge(len)?;
+                        downloads.spawn(read(offset, len, digest, pause));
+                        continue;
+                    }
+                };
                 verify_chunk(&data, len, &digest)?;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|_| BackupError::Capture)?;
@@ -1928,6 +2006,7 @@ impl BackupService {
             bytes,
             chunks = manifest.chunks.len(),
             rate = self.restore_rate,
+            retries,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "state backup restore staged"
         );
@@ -1970,6 +2049,8 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
 
 #[derive(Debug)]
 pub(crate) enum RestoreError {
+    /// Another transfer has the slot. No download, disk or reservation exists yet.
+    NotStarted,
     DiskSizeMismatch,
     NewerPlacementSnapshot(Uuid),
     UnreadablePlacementSnapshot(Uuid),

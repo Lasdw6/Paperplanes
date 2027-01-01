@@ -1,0 +1,202 @@
+//! Decides which sleeping sandbox is copied to the backup storage next.
+
+use super::{Runtime, RuntimeError, ensure_unprotected, now_ms};
+use crate::backup::{CopySleep, Reply, Request, SleepCopied};
+use pp_api::BackupError;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+/// Short naps are not worth the requests.
+const ASLEEP_FIRST: Duration = Duration::from_secs(5 * 60);
+const SETTLE_EVERY: Duration = Duration::from_secs(60);
+/// A finished copy is checked again, because the sandbox could have woken and fallen
+/// asleep again between two looks.
+const CHECK_AGAIN: Duration = Duration::from_secs(10 * 60);
+const FIRST_RETRY: Duration = Duration::from_secs(30);
+const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Bounds the work of one tick with thousands of sleepers.
+const PER_TICK: usize = 32;
+
+#[derive(Default)]
+pub(super) struct SleepCopies {
+    sleepers: HashMap<Uuid, Sleeper>,
+    settle_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct Sleeper {
+    /// When it fell asleep, once that is known.
+    parked_at_ms: Option<u64>,
+    next: Instant,
+    tries: u32,
+}
+
+impl Sleeper {
+    /// Longer after every try that did not show a finished copy.
+    fn retry(&mut self, now: Instant) {
+        let pause = FIRST_RETRY * (1 << self.tries.min(7));
+        self.next = now + pause.min(LAST_RETRY);
+        self.tries += 1;
+    }
+
+    fn answered(&mut self, copied: SleepCopied, now: Instant) {
+        match copied {
+            SleepCopied::Done => {
+                self.tries = 0;
+                self.next = now + CHECK_AGAIN;
+            }
+            SleepCopied::Started => self.retry(now),
+            SleepCopied::NotNow => {
+                self.parked_at_ms = None;
+                self.retry(now);
+            }
+        }
+    }
+}
+
+/// The sleepers to ask for now, longest asleep first.
+fn due(sleepers: &HashMap<Uuid, Sleeper>, now: Instant) -> Vec<(Uuid, u64)> {
+    let mut due: Vec<_> = sleepers
+        .iter()
+        .filter(|(_, sleeper)| now >= sleeper.next)
+        .filter_map(|(id, sleeper)| Some((*id, sleeper.parked_at_ms?)))
+        .collect();
+    due.sort_unstable_by_key(|(id, parked_at_ms)| (*parked_at_ms, *id));
+    due.truncate(PER_TICK);
+    due
+}
+
+impl Runtime {
+    fn sleep_copies(&self) -> std::sync::MutexGuard<'_, SleepCopies> {
+        self.sleep_copies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn tick_sleep_copies(&self) -> Result<(), RuntimeError> {
+        let policy = self.backup_policy();
+        if !policy.sleep_copies || !policy.hosted {
+            return Ok(());
+        }
+        self.storage.require_available()?;
+        if self.restores_go_first() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut candidates = self.read_store()?.backup_candidates(true)?;
+        self.settle_sleep_copies(now)?;
+        let parked = self.parked_ids()?;
+        candidates.retain(|id, _| parked.contains(id));
+        let unknown: Vec<_> = {
+            let mut copies = self.sleep_copies();
+            copies.sleepers.retain(|id, _| candidates.contains_key(id));
+            for id in candidates.keys() {
+                copies.sleepers.entry(*id).or_insert(Sleeper {
+                    parked_at_ms: None,
+                    next: now,
+                    tries: 0,
+                });
+            }
+            copies
+                .sleepers
+                .iter()
+                .filter(|(_, sleeper)| sleeper.parked_at_ms.is_none() && now >= sleeper.next)
+                .map(|(id, _)| *id)
+                .take(PER_TICK)
+                .collect()
+        };
+        for id in unknown {
+            // It can have woken or gone since the list was made.
+            let parked_at_ms = self.power(id).ok().and_then(|power| power.parked_at_ms);
+            let asleep_ms = now_ms()?.saturating_sub(parked_at_ms.unwrap_or(u64::MAX));
+            if let Some(sleeper) = self.sleep_copies().sleepers.get_mut(&id) {
+                sleeper.parked_at_ms = parked_at_ms;
+                match parked_at_ms {
+                    Some(_) => {
+                        sleeper.next =
+                            now + ASLEEP_FIRST.saturating_sub(Duration::from_millis(asleep_ms));
+                    }
+                    None => sleeper.retry(now),
+                }
+            }
+        }
+        let due = due(&self.sleep_copies().sleepers, now);
+        for (id, parked_at_ms) in due {
+            let Some(account) = candidates
+                .get(&id)
+                .and_then(|candidate| candidate.account.clone())
+            else {
+                continue;
+            };
+            let copied = match self.copy_sleep(id, account, parked_at_ms) {
+                // Another copy is being made.
+                Err(RuntimeError::Backup(BackupError::Busy)) => break,
+                Err(error) => {
+                    tracing::debug!(sandbox = %id, %error, "sleeping sandbox not copied");
+                    SleepCopied::NotNow
+                }
+                Ok(copied) => copied,
+            };
+            if let Some(sleeper) = self.sleep_copies().sleepers.get_mut(&id) {
+                sleeper.answered(copied, now);
+            }
+            if copied == SleepCopied::Started {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_sleep_copies(&self, now: Instant) -> Result<(), RuntimeError> {
+        if self.sleep_copies().settle_at.is_some_and(|at| now < at) {
+            return Ok(());
+        }
+        match self.backup_call(Request::SettleSleepCopies) {
+            // The next tick tries again.
+            Err(RuntimeError::Backup(BackupError::Busy)) => return Ok(()),
+            Err(error) => tracing::warn!(%error, "copies of woken sandboxes not marked as used"),
+            Ok(_) => {}
+        }
+        self.sleep_copies().settle_at = Some(now + SETTLE_EVERY);
+        Ok(())
+    }
+
+    fn copy_sleep(
+        &self,
+        id: Uuid,
+        account: String,
+        parked_at_ms: u64,
+    ) -> Result<SleepCopied, RuntimeError> {
+        let lock = self.sandbox_lock(id, "copy_sleep")?;
+        let Ok(_guard) = lock.try_lock() else {
+            return Ok(SleepCopied::NotNow);
+        };
+        let sandbox = self
+            .read_store()?
+            .sandbox(id)?
+            .filter(|(_, deleted)| !deleted)
+            .map(|(sandbox, _)| sandbox)
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        ensure_unprotected(&sandbox)?;
+        self.ensure_current_node(&sandbox)?;
+        let guest = self.backup_guest(&sandbox)?;
+        let (placement, sandbox_type) = self.capture_placement(id, &account)?;
+        match self.backup_call(Request::CopySleep(Box::new(CopySleep {
+            sandbox,
+            sandbox_type,
+            guest,
+            account,
+            placement,
+            parked_at_ms,
+        })))? {
+            Reply::SleepCopy(copied) => Ok(copied),
+            _ => Err(RuntimeError::Backup(BackupError::Unavailable)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

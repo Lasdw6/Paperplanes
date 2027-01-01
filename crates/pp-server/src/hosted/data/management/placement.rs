@@ -1,4 +1,5 @@
 use super::*;
+use crate::hosted::published;
 use pp_api::placement;
 use serde::de::DeserializeOwned;
 
@@ -53,6 +54,15 @@ fn authorize<T: DeserializeOwned>(
     {
         return Err(denied());
     }
+    // From the first valid order on, this server waits for a confirmation after each
+    // reboot. That must be on disk before the control plane can rely on an answer.
+    let known = store.boot_confirmation_required(&enrollment.account_id, &enrollment.host_id)?;
+    drop(store);
+    if !known {
+        runtime
+            .store()?
+            .require_boot_confirmation(&enrollment.account_id, &enrollment.host_id)?;
+    }
     let Some(boot_id) = runtime.placement_boot_id() else {
         return Err(RuntimeError::Backup(pp_api::BackupError::Busy));
     };
@@ -77,7 +87,7 @@ async fn place(
 ) -> HostedResponse<pp_api::hosted::CreateOutcome> {
     let mut request = payload(&state.host.lifecycle, &headers, input)?;
     let deadline = cap_budget(&mut request.budget)?;
-    Ok(Json(
+    Ok(Json(published(
         state
             .host
             .app
@@ -88,7 +98,7 @@ async fn place(
             })
             .await
             .map_err(placement_failure)?,
-    ))
+    )))
 }
 
 async fn confirm(

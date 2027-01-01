@@ -555,7 +555,7 @@ impl Runtime {
             // The first spec only reserved the key.
             let reserved = spec.schema == SPEC_V1 && spec.sleep.is_some();
             let sleeps = spec.sleep()?.policy.is_some();
-            if reserved || (sleeps && !stopping && !self.sleep_enabled()) {
+            if reserved || (sleeps && !stopping && !self.offers_sleep()) {
                 return Err(TypeError::SleepUnavailable.into());
             }
         }

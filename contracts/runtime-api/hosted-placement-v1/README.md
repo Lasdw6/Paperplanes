@@ -8,6 +8,26 @@ Use the lifecycle bearer on the runtime management listener. Discover support th
 | `runtime.hosted.confirm` | `POST /hosted/v1/placements/confirm` | `pp-placement-confirm+jwt` |
 | `runtime.hosted.supersede` | `POST /hosted/v1/placements/supersede` | `pp-placement-supersede+jwt` |
 
+## When a server waits for confirmation
+
+`GET /hosted/v1/features?placement=1` adds an object that says whether this server waits for a signed confirmation after each reboot.
+
+`"placement": {"boot_id": "…", "waits_for_confirmation": true}`
+
+The plain request never returns this object, because released Pilots refuse a reply with a field they do not know. If the object is missing from the answer, the runtime is older than 0.1.0-alpha.28. It always waits, but an upgrade can end that, so treat it as `false`.
+
+A server starts with `false`. After a reboot it then keeps its sandboxes without a confirmation, because a control plane that never sent it an order cannot have started them elsewhere. The first valid order changes the answer to `true` for good. An order counts if its signature, issuer, audience, account, host and validity period are accepted, even if it names an earlier boot or a sandbox this server does not have. It is saved before the order is answered. Upgrades, restarts and rollbacks do not undo it. A `place` or `supersede` accepted by an earlier runtime counts as well.
+
+Console must follow these rules. The runtime cannot check them, because the other server may be off.
+
+- Before moving or restoring a sandbox away from a server, see `true` from that server, for its current `boot_id`. This includes a placement that uses `instance_stopped` as its fence. A stopped server can be started again. If it had reported `false`, it would then start its old copy next to the new one.
+- To change `false` to `true`, send the server any valid order, such as a `confirm` for one of its sandboxes. Read the answer again before relying on it.
+- Without such an answer, use only a fence after which the old disk cannot start again, such as `instance_terminated`.
+- Read the answer again whenever a server connects with a new `boot_id`. A server restored from an old disk can report `false` even if it reported `true` before. Send it no traffic until its confirmations or supersede orders have been acknowledged.
+- The answer does not name the server's database. After replacing or restoring that database without a reboot, `boot_id` stays the same, so read the answer again then too.
+
+## Orders
+
 The request body contains `signed_order` (compact JWS) and `budget` (the hosted-v1 `Budget` with `remaining_ms` and `deadline_ms`). Use a current, unrevoked enrollment signer from the hosted signer set. The protected header contains `alg: ES256`, `kid`, and the operation's `typ`. The signed payload contains these fields.
 
 - `iss` equals the enrolled bootstrap issuer. `aud` equals `paperplanes-runtime-placement`.
@@ -38,7 +58,7 @@ A node interruption can leave the attempt pending and the disk retained. An exac
 
 ## Confirm and supersede
 
-`confirm` uses `order: {}`. It confirms the still-current placement on this boot. A sandbox that was asleep stays asleep and `running`. Its saved memory is dropped, and its next request starts it from disk with the usual `paperplanes-wake-reason`. Runtimes before 0.1.0-alpha.28 stop it instead. If the API is newer than the node, as when only one service restarted during an upgrade, `confirm` returns a retryable 503 and changes nothing. The runtime retires any other previous-boot compute to disk before confirming it. A retained disk that needs compute again requires a fresh successor placement. Console must send a signed confirm before pre-alpha.24 sandboxes regain data access after an upgrade. A Linux catalog record without a recorded boot ID also requires confirmation.
+`confirm` uses `order: {}`. It confirms the still-current placement on this boot. A sandbox that was asleep stays asleep and `running`, and one that was awake counts as asleep too. Any saved memory is dropped, and the next request starts it from disk with the usual `paperplanes-wake-reason`. Runtimes before 0.1.0-alpha.28 stop it instead. If the API is newer than the node, as when only one service restarted during an upgrade, `confirm` returns a retryable 503 and changes nothing. The runtime retires any other previous-boot compute to disk before confirming it. A retained disk that needs compute again requires a fresh successor placement. On a server that waits for confirmation, Console must also send one before pre-alpha.24 sandboxes regain data access after an upgrade, because their Linux catalog records have no boot ID.
 
 `supersede` uses `order: {"successor": …}` with the full successor target. It durably fences the prior placement before the node retires compute and discards memory. An order arriving before placement still writes a fence. Success requires the node to confirm that every local copy at or below the requested generation has stopped. If the node cannot confirm retirement, the endpoint returns a retryable 503 and keeps the fence in place. A purged, superseded local copy allows a higher generation to return to that host. A customer deletion of the current identity remains final. The old disk stays charged for owner recovery. Dispose of these archives through the existing scoped delete flow. A valid, unexpired token with a valid, unconsumed key proof can receive `410 sandbox_moved` on the old host. The response carries no destination address. An invalid proof receives `404 not_found`.
 
@@ -52,6 +72,6 @@ The supersede response carries a separate `final_snapshot`.
 
 The runtime waits only for uploads of the superseded copy, within the request budget. It re-reads the snapshot named by the node’s durable publication record before returning it. Once a writer is quiescent and the grace period elapses, a conditional empty marker can settle a missing publication. The marker prevents a delayed PUT from replacing it and is hidden from snapshot inventory, restore, and cleanup. New snapshots carry a monotonic sequence within their generation. Legacy snapshots fall back to capture time. Placement independently checks committed inventory before boot, including when the supersede acknowledged a stop with an unknown snapshot.
 
-Deleting an older copy preserves any newer pending placement. Pilot should finish every required confirmation or supersede before marking a reconnected host ready. An invalid or unauthorized signed order returns 403 with code `policy_denied`. A wrong boot or placement conflict returns 409. A valid data request waiting for boot confirmation receives retryable 503 with reason `waiting_for_boot_confirmation`.
+Deleting an older copy preserves any newer pending placement. Pilot should finish every required confirmation or supersede before marking a reconnected host ready. An invalid or unauthorized signed order returns 403 with code `policy_denied`. A wrong boot or placement conflict returns 409. A valid data request waiting for boot confirmation receives retryable 503 with reason `waiting_for_boot_confirmation`. An expired sandbox reports that it expired, also before a confirmation.
 
 Release, Pilot forwarding, placement policy and proof collection belong to later steps. Use `POST /hosted/v1/snapshots/restore` for the existing restore-as-copy workflow.

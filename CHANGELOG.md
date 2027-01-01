@@ -2,6 +2,72 @@
 
 ## Unreleased
 
+- The cost estimate of a Terraform plan counts a Gateway endpoint to S3 in the
+  deployment's region as free. Before, such a plan had no estimate. Any other VPC
+  endpoint still leaves the estimate unknown.
+- `GET /hosted/v1/capacity?image=1` also says whether the server is still checking its
+  sandbox image after a start, or whether that check failed. Before, a server that was
+  checking looked like a full one. A failed check is repeated after five minutes.
+- `POST /v0/sandboxes` waits for that check too. On a server whose sandbox image is
+  missing or damaged it answers 503 `image_unusable` and creates nothing. Before, it
+  answered 500 `internal`.
+- A restore no longer fails when the backup storage does not answer for a while. It
+  reads the missing parts again, with pauses of 1 to 30 seconds, until the time of the
+  restore itself ends. Every part is still checked against its checksum. Wrong data
+  and refused access end the restore at once, as before.
+- Restores that are refused because a backup is running hold back scheduled backups
+  for 60 seconds at most. Then the next backup that is due has its turn.
+- The AWS Terraform module can prepare one extra On-Demand server for peaks with
+  `extra_server`: its address, network interface and a launch template for each server
+  type. It does not start the server. It is off by default, and existing servers
+  keep their user data.
+- A delete that is refused because the sandbox is falling asleep, waking up or being
+  backed up says so, asks to try again and sends `Retry-After`. The status stays 409.
+- After a node restart, a delete of a sandbox whose save was given up waits up to 22
+  seconds for its stopped VM, as it does otherwise. Before, it was refused at once.
+- A hosted wake order no longer fails with `conflict` when it arrives during the short
+  backup that follows an automatic sleep. It waits up to two seconds. If the sandbox
+  is still busy, it answers `lifecycle_busy` with `Retry-After`.
+- The list of supported features depends only on the server's version and
+  configuration. Before, a server with sleep off listed sleep for as long as one
+  sandbox was asleep. Now every server with a node lists `sandbox_sleep_wake`: sleeping
+  sandboxes stay visible and can wake, also with sleep off. The new `sandbox_sleep_enabled` says
+  whether sleep is on. With sleep off, a hosted sleep order is refused with 409
+  `sleep_unavailable`.
+- Sleep can be turned on when a server is installed: `install.sh --sleep-enabled`, or
+  `sleep_enabled` in the AWS Terraform module. Both are off by default. Later installs
+  and upgrades keep the installer's setting. Existing AWS servers keep their user data.
+- The log says why a requested sleep was refused: CPU or disk use, a background
+  process or an open connection.
+- An idle sandbox falls asleep by itself with the default sleep settings. Its image counted
+  our own supervisor and a helper of the kernel as background programs, so automatic
+  sleep only worked with `allow_background`. Sandboxes need an image with this
+  version's `pp-guest`.
+- A restore that never finished, and that the control plane then moved to another
+  server, no longer counts toward this server's sandbox limit. Its disk still counts
+  until the sandbox is deleted. Before, its place stayed taken, also after a restart.
+- A hosted delete that cannot start yet, because the sandbox is being backed up or put
+  to sleep, answers `lifecycle_busy` with `Retry-After` instead of `conflict`. The
+  sandbox still exists, and the delete can be ordered again. The answer now comes
+  before the deadline of the request.
+- A server can be closed to new sandboxes, prove that it is empty and be marked
+  for retirement, with signed orders and receipts. A lease deadline can keep every
+  sandbox within the time a server is meant to run. Off by default. See
+  `docs/hosted-runtime.md`.
+- An install or upgrade on a running server no longer stops with "base image failed
+  validation" because the server starts a sandbox while the image is being checked. An
+  image with changed contents is still refused.
+- An upgrade that is refused because too much memory of sleeping sandboxes is saved now
+  says how much, what the limit is and what to do.
+- A server can copy sleeping hosted sandboxes to the backup bucket, with their memory,
+  and check the copies. Set `PP_BACKUP_SLEEP_COPIES=true`. It is off by default. The
+  server keeps its own files, and nothing wakes from a copy yet.
+
+## v0.1.0-alpha.28
+
+The database schema stays at version 15. Sleep stays off unless you turned it on.
+Install this version fresh; sandboxes from earlier alphas are not carried over.
+
 - Clients with `exec` access can put a sandbox to sleep and wake it on its data
   address, with `POST /data/v1/sandboxes/{id}/sleep` and `/wake`. Repeating either
   is safe. The SDKs have `sleep()` and `wake()`, and the CLI has `ppr sleep` and
@@ -9,9 +75,42 @@
 - A sandbox can run a command after every wake. Set `on_wake` when you create it or
   in its profile. The command knows whether the sandbox kept its memory or started
   from disk, and its result shows in the sandbox's power status.
-- A hosted sandbox that was asleep during a host reboot stays asleep when its
-  placement is confirmed. Its next request starts it from disk and says so.
-  Before, it was stopped and needed a new placement.
+- Hosted sandboxes work again after a host reboot when the control plane never sends
+  placement orders, as with released Pilots. They keep their IDs and files, and the
+  next request starts them from disk. Since alpha.26 every request got
+  `waiting_for_boot_confirmation` forever. After its first valid signed order, a
+  control plane has to confirm each reboot, as before.
+- A hosted sandbox that was awake during a host reboot is no longer archived. Like one
+  that was asleep, it starts from disk at its next request and says so, also when
+  the placement is confirmed.
+- `GET /hosted/v1/features?placement=1` tells the control plane whether this server
+  waits for a confirmation after a reboot.
+- A hosted sandbox whose VM ends because the server shuts down is no longer taken for
+  one that exited by itself. Depending on timing, a normal reboot archived it as
+  `stopped`. A VM that really exits is now archived about a second later than before.
+- A hosted create that failed only answers with reasons from the published contract.
+  Since alpha.27 one that ran out of time answered `deadline_exceeded`, which released
+  Pilots refuse, so customers saw `result_unavailable`. It now answers
+  `readiness_failed`. The log keeps the exact reason.
+- After a start, a server reads its whole sandbox image before it can start one. Until
+  then it reports no free places, and a hosted create gets a retryable 503 and leaves
+  no failed attempt behind. Before, it was accepted and then ran out of time. If the
+  check takes more than five minutes, the health report says so.
+- The same goes for a hosted restore, and a sandbox that moves to this server keeps
+  its order pending. Before, both could fail for good.
+- A hosted restore that arrives during a backup gets a retryable 503 and leaves no
+  failed attempt behind, and the next scheduled backup lets it go first. Before, it
+  failed for good. After a host reboot this was likely, because the server backs up
+  its sandboxes one after another.
+- On a full server, a request to a sleeping sandbox waits up to 30 seconds for room,
+  as intended, and its 503 then says `no_room`. Since alpha.27 it got
+  `wake_unavailable` at once.
+- A hosted sandbox that failed to start from disk three times is no longer given up
+  until someone wakes it. It rests for 1, 2, 5 and then 15 minutes, and the first
+  request after each rest tries once more. The 503 `disk_start_failed` says in
+  `Retry-After` when that is. An explicit wake still starts at once.
+- An expired hosted sandbox says that it expired after a host reboot. Before, it asked
+  to try again.
 - After a host reboot, waking a standalone sandbox without
   `"allow_memory_loss":true` now asks for that consent. Before, the error spoke of a
   placement confirmation.
@@ -26,6 +125,20 @@
   minutes, for how long, whether they keep their memory, and which command runs
   after a wake. Without saved memory, any size can sleep and each wake starts from
   disk. This needs the new type spec `sandbox-type-spec/v2`.
+- Sandboxes with much memory can sleep automatically on a slow disk, if you set
+  `PP_NODE_SLEEP_COPY_MEMORY=true`. Before, automatic sleep was refused if saving the
+  memory could keep a request waiting for more than 20 seconds. With the setting, the
+  node copies the memory in small steps, and a request stops the copy.
+- A sandbox that cannot sleep automatically on its server says so, with a reason and a
+  message in `cannot_sleep` of its power status. The server then tries once an hour, or
+  when the sandbox was used. Before, it kept trying.
+- Saving a warm template of a large sandbox type gets time that fits its memory size and
+  the disk's write limit, up to five minutes. If it still fails, health says why the type
+  starts cold.
+- The AWS module can tell a server the throughput and IOPS of its sandbox volume, with
+  `sandbox_disk_limits`. A fifth of the writes is then kept for running sandboxes.
+  Without it, the server counts with 500 MiB/s.
+- Two calls that wake the same standalone sandbox at once both succeed.
 - Tiny disk writes in an idle guest, such as a journal commit, no longer keep it
   awake. This needs an image with the new guest agent. Older images keep working,
   and new images work on older hosts.
@@ -66,6 +179,18 @@
 - A wake that needs room held by a warm template under construction stops that
   build, instead of returning HTTP 503 after two seconds. The build is tried
   again later.
+- New sandboxes no longer see AMX, the matrix instructions of recent Intel
+  processors. With Firecracker 1.14.1, a program that first used AMX in a sandbox
+  that was prepared ahead, woken or restored could silently get wrong results.
+  Programs that ask for AMX now hear that it is not available and use other
+  instructions, so results are correct. AMX stays hidden until Firecracker is
+  upgraded. On virtual servers with AMX, starts and some memory-heavy work are
+  slightly slower.
+- A sandbox prepared in advance is no longer thrown away when a busy server stalls
+  just before it sends the start request. The request is sent again. Before, the
+  create started another sandbox and took longer, or failed when that ran out of time.
+- Setup on your own server, which is not offered yet, leaves the HTTPS proxy to Pilot
+  when the server has a Paperplanes address.
 
 ## v0.1.0-alpha.27
 

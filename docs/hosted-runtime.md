@@ -87,9 +87,17 @@ hosted disks and create outcomes.
 ### Runtime capabilities
 
 Call `GET /hosted/v1/features` on the private management listener with the
-lifecycle credential. It lists `backup_self_test`, plus `sandbox_sleep_wake`
-when the node supports sleep. A 404 from an earlier runtime indicates no
-optional capabilities.
+lifecycle credential. The list depends on the server's version and configuration
+only. It does not change when a sandbox sleeps or wakes. A 404 from an earlier
+runtime indicates no optional capabilities.
+
+| Capability | Meaning |
+| --- | --- |
+| `sandbox_sleep_wake` | The server reports which sandboxes sleep and accepts wake orders, also with sleep off. |
+| `sandbox_sleep_enabled` | Sleep is on: the server also accepts sleep orders and sleep policies. |
+| `sandbox_type_sleep` | Sleep is on, and sandbox types can have a sleep policy. |
+
+With sleep off, a sleep order or sleep policy is refused with 409 `sleep_unavailable`.
 
 ### Finished sandbox disks
 
@@ -112,6 +120,28 @@ still gets a stopped capture before its disk is released. A sandbox without an
 outstanding capture can release its disk without another backup. If the owning
 node confirms the disk is missing before a required capture can complete, the
 runtime records the loss of the final state and releases the retained disk quota.
+
+### Retiring a server
+
+A server can be closed to new sandboxes, checked and marked for retirement, so
+the machine can be removed without losing anything. This is off by default. Set
+`PP_HOSTED_ELASTIC=1` in the runtime service to turn it on. Use
+`PP_HOSTED_LEASE_DEADLINE`, for example `2027-01-01T18:00:00Z`, if no lease on
+the server may end after a certain time.
+
+Closing stops new sandboxes only. Sandboxes already on the server keep working
+and can sleep and wake. The runtime then signs a receipt that says the server is
+empty, or lists what is still there without naming a sandbox. Retirement needs an
+empty receipt and is permanent. The runtime never stops the machine itself.
+
+Turn the switch on after an upgrade has finished, not in the same step. It adds
+tables to the runtime database, and a rollback compares that database with the
+one from before the upgrade. Turning the switch off later does not remove them. A
+closed server stays closed and the lease deadline still applies. Turn the switch
+on again to reopen the server.
+
+The [hosted elastic contract](../contracts/runtime-api/hosted-elastic-v1/README.md)
+has the requests, the reasons that block retirement and signed examples.
 
 ## Drained upgrades
 
@@ -226,7 +256,8 @@ would wake a held sandbox receive a retryable response. Keep enough lease
 and checkpoint time for verification. Expired leases are retired once the
 hold is released. If saved memory expires during verification, the upgrade
 rolls back and reports the affected sandbox. A host reboot before commit
-also rolls back. Hosted wakes then require placement confirmation. Resolve
+also rolls back. Hosted wakes then follow the rules for
+[a server reboot](sleep-wake.md#after-a-server-reboot). Resolve
 an incompatible checkpoint while the runtime is online. A hosted cutover
 can interrupt host API service.
 

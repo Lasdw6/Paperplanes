@@ -287,6 +287,25 @@ def check_receipt(deployment, files):
     document = json.loads(output.getvalue())
     assert document["ids"]["aws_ebs_volume"] == ["vol-root", "vol-sandbox"]
 
+    # The extra server is not in Terraform's state. It holds the interface while it exists.
+    slot = {"mode": "managed", "type": "aws_network_interface", "instances": [{"attributes": {
+        "arn": f"arn:aws:ec2:{region}:{account}:network-interface/eni-extra", "id": "eni-extra",
+        "tags": {commands.TAG: name}}}]}
+    for attachment in ({"Status": "attached"}, None):
+        described = {"NetworkInterfaces": [{"NetworkInterfaceId": "eni-extra", "Attachment": attachment}]}
+        with patch.object(commands, "current_backend", return_value=commands.backend_config(deployment["state"])), \
+             patch.object(commands, "deployed_state",
+                          return_value={**deployed, "resources": [*deployed["resources"], slot]}), \
+             patch.object(commands, "aws", return_value=described), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                commands.receipt(SimpleNamespace(manifest=manifest))
+            except ValueError as error:
+                assert attachment and "extra server is still running" in str(error)
+            else:
+                assert attachment is None
+                assert json.loads(output.getvalue())["ids"]["aws_network_interface"] == ["eni-extra", "eni-fixture"]
+
     def fake_aws(_, service, operation, *args):
         if service == "sts":
             return {"Account": account}
@@ -418,6 +437,25 @@ def check_public_certificate():
         assert not commands.certificate_exists("us-east-2", arn)
 
 
+def check_s3_gateway_price():
+    def price(*endpoints):
+        return commands.costs({"variables": {"deployment": {"value": {
+            "name": "fixture", "account_id": "123456789012", "region": "us-east-2",
+            "endpoint": {"mode": "private", "hostname": "runtime.example.test"}}}},
+            "resource_changes": [{"mode": "managed", "type": kind, "address": f"module.host.{kind}.fixture[{index}]",
+                                  "change": {"actions": ["create"], "after": after}}
+                                 for index, (kind, after) in enumerate(
+                                     [("aws_nat_gateway", {}), *(("aws_vpc_endpoint", endpoint) for endpoint in endpoints)])]},
+        )["monthly_base_estimate_usd"]["on_demand"]
+
+    s3 = {"vpc_endpoint_type": "Gateway", "service_name": "com.amazonaws.us-east-2.s3"}
+    assert price() > 0 and price(s3) == price()
+    for other in ({**s3, "vpc_endpoint_type": "Interface"}, {**s3, "service_name": "com.amazonaws.us-east-2.dynamodb"},
+                  {**s3, "service_name": "com.amazonaws.us-west-2.s3"}, {"vpc_endpoint_type": "Gateway"}, {}):
+        assert price(other) is None, other
+        assert price(s3, other) is None, other
+
+
 def check_native_locking(case):
     deployment = deepcopy(case)
     deployment["state"].pop("dynamodb_table")
@@ -483,6 +521,7 @@ if __name__ == "__main__":
                                   "elasticloadbalancing:AddTags"):
                     assert tags["aws:ResourceTag/PaperplanesDeployment"] == public["name"]
     check_private_zone()
+    check_s3_gateway_price()
     check_public_certificate()
     with tempfile.TemporaryDirectory() as temp:
         check_receipt(case, Path(temp))

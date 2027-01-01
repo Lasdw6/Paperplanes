@@ -9,7 +9,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use pp_api::{BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus};
+use pp_api::{
+    BackupError, BackupHealth, NODE_PROTOCOL_VERSION, RecoveryCheck, WarmPoolStatus,
+    hosted::ImageCheck,
+};
 use pp_guest::{Reply as GuestReply, Request as GuestRequest};
 use pp_profile::{Profile, StartMode};
 use pp_vmm::{
@@ -29,12 +32,15 @@ use std::{
 use tokio::sync::{RwLock, Semaphore, watch};
 use uuid::Uuid;
 
+mod retirement;
 #[cfg(target_os = "linux")]
 mod transport;
 mod type_internet;
 
 pub(crate) const REMOTE_NODE: &str = "local-firecracker";
 pub(crate) const NODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(360);
+// A hosted create or restore waits up to half of this for the first check of its image.
+const IMAGE_CHECK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize, Serialize)]
 struct Envelope<T> {
@@ -61,6 +67,13 @@ pub(crate) enum NodeRequest {
     Describe,
     PlacementBoot,
     Inventory,
+    RetirementCensus,
+    /// The same inventory, and refuse new work from then on if it is empty.
+    /// Not after `expires_at_us`, when the server may have been opened again.
+    RetirementLock {
+        expires_at_us: u64,
+    },
+    RetirementUnlock,
     Diagnostics,
     VerifyTypeApproval {
         approval: serde_json::Value,
@@ -70,6 +83,9 @@ pub(crate) enum NodeRequest {
         check_internet: bool,
     },
     AdmissionCapacity {
+        profile: Box<Profile>,
+    },
+    ImageCheck {
         profile: Box<Profile>,
     },
     Create {
@@ -109,7 +125,7 @@ pub(crate) enum NodeRequest {
     },
     KeepSleepingPlacement {
         id: Uuid,
-        generation: u64,
+        kept: pp_vmm::KeptPlacement,
     },
     PlacementFinalSnapshot {
         id: Uuid,
@@ -257,7 +273,11 @@ pub(crate) enum NodeReply {
     SleepStorageBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
+    // From a node that has not restarted since the update.
     ColdWakeExhausted,
+    DiskStartResting {
+        left_ms: u64,
+    },
     BootConfirmationRequired,
     SleepCheckpointIncompatible,
     Inventory {
@@ -274,8 +294,15 @@ pub(crate) enum NodeReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup: Option<(backup::Policy, BackupHealth)>,
     },
+    RetirementCensus {
+        boot_id: Uuid,
+        instance: Uuid,
+        backups: bool,
+        blockers: pp_api::elastic::Blockers,
+    },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
+    ImageCheck(ImageCheck),
     TypeProfileCheck(Option<TypeProfileRejection>),
     TypeApprovalVerified(bool),
     RestoreDiskSizeMismatch,
@@ -306,6 +333,9 @@ pub(crate) enum NodeReply {
     GuestQueueTimeout,
     VmMissing(Uuid),
     ImageNotInstalled,
+    ImageUnchecked,
+    ImageUnusable,
+    RestoreNotStarted,
     HostCapacity {
         limit: u32,
         current: u32,
@@ -319,7 +349,8 @@ pub struct NodeClient {
     endpoint: String,
     token: String,
     agent: ureq::Agent,
-    create_window: Duration,
+    #[cfg(test)]
+    first_create_window: std::sync::Mutex<Option<Duration>>,
     #[cfg(target_os = "linux")]
     guest_socket: Option<(std::path::PathBuf, u32)>,
 }
@@ -362,14 +393,23 @@ impl NodeClient {
             endpoint,
             token,
             agent,
-            create_window: NODE_REQUEST_TIMEOUT,
+            #[cfg(test)]
+            first_create_window: Default::default(),
             #[cfg(target_os = "linux")]
             guest_socket: None,
         })
     }
 
+    fn create_window(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(window) = self.first_create_window.lock().unwrap().take() {
+            return window;
+        }
+        NODE_REQUEST_TIMEOUT
+    }
+
     pub(crate) fn create_deadline_us(&self) -> u64 {
-        create_clock_us() + self.create_window.as_micros() as u64
+        create_clock_us() + self.create_window().as_micros() as u64
     }
 
     pub(crate) fn restore_deadline_us(&self) -> u64 {
@@ -381,7 +421,7 @@ impl NodeClient {
     }
 
     pub(crate) fn bounded_create_deadline_us(&self, remaining: Duration) -> u64 {
-        create_clock_us() + remaining.min(self.create_window).as_micros() as u64
+        create_clock_us() + remaining.min(self.create_window()).as_micros() as u64
     }
 
     pub(crate) fn call(&self, request: NodeRequest) -> Result<NodeReply, VmmError> {
@@ -603,7 +643,12 @@ impl NodeClient {
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
-            NodeReply::ColdWakeExhausted => Err(VmmError::ColdWakeExhausted),
+            NodeReply::ColdWakeExhausted => Err(VmmError::DiskStartResting {
+                left: Duration::from_secs(60),
+            }),
+            NodeReply::DiskStartResting { left_ms } => Err(VmmError::DiskStartResting {
+                left: Duration::from_millis(left_ms),
+            }),
             NodeReply::BootConfirmationRequired => Err(VmmError::BootConfirmationRequired),
             NodeReply::SleepCheckpointIncompatible => Err(VmmError::SleepCheckpointIncompatible),
             NodeReply::GuestQueueFull => Err(VmmError::GuestQueueFull),
@@ -709,7 +754,10 @@ struct NodeState {
     creates: Arc<Mutex<CreateClaims>>,
     auth: RuntimeToken,
     backup: Option<Arc<BackupService>>,
+    retirement: Arc<retirement::RetirementGate>,
     capacity_probe: Arc<Semaphore>,
+    /// New for every node process.
+    instance: Uuid,
 }
 
 impl NodeState {
@@ -771,7 +819,9 @@ pub fn node_router_with_backup(
         creates: Arc::new(Mutex::new(CreateClaims::default())),
         auth,
         backup,
+        retirement: Arc::default(),
         capacity_probe: Arc::new(Semaphore::new(1)),
+        instance: Uuid::new_v4(),
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let state = state.clone();
@@ -907,6 +957,12 @@ async fn handle_node(
             return Ok(Json(Envelope::new(reply_for(reply))));
         }
     };
+    let work = match state.retirement.begin(&request) {
+        Ok(work) => work,
+        Err(retirement::Locked) => {
+            return Ok(Json(Envelope::new(retirement::refused(&request))));
+        }
+    };
     if let NodeRequest::Delete { id } | NodeRequest::DeletePlacement { id, .. } = request {
         let generation = match request {
             NodeRequest::DeletePlacement { generation, .. } => Some(generation),
@@ -928,6 +984,7 @@ async fn handle_node(
         };
         // The cleanup continues even if the API loses its connection while joining.
         let reply = tokio::spawn(async move {
+            let _work = work;
             if let Some(mut pending) = pending {
                 let _ = pending.wait_for(|finished| *finished).await;
             }
@@ -1048,6 +1105,7 @@ async fn handle_node(
         _ => None,
     };
     let reply = tokio::task::spawn_blocking(move || {
+        let _work = work;
         // The worker owns the permit even if the API drops the request.
         let _capacity_probe = capacity_probe;
         let _placement = placement;
@@ -1107,6 +1165,11 @@ async fn handle_node(
                     })
                 }
             }
+            NodeRequest::RetirementCensus => reply_for(state.retirement_census(None)),
+            NodeRequest::RetirementLock { expires_at_us } => {
+                reply_for(state.retirement_census(Some(expires_at_us)))
+            }
+            NodeRequest::RetirementUnlock => state.retirement_unlock(),
             NodeRequest::SupersedePlacement { id, generation } => reply_for(
                 vmm.retire_placement_through(id, generation)
                     .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
@@ -1133,6 +1196,16 @@ async fn handle_node(
                     && let Err(error) = vmm.check_placement_guest(id, 1) =>
             {
                 reply_for(Err(error))
+            }
+            NodeRequest::RestoreDisk {
+                lease: Some(_),
+                profile,
+                ..
+            } if let Ok(config) = machine_config(vmm, &profile)
+                && let image = wait_for_image(vmm, &config, check)
+                && !matches!(image, Ok(true)) =>
+            {
+                reply_for(image.map(|_| NodeReply::ImageUnchecked))
             }
             NodeRequest::RestoreDisk {
                 id,
@@ -1169,6 +1242,12 @@ async fn handle_node(
                         }
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
+                        }
+                        Err(backup::RestoreError::NotStarted) if lease.is_some() => {
+                            NodeReply::RestoreNotStarted
+                        }
+                        Err(backup::RestoreError::NotStarted) => {
+                            NodeReply::Backup(backup::Reply::Error(BackupError::Busy))
                         }
                         Err(backup::RestoreError::Backup(error)) => {
                             NodeReply::Backup(backup::Reply::Error(error))
@@ -1220,7 +1299,9 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
-        Err(VmmError::ColdWakeExhausted) => NodeReply::ColdWakeExhausted,
+        Err(VmmError::DiskStartResting { left }) => NodeReply::DiskStartResting {
+            left_ms: left.as_millis().try_into().unwrap_or(u64::MAX),
+        },
         Err(VmmError::BootConfirmationRequired) => NodeReply::BootConfirmationRequired,
         Err(VmmError::SleepCheckpointIncompatible) => NodeReply::SleepCheckpointIncompatible,
         Err(VmmError::GuestQueueFull) => NodeReply::GuestQueueFull,
@@ -1369,13 +1450,18 @@ pub(crate) fn apply(
     check: CreateCheck<'_>,
 ) -> Result<NodeReply, VmmError> {
     match request {
-        NodeRequest::KeepSleepingPlacement { id, generation } => {
+        NodeRequest::KeepSleepingPlacement { id, kept } => {
             return Ok(NodeReply::PlacementKept {
-                asleep: vmm.keep_sleeping_placement(id, generation)?,
+                asleep: vmm.keep_sleeping_placement(id, kept)?,
             });
         }
         NodeRequest::PlacementBoot => return Ok(NodeReply::PlacementBoot(vmm.placement_boot_id())),
         NodeRequest::Describe => return Ok(NodeReply::Capabilities(vmm.capabilities())),
+        NodeRequest::RetirementCensus
+        | NodeRequest::RetirementLock { .. }
+        | NodeRequest::RetirementUnlock => {
+            return Err(driver_error("storage inventory needs a node process"));
+        }
         NodeRequest::Diagnostics => return Ok(NodeReply::Diagnostics(vmm.diagnostics()?)),
         NodeRequest::VerifyTypeApproval { approval } => {
             return Ok(NodeReply::TypeApprovalVerified(
@@ -1392,9 +1478,21 @@ pub(crate) fn apply(
             let config = machine_config(vmm, &profile)?;
             let warm_profile =
                 matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
-            return Ok(NodeReply::AdmissionCapacity(
-                vmm.admission_capacity(&config, warm_profile)?,
-            ));
+            let image = vmm.image_check(&config);
+            let mut report = vmm.admission_capacity(&config, warm_profile)?;
+            if image != ImageCheck::Ready
+                && let Some(report) = &mut report
+            {
+                report.headroom.slots = 0;
+            }
+            return Ok(NodeReply::AdmissionCapacity(report));
+        }
+        NodeRequest::ImageCheck { profile } => {
+            let state = match machine_config(vmm, &profile) {
+                Err(VmmError::ImageNotInstalled(_)) => ImageCheck::Failed,
+                config => vmm.image_check(&config?),
+            };
+            return Ok(NodeReply::ImageCheck(state));
         }
         NodeRequest::Inventory => {
             let inventory = vmm.power_inventory()?;
@@ -1441,6 +1539,21 @@ pub(crate) fn apply(
                 result => result?,
             };
             CreatePhase::record_debug(id, "node_create_image_config", image.elapsed());
+            if lease_seconds.is_some() {
+                if !wait_for_image(vmm, &config, check)? {
+                    return Ok(NodeReply::ImageUnchecked);
+                }
+            } else {
+                // Nobody repeats this create, so it may wait for the whole check.
+                let end = Instant::now() + check.limit(NODE_REQUEST_TIMEOUT)?;
+                match wait_for_image_until(vmm, &config, check, end) {
+                    ImageCheck::Ready => {}
+                    ImageCheck::Checking => return Ok(NodeReply::ImageUnchecked),
+                    ImageCheck::Failed | ImageCheck::TimedOut => {
+                        return Ok(NodeReply::ImageUnusable);
+                    }
+                }
+            }
             let started = match profile.start {
                 StartMode::Cold => {
                     vmm.create_checked(id, &config, check)?;
@@ -1587,6 +1700,11 @@ fn start_placement(
             pp_vmm::PlacementPreparation::New => {}
         }
         let launch = (|| -> Result<(), backup::RestoreError> {
+            // A failed placement uses up its generation. Nothing happened yet, so the
+            // same order can come again.
+            if !wait_for_image(vmm, &machine_config(vmm, &profile)?, check)? {
+                return Err(BackupError::Busy.into());
+            }
             match source {
                 PlacementSource::Snapshot {
                     id: snapshot,
@@ -1620,9 +1738,11 @@ fn start_placement(
         }
         if matches!(
             launch,
-            Err(backup::RestoreError::Backup(
-                BackupError::Busy | BackupError::Unavailable | BackupError::Capture
-            ) | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
+            Err(backup::RestoreError::NotStarted
+                | backup::RestoreError::Backup(
+                    BackupError::Busy | BackupError::Unavailable | BackupError::Capture
+                )
+                | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
         ) && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;
@@ -1654,6 +1774,43 @@ fn start_placement(
         Ok(stopped)
     })();
     reply_for(result)
+}
+
+/// Whether the check of the image ended in time. A short check is worth waiting for, but the
+/// answer has to arrive before the caller's deadline, so at most half of that time.
+/// An image that failed is not read again for a create.
+fn wait_for_image(
+    vmm: &dyn Vmm,
+    config: &MachineConfig,
+    check: CreateCheck<'_>,
+) -> Result<bool, VmmError> {
+    let end = Instant::now()
+        + check
+            .limit(IMAGE_CHECK_WAIT)
+            .map_or(Duration::ZERO, |left| left / 2);
+    match wait_for_image_until(vmm, config, check, end) {
+        ImageCheck::Ready => Ok(true),
+        ImageCheck::Checking => Ok(false),
+        ImageCheck::Failed | ImageCheck::TimedOut => {
+            Err(driver_error("the server cannot use its sandbox image"))
+        }
+    }
+}
+
+fn wait_for_image_until(
+    vmm: &dyn Vmm,
+    config: &MachineConfig,
+    check: CreateCheck<'_>,
+    end: Instant,
+) -> ImageCheck {
+    loop {
+        match vmm.image_check(config) {
+            ImageCheck::Checking if Instant::now() < end && check.check().is_ok() => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            state => return state,
+        }
+    }
 }
 
 fn placement_stopped(vmm: &dyn Vmm, id: Uuid) -> Result<NodeReply, VmmError> {
@@ -1708,6 +1865,33 @@ mod tests {
                 resource: None,
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_resting_sandbox_says_when_the_next_disk_start_is_allowed() {
+        let resting = |left| {
+            let reply = reply_for(Err(VmmError::DiskStartResting { left }));
+            serde_json::to_value(Envelope::new(reply)).unwrap()
+        };
+        let mut older = resting(Duration::ZERO);
+        older["message"] = serde_json::json!({"result": "cold_wake_exhausted"});
+        for (wire, seconds) in [
+            (resting(Duration::from_millis(59_001)), "60"),
+            (resting(Duration::from_secs(900)), "900"),
+            (resting(Duration::ZERO), "1"),
+            // A node that runs the version before has no pause to tell.
+            (older, "60"),
+        ] {
+            let wire = serde_json::from_value(wire).unwrap();
+            let Err(error) = NodeClient::decode_reply(wire) else {
+                panic!("a failed start was accepted");
+            };
+            let response = axum::response::IntoResponse::into_response(
+                crate::http_error::HttpError::from(crate::runtime::RuntimeError::Driver(error)),
+            );
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], seconds);
+        }
     }
 
     #[tokio::test]

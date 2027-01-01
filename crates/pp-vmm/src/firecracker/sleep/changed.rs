@@ -115,7 +115,7 @@ fn changed(entry: u64) -> io::Result<bool> {
 }
 
 // The next byte at or after `offset` that is not in a hole.
-fn next_data(file: &File, offset: u64) -> io::Result<u64> {
+pub(super) fn next_data(file: &File, offset: u64) -> io::Result<u64> {
     // SAFETY: the descriptor stays open for this call. All other access to
     // these files names its offset.
     let result = unsafe { libc::lseek(file.as_raw_fd(), offset as libc::off_t, libc::SEEK_DATA) };

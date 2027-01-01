@@ -26,6 +26,18 @@ class InstallTest(unittest.TestCase):
                                          "enrollment-fixture", str(script), fresh], env=env)
                 self.assertEqual(result.returncode, 0 if enabled else 1)
 
+    def test_data_center_and_aws_servers_get_the_same_hosted_settings(self):
+        def lines(script, first, last):
+            text = (self.root / script).read_text(encoding="utf-8")
+            text = text[text.index(first):]
+            return [line.strip().replace("\\$", "$") for line in text[:text.index(last)].split("\n") if line.strip()]
+
+        for first, last in ((r"jq --argjson retained", "}' \"$"), ("location /data/v1/ {", "}")):
+            aws = lines("deploy/terraform/aws/host/enroll.sh", first, last)
+            data_center = lines("install/hosted-config.sh", first, last)
+            self.assertGreater(len(aws), 5)
+            self.assertEqual(aws[1:], data_center[1:])
+
     def test_wrong_release_checksum_is_reported(self):
         source = (self.root / "install/install.sh").read_text(encoding="utf-8")
         checks = source[source.index("checksum_failed() {"):source.index("    if grep -q '  guest-protocol$'")] + "fi\n"
@@ -176,6 +188,19 @@ printf 'tampered' > "$image"
 touch -r "$2/saved" "$image"
 # Matching size and mtime cannot hide an in-place change.
 if validate_rootfs_base "$image" "$digest" "$stamp"; then exit 1; fi
+cp -p --remove-destination -- "$2/saved" "$image"
+# A node that starts a sandbox during the check adds a link to the image.
+sha256sum() { ln -- "$image" "$(mktemp -u -- "${image%/*}/link.XXXXXX")"; command sha256sum "$@"; }
+if verify_rootfs_base "$image" "$digest"; then exit 1; fi
+stamp="$(verify_rootfs_base "$image" "$digest" while-serving)"
+unset -f sha256sum
+# The stamp is out of date now, so the image is hashed again once the node has stopped.
+if (sha256sum() { return 1; }; validate_rootfs_base "$image" "$digest" "$stamp"); then exit 1; fi
+validate_rootfs_base "$image" "$digest" "$stamp"
+# A change of the contents during the check is still refused.
+sha256sum() { command sha256sum "$@"; chmod 0644 "$image"; printf 'tampered' > "$image"; chmod 0444 "$image"; }
+if verify_rootfs_base "$image" "$digest" while-serving; then exit 1; fi
+unset -f sha256sum
 rm -- "$image"
 ln -s -- "$2/saved" "$image"
 if validate_rootfs_base "$image" "$digest" "$stamp"; then exit 1; fi
@@ -507,6 +532,34 @@ durable_install 0751 "$2" "$3"
             dropin = (unit_dir / "var-lib-paperplanes-server.mount.d/paperplanes-state-fsck.conf").read_text()
             instance = r"paperplanes-state-fsck@dev-disk-by\x2duuid-" + uuid.replace("-", r"\x2d") + ".service"
             self.assertEqual(dropin, f"[Unit]\nRequires={instance}\nAfter={instance}\n")
+
+    def test_sleep_setting_is_written_only_when_chosen_and_kept_later(self):
+        script = (Path(__file__).parent / "install.sh").read_text()
+        cut = lambda start, end: script[script.index(start):script.index(end, script.index(start)) + len(end)]  # noqa: E731
+        read = cut("previous() {", "\n}\n") + cut('sleep_enabled="${sleep_enabled:-', "\nfi\n")
+        write = cut("write_node_env() {", "\n}\n")
+        setup = "sandbox_dir=/s memory_reserve=1 disk_reserve=1 network_pool_size= network_setup_concurrency= node_network_args=()\n"
+        for before, option, after in (
+            (None, "", None), ("", "", None), (None, "true", "true"), ("true", "", "true"),
+            ("false", "", "false"), ("false", "true", "true"), ("yes", "", "refused"),
+        ):
+            with self.subTest(before=before, option=option), tempfile.TemporaryDirectory() as directory:
+                env = Path(directory, "node.env")
+                if before is not None:
+                    env.write_text("SANDBOX_DIR=/s\n" + (f"PP_NODE_SLEEP_ENABLED={before}\n" if before else ""))
+                done = subprocess.run(
+                    ["bash", "-c", f'set -euo pipefail\nconfig="$1" sleep_enabled="$2"\n{setup}{read}{write}write_node_env > "$1/new"', "_", directory, option],
+                    capture_output=True, text=True,
+                )
+                if after == "refused":
+                    self.assertEqual(done.returncode, 2)
+                    self.assertIn("must be true or false", done.stderr)
+                    continue
+                self.assertEqual(done.returncode, 0, done.stderr)
+                lines = Path(directory, "new").read_text().splitlines()
+                found = [line for line in lines if "SLEEP" in line]
+                self.assertEqual(found, [f"PP_NODE_SLEEP_ENABLED={after}"] if after else [])
+                self.assertIn("SANDBOX_DIR=/s", lines)
 
     def test_recovery_checks_exact_device_and_mount_options(self):
         helper = Path(__file__).with_name("state-mount.sh").resolve()

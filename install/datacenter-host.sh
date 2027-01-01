@@ -278,6 +278,12 @@ remove_runtime() {
     fi
 }
 
+# A power cut inside userdel or groupdel can leave our line in the shadow file. Adding the name
+# and deleting it again clears that line with Ubuntu's own tools and locks.
+only_in() {
+    ! getent "$1" "$3" >/dev/null && [[ -e "$2" ]] && cut -d: -f1 "$2" | grep -qxF -- "$3"
+}
+
 # Prints the folders it kept, one per line.
 hand_back_disk() {
     local path name
@@ -289,10 +295,14 @@ hand_back_disk() {
         rmdir -- "${path:?}" 2>/dev/null || echo "$path/"
     done < <(recorded directories)
     while read -r name; do
-        if [[ -n "$name" ]] && getent passwd "$name" >/dev/null; then userdel "$name"; fi
+        [[ -n "$name" ]] || continue
+        if only_in passwd /etc/shadow "$name"; then useradd --system --no-create-home --gid nogroup "$name"; fi
+        if getent passwd "$name" >/dev/null; then userdel "$name"; fi
     done < <(recorded accounts)
     while read -r name; do
-        if [[ -n "$name" ]] && getent group "$name" >/dev/null; then groupdel "$name"; fi
+        [[ -n "$name" ]] || continue
+        if only_in group /etc/gshadow "$name"; then groupadd --system "$name"; fi
+        if getent group "$name" >/dev/null; then groupdel "$name"; fi
     done < <(recorded groups)
     systemctl daemon-reload
 }
@@ -305,6 +315,9 @@ case "${1:-}" in
     start) start_runtime ;;
     close-profiles) close_profiles ;;
     retire-probe) retire_probe ;;
+    # Pilot asks this before it changes the server. A release that knows it can stage a runtime
+    # next to a proxy that Pilot installed.
+    managed-address) ;;
     sandboxes) count_sandboxes ;;
     drain) drain_runtime "$2" ;;
     clear-disk) clear_disk "$2" ;;

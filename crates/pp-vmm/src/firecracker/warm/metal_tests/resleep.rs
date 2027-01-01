@@ -13,9 +13,9 @@ use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKe
 
 type Gate = &'static LocalKey<RefCell<Option<SaveTestGate>>>;
 
-const MARKER: &str = "grep -qx present /dev/shm/marker";
+pub(super) const MARKER: &str = "grep -qx present /dev/shm/marker";
 
-fn boot(node: &Firecracker, memory_mib: u32) -> (Uuid, Arc<Machine>) {
+pub(super) fn boot(node: &Firecracker, memory_mib: u32) -> (Uuid, Arc<Machine>) {
     let (_, mut config) = profile_and_config(node);
     config.resources.memory_mb = NonZeroU32::new(memory_mib).unwrap();
     let id = Uuid::new_v4();
@@ -42,7 +42,11 @@ fn automatic(node: &Firecracker, id: Uuid) -> Result<(), VmmError> {
 }
 
 // `left` is the time until the lease ends, counted again for each attempt.
-fn automatic_within(node: &Firecracker, id: Uuid, left: Option<Duration>) -> Result<(), VmmError> {
+pub(super) fn automatic_within(
+    node: &Firecracker,
+    id: Uuid,
+    left: Option<Duration>,
+) -> Result<(), VmmError> {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let attempt = crate::IdleSleepAttempt {
@@ -164,7 +168,7 @@ fn evict_base(vm: &Machine) {
     assert_eq!(result, 0);
 }
 
-fn assert_clean_after_refusal(node: &Firecracker, id: Uuid, vm: &Machine) {
+pub(super) fn assert_clean_after_refusal(node: &Firecracker, id: Uuid, vm: &Machine) {
     assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
     assert!(vm.alive().unwrap());
     assert!(!vm.root().join("sleep-memory").exists());
@@ -1577,7 +1581,13 @@ fn a_save_given_up_on_a_full_disk_can_be_deleted() {
     let state = Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
     FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
     assert!(node.end_interrupted_save(id, &vm, state, true).unwrap());
-    assert_eq!(node.power(id).unwrap().power, SleepState::Failed);
+    // The killed Firecracker first finishes its writes. The reaper asks again too.
+    let start = Instant::now();
+    while node.power(id).unwrap().power != SleepState::Failed {
+        assert_eq!(node.power(id).unwrap().power, SleepState::Sleeping);
+        assert!(start.elapsed() < Duration::from_secs(120));
+        let _ = node.expire_sleep(&vm);
+    }
     node.wait_idle_sleep(id, crate::create_clock_us(), true)
         .unwrap();
     FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
@@ -1586,6 +1596,171 @@ fn a_save_given_up_on_a_full_disk_can_be_deleted() {
     assert!(!fixture.jails().join(id.to_string()).exists());
     exec(&node, other, MARKER);
     node.delete(other).unwrap();
+}
+
+// A killed Firecracker first finishes its writes. If that takes too long, the save
+// is given up without an end, and the reaper has to finish it.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_save_given_up_on_a_busy_disk_ends_by_itself() {
+    give_up_on_a_busy_disk("a_save_given_up_on_a_busy_disk_ends_by_itself", false);
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_save_given_up_on_a_busy_disk_can_be_deleted_before_it_ended() {
+    give_up_on_a_busy_disk(
+        "a_save_given_up_on_a_busy_disk_can_be_deleted_before_it_ended",
+        true,
+    );
+}
+
+fn give_up_on_a_busy_disk(case: &str, delete_at_once: bool) {
+    use crate::firecracker::sleep::FAIL_RECOVERY_WRITE;
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let fixture = Fixture::from_env();
+    if let Ok(ids) = env::var("PP_SLEEP_TEST_ID") {
+        die_in_a_save(&fixture, &ids);
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+    let mut late = 0;
+    // MiB/s that the sandbox itself may write.
+    let limits: &[u64] = if delete_at_once {
+        &[25, 1000, 25, 1000]
+    } else {
+        &[1000, 1000, 25]
+    };
+    for &own_limit in limits {
+        let [other, id] = restart_in_a_save(case, &fixture);
+        let node = sleep_enabled_fixture(&fixture);
+        let vm = node.machine(id).unwrap();
+        let reserved = || {
+            let machines = node.machines().unwrap();
+            let memory: u32 = machines
+                .values()
+                .filter(|vm| !vm.releases_compute())
+                .map(|vm| vm.record.config.resources.memory_mb.get())
+                .sum();
+            (
+                crate::firecracker::active_sandboxes(&machines),
+                memory,
+                crate::firecracker::disk_commitment_mib(
+                    &machines,
+                    &node.snapshot_disk_mib,
+                    &node.retained_disk_mib,
+                ),
+            )
+        };
+        let before = reserved();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|scope| {
+            let stopped = Stop(&stop);
+            for n in 0..4 {
+                let (stop, path) = (&stop, fixture.sandbox.join(format!("busy-{n}")));
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let status = Command::new("dd")
+                            .args(["if=/dev/zero", "bs=1M", "count=256", "oflag=direct"])
+                            .arg("conv=notrunc")
+                            .arg(format!("of={}", path.display()))
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .unwrap();
+                        assert!(status.success());
+                    }
+                    let _ = fs::remove_file(&path);
+                });
+            }
+            thread::sleep(Duration::from_secs(2));
+            let _reaper = node.start_exit_reaper().unwrap();
+            limit_vm_disk(&fixture, id, own_limit);
+            // The last try, three minutes after the start.
+            let state = Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            let start = Instant::now();
+            FAIL_RECOVERY_WRITE.with(|fail| fail.set(true));
+            assert!(node.end_interrupted_save(id, &vm, state, true).unwrap());
+            FAIL_RECOVERY_WRITE.with(|fail| fail.set(false));
+            let (first, gave_up) = (node.power(id).unwrap().power, start.elapsed());
+            late += usize::from(first == SleepState::Sleeping);
+            if delete_at_once {
+                // The same two calls as a delete through the API.
+                let mut answers = Vec::new();
+                loop {
+                    let state = node.power(id).unwrap().power;
+                    let asked = start.elapsed();
+                    let answer = node
+                        .wait_idle_sleep(id, crate::create_clock_us(), true)
+                        .and_then(|()| node.delete(id));
+                    answers.push(format!(
+                        "{state:?} at {asked:?} -> {answer:?} at {:?}",
+                        start.elapsed()
+                    ));
+                    match answer {
+                        Ok(()) => break,
+                        Err(VmmError::SleepBusy) => {}
+                        Err(error) => panic!("{error}; {answers:?}"),
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(180), "{answers:?}");
+                    thread::sleep(Duration::from_millis(100));
+                }
+                eprintln!(
+                    "OWN LIMIT {own_limit}: first {first:?} after {gave_up:?}, deletes {answers:?}; \
+                     reserved (active, memory MiB, disk MiB) before {before:?}, deleted {:?}",
+                    reserved()
+                );
+            } else {
+                while node.power(id).unwrap().power != SleepState::Failed {
+                    assert_eq!(node.power(id).unwrap().power, SleepState::Sleeping);
+                    assert!(start.elapsed() < Duration::from_secs(120));
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let failed = start.elapsed();
+                assert!(!vm.alive().unwrap());
+                let parked = reserved();
+                // The drive is still busy.
+                let mut asked = 1;
+                while let Err(error) = node.delete(id) {
+                    assert!(start.elapsed() < Duration::from_secs(180), "{error}");
+                    asked += 1;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                eprintln!(
+                    "OWN LIMIT {own_limit}: first {first:?} after {gave_up:?}, Failed after {failed:?}, \
+                     deleted at request {asked} after {:?}; reserved (active, memory MiB, disk MiB) \
+                     before {before:?}, failed {parked:?}, deleted {:?}",
+                    start.elapsed(),
+                    reserved()
+                );
+            }
+            drop(stopped);
+        });
+        drop(vm);
+        assert!(matches!(node.power(id), Err(VmmError::NotFound(_))));
+        assert!(!fixture.jails().join(id.to_string()).exists());
+        assert!(!cgroup_root().join(id.to_string()).exists());
+        exec(&node, other, MARKER);
+        // Only two sandboxes fit, so this one needs the place that was given back.
+        assert_eq!(reserved().0, 1);
+        let (new, new_vm) = boot(&node, 1024);
+        drop(new_vm);
+        node.delete(new).unwrap();
+        node.delete(other).unwrap();
+        assert_eq!(reserved(), (0, 0, 0));
+        eprintln!("OWN LIMIT {own_limit}: a new sandbox got the place, nothing is reserved");
+    }
+    assert!(
+        late > usize::from(delete_at_once),
+        "the drive was too slow in {late} cases only, so this showed nothing"
+    );
 }
 
 #[test]

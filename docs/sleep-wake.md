@@ -2,7 +2,11 @@
 
 For explicit or automatic sleep, start the node with `--sleep-enabled` or
 `PP_NODE_SLEEP_ENABLED=true` and enable the sandbox profile's `sleep` policy.
-The defaults keep sleep disabled. Profiles are copied into each new sandbox's
+The defaults keep sleep disabled. `install.sh --sleep-enabled` and the AWS module's
+`sleep_enabled` turn it on for a server. Later installs and upgrades keep the
+installer's setting. To turn it off, set `PP_NODE_SLEEP_ENABLED=false` in
+`/etc/paperplanes/node.env` and restart `paperplanes-node` and `paperplanes-server`.
+Profiles are copied into each new sandbox's
 policy when it is reserved. Updates apply to subsequent sandboxes. The guest
 needs agent protocol 7 and must report sleep support in its health reply. The
 activity report checks for a VMGenID driver on either the ACPI or platform
@@ -67,7 +71,8 @@ need to reconnect after wake.
 The runtime skips protected, unready, dead, paused and near-expiry
 sandboxes. It skips automatic sleep during upgrades or drain, and checks
 disk space before pausing. Automatic sleep is refused if the node estimates
-it would take more than 20 seconds to abort. The runtime counts the memory this
+it would take more than 20 seconds to abort, unless the server
+[copies the memory itself](#large-memory-on-a-slow-disk). The runtime counts the memory this
 save will write, which is the whole guest unless it can skip some of it.
 For a repeat sleep it counts memory the guest changed or read since the wake,
 plus everything the last image stored, because pages still in the page cache
@@ -101,6 +106,7 @@ settings it was created with.
 | Sleep despite open connections, `allow_connections` | yes or no | no | profile, type |
 | [Command after a wake](#run-a-command-after-every-wake), `on_wake` | up to 5 minutes, requests wait at most 10 seconds | none | profile, type, sandbox |
 | CPU use that keeps a sandbox awake, `PP_NODE_SLEEP_CPU_PERCENT` | up to 100% of one CPU | 20% | server |
+| Copy large memory in small steps, `PP_NODE_SLEEP_COPY_MEMORY` | true or false | false | server |
 
 **The CPU rule.** By default, a job that steadily uses 25% of one CPU keeps its sandbox
 awake, and one that uses 15% does not. The rule looks at CPU use only. A background
@@ -113,10 +119,34 @@ memory, any memory size can sleep, and the sleep has no time limit of its own. E
 wake starts from the disk with a higher boot number and the reason
 `memory_not_kept`, and needs no consent. Programs get no signal to shut down, as when
 a machine loses power, so they must be able to start again from what is on the disk.
-Use `on_wake` to start them. A server that is rolled back to an older release keeps
-the memory again.
+Use `on_wake` to start them.
 
 The lease keeps running in both cases, and a sandbox is retired when it ends.
+
+### Large memory on a slow disk
+
+Firecracker saves memory in one step that cannot be stopped. A request that arrives
+meanwhile waits for all of it, so a sandbox does not sleep automatically if that could
+take more than 20 seconds. At 125 MiB/s, this affects most sandboxes with 2 GiB of
+memory or more.
+
+With `PP_NODE_SLEEP_COPY_MEMORY=true`, the node copies the memory of these sandboxes
+itself, in small steps. A request stops the copy, and the sandbox continues with the
+memory it had. How long the request waits does not depend on the memory size. All
+other sleeps, and sleeps you ask for, work as before.
+
+- The node compares the finished copy with the sandbox's memory before it uses it.
+- The copy uses at most three quarters of the disk's write limit. It gives way to
+  other sandboxes that use the disk, but keeps a quarter for itself. Without a
+  configured limit it counts with 125 MiB/s.
+- If the copy cannot finish within the longest allowed pause of two minutes, or before
+  the lease needs the time, the sandbox stays awake. For the next 15 minutes the node
+  expects the lower speed.
+- It works only with the released Firecracker 1.14.1 for x86-64, which the node checks
+  by its content. It does not cover sandboxes with more than 3 GiB, unless they started
+  from a warm template or woke from sleep.
+- The saved files have the usual format. Turn the setting off and restart the node to
+  stop using it. Sandboxes that are asleep stay asleep.
 
 ### Many sandboxes at once
 
@@ -159,8 +189,9 @@ On the standalone API, use `POST /v0/sandboxes/{id}/sleep`,
 `GET /v0/sandboxes/{id}/power` or `/activity`. Authorized hosted lifecycle
 clients can use the equivalent management endpoints under
 `/hosted/v1/sandboxes`. Hosted inventory and capacity support the
-`power=1` query option, and `GET /hosted/v1/features` reports
-`sandbox_sleep_wake` when the node reports support. The sandbox lifecycle
+`power=1` query option. `GET /hosted/v1/features` reports
+`sandbox_sleep_enabled` when sleep is on. If you turn sleep off, sandboxes that
+already sleep still show as asleep and can still wake. The sandbox lifecycle
 stays `running`. Hosted lifecycle clients can update a
 profile's stored policy with `PUT /hosted/v1/sleep-policy`.
 
@@ -178,7 +209,9 @@ seconds. Two sleep requests can wait for one sandbox at a time. A wake request
 waits up to 30 seconds, like any other request. `started_from_disk` is true only
 if the sandbox started from disk during that request. Waking a sandbox that is
 already awake returns false. `boot` goes up by one with every start from disk, so
-compare it if an earlier reply was lost. When the wait runs out, or the
+compare it if an earlier reply was lost. The `paperplanes-wake-reason` header is
+different: after a start from disk it is repeated for that whole boot, also on
+requests that woke nothing. When the wait runs out, or the
 server is busy, the reply is a retryable 503.
 
 | Refusal | Meaning |
@@ -214,17 +247,24 @@ A hosted VM still stops if its node loses lease ownership. If the guest
 does not acknowledge wake, the runtime keeps the restored VM and retries.
 Once three tries have failed, a wake that accepts memory loss stops the VM and
 returns a retryable error, and the next one starts from disk. Without that
-consent, the VM stays and later wakes keep trying. Hosted disk boots retry up
-to three times with growing delays. An explicit management wake can start a new attempt
-after those retries are exhausted. A cold boot increments `boot`. Data
+consent, the VM stays and later wakes keep trying.
+
+A hosted sandbox that cannot start from disk gets three quick tries, one and two
+seconds apart. After that it rests, and the first request after each rest starts
+one more try. The rests last 1, 2 and 5 minutes, then always 15. Until the next
+try, requests get a 503 with `x-paperplanes-queue-reason: disk_start_failed`, and
+`Retry-After` says how long that is. Nothing starts without a request, and the
+disk stays as it is. An explicit management wake starts a new round at once. A
+successful start ends the count, and a node restart does not.
+
+A cold boot increments `boot`. Data
 responses include `paperplanes-boot` and repeat `paperplanes-wake-reason`
 for that boot. A request waiting for wake can hold for up to 30 seconds,
 with at most eight holds per sandbox and 64 per host. While sleep is
 enabled, upload bodies are limited separately: 64 per host, and for each sandbox
 the running plus waiting operations its guest accepts. After a host
-reboot, saved memory is not used. A hosted sandbox stays asleep and keeps its ID.
-Requests get a retryable 503 with reason `waiting_for_boot_confirmation` until
-the placement is confirmed. After that the next request starts it from disk. A
+reboot, saved memory is not used. See
+[After a server reboot](#after-a-server-reboot) for hosted sandboxes. A
 standalone sandbox never starts from disk by itself. Commands, file requests and
 wakes return 409 until its owner sends `"allow_memory_loss":true`. If the saved memory cannot be read for 20
 seconds, wake treats it as lost. A check that starts more than five minutes after
@@ -233,6 +273,46 @@ the image. While asleep, the sandbox consumes disk capacity
 and its lease continues to run. Wake can return a retryable capacity error. New creates leave room for one
 sleeping sandbox by default. Set `--wake-reserve-slots` or
 `PP_NODE_WAKE_RESERVE_SLOTS` to change that count.
+
+### After a server reboot
+
+Hosted sandboxes keep their IDs and files. One that was asleep stays asleep. One
+that was awake counts as asleep, also on a server where sleep is off. Nothing
+starts by itself: the next request starts the sandbox from its disk, with a higher
+`boot` and the usual `paperplanes-wake-reason`. Programs and memory from before
+the reboot are gone. A sandbox whose lease ended during the reboot is expired, and
+one that had stopped before stays stopped.
+
+A sandbox may only start here if it was not started on another server meanwhile.
+Only a signed [placement order](../contracts/runtime-api/hosted-placement-v1/README.md)
+can do that, so the rule depends on the control plane:
+
+- It never sent this server an order. The runtime then keeps its sandboxes by
+  itself, within seconds after the start. Until then a request gets the 503 below.
+- It sent at least one valid order. From then on every reboot needs a signed
+  confirmation for each sandbox. Requests get a retryable 503 with reason
+  `waiting_for_boot_confirmation` until it arrives.
+
+#### Files of a sandbox that stays stopped
+
+A hosted sandbox whose VM ended by itself stays stopped: requests get a 404, and its
+disk stays on the server until the sandbox is deleted, or until
+[disk release](hosted-runtime.md#finished-sandbox-disks) removes it if that is on.
+Its disk counts against the free space and `retained_disk_limit_mib`. Delete the
+sandbox to remove the disk. To copy files off it first, mount it read-only as root
+on the server. `ID` is the sandbox ID, and the retained folder is on the sandbox
+volume, usually `/var/lib/paperplanes-sandboxes`:
+
+```sh
+sudo mkdir -p /mnt/old
+sudo mount -o ro,noload,loop /var/lib/paperplanes-sandboxes/retained/ID/root/rootfs-upper.ext4 /mnt/old
+# copy what you need, then
+sudo umount /mnt/old
+```
+
+Files that the sandbox changed or added are in `/mnt/old/upper`. Files that come from
+the image are not on this disk. Do not mount it writable or move it while the sandbox
+exists.
 
 ### Recovery during wake
 
@@ -266,7 +346,7 @@ The table covers a standalone node restart. Other events behave as follows:
 | Hosted node restart | The VM stops. Wake loads the checkpoint again | The VM stops. The memory is lost and wake starts from disk |
 | Firecracker exits | Wake loads the checkpoint again | The memory is lost. Wake starts from disk under the memory-loss rules |
 | Guest never acknowledges wake | Not applicable | Once three tries have failed, a wake that allows memory loss stops the VM and the next one starts from disk. Without that consent the VM stays and wake asks for it |
-| Host reboot | Hosted sandboxes wait for placement confirmation, stay asleep, and then start from disk. Standalone sandboxes start from disk with consent | Same |
+| Host reboot | Hosted sandboxes stay asleep and start from disk at their next request, [once they may](#after-a-server-reboot). Standalone sandboxes start from disk with consent | Same |
 | Upgrade hold | New wakes wait for the upgrade to finish | The upgrade waits for the wake to finish |
 | Lease renewal | The wake continues with the new lease | Same |
 
@@ -372,7 +452,7 @@ If its VM process died too, or the wait runs out, the sandbox shows as `failed`.
 keeps its disk, and can be started from it or deleted.
 Requests to it get the retryable `SleepBusy` error, except that it can be deleted.
 On a slow disk a delete can return a conflict first, while the stopped sandbox
-finishes its writes; asking again then works. Neither the restart nor other
+finishes its writes. The answer then has `Retry-After`, and asking again works. Neither the restart nor other
 sandboxes wait. A hosted sandbox stops at a node restart, as before.
 
 If the node cannot read a sandbox's records at startup because of an I/O error, it
@@ -429,9 +509,8 @@ Two ways around that were rejected:
 - Letting the VM process own the shared file, so that the kernel answers differently,
   would let one sandbox's VM process change the memory that others start from.
 
-It would be safe if Firecracker could save the VM state without writing memory, and
-the runtime then found the changed pages itself. That needs a change to Firecracker.
-Zeroes are still left out of the first image, and later sleeps save only changes.
+Zeroes are still left out of the first image, and later sleeps save only changes. The
+copy described below could later save only the changed pages here too.
 
 Both kinds of capture then deallocate blocks after confirming every byte in the
 block is zero. This step only saves space. It stops when the remaining pause
@@ -467,7 +546,11 @@ A hosted upgrade can carry a sleeping checkpoint when both runtimes
 verify the same checkpoint and the release preserves the guest protocol,
 kernel, Firecracker, and catalog formats. Start while the checkpoint and
 lease have time for the required storage checks. A near-expiry checkpoint
-or a sleep or wake in progress can delay or block cutover. Resolve an
+or a sleep or wake in progress can delay or block cutover. An upgrade checks
+at most 7 GiB of saved data: the full memory size of each sandbox that sleeps
+with its memory, and each of their images once. Above that it is refused before
+anything stops. Delete some of these sandboxes, or wake them and let them
+finish. Resolve an
 incompatible checkpoint while the runtime is online. If the host reboots
 during a held cutover, the executor rolls back to the previous runtime and
 the hosted wake path requires its usual after-reboot confirmation.

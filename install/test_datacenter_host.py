@@ -238,6 +238,20 @@ class DatacenterHostTest(unittest.TestCase):
             host remove-runtime; find /etc -name '.paperplanes-managed*'; echo done""")
         self.assertEqual(lines, ["done"])
 
+    def test_accounts_that_a_power_cut_removed_only_in_part_are_removed(self):
+        # `paperplanes` and its group are gone from the first file but not from the shadow file.
+        lines = self.run_case("""
+            echo nogroup:x:65534: >>/etc/group
+            printf '%s:!:20000::::::\n' root paperplanes paperplanes-owner >/etc/shadow
+            printf '%s:!::\n' root nogroup paperplanes paperplanes-node paperplanes-owner >/etc/gshadow
+            echo paperplanes-build:x:997:997::/:/usr/sbin/nologin >>/etc/passwd
+            printf 'paperplanes-build:!:20000::::::\n' >>/etc/shadow
+            printf 'paperplanes-build:x:997:\n' >>/etc/group; printf 'paperplanes-build:!::\n' >>/etc/gshadow
+            touch /etc/gshadow+; rm -f /run/mounted
+            host hand-back-disk >/dev/null; host hand-back-disk >/dev/null; cat /run/stderr
+            cut -d: -f1 /etc/passwd /etc/group /etc/shadow /etc/gshadow | xargs; ls /etc | grep -- + || echo none""")
+        self.assertEqual(lines, ["root root nogroup root paperplanes-owner root nogroup paperplanes-owner", "none"])
+
     def test_the_stock_scripts_refuse_a_data_center_host(self):
         lines = self.run_case("""
             for args in 'install.sh --release v9' 'install.sh --recover' 'uninstall.sh --approved --enrollment-revoked'; do
@@ -246,6 +260,37 @@ class DatacenterHostTest(unittest.TestCase):
         self.assertEqual([line for line in lines if line.startswith("exit")], ["exit 2", "exit 2", "exit 1"])
         self.assertEqual(sum("This is a data center install." in line for line in lines), 3)
         self.assertEqual(lines[-1], "MAX_SANDBOXES=1")
+
+    def test_a_server_with_its_own_proxy_gets_no_second_one(self):
+        lines = self.run_case("""
+            host managed-address; host no-such-step
+            mkdir /work /inputs; echo '{}' >/inputs/hosted-trust.json; config=/etc/paperplanes unit_dir=/etc/systemd/system
+            work=/work max_sandboxes=7 disk_reserve=1 sandbox_dir=$disk
+            mkdir $unit_dir/paperplanes-server.service.d; echo 'pilot:x:0:' >>/etc/group; echo 'paperplanes:x:0:' >>/etc/group
+            source_dir=/src; source /src/deploy/terraform/aws/host/durable_files.sh
+            source /src/install/managed-staging.sh; source /src/install/datacenter-hosted.sh
+            paperplanes_render_hosted_config() { echo '{}'; }
+            paperplanes_data_proxy_location() { echo; }
+            python3 - <<'PY' >/inputs/hosted-trust.json
+import json
+print(json.dumps({"data_origin": "https://p-1.example.test", "data_listener_enabled": True, "max_sandboxes": 7,
+    "management_url": "http://127.0.0.1:8081", "lifecycle_token_file": "/etc/pilot/hosted-lifecycle.token",
+    "customer_delete_token_file": "/etc/pilot/hosted-customer-delete.token",
+    "trust_admin_token_file": "/etc/pilot/hosted-trust-admin.token",
+    "state_file": "/var/lib/pilot/hosted-state.json", "profiles": [{}]}))
+PY
+            sha="$(sha256sum /inputs/hosted-trust.json | cut -d ' ' -f 1)"
+            settings() { jq -n --arg sha "$sha" --arg hex "$(printf 'a%.0s' {1..64})" "$1"' + {hosted_trust_sha256:$sha,
+                console_origin:"https://console.example.test", probe_token:$hex, probe_digest:$hex}' >/inputs/stage.json; }
+            settings '{managed_address: true}'; stage_managed_hosted /inputs/stage.json
+            ls /etc/paperplanes /etc/pilot; ls $unit_dir | grep -c proxy || :
+            settings '{}'; stage_managed_hosted /inputs/stage.json; ls $unit_dir | grep proxy""")
+        self.assertEqual(lines[0], "exit 2")
+        managed = lines[1:lines.index("0")]
+        self.assertIn("hosted.json", managed)
+        self.assertIn("datacenter-host", managed)
+        self.assertFalse([name for name in managed if "proxy" in name or "probe" in name], managed)
+        self.assertEqual(lines[-1], "paperplanes-datacenter-proxy.service")
 
     def test_ipv6_listener_follows_the_kernel(self):
         lines = self.run_case("""

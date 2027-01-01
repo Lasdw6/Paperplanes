@@ -18,11 +18,11 @@ const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const RECENT_HTTP_DATE: &str = "Thu, 29 Oct 2015 07:28:00 GMT";
 const RECENT_DATE: &str = "2015-10-29T07:28:00.000Z";
 const LIST_DATE: &str = "2015-10-21T07:28:00.000Z";
-const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
-const ACCOUNT: &str = "fault-fixture";
+pub(in crate::backup) const NOW: i64 = 1_445_412_480_000 + 8 * ORPHAN_GRACE_MS;
+pub(in crate::backup) const ACCOUNT: &str = "fault-fixture";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Write {
+pub(in crate::backup) enum Write {
     Lock,
     Transfer,
     Started,
@@ -35,11 +35,12 @@ enum Write {
     Release,
     Health,
     Waiting,
+    SleepFile,
     Other,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Fault {
+pub(in crate::backup) enum Fault {
     SlowDown,
     LoseReply,
     LoseBeforeCommit,
@@ -49,33 +50,49 @@ enum Fault {
 }
 
 #[derive(Default)]
-struct ScanPause {
-    reached: Notify,
-    resume: Notify,
+pub(super) struct ScanPause {
+    pub(super) reached: Notify,
+    pub(super) resume: Notify,
 }
 
-struct MemoryBucket {
+pub(in crate::backup) struct MemoryBucket {
     target: Write,
     fault: Fault,
     hits: usize,
     writes: Vec<Write>,
-    objects: BTreeMap<String, (String, Vec<u8>)>,
+    pub(in crate::backup) objects: BTreeMap<String, (String, Vec<u8>)>,
     first_refusal: Option<Instant>,
     list_delay: Duration,
     chunk_scans: usize,
     locked_inventory_pages: usize,
     list_pages: usize,
-    storage_date: &'static str,
+    pub(in crate::backup) storage_date: &'static str,
     recent_manifests: std::collections::HashSet<String>,
-    list_dates: BTreeMap<String, &'static str>,
+    pub(super) list_dates: BTreeMap<String, &'static str>,
     pause_chunks: Option<Arc<ScanPause>>,
+    /// Holds the first delete of data, before it takes effect.
+    pub(super) pause_delete: Option<Arc<ScanPause>>,
+    /// A method and the start of the keys for which the role has no right.
+    pub(super) deny: Option<(&'static str, &'static str)>,
     drop_on_get: Option<String>,
     refused_coordination_reads: usize,
     refuse_reads: Option<(StatusCode, Instant, usize)>,
+    /// Writes until S3 cannot be reached any more, and whether it still stores the last.
+    pub(in crate::backup) gone_after: Option<(usize, bool)>,
+    gone: bool,
 }
 
 impl MemoryBucket {
-    fn put(&mut self, key: String, data: Vec<u8>) {
+    pub(in crate::backup) fn writes(&self) -> &[Write] {
+        &self.writes
+    }
+
+    pub(in crate::backup) fn come_back(&mut self) {
+        self.gone = false;
+        self.gone_after = None;
+    }
+
+    pub(super) fn put(&mut self, key: String, data: Vec<u8>) {
         if key.starts_with("test/manifests/")
             && serde_json::from_slice::<Manifest>(&data)
                 .is_ok_and(|snapshot| snapshot.captured_at_ms == NOW as u64)
@@ -116,6 +133,7 @@ impl MemoryBucket {
             (&Method::PUT, "test/maintenance/cleanup-chunks-v1.json") => Write::Journal,
             (&Method::DELETE, "test/maintenance/cleanup-chunks-v1.json") => Write::ClearJournal,
             (&Method::PUT, key) if key.starts_with("test/manifests/") => Write::ManifestPut,
+            (&Method::PUT, key) if key.starts_with("test/sleep/") => Write::SleepFile,
             (&Method::DELETE, key) if key.starts_with("test/manifests/") => Write::Snapshot,
             (&Method::DELETE, key) if key.starts_with("test/chunks/") => Write::Chunk,
             _ => Write::Other,
@@ -146,6 +164,18 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     let (request, body) = request.into_parts();
     let body = to_bytes(body, 36 * 1024 * 1024).await.unwrap();
     let path = request.uri.path();
+    let deny = state.lock().unwrap().deny;
+    if deny.is_some_and(|(method, prefix)| match method {
+        "LIST" => request.uri.query().is_some_and(|query| {
+            query.contains("list-type=2") && query.replace("%2F", "/").contains(prefix)
+        }),
+        method => request.method == method && path.contains(prefix),
+    }) {
+        return error(StatusCode::FORBIDDEN, "AccessDenied");
+    }
+    if state.lock().unwrap().gone {
+        return error(StatusCode::FORBIDDEN, "AccessDenied");
+    }
     if let Some(query) = request
         .uri
         .query()
@@ -233,8 +263,15 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             )))
             .unwrap();
     }
-    let mut bucket = state.lock().unwrap();
     let key = path.strip_prefix("/local-bucket/").unwrap();
+    if request.method == Method::DELETE && !key.starts_with("test/maintenance/") {
+        let pause = state.lock().unwrap().pause_delete.take();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
+    }
+    let mut bucket = state.lock().unwrap();
     if request.method == Method::GET {
         if bucket.drop_on_get.as_deref() == Some(key) {
             bucket.drop_on_get = None;
@@ -289,6 +326,18 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     let write = bucket.write(key, &request.method, &body);
     bucket.writes.push(write);
     let mut fault = None;
+    if let Some((left, stored)) = &mut bucket.gone_after {
+        if *left == 0 {
+            fault = Some(if *stored {
+                Fault::LoseReply
+            } else {
+                Fault::LoseBeforeCommit
+            });
+            bucket.gone = true;
+        } else {
+            *left -= 1;
+        }
+    }
     if write == bucket.target {
         match bucket.fault {
             Fault::RefuseFor(duration) => {
@@ -341,7 +390,7 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
     reply(status, Body::empty())
 }
 
-async fn bucket(
+pub(in crate::backup) async fn bucket(
     target: Write,
     fault: Fault,
 ) -> (S3, Arc<Mutex<MemoryBucket>>, tokio::task::JoinHandle<()>) {
@@ -363,9 +412,13 @@ async fn bucket(
         recent_manifests: std::collections::HashSet::new(),
         list_dates: BTreeMap::new(),
         pause_chunks: None,
+        pause_delete: None,
+        deny: None,
         drop_on_get: None,
         refused_coordination_reads: 0,
         refuse_reads: None,
+        gone_after: None,
+        gone: false,
     }));
     {
         let mut bucket = state.lock().unwrap();
@@ -400,7 +453,7 @@ async fn bucket(
     (store, state, server)
 }
 
-fn policy() -> CleanupPolicy {
+pub(super) fn policy() -> CleanupPolicy {
     CleanupPolicy {
         retention_days: NonZeroU16::new(7).unwrap(),
         tiered_retention: false,
@@ -805,7 +858,7 @@ fn fixture_snapshot(bucket: &MemoryBucket) -> Manifest {
     serde_json::from_slice(body).unwrap()
 }
 
-async fn pause_after_reading_manifests(
+pub(super) async fn pause_after_reading_manifests(
     store: &S3,
     state: &Arc<Mutex<MemoryBucket>>,
 ) -> (Arc<ScanPause>, tokio::task::JoinHandle<CleanupResult>) {
@@ -1960,4 +2013,297 @@ async fn a_stopped_type_restores_an_open_snapshot_under_its_current_blocked_revi
     });
     bucket_server.abort();
     node.abort();
+}
+
+/// A real node, store and runtime with one hosted snapshot to restore.
+#[cfg(target_os = "linux")]
+struct RestoreHost {
+    runtime: crate::runtime::Runtime,
+    enrollment: crate::HostedEnrollment,
+    backup: Arc<crate::backup::BackupService>,
+    driver: Arc<super::recovery_tests::RetainedCaptureNode>,
+    objects: Arc<Mutex<MemoryBucket>>,
+    source: (Uuid, Uuid),
+    servers: [tokio::task::JoinHandle<()>; 2],
+    _directory: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl RestoreHost {
+    async fn new(target: Write, fault: Fault) -> Self {
+        use crate::{
+            RuntimeToken,
+            backup::{
+                BackupService, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, MIB,
+                Policy, checksum,
+            },
+            node::{NodeClient, node_router_with_backup},
+            runtime::Runtime,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let (store, objects, bucket) = bucket(target, fault).await;
+        let mut snapshot = manifest();
+        snapshot.account_id = Some(ACCOUNT.into());
+        let mut data = vec![0; crate::backup::CHUNK as usize];
+        data[..12].copy_from_slice(b"restored-moi");
+        let digest = checksum(&data);
+        snapshot.chunks = vec![Chunk {
+            index: 0,
+            sha256: digest.clone(),
+        }];
+        {
+            let mut objects = objects.lock().unwrap();
+            objects.put(store.chunk_key(&digest), data);
+            objects.put(
+                store.manifest_key(snapshot.id, Some(snapshot.source.id)),
+                serde_json::to_vec(&snapshot).unwrap(),
+            );
+        }
+        let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+        profile.resources.disk_mb = u32::try_from(snapshot.disk.bytes / MIB)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let backup = Arc::new(BackupService::new(
+            Some(store),
+            Policy::default(),
+            64 * MIB,
+            64 * MIB,
+            DEFAULT_FULL_VERIFY,
+            DEFAULT_COORDINATION_STALE_SECONDS,
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("node.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let uid = std::fs::metadata(&socket).unwrap().uid();
+        let driver = Arc::new(super::recovery_tests::RetainedCaptureNode::default());
+        let router = node_router_with_backup(
+            driver.clone(),
+            RuntimeToken::new("test-restore").unwrap(),
+            Some(Arc::clone(&backup)),
+        );
+        let node = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let enrollment: crate::HostedEnrollment = serde_json::from_value(serde_json::json!({
+            "account_id": ACCOUNT, "host_id": "test-host",
+            "data_origin": "https://test-host.example.test", "trust_root_id": "test-root",
+            "profiles": {profile.id.clone(): {"revision": "1",
+                "lease": {"default_seconds": 60, "maximum_seconds": 60}}}
+        }))
+        .unwrap();
+        let runtime = tokio::task::block_in_place(|| {
+            Runtime::new(
+                pp_store::Store::open(&directory.path().join("runtime.sqlite3"), "local").unwrap(),
+                std::slice::from_ref(&profile),
+                Some(NodeClient::new(socket, uid, "test-restore".into()).unwrap()),
+                4.try_into().unwrap(),
+            )
+            .unwrap()
+        });
+        runtime.pin_hosted(&enrollment).unwrap();
+        runtime
+            .store()
+            .unwrap()
+            .pin_hosted_data(ACCOUNT, "test-host", b"fixture")
+            .unwrap();
+        Self {
+            runtime,
+            enrollment,
+            backup,
+            driver,
+            objects,
+            source: (snapshot.source.id, snapshot.id),
+            servers: [bucket, node],
+            _directory: directory,
+        }
+    }
+
+    fn attempt(name: &str) -> pp_api::hosted::Attempt {
+        pp_api::hosted::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: "test-host".into(),
+            operation_id: name.into(),
+            attempt_key: name.into(),
+        }
+    }
+
+    /// Every attempt carries a key named after it, so a test can revoke one.
+    fn restore_within(
+        &self,
+        name: &str,
+        limit: Duration,
+    ) -> Result<pp_api::hosted::CreateOutcome, crate::runtime::RuntimeError> {
+        let request = serde_json::from_value(serde_json::json!({
+            "attempt": Self::attempt(name),
+            "budget": {"deadline_ms": 1, "remaining_ms": 1},
+            "profile_id": self.enrollment.profiles.keys().next().unwrap(),
+            "profile_revision": "1",
+            "metadata": {},
+            "binding": {"grant_id": name, "originating_key_id": "key",
+                "client_key_thumbprint": "A".repeat(43), "operations": ["exec"]},
+        }))
+        .unwrap();
+        tokio::task::block_in_place(|| {
+            self.runtime.hosted_create(
+                &self.enrollment,
+                request,
+                Some(crate::runtime::backup::SnapshotSource {
+                    sandbox_id: self.source.0,
+                    snapshot_id: self.source.1,
+                    profile_revision: None,
+                }),
+                Instant::now() + limit,
+            )
+        })
+    }
+
+    fn restore(
+        &self,
+        name: &str,
+    ) -> Result<pp_api::hosted::CreateOutcome, crate::runtime::RuntimeError> {
+        self.restore_within(name, Duration::from_secs(10))
+    }
+
+    /// The answer is a retryable 503 and nothing of the attempt is left.
+    fn refused(&self, name: &str) {
+        use pp_vmm::Vmm as _;
+
+        let staged = self.driver.restore_stages.load(Ordering::Acquire);
+        let error = self.restore(name).unwrap_err();
+        assert!(
+            matches!(error, crate::runtime::RuntimeError::RestoreNotStarted),
+            "{error:?}"
+        );
+        let answer = crate::HttpError::from(error).api_error();
+        assert_eq!(answer.code, pp_api::ErrorCode::LifecycleBusy);
+        assert!(matches!(
+            self.saved(name),
+            pp_api::hosted::CreateOutcome::Unknown { .. }
+        ));
+        assert_eq!(self.driver.restore_stages.load(Ordering::Acquire), staged);
+        assert!(self.driver.inventory().unwrap().is_empty());
+    }
+
+    fn saved(&self, name: &str) -> pp_api::hosted::CreateOutcome {
+        self.runtime
+            .read_store()
+            .unwrap()
+            .hosted_attempt(&Self::attempt(name))
+            .unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RestoreHost {
+    fn drop(&mut self) {
+        self.servers.iter().for_each(|server| server.abort());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_restore_during_a_backup_can_be_sent_again() {
+    use pp_api::hosted::{CreateOutcome, RejectionReason};
+
+    let host = RestoreHost::new(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let slot = host.backup.transfer.try_acquire().unwrap();
+    for name in ["same", "same", "fenced", "revoked", "late"] {
+        host.refused(name);
+    }
+    // The slot is checked before the storage hears of the restore.
+    assert!(host.objects.lock().unwrap().writes.is_empty());
+
+    // What happens to an attempt between two tries counts at the next one.
+    {
+        let mut store = host.runtime.store().unwrap();
+        let fenced = RestoreHost::attempt("fenced");
+        store
+            .fence_missing_hosted_attempt(&fenced, "2026-01-01T00:00:00Z".into())
+            .unwrap();
+        store
+            .revoke_hosted(
+                ACCOUNT,
+                "test-host",
+                "grant",
+                "revoked",
+                "2026-01-01T00:00:00Z",
+                None,
+            )
+            .unwrap();
+    }
+    drop(slot);
+    assert!(matches!(
+        host.restore("fenced").unwrap(),
+        CreateOutcome::FencedNoEffect { .. }
+    ));
+    assert!(matches!(
+        host.restore("revoked").unwrap(),
+        CreateOutcome::Rejected {
+            reason: RejectionReason::PolicyDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        host.restore_within("late", Duration::ZERO).unwrap(),
+        CreateOutcome::Rejected {
+            reason: RejectionReason::DeadlineExceeded,
+            ..
+        }
+    ));
+    assert_eq!(host.driver.restore_stages.load(Ordering::Acquire), 0);
+
+    let restored = host.restore("same").unwrap();
+    let CreateOutcome::Ready { sandbox, .. } = &restored else {
+        panic!("{restored:?}");
+    };
+    let CreateOutcome::Ready { sandbox: again, .. } = host.restore("same").unwrap() else {
+        panic!("a repeat has to find the sandbox");
+    };
+    assert_eq!(again.target, sandbox.target);
+    assert_eq!(host.driver.restore_stages.load(Ordering::Acquire), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_restore_during_a_cleanup_can_be_sent_again() {
+    let host = RestoreHost::new(Write::ManifestPut, Fault::RefuseFor(Duration::ZERO)).await;
+    let cleanup = host
+        .backup
+        .store()
+        .unwrap()
+        .acquire(true, None)
+        .await
+        .unwrap();
+    let before = host.objects.lock().unwrap().writes.len();
+    host.refused("same");
+    assert_eq!(host.objects.lock().unwrap().writes.len(), before);
+    cleanup.release().await.unwrap();
+    assert!(matches!(
+        host.restore("same").unwrap(),
+        pp_api::hosted::CreateOutcome::Ready { .. }
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_restore_that_is_throttled_after_its_download_stays_failed() {
+    use pp_api::hosted::CreateOutcome;
+    use pp_vmm::Vmm as _;
+
+    // The storage refuses the write that follows the download.
+    let host = RestoreHost::new(Write::Other, Fault::RefuseFor(Duration::from_millis(600))).await;
+    for outcome in [
+        host.restore("same").unwrap(),
+        host.saved("same"),
+        host.restore("same").unwrap(),
+    ] {
+        assert!(
+            matches!(&outcome, CreateOutcome::Failed { reason, .. } if reason == "readiness_failed"),
+            "{outcome:?}"
+        );
+    }
+    assert!(host.objects.lock().unwrap().hits > 1);
+    assert_eq!(host.driver.restore_stages.load(Ordering::Acquire), 1);
+    assert!(host.driver.inventory().unwrap().is_empty());
+    assert!(host.backup.transfer.try_acquire().is_ok());
 }

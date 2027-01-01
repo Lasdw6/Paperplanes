@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) const INITIAL_GENERATION: u64 = 1;
+// Longer than the Retry-After of a refused restore.
+const RESTORE_TURN: Duration = Duration::from_secs(5);
 const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
 const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -148,6 +150,25 @@ fn deadline(budget: &wire::Budget, now: u64) -> Instant {
         )
 }
 
+/// The caller stops listening at its own deadline. Leave it time to hear that
+/// the sandbox is busy, or it cannot know whether the order was carried out.
+fn answer_before(deadline: Instant) -> Instant {
+    let now = Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    now + (remaining - (remaining / 4).min(Duration::from_secs(1)))
+}
+
+/// Only for a delete that left no receipt. The sandbox still exists, and the
+/// caller can send the delete again.
+fn hosted_delete_busy(id: Uuid) -> RuntimeError {
+    tracing::info!(
+        sandbox = %id,
+        reason = "sandbox_busy",
+        "delete order refused; the caller can try again"
+    );
+    RuntimeError::HostedBusy
+}
+
 pub(crate) fn fingerprint(value: &impl Serialize) -> Result<[u8; 32], RuntimeError> {
     Ok(Sha256::digest(serde_json::to_vec(value).map_err(StoreError::from)?).into())
 }
@@ -217,6 +238,23 @@ impl Runtime {
             .disk_bytes
             .min(bytes_with_overhead(disk_remaining));
         Ok(Some(report))
+    }
+
+    /// `None` when the node does not say.
+    pub(crate) fn hosted_image_check(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<pp_api::hosted::ImageCheck>, RuntimeError> {
+        let Some(profile) = self.profile(profile_id)? else {
+            return Ok(None);
+        };
+        let request = NodeRequest::ImageCheck {
+            profile: Box::new((*profile).clone()),
+        };
+        Ok(match self.backend.call(request) {
+            Ok(NodeReply::ImageCheck(state)) => Some(state),
+            _ => None,
+        })
     }
 
     pub(crate) fn pin_hosted(&self, enrollment: &HostedEnrollment) -> Result<(), RuntimeError> {
@@ -435,6 +473,16 @@ impl Runtime {
             )?,
             None => false,
         };
+        let lease_deadline = store.elastic_lease_deadline()?;
+        // The lease starts when the sandbox is ready, by the create deadline at the latest.
+        let latest_expiry = placement.map_or_else(
+            || {
+                let creating = deadline.saturating_duration_since(Instant::now());
+                now.saturating_add(creating.as_millis() as u64)
+                    .saturating_add(u64::from(lease_seconds) * 1000)
+            },
+            |placement| placement.expires_at_ms(),
+        );
         let reject = || {
             use wire::RejectionReason::*;
             let reason = if Instant::now() >= deadline {
@@ -456,7 +504,8 @@ impl Runtime {
                     lease_seconds > 0 && lease_seconds <= policy.maximum_seconds,
                     |placement| placement.valid_lease(now, policy.maximum_seconds),
                 );
-                (!valid_lease).then_some(InvalidLease)
+                let funded = lease_deadline.is_none_or(|deadline| latest_expiry <= deadline);
+                (!(valid_lease && funded)).then_some(InvalidLease)
             };
             Ok(reason)
         };
@@ -560,6 +609,21 @@ impl Runtime {
                 return Err(RuntimeError::ImageNotInstalled {
                     profile: request.profile_id,
                     image: profile.guest.image_ref.clone(),
+                });
+            }
+            Ok(reply @ (NodeReply::ImageUnchecked | NodeReply::RestoreNotStarted)) => {
+                // The node did nothing yet, so the same attempt may come again.
+                if !self.store()?.withdraw_pending_hosted(id)? {
+                    return Err(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ));
+                }
+                return Err(match reply {
+                    NodeReply::ImageUnchecked => RuntimeError::ImageUnchecked,
+                    _ => {
+                        self.let_restore_go_first(RESTORE_TURN)?;
+                        RuntimeError::RestoreNotStarted
+                    }
                 });
             }
             Err(RuntimeError::Capacity(_)) => {
@@ -1254,6 +1318,7 @@ impl Runtime {
             HostedReceipt::Missing => {}
         }
         let now = now_ms()?;
+        let lease_deadline = store.elastic_lease_deadline()?;
         let expires_at = request.expires_at.as_deref().and_then(parse_ms);
         let reason = if Instant::now() >= deadline {
             Some("deadline_exceeded")
@@ -1267,6 +1332,7 @@ impl Runtime {
                 expires_at <= now
                     || parse_ms(&record.sandbox.lease.maximum_expires_at)
                         .is_none_or(|maximum| expires_at > maximum)
+                    || lease_deadline.is_some_and(|deadline| expires_at > deadline)
             })
         {
             Some("invalid_lease")
@@ -1492,8 +1558,19 @@ impl Runtime {
         }
         let lock = self.sandbox_lock(id, "hosted_delete")?;
         let wait_deadline = deadline.min(Instant::now() + super::idle_sleep::WAIT_FOR_IDLE_SLEEP);
+        let busy_deadline = answer_before(wait_deadline);
         let _guard = if self.idle_sleep.enabled() {
-            super::idle_sleep::lock_sleep_operation(&lock, wait_deadline)?
+            match super::idle_sleep::lock_sleep_operation(&lock, busy_deadline) {
+                Err(error @ RuntimeError::Driver(VmmError::SleepBusy)) => {
+                    return match self.store()?.hosted_receipt(receipt)? {
+                        HostedReceipt::Complete(outcome) => Ok(outcome),
+                        HostedReceipt::Missing => Err(hosted_delete_busy(id)),
+                        // An earlier try of this delete was accepted, so it stays final.
+                        HostedReceipt::InProgress | HostedReceipt::Conflict => Err(error),
+                    };
+                }
+                guard => guard?,
+            }
         } else {
             lock.lock().map_err(|_| RuntimeError::Poisoned)?
         };
@@ -1563,7 +1640,9 @@ impl Runtime {
             && policy.is_some_and(|policy| owed || (policy.hosted && policy.on_stop))
             && !store.hosted_disk_backup_confirmed(&request.target, disk)?;
         let superseded = store.placement_superseded(target)?;
-        if (backup_due || owed) && !superseded && !super::placement::placement_boot_current(&record)
+        if (backup_due || owed)
+            && !superseded
+            && !super::placement::placement_confirmed(&store, &record)?
         {
             return Err(VmmError::BootConfirmationRequired.into());
         }
@@ -1575,7 +1654,13 @@ impl Runtime {
         drop(store);
         let deleting = record.sandbox.state != wire::SandboxState::Deleted;
         if deleting {
-            self.quiesce_for_delete(id, wait_deadline)?;
+            self.quiesce_for_delete(id, busy_deadline)
+                .map_err(|error| match error {
+                    RuntimeError::Driver(VmmError::SleepBusy) if needs_receipt => {
+                        hosted_delete_busy(id)
+                    }
+                    error => error,
+                })?;
         }
         // The hold can become active while we wait for the node. A refused
         // delete must leave the receipt, catalog and disk available for retry.

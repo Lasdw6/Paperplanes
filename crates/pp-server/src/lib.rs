@@ -6,8 +6,9 @@ mod guest_slots;
 mod hosted;
 pub use hosted::{
     DataTrust, HostedDataCredentials, HostedLifecycle, HostedManagementCredentials, HostedOptions,
-    HostedRouters, hosted_lifecycle, hosted_routers,
+    HostedRouters, hosted_lifecycle, hosted_routers, hosted_routers_with_elastic,
 };
+pub use runtime::elastic::ElasticSwitch;
 pub use runtime::hosted::{HostedEnrollment, HostedProfile};
 mod http_error;
 mod http_timing;
@@ -560,10 +561,15 @@ fn start_runtime_maintenance(state: &AppState, gate: Option<Arc<PathBuf>>) {
                     && (policy.schedule_seconds.is_some() || policy.retention_days.is_some())
                 {
                     let _ = tokio::task::spawn_blocking(move || {
-                        runtime
+                        let backup = runtime
                             .tick_backup()
-                            .inspect_err(|error| tracing::warn!(%error, "backup check failed"))
-                            .map_err(|error| runtime.observe_store_error(error))
+                            .inspect_err(|error| tracing::warn!(%error, "backup check failed"));
+                        let copies = runtime.tick_sleep_copies().inspect_err(
+                            |error| tracing::warn!(%error, "sleeping sandboxes not copied"),
+                        );
+                        for result in [backup, copies] {
+                            let _ = result.map_err(|error| runtime.observe_store_error(error));
+                        }
                     })
                     .await;
                 }

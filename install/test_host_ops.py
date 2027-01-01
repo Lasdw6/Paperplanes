@@ -1413,12 +1413,25 @@ class CutoverTest(unittest.TestCase):
         sleepers = {id: {"verify_bytes": 1 << 30, "evidence": evidence} for id in ("a", "b")}
         self.assertEqual(ops.sleep_read_seconds(sleepers), 48)
 
+    def test_too_much_saved_memory_says_how_much_and_what_to_do(self):
+        files = [[{}]] * 7 + [[{"dev": 1, "inode": 5, "size": 4 << 30}]]
+        sleepers = {id: {"verify_bytes": (5 << 30) + 43008, "evidence": {"files": files}} for id in "abc"}
+        sleepers["after-reboot"] = {"verify_bytes": 0, "evidence": {"files": files[:4]}}
+        with self.assertRaises(ops.SleepCutoverBlocked) as refused:
+            ops.check_sleep_budget(sleepers, time.monotonic(), passes=4)
+        self.assertEqual(str(refused.exception), (
+            "Too much saved data to check during an upgrade: 7.1 GiB, the limit is 7.0 GiB. "
+            "Sleeping sandboxes with saved memory: 3 (3.1 GiB). Their images: 4.0 GiB. "
+            "Delete some of these sandboxes, or wake them and let them finish. Then start the upgrade again."))
+        del sleepers["c"]
+        ops.check_sleep_budget(sleepers, time.monotonic(), passes=4)
+
     def test_sleep_verification_does_not_exceed_the_service_budget(self):
         _, _, proof = self.seed_sleeping_sandbox()
         next(iter(proof.values()))["verify_bytes"] = 16 << 30
         self.execute()
         self.assertEqual(self.phase(), "failed")
-        self.assertIn("service timeout", json.loads(self.result.read_text())["reason"])
+        self.assertIn("Too much saved data", json.loads(self.result.read_text())["reason"])
         self.systemctl.assert_not_called()
 
     def test_power_change_during_installed_full_check_waits(self):
@@ -2560,6 +2573,7 @@ class CutoverTest(unittest.TestCase):
                 INSERT INTO hosted_revocation_receipts VALUES ('a','h',1,'account_key','key','later');
                 INSERT INTO hosted_attempts VALUES ('a','h','attempt','op',X'01','a',NULL,0,'{"state":"fenced_no_effect"}');
                 INSERT INTO hosted_mutations VALUES ('a','h','delete','sandbox','delete-op',X'01','{"state":"deleted"}');
+                INSERT INTO hosted_mutations VALUES ('a','h','boot-confirmation','h','required',X'','true');
                 INSERT INTO hosted_type_versions (
                     account_id, type_id, revision, catalog_id, spec, created_at_ms, internet_authorized_version)
                     VALUES ('a','alias','revision','catalog-alias','{}',1,1);

@@ -815,13 +815,23 @@ async fn supersede_uses_the_request_budget_for_2016_legacy_snapshots() {
         supersede(&h, id, 1, Duration::from_millis(600)).await,
         unknown("deadline")
     );
+    // The store still works on the requests of the call that was cut off. Only
+    // the next call is counted below.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while rules.concurrent_heads.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let start = Instant::now();
     assert_eq!(
         supersede(&h, id, 1, Duration::from_secs(120)).await,
         known(current.id, 1)
     );
     assert!(start.elapsed() > Duration::from_secs(15));
-    assert!((2..=16).contains(&rules.maximum_heads.load(Ordering::SeqCst)));
+    let at_once = rules.maximum_heads.load(Ordering::SeqCst);
+    assert!((2..=16).contains(&at_once), "{at_once} requests at once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -871,6 +881,7 @@ async fn capture(h: &Host, source: &Manifest, at: u64) -> crate::backup::Reply {
         report_busy: false,
         distinguish_capture_busy: false,
         reuse_unchanged: false,
+        remember: false,
     };
     tokio::task::spawn_blocking(move || service.call(vmm.as_ref(), request))
         .await

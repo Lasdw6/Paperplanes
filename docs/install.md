@@ -186,6 +186,9 @@ fit. To supply a set of workload profiles at install, pass
 <code>--profiles-dir</code>. The installed profiles are in
 <code>/etc/paperplanes/profiles</code>.
 
+Use <code>--sleep-enabled</code> to let the server put idle sandboxes to sleep.
+It is off by default. See [Same-host sandbox sleep](sleep-wake.md).
+
 Use <code>--sandbox-dir</code> for a different mount path.
 <code>--memory-reserve-mib</code> and <code>--disk-reserve-mib</code> set
 headroom and default to 2048 MiB and 1024 MiB. Admission reserves guest RAM
@@ -574,6 +577,8 @@ profiles share an ID. Before upgrading a host with a custom profiles
 directory, check for duplicates with
 `jq -r .id "$profiles_dir"/*.json | sort | uniq -d`. Remove or rename
 any duplicate it prints.
+
+Install `v0.1.0-alpha.28` fresh; sandboxes from earlier alphas are not carried over.
 
 - **Drain and reinstall** when upgrading from `v0.1.0-alpha.11` to
   `v0.1.0-alpha.27`. Alpha.11 lacks the live reattach manifest. Also drain

@@ -61,6 +61,34 @@ pub(super) fn saved_lease(directory: &Path, boot_id: Uuid) -> io::Result<Option<
         .map(|(lease, deadline)| (lease, deadline.expires_at_ms)))
 }
 
+/// A hosted sandbox whose VM ran in an earlier boot of this machine, and whose
+/// lease goes on: its ID, that boot, the lease, and when its record was written.
+pub(super) fn lease_from_earlier_boot(
+    directory: &Path,
+    boot_id: Uuid,
+) -> io::Result<Option<(Uuid, Uuid, VmLease, u64)>> {
+    if hosted_lease_sandbox(directory)?.is_none() {
+        return Ok(None);
+    }
+    let path = directory.join(MARKER);
+    let record: RetainedDisk = read_json(&path)?;
+    let now = unix_millis().map_err(io::Error::other)?;
+    let written = fs::metadata(&path)?.modified()?;
+    let written = written
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    Ok(record
+        .lease
+        .zip(record.boot_deadline)
+        .filter(|(lease, deadline)| {
+            deadline.boot_id != boot_id
+                && lease.expires_at_ms > now
+                && !record.expired
+                && !record.expiry_observed
+        })
+        .map(|(lease, deadline)| (record.sandbox_id, deadline.boot_id, lease, written.min(now))))
+}
+
 pub(super) fn held_sleep_lease(
     dir: &Path,
     boot: Uuid,

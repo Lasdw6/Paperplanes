@@ -1803,6 +1803,7 @@
             "conflict",
             "unavailable",
             "capacity",
+            "sleep_unavailable",
             "lifecycle_busy",
             "create_queue_full",
             "create_queue_timeout",

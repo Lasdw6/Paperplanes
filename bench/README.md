@@ -1,5 +1,7 @@
 # Burst create benchmark
 
+For the public Terraform deployment, see the [self-hosted comparison harness](provider-comparison/README.md).
+
 Run the benchmark against the runtime API using the Node-enabled agent image.
 The token file should contain one plain bearer token and have permissions
 restricted to the operator. Use an operate token for measurement or an admin

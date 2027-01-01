@@ -4,8 +4,8 @@ umask 077
 
 usage() {
     echo "Usage: $0 --recover"
-    echo "       $0 --managed-staging STAGE.json --release vVERSION --release-checksums-sha256 SHA256 --release-artifacts-dir DIRECTORY --token-config HASHES.json --profiles-dir DIRECTORY"
-    echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
+    echo "       $0 --managed-staging STAGE.json --release vVERSION --release-checksums-sha256 SHA256 --release-artifacts-dir DIRECTORY --token-config HASHES.json --profiles-dir DIRECTORY [--sleep-enabled]"
+    echo "       $0 [--token-config HASHES.json] [--max-sandboxes LIMIT] [--profiles-dir DIRECTORY] [--rootfs IMAGE] [--sandbox-dir DIRECTORY] [--memory-reserve-mib MIB] [--disk-reserve-mib MIB] [--network-pool-size COUNT] [--network-setup-concurrency COUNT] [--sleep-enabled] [--release vVERSION] [--release-checksums-sha256 SHA256] [--release-artifacts-dir DIRECTORY]"
 }
 
 install_storage_dropins() {
@@ -134,6 +134,7 @@ memory_reserve=
 disk_reserve=
 network_pool_size=
 network_setup_concurrency=
+sleep_enabled=
 release=
 release_checksums_sha256=
 host_options=0
@@ -145,6 +146,7 @@ while (( $# )); do
             managed_staging="$2"
             shift 2
             ;;
+        --sleep-enabled) sleep_enabled=true; host_options=1; shift ;;
         --rootfs|--token-config|--max-sandboxes|--profiles-dir|--sandbox-dir|--memory-reserve-mib|--disk-reserve-mib|--network-pool-size|--network-setup-concurrency|--release|--release-checksums-sha256|--release-artifacts-dir)
             if (( $# < 2 )); then usage >&2; exit 2; fi
             case "$1" in
@@ -234,6 +236,11 @@ disk_reserve="${disk_reserve:-$(previous DISK_RESERVE_MIB)}"
 disk_reserve="${disk_reserve:-1024}"
 network_pool_size="${network_pool_size:-$(previous NETWORK_POOL_SIZE)}"
 network_setup_concurrency="${network_setup_concurrency:-$(previous NETWORK_SETUP_CONCURRENCY)}"
+sleep_enabled="${sleep_enabled:-$(previous PP_NODE_SLEEP_ENABLED)}"
+if [[ ! "$sleep_enabled" =~ ^(true|false)?$ ]]; then
+    echo "PP_NODE_SLEEP_ENABLED in $config/node.env must be true or false." >&2
+    exit 2
+fi
 if [[ -n "$network_pool_size" ]] &&
    { [[ ! "$network_pool_size" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( network_pool_size > 1024 )); }; then
     echo "Set the network pool size to an integer from 0 to 1024." >&2
@@ -554,7 +561,7 @@ if (( live_upgrade )); then
     if [[ ! -e "$base_image" && ! -L "$base_image" ]]; then
         upgrade_paths+=("$base_image")
     else
-        if ! verified_base="$(verify_rootfs_base "$base_image" "$base_digest")"; then
+        if ! verified_base="$(verify_rootfs_base "$base_image" "$base_digest" while-serving)"; then
             echo "The existing content-addressed base image failed validation." >&2
             exit 1
         fi
@@ -630,7 +637,8 @@ write_node_env() {
         "$sandbox_dir" "$memory_reserve" "$disk_reserve" &&
     printf 'NETWORK_POOL_SIZE=%s\nNETWORK_SETUP_CONCURRENCY=%s\n' \
         "$network_pool_size" "$network_setup_concurrency" &&
-    printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}"
+    printf 'NODE_NETWORK_ARGS="%s"\n' "${node_network_args[*]}" &&
+    if [[ -n "$sleep_enabled" ]]; then printf 'PP_NODE_SLEEP_ENABLED=%s\n' "$sleep_enabled"; fi
 }
 durable_write preserve "$config/node.env" write_node_env
 install_storage_dropins "$unit_dir" "$sandbox_dir" "$state_dir" "$state_uuid"
@@ -662,8 +670,8 @@ else
     durable_remove "$data/release"
 fi
 if [[ -n "$managed_staging" ]]; then
-    # shellcheck source=deploy/terraform/aws/host/enroll.sh
-    source "$source_dir/deploy/terraform/aws/host/enroll.sh"
+    # shellcheck source=install/hosted-config.sh
+    source "$source_dir/install/hosted-config.sh"
     # shellcheck source=install/datacenter-hosted.sh
     source "$source_dir/install/datacenter-hosted.sh"
     stage_managed_hosted "$managed_staging"

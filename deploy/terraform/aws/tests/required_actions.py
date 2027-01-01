@@ -46,7 +46,8 @@ def scenario_values(deployment):
         "table": f"arn:aws:dynamodb:{region}:{account}:table/{state['dynamodb_table']}",
         "hostname": dns["hostname"],
         "zone": f"arn:aws:route53:::hostedzone/{zone_id}", "zone_id": zone_id,
-        "vpc_id": vpc_id,
+        "vpc_id": vpc_id, "extra_hostname": "extra." + dns["hostname"],
+        "extra_group": f"{elb}:targetgroup/{name}-extra/0123456789abcdef",
         "image": f"arn:aws:ec2:{region}::image/{deployment['ami_id']}",
         "vpc": f"{ec2}:vpc/{vpc_id}",
         "subnet": f"{ec2}:subnet/{existing.get('host_subnet_id', 'subnet-0123456789abcdef0')}",
@@ -104,12 +105,14 @@ def applies(case, deployment):
     purchase = deployment.get("purchase", "on-demand")
     managed = managed_endpoint(deployment)
     version = deployment.get("contract_version")
+    extra = "extra_server" in deployment
     return (
         mode in case.get("modes", [mode])
         and case.get("network", network) == network
         and case.get("purchase", purchase) == purchase
         and case.get("managed_endpoint", managed) == managed
         and case.get("contract_version", version) == version
+        and case.get("extra", extra) == extra
     )
 
 

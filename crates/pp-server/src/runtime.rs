@@ -1,8 +1,10 @@
 pub(crate) mod backup;
+pub(crate) mod elastic;
 pub(crate) mod hosted;
 mod idle_sleep;
 pub(crate) mod placement;
 pub(crate) mod sandbox_types;
+mod sleep_copies;
 
 use crate::node::{NodeClient, NodeReply, NodeRequest, REMOTE_NODE, apply};
 use crate::reservation_writer::{ReservationWriter, Write};
@@ -54,8 +56,18 @@ pub enum RuntimeError {
     Conflict(&'static str),
     #[error("sandbox wake capacity exhausted")]
     WakeCapacity,
+    #[error("the sandbox is busy with a backup or a sleep")]
+    HostedBusy,
     #[error("the sandbox node runs an older release")]
     NodeOutdated,
+    #[error("the server is still checking its sandbox image after a start")]
+    ImageUnchecked,
+    #[error("the sandbox image on this server is missing or damaged")]
+    ImageUnusable,
+    #[error("the server is busy with a backup")]
+    RestoreNotStarted,
+    #[error("the sandbox is falling asleep, waking up or being backed up")]
+    DeleteBusy,
     #[error("sandbox capacity reached")]
     Capacity(CapacityDetails),
     #[error("profile '{profile}' requires image '{image}', which is not installed on this server")]
@@ -126,6 +138,7 @@ pub(crate) struct Runtime {
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     recovery: Mutex<RecoveryHealth>,
     backup: Mutex<backup::Schedule>,
+    sleep_copies: Mutex<sleep_copies::SleepCopies>,
     reconciliation_failure_threshold: NonZeroU32,
     storage: Arc<StorageHealth>,
     hosted_enabled: AtomicBool,
@@ -365,6 +378,7 @@ impl Runtime {
             reconciliation_errors: Mutex::new(HashMap::new()),
             recovery: Mutex::new(RecoveryHealth::default()),
             backup: Mutex::new(backup::Schedule::default()),
+            sleep_copies: Mutex::default(),
             reconciliation_failure_threshold: pp_vmm::recovery_failure_threshold(
                 "PP_API_RECONCILIATION_FAILURE_THRESHOLD",
             ),
@@ -500,6 +514,8 @@ impl Runtime {
         if purge_keys {
             self.purge_keys()?;
         }
+        // A pending lease change needs the sandbox in this boot.
+        self.confirm_unordered_placements()?;
         self.reconcile_hosted_leases()?;
         self.expire_hosted()?;
         let failure = self.reconcile_node()?;
@@ -779,7 +795,11 @@ impl Runtime {
         Ok(())
     }
 
-    fn sandbox_lock(&self, id: Uuid, caller: &'static str) -> Result<Arc<Mutex<()>>, RuntimeError> {
+    pub(crate) fn sandbox_lock(
+        &self,
+        id: Uuid,
+        caller: &'static str,
+    ) -> Result<Arc<Mutex<()>>, RuntimeError> {
         let started = Instant::now();
         let mut locks = self
             .sandbox_locks
@@ -958,8 +978,13 @@ impl Runtime {
             .and_then(|()| self.finish_reservation(sandbox.id))
         {
             let error = self.observe_store_error(error);
-            // The node reports a missing image before it allocates any VM resources.
-            let cleanup = if matches!(error, RuntimeError::ImageNotInstalled { .. }) {
+            // The node reports a problem with the image before it allocates any VM resources.
+            let cleanup = if matches!(
+                error,
+                RuntimeError::ImageNotInstalled { .. }
+                    | RuntimeError::ImageUnchecked
+                    | RuntimeError::ImageUnusable
+            ) {
                 self.cancel_reservation(sandbox.id)
             } else {
                 self.backend
@@ -1195,6 +1220,7 @@ impl Runtime {
             if !awake {
                 awake_since = None;
             } else if awake_since.get_or_insert_with(Instant::now).elapsed() >= IN_USE_WAIT {
+                tracing::info!(sandbox = %id, "a requested sleep ended because the sandbox stayed in use");
                 return Ok(None);
             }
             if started.elapsed() >= wait {
@@ -1214,17 +1240,24 @@ impl Runtime {
         }
     }
 
-    /// Tries again for a moment, so that two calls at once both succeed.
     pub(crate) fn wake(
         &self,
         id: Uuid,
         hosted: bool,
         allow_memory_loss: bool,
     ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        Self::retry_busy_wake(|| self.wake_once(id, hosted, allow_memory_loss))
+    }
+
+    /// Tries again for a moment, so that two calls at once both succeed. The
+    /// backup after an automatic sleep also holds the sandbox for a moment.
+    fn retry_busy_wake(
+        wake: impl Fn() -> Result<pp_api::power::WakeResult, RuntimeError>,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
         const RETRY_FOR: Duration = Duration::from_secs(2);
         let started = Instant::now();
         loop {
-            match self.wake_once(id, hosted, allow_memory_loss) {
+            match wake() {
                 Err(RuntimeError::Driver(VmmError::SleepBusy)) if started.elapsed() < RETRY_FOR => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1248,6 +1281,24 @@ impl Runtime {
     }
 
     pub(crate) fn wake_hosted(
+        &self,
+        target: &pp_api::hosted::Target,
+        allow_memory_loss: bool,
+    ) -> Result<pp_api::power::WakeResult, RuntimeError> {
+        match Self::retry_busy_wake(|| self.wake_hosted_once(target, allow_memory_loss)) {
+            Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
+                tracing::info!(
+                    sandbox = %target.sandbox_id,
+                    reason = "sandbox_busy",
+                    "wake order refused; the caller can try again"
+                );
+                Err(RuntimeError::HostedBusy)
+            }
+            result => result,
+        }
+    }
+
+    fn wake_hosted_once(
         &self,
         target: &pp_api::hosted::Target,
         allow_memory_loss: bool,
@@ -1341,6 +1392,25 @@ impl Runtime {
         }
     }
 
+    /// Whether this server puts sandboxes to sleep. Only its configuration and build
+    /// decide that, so the answer stays the same while sandboxes sleep and wake.
+    pub(crate) fn offers_sleep(&self) -> bool {
+        self.idle_sleep.ready()
+    }
+
+    /// Whether this server knows the power state of sandboxes and takes wake orders, also
+    /// with sleep off.
+    pub(crate) fn understands_sleep(&self) -> bool {
+        matches!(self.backend, Backend::Node(_))
+    }
+
+    /// Whether the node can be asked for the power state now.
+    pub(crate) fn reports_power(&self) -> bool {
+        self.understands_sleep() && self.check_sleep_support(Duration::from_secs(2)).is_ok()
+    }
+
+    /// Whether a sandbox can be asleep. Also true on a server with sleep off while it
+    /// still has a sleeping sandbox.
     pub(crate) fn sleep_enabled(&self) -> bool {
         self.check_sleep_support(Duration::from_secs(2))
             .unwrap_or(false)
@@ -1449,14 +1519,19 @@ impl Runtime {
     ) -> Result<RequestWoke, RuntimeError> {
         // Only a hosted sandbox may start from disk without being asked.
         let allow_memory_loss = self.read_store()?.sandbox_is_hosted(id)?;
-        let NodeReply::Woke(memory_restored) = self.call_live_vm(NodeRequest::Wake {
+        let memory_restored = match self.call_live_vm(NodeRequest::Wake {
             id,
             allow_memory_loss,
             management: false,
             generation: (generation > 1).then_some(generation),
-        })?
-        else {
-            return Err(VmmError::Driver("unexpected wake response".into()).into());
+        }) {
+            Ok(NodeReply::Woke(memory_restored)) => memory_restored,
+            Ok(NodeReply::HostCapacity { .. })
+            | Err(RuntimeError::Driver(VmmError::HostCapacity { .. })) => {
+                return Err(RuntimeError::WakeCapacity);
+            }
+            Ok(_) => return Err(VmmError::Driver("unexpected wake response".into()).into()),
+            Err(error) => return Err(error),
         };
         self.idle_sleep_woke(id);
         let power = self.power(id)?;
@@ -1548,6 +1623,16 @@ impl Runtime {
     }
 
     pub(crate) fn delete(&self, id: Uuid) -> Result<(), RuntimeError> {
+        self.delete_once(id).map_err(|error| match error {
+            RuntimeError::Driver(VmmError::SleepBusy) => {
+                tracing::info!(sandbox = %id, "delete refused for now, the sandbox is busy");
+                RuntimeError::DeleteBusy
+            }
+            error => error,
+        })
+    }
+
+    fn delete_once(&self, id: Uuid) -> Result<(), RuntimeError> {
         self.storage.require_available()?;
         let lock = self.sandbox_lock(id, "delete")?;
         let deadline = Instant::now() + idle_sleep::WAIT_FOR_IDLE_SLEEP;
@@ -1696,6 +1781,8 @@ impl Runtime {
                 profile: profile.id.clone(),
                 image: profile.guest.image_ref.clone(),
             }),
+            NodeReply::ImageUnchecked => Err(RuntimeError::ImageUnchecked),
+            NodeReply::ImageUnusable => Err(RuntimeError::ImageUnusable),
             _ => Err(VmmError::Driver("unexpected node create response".into()).into()),
         }
     }

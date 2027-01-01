@@ -13,6 +13,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const LONGEST_RESTORE_TURN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SnapshotSource {
@@ -45,6 +47,10 @@ pub(super) struct Schedule {
     policy: Option<Policy>,
     next_due: HashMap<Uuid, Instant>,
     stop_retries: HashMap<Uuid, StopRetry>,
+    /// A refused restore comes again soon. No scheduled backup starts before this.
+    restore_first_until: Option<Instant>,
+    /// Since when scheduled backups wait for restores, until one had its turn.
+    restore_first_since: Option<Instant>,
 }
 
 struct StopRetry {
@@ -94,6 +100,25 @@ impl Runtime {
             .policy
     }
 
+    /// Backups that follow each other closely could take the slot every time.
+    pub(crate) fn let_restore_go_first(&self, wait: Duration) -> Result<(), RuntimeError> {
+        let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
+        let now = Instant::now();
+        let since = *schedule.restore_first_since.get_or_insert(now);
+        // Many restores must not hold the backups back forever.
+        let latest = since + LONGEST_RESTORE_TURN;
+        schedule.restore_first_until = Some((now + wait).min(latest));
+        Ok(())
+    }
+
+    pub(super) fn restores_go_first(&self) -> bool {
+        self.backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .restore_first_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     pub(crate) fn tick_backup(&self) -> Result<(), RuntimeError> {
         let policy = self.backup_policy();
         let interval = match policy.schedule_seconds {
@@ -116,6 +141,12 @@ impl Runtime {
         }
         let selected = {
             let mut schedule = self.backup.lock().map_err(|_| RuntimeError::Poisoned)?;
+            if schedule
+                .restore_first_until
+                .is_some_and(|until| now < until)
+            {
+                return Ok(());
+            }
             schedule
                 .next_due
                 .retain(|id, _| candidates.contains_key(id));
@@ -124,6 +155,7 @@ impl Runtime {
                 .filter(|(id, _)| schedule.next_due.get(id).is_none_or(|due| now >= *due))
                 .min_by_key(|(id, _)| schedule.next_due.get(id).copied())
         };
+        let mut had_its_turn = selected.is_none();
         if let Some((id, candidate)) = selected {
             if let Some(paused_at_ms) = candidate.paused_at_ms
                 && matches!(
@@ -138,21 +170,28 @@ impl Runtime {
                 return Ok(());
             }
             let result = self.capture_with_policy(id, candidate.account, trigger);
+            had_its_turn = !matches!(result, Err(RuntimeError::Backup(BackupError::Busy)));
             if let Err(error) = &result
                 && !matches!(error, RuntimeError::Backup(BackupError::Busy))
             {
                 tracing::warn!(sandbox = %id, %error, "scheduled backup deferred");
             }
-            let delay = if matches!(result, Err(RuntimeError::Backup(BackupError::Busy))) {
-                Duration::from_millis(300 + u64::from(Uuid::new_v4().as_bytes()[0]) * 6)
-            } else {
+            let delay = if had_its_turn {
                 Duration::from_secs(u64::from(interval))
+            } else {
+                Duration::from_millis(300 + u64::from(Uuid::new_v4().as_bytes()[0]) * 6)
             };
             self.backup
                 .lock()
                 .map_err(|_| RuntimeError::Poisoned)?
                 .next_due
                 .insert(id, now + delay);
+        }
+        if had_its_turn {
+            self.backup
+                .lock()
+                .map_err(|_| RuntimeError::Poisoned)?
+                .restore_first_since = None;
         }
         Ok(())
     }
@@ -485,44 +524,16 @@ impl Runtime {
         deadline: Option<Instant>,
         distinguish_capture_busy: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
-        let guest = self
-            .profile(&sandbox.profile_id)?
-            .ok_or(RuntimeError::NotFound("profile not found"))?
-            .guest
-            .clone();
-        let (placement, sandbox_type) = if let Some(account) = &account {
-            let store = self.read_store()?;
-            let target = store
-                .hosted_target(sandbox.id)?
-                .filter(|target| &target.account_id == account)
-                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-            let record = store
-                .hosted_record(&target)?
-                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-            // A customer delete can retry its final backup after the node
-            // refuses deletion. Superseded placements must never export.
-            if store.placement_superseded(&target)? {
-                return Err(RuntimeError::Conflict("placement is superseded"));
+        let guest = self.backup_guest(&sandbox)?;
+        let (placement, sandbox_type) = match &account {
+            Some(account) => {
+                let (placement, sandbox_type) = self.capture_placement(sandbox.id, account)?;
+                (Some(placement), sandbox_type)
             }
-            if !super::placement::placement_boot_current(&record) {
-                return Err(VmmError::BootConfirmationRequired.into());
-            }
-            let sandbox_type = store
-                .hosted_sandbox_type(sandbox.id)?
-                .map(|(id, revision)| crate::backup::SnapshotType { id, revision });
-            (
-                Some(CapturePlacement {
-                    generation: target
-                        .generation
-                        .try_into()
-                        .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?,
-                    host_id: target.host_id,
-                }),
-                sandbox_type,
-            )
-        } else {
-            (None, None)
+            None => (None, None),
         };
+        // Read before the call: the store must stay free during the backup.
+        let remember = self.read_store()?.elastic_state()?.is_some();
         match self.backup_call_until(
             Request::Capture {
                 sandbox,
@@ -533,6 +544,7 @@ impl Runtime {
                 account,
                 placement,
                 reuse_unchanged,
+                remember,
             },
             deadline,
         )? {
@@ -542,7 +554,52 @@ impl Runtime {
         }
     }
 
-    fn backup_call(&self, request: Request) -> Result<Reply, RuntimeError> {
+    pub(super) fn backup_guest(
+        &self,
+        sandbox: &Sandbox,
+    ) -> Result<pp_profile::Guest, RuntimeError> {
+        let profile = self
+            .profile(&sandbox.profile_id)?
+            .ok_or(RuntimeError::NotFound("profile not found"))?;
+        Ok(profile.guest.clone())
+    }
+
+    /// Where a hosted sandbox runs, if this server may still export it.
+    pub(super) fn capture_placement(
+        &self,
+        id: Uuid,
+        account: &str,
+    ) -> Result<(CapturePlacement, Option<crate::backup::SnapshotType>), RuntimeError> {
+        let store = self.read_store()?;
+        let target = store
+            .hosted_target(id)?
+            .filter(|target| target.account_id == account)
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        let record = store
+            .hosted_record(&target)?
+            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+        // A customer delete can retry its final backup after the node
+        // refuses deletion. Superseded placements must never export.
+        if store.placement_superseded(&target)? {
+            return Err(RuntimeError::Conflict("placement is superseded"));
+        }
+        if !super::placement::placement_confirmed(&store, &record)? {
+            return Err(VmmError::BootConfirmationRequired.into());
+        }
+        let sandbox_type = store
+            .hosted_sandbox_type(id)?
+            .map(|(id, revision)| crate::backup::SnapshotType { id, revision });
+        let placement = CapturePlacement {
+            generation: target
+                .generation
+                .try_into()
+                .map_err(|_| RuntimeError::Backup(BackupError::Corrupt))?,
+            host_id: target.host_id,
+        };
+        Ok((placement, sandbox_type))
+    }
+
+    pub(super) fn backup_call(&self, request: Request) -> Result<Reply, RuntimeError> {
         self.backup_call_until(request, None)
     }
 

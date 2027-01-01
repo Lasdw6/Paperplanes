@@ -1,15 +1,18 @@
 mod admission;
+mod amx;
+mod copy;
 mod crowd;
 mod disk_sleep;
 mod on_wake;
 mod placement;
 mod reboot;
 mod resleep;
+mod start_request;
 
 use super::*;
 use crate::firecracker::{
     DiskBudget, HostLimits, MIB, WARM_PROFILE_SLOTS,
-    host::{LaunchCredits, cgroup_root, remove_cgroup_at},
+    host::{LaunchCredits, available_disk_mib, cgroup_root, remove_cgroup_at},
     rootfs,
 };
 use crate::{LeaseStatus, VmLease};
@@ -552,6 +555,26 @@ fn concurrent_warm_launches_can_persist_ownership_independently() {
     second_cleanup.unwrap();
 }
 
+/// `refill_one` hides the reason, so ask for the same sandbox once more. Eight
+/// sandboxes reserve about 33 GB, so a shared test drive can run out.
+fn refill_refusal(vmm: &Firecracker, pool: &PoolProfile) -> String {
+    let free = available_disk_mib(&vmm.jails, 0, 0);
+    let Some(base) = pool.slot.cache.lock().unwrap().base.clone() else {
+        return format!("There is no template. Free disk: {free:?} MiB.");
+    };
+    let again = vmm.restore_at(
+        Uuid::new_v4(),
+        &base.config,
+        SnapshotFiles::Template(&base.directory, &pool.id, None),
+        true,
+        CreateCheck::default(),
+    );
+    format!(
+        "Free disk: {free:?} MiB. A second try: {:?}.",
+        again.map(|_| "it worked")
+    )
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn concurrent_pool_adoption_stress() {
@@ -575,13 +598,22 @@ fn concurrent_pool_adoption_stress() {
         slot: vmm.warm.prepare_profile(&vmm, &profile, false).unwrap(),
         target: width,
     };
+    // Says why a clone was discarded. Each start runs on its own thread.
+    let warnings = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
     let mut failures = 0;
     let mut latencies = Vec::with_capacity(rounds * width);
     for round in 1..=rounds {
-        for _ in 0..width {
+        for slot in 1..=width {
             assert!(
                 matches!(refill_one(&vmm, &pool, false).unwrap(), Refill::Added),
-                "round {round}"
+                "round {round}: prepared sandbox {slot} of {width} was refused. {}",
+                refill_refusal(&vmm, &pool)
             );
         }
         let pooled: HashSet<_> = pool
@@ -601,13 +633,9 @@ fn concurrent_pool_adoption_stress() {
                         let id = Uuid::new_v4();
                         barrier.wait();
                         let started = Instant::now();
-                        let result = vmm.start_warm(
-                            id,
-                            &profile.id,
-                            warmup,
-                            &config,
-                            CreateCheck::default(),
-                        );
+                        let result = tracing::dispatcher::with_default(&warnings, || {
+                            vmm.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+                        });
                         (id, started.elapsed(), result)
                     })
                 })
@@ -1299,6 +1327,20 @@ fn sleep_policy() -> pp_profile::SleepPolicy {
         allow_background: true,
         allow_connections: false,
         max_sleep_seconds: NonZeroU32::new(900).unwrap(),
+    }
+}
+
+// Work that just finished, such as an on_wake command, can hold the sandbox for an
+// instant longer. Callers ask again then.
+fn wake_when_ready(node: &Firecracker, id: Uuid, memory_loss: bool) -> Result<bool, VmmError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match node.wake(id, memory_loss) {
+            Err(VmmError::SleepBusy) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -2050,6 +2092,33 @@ fn sleep_image_refuses_zero_data_written_into_a_hole() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_sleeper_survives_a_restart_with_sleep_off() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    sleep_when_ready(&vmm, id, sleep_policy());
+    drop(vmm);
+
+    let mut vmm = fixture.open();
+    Arc::get_mut(&mut vmm).unwrap().set_sleep_options(false, 1);
+    // The server asks this before it offers a request the way to wake a sandbox.
+    assert!(vmm.sleep_available());
+    let asleep = pp_api::power::SleepState::Asleep;
+    assert_eq!(vmm.sandbox_power(id).unwrap().power, asleep);
+    assert_eq!(vmm.power_inventory().unwrap().sleeping[&id], asleep);
+    assert!(vmm.wake(id, false).unwrap());
+    assert_eq!(
+        exec(&vmm, id, "cat /dev/shm/sleep-marker").trim(),
+        "present"
+    );
+    assert!(!vmm.sleep_available());
+    assert!(vmm.sleep(id, sleep_policy()).is_err());
+    vmm.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn sleep_wake_preserves_memory_identity_and_disk() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
@@ -2774,7 +2843,7 @@ fn sleep_wake_after_a_host_reboot_needs_confirmation() {
                 ));
             }
         } else {
-            assert!(!vmm.keep_sleeping_placement(id, 1).unwrap());
+            assert!(!vmm.keep_sleeping_placement(id, reboot::first()).unwrap());
             assert!(matches!(
                 vmm.wake(id, false),
                 Err(VmmError::WakeMemoryLossRequired)
@@ -2795,7 +2864,8 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
     let _reaper = vmm.start_exit_reaper().unwrap();
     let id = Uuid::new_v4();
     setup_sleep_guest(&vmm, id);
-    vmm.install_hosted_lease(id, 120, 180).unwrap();
+    vmm.install_hosted_lease(id, 600, 900).unwrap();
+    exec(&vmm, id, "echo kept >/root/on-disk; sync");
     sleep_when_ready(&vmm, id, sleep_policy());
     let vm = vmm.machine(id).unwrap();
     fs::remove_file(vm.root().join("sleep-memory")).unwrap();
@@ -2805,15 +2875,55 @@ fn sleep_wake_bounds_hosted_cold_start_retries() {
         assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
         thread::sleep(retry);
     }
-    assert!(matches!(
-        vmm.wake(id, true),
-        Err(VmmError::ColdWakeExhausted)
-    ));
+    let rests = |vmm: &Firecracker, seconds: u64| match vmm.wake(id, true) {
+        Err(VmmError::DiskStartResting { left }) => {
+            assert!(
+                left.as_secs() <= seconds && left.as_secs() + 30 >= seconds,
+                "{left:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    };
+    let journal = vm.directory.join("sleep.json");
+    let change = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        edit(&mut record);
+        fs::write(&journal, serde_json::to_vec(&record).unwrap()).unwrap();
+    };
+    // The pause ends here without waiting for it.
+    let end_pause =
+        || change(&|record| record["retry_cold_at_ms"] = crate::unix_millis().unwrap().into());
+    rests(&vmm, 60);
+    end_pause();
+    // One more try, and a longer pause.
+    rests(&vmm, 120);
     crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(false));
-    assert!(matches!(
-        vmm.wake(id, true),
-        Err(VmmError::ColdWakeExhausted)
-    ));
+    // The disk is fine now, but the pause holds, also after the node restarted.
+    rests(&vmm, 120);
+    drop(vm);
+    drop(_reaper);
+    assert!(Arc::into_inner(vmm).is_some());
+    // A node that dies during a start leaves this phase. The try still counts.
+    change(&|record| record["phase"] = "waking".into());
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    rests(&vmm, 120);
+    end_pause();
+    assert!(!vmm.wake(id, true).unwrap());
+    assert_eq!(exec(&vmm, id, "cat /root/on-disk"), "kept\n");
+
+    // An explicit wake does not wait for the pause. The count began again.
+    sleep_when_ready(&vmm, id, sleep_policy());
+    let vm = vmm.machine(id).unwrap();
+    fs::remove_file(vm.root().join("sleep-memory")).unwrap();
+    crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(true));
+    for retry in [Duration::from_secs(1), Duration::from_secs(2)] {
+        assert!(matches!(vmm.wake(id, true), Err(VmmError::SleepBusy)));
+        thread::sleep(retry);
+    }
+    rests(&vmm, 60);
+    crate::firecracker::sleep::FAIL_COLD_WAKE.with(|inject| inject.set(false));
     assert!(!vm.alive().unwrap());
     assert!(!vmm.wake_managed(id, true).unwrap());
     for _ in 0..2 {
@@ -3557,6 +3667,91 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
         "{samples:?}"
     );
     node.delete(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and a fixture with the current pp-guest"]
+fn only_a_background_program_keeps_an_idle_guest_awake_by_default() {
+    use pp_api::power::{IdleSleepRefusal, SleepState};
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let _reaper = node.start_exit_reaper().unwrap();
+    let policy = pp_profile::SleepPolicy {
+        allow_background: false,
+        ..sleep_policy()
+    };
+    let attempt = || crate::IdleSleepAttempt {
+        number: crate::create_clock_us(),
+        lease_cutoff_ms: None,
+    };
+    // A guest can be busy for a moment after a start or a wake.
+    let settled = |id| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match node.idle_sleep(id, policy, attempt()) {
+                Err(VmmError::IdleSleepRefused(
+                    IdleSleepRefusal::CpuBusy | IdleSleepRefusal::Busy,
+                )) if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+                result => return result,
+            }
+        }
+    };
+    let (profile, config) = profile_and_config(&node);
+    let StartMode::Warm { warmup, .. } = &profile.start else {
+        unreachable!()
+    };
+    for warm in [false, true] {
+        let id = Uuid::new_v4();
+        if warm {
+            node.start_warm(id, &profile.id, warmup, &config, CreateCheck::default())
+                .unwrap();
+        } else {
+            node.create(id, &config).unwrap();
+            node.start(id).unwrap();
+        }
+        exec(&node, id, "true");
+        for _ in 0..2 {
+            let result = settled(id);
+            assert!(
+                result.is_ok(),
+                "warm {warm}: {result:?} {:?}",
+                node.sandbox_activity(id)
+            );
+            assert_eq!(node.power(id).unwrap().power, SleepState::Asleep);
+            assert!(node.wake(id, false).unwrap());
+        }
+        // The shell ends at once, so PID 1 adopts the program.
+        exec(
+            &node,
+            id,
+            "(setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $! >/root/program)",
+        );
+        assert_eq!(
+            exec(&node, id, "cut -d' ' -f4 /proc/$(cat /root/program)/stat").trim(),
+            "1"
+        );
+        for _ in 0..3 {
+            let result = settled(id);
+            assert!(
+                matches!(
+                    result,
+                    Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Background))
+                ),
+                "warm {warm}: {result:?}"
+            );
+            assert_eq!(
+                node.sandbox_activity(id).unwrap().background_processes,
+                Some(1)
+            );
+        }
+        assert!(matches!(node.sleep(id, policy), Err(VmmError::SleepBusy)));
+        assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
+        // It may sleep again once the program ended.
+        exec(&node, id, "kill $(cat /root/program)");
+        settled(id).unwrap();
+        assert_eq!(node.power(id).unwrap().power, SleepState::Asleep);
+        node.delete(id).unwrap();
+    }
 }
 
 #[test]

@@ -5,8 +5,10 @@ use pp_guest::{ACTIVITY_SAMPLE_MS, ActivityUsage};
 use std::{collections::VecDeque, io::Read, num::NonZeroU32};
 
 mod changed;
+pub(super) mod copy;
 pub(super) mod cutover;
 mod extents;
+mod image;
 mod on_wake;
 mod speed;
 
@@ -197,6 +199,16 @@ impl SaveRates {
         rate
     }
 
+    // A copy that ran out of time shows that the disk is slower than its limit.
+    fn slowed(&self, limit: u32, now: Instant) -> u32 {
+        self.failure
+            .as_ref()
+            .filter(|sample| now.saturating_duration_since(sample.at) <= SAVE_RATE_MAX_AGE)
+            .map_or(limit, |sample| {
+                limit.min(sample.mib_per_sec.try_into().unwrap_or(u32::MAX))
+            })
+    }
+
     // How many times slower than its limits the disk was in recent saves. When
     // its operations are only assumed, they depend on the speed the bytes of
     // this save are expected to have, also before the first measurement.
@@ -248,6 +260,12 @@ impl SaveRates {
 // The bytes and operations a cgroup wrote to disk. Stacked devices each report
 // the same writes, so take the largest.
 fn disk_writes(cgroup: &Path) -> io::Result<(u64, u64)> {
+    let [bytes, operations, ..] = disk_use(cgroup)?;
+    Ok((bytes, operations))
+}
+
+// The same, followed by the bytes and operations it read.
+fn disk_use(cgroup: &Path) -> io::Result<[u64; 4]> {
     let stat = fs::read_to_string(cgroup.join("io.stat"))?;
     let largest = |key: &str| {
         stat.split_whitespace()
@@ -255,7 +273,7 @@ fn disk_writes(cgroup: &Path) -> io::Result<(u64, u64)> {
             .max()
             .unwrap_or(0)
     };
-    Ok((largest("wbytes="), largest("wios=")))
+    Ok(["wbytes=", "wios=", "rbytes=", "rios="].map(largest))
 }
 
 // A save that ran out of time still shows how fast the disk was. In less than
@@ -291,6 +309,8 @@ pub(super) enum Capture {
     // Guest RAM is a private mapping of the image this process woke from.
     // Skipped pages are unchanged and already in a copy of that image.
     OnBase,
+    // The node copies guest memory itself, so a request can stop it at any point.
+    Copy,
 }
 
 // What a capture on a base writes: pages the guest changed, pages it only read,
@@ -525,6 +545,20 @@ impl DiskLimit {
         Duration::from_millis(bytes).max(self.operations(mib, small))
     }
 
+    // The least time that a copy may have taken once it has written this much. It
+    // runs outside the disk limits of the sandboxes, so what they read and wrote
+    // meanwhile counts too. It leaves them a quarter, and takes one at least.
+    fn copy_time(self, own: copy::CopyWork, others: (u64, u64)) -> Duration {
+        let time = |bytes: u64, operations: f64| {
+            let bytes = bytes as f64 / (f64::from(self.mib_per_sec) * MIB as f64);
+            bytes.max(operations / f64::from(self.iops))
+        };
+        let operations = own.runs as f64 + 4.0 * own.bytes as f64 / MIB as f64;
+        let alone = time(own.bytes, operations);
+        let shared = time(own.bytes + others.0, operations + others.1 as f64);
+        Duration::from_secs_f64(shared.clamp(alone / 0.75, alone * 4.0))
+    }
+
     fn operations(self, mib: u64, small: u64) -> Duration {
         Duration::from_millis((small + 4 * mib) * 1000 / u64::from(self.iops))
     }
@@ -642,7 +676,7 @@ fn zero_scan_deadline(pause_limit: Duration, verify: Duration, save: Duration) -
 }
 
 #[cfg(test)]
-fn checkpoint_test_fault(point: &str) {
+pub(super) fn checkpoint_test_fault(point: &str) {
     if std::env::var("PP_SLEEP_TEST_FAULT").as_deref() == Ok(point) {
         std::process::exit(72);
     }
@@ -745,7 +779,7 @@ impl SleepLease {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct Compatibility {
+pub(super) struct Compatibility {
     boot_id: Uuid,
     host_kernel: String,
     vmm: SnapshotMetadata,
@@ -795,6 +829,23 @@ impl Compatibility {
             guest_kernel: FileStamp::read(&root.join(KERNEL))?,
         })
     }
+}
+
+// For a sandbox without saved memory. Nothing of it has to match at the next wake.
+pub(super) fn disk_compatibility(
+    boot_id: Uuid,
+    metadata: &SnapshotMetadata,
+    firecracker: &Path,
+    record: &MachineRecord,
+) -> io::Result<Compatibility> {
+    Compatibility::current(
+        boot_id,
+        metadata,
+        firecracker,
+        &record.root,
+        Some(DENSE_CHECKPOINT_FORMAT),
+        record.config.image.agent_protocol,
+    )
 }
 
 fn require_wake_format(compatibility: &Compatibility, guest_protocol: u32) -> Result<(), VmmError> {
@@ -948,6 +999,7 @@ pub(super) fn require_awake_jail(directory: &Path) -> io::Result<()> {
 enum CheckpointCall {
     Pause,
     Save { timeout: Duration, partial: bool },
+    SaveState(Duration),
     AbortCapture(Duration),
     LoadPaused,
     ResumeConsumed,
@@ -1045,6 +1097,16 @@ fn guest_wake_attempts_zero(attempts: &u8) -> bool {
 }
 
 impl Journal {
+    fn count_disk_start(&mut self, now: u64) {
+        self.cold_attempts = self.cold_attempts.saturating_add(1);
+        self.rest_after_disk_start(now);
+    }
+
+    fn rest_after_disk_start(&mut self, now: u64) {
+        let pause = pause_after_disk_starts(self.cold_attempts).as_millis() as u64;
+        self.retry_cold_at_ms = now.saturating_add(pause);
+    }
+
     fn resumes_checkpoint(&self) -> bool {
         self.phase == Phase::Waking && self.resume_checkpoint && self.memory_bytes != 0
     }
@@ -1243,6 +1305,89 @@ pub(super) fn recover(
 
 // A guest can die after `recover` found it alive. It parks as well: the API takes
 // a sandbox that the node does not list for a deleted one and removes its disk.
+/// Keeps the hosted sandboxes that were awake when the machine went down. Their
+/// memory is gone and their folders still hold their disks, so each one is
+/// recorded as asleep without memory. It keeps its ID, and once its owner may use
+/// it here its next request starts it from disk. Nothing starts now.
+///
+/// Everything else stays in `departed`, which archives it: a lease that ended, a
+/// launch that did not finish or was fenced, and a record that does not add up.
+pub(super) fn park_after_reboot(
+    instances: &Path,
+    state: &Path,
+    boot_id: Uuid,
+    mut taken: HashSet<u16>,
+    departed: &mut Vec<Uuid>,
+    compatibility: impl Fn(&MachineRecord) -> io::Result<Compatibility>,
+) {
+    if crate::retained_cutover_held() {
+        return;
+    }
+    departed.retain(|&physical| {
+        let directory = instances.join(physical.to_string());
+        let parked = (|| {
+            let Some((id, earlier, lease, started_ms)) =
+                retained::lease_from_earlier_boot(&directory, boot_id)?
+            else {
+                return Ok(false);
+            };
+            let record: MachineRecord = read_json(&directory.join("vm.json"))?;
+            validate_machine_record(&directory, physical, &record)?;
+            if record.owner != Some(MachineOwner::Sandbox(id))
+                || !super::placement::launch_stands(state, id)?
+                || !taken.insert(record.slot)
+            {
+                return Ok(false);
+            }
+            let previous = read_journal(&directory)?.filter(|journal| journal.id == id);
+            let window = leases::LeaseWindow::before_reboot(started_ms, lease)?;
+            let mut journal = Journal {
+                id,
+                phase: Phase::Asleep,
+                compatibility: compatibility(&record)?,
+                memory_bytes: 0,
+                stored_memory_bytes: None,
+                pause_ms: 0,
+                mapped_mib: 0,
+                original_disk_mib: Some(
+                    previous
+                        .as_ref()
+                        .and_then(|journal| journal.original_disk_mib)
+                        .map_or_else(|| super::adopted_disk_mib(&record), Ok)?,
+                ),
+                state_bytes: 0,
+                boot: previous.as_ref().map_or(1, |journal| journal.boot),
+                asleep_until_ms: u64::MAX,
+                digests: None,
+                parked_at_ms: previous.as_ref().and_then(|journal| journal.parked_at_ms),
+                lease: Some(SleepLease {
+                    lease,
+                    window,
+                    boot_ms: 0,
+                }),
+                cold_attempts: 0,
+                retry_cold_at_ms: 0,
+                resume_checkpoint: false,
+                guest_wake_attempts: 0,
+                cold_boot: previous.as_ref().and_then(Journal::cold_boot),
+                // The owner sends the current command when it confirms.
+                on_wake: None,
+                memory_dropped: false,
+            };
+            // Nobody may start it before the owner is known to still want it here.
+            journal.compatibility.boot_id = earlier;
+            journal.invalidate_backup_epoch(crate::unix_millis().map_err(io::Error::other)?);
+            journal.save(&directory)?;
+            tracing::info!(sandbox = %id, "sandbox was awake before the reboot and can start from disk");
+            Ok::<_, io::Error>(true)
+        })();
+        !parked.unwrap_or_else(|error| {
+            tracing::warn!(instance = %physical, %error, "could not keep a sandbox ready after the reboot; its disk is archived");
+            false
+        })
+    });
+}
+
 pub(super) fn recover_departed(
     instances: &Path,
     cgroups: &Path,
@@ -1491,10 +1636,13 @@ impl Machine {
 
     fn checkpoint_api(&self, call: CheckpointCall, check: CreateCheck<'_>) -> io::Result<()> {
         let timeout = match call {
-            CheckpointCall::Save { timeout, .. } | CheckpointCall::AbortCapture(timeout) => timeout,
+            CheckpointCall::Save { timeout, .. }
+            | CheckpointCall::SaveState(timeout)
+            | CheckpointCall::AbortCapture(timeout) => timeout,
             _ => Duration::from_secs(30),
         };
         let journal = read_journal(&self.directory)?.ok_or(io::ErrorKind::InvalidData)?;
+        let state_only = matches!(call, CheckpointCall::SaveState(_));
         let (method, path, body) = match (call, journal.phase) {
             (CheckpointCall::Pause, Phase::Capturing) => {
                 ("PATCH", "/vm", json!({"state":"Paused"}))
@@ -1506,6 +1654,17 @@ impl Machine {
                     "snapshot_type":if partial { "Diff" } else { "Full" },
                     "snapshot_path":format!("/{SLEEP_VMSTATE}"),
                     "mem_file_path":format!("/{SLEEP_MEMORY}"),
+                }),
+            ),
+            // Firecracker writes and syncs the state before it opens the memory
+            // file. A directory makes it stop there.
+            (CheckpointCall::SaveState(_), Phase::Capturing) => (
+                "PUT",
+                "/snapshot/create",
+                json!({
+                    "snapshot_type":"Full",
+                    "snapshot_path":format!("/{SLEEP_VMSTATE}"),
+                    "mem_file_path":"/",
                 }),
             ),
             (CheckpointCall::AbortCapture(_), Phase::Capturing) => {
@@ -1557,6 +1716,11 @@ impl Machine {
             } else {
                 result
             };
+        let result = if state_only {
+            only_state_saved(result)
+        } else {
+            result
+        };
         result
             .inspect_err(|error| {
                 tracing::warn!(sandbox = %journal.id, phase = ?journal.phase, method, path,
@@ -1940,7 +2104,7 @@ impl Machine {
             let stat = fs::read_to_string(cgroup.join("memory.stat")).ok()?;
             let anon = host::cgroup_counter(&stat, "anon")?;
             match capture {
-                Capture::Full => None,
+                Capture::Full | Capture::Copy => None,
                 Capture::Fresh => Some(anon),
                 Capture::OnBase => Some(on_base_write(
                     anon,
@@ -1955,6 +2119,25 @@ impl Machine {
         (capture, write_mib + STATE_BUDGET_MIB)
     }
 
+    // The guest may still run. A reattached process is not a child, but the only
+    // one in its cgroup.
+    fn memory_to_copy(&self) -> io::Result<copy::PausedMemory> {
+        let process = self.process.lock().map_err(lock_io_error)?;
+        let process = process.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let pid = match &process.child {
+            Some(child) => child.id(),
+            None => {
+                let cgroup = host::cgroup_root().join(self.record.id.to_string());
+                fs::read_to_string(cgroup.join("cgroup.procs"))?
+                    .trim()
+                    .parse()
+                    .map_err(|_| io::Error::other("the sandbox has no single process"))?
+            }
+        };
+        let memory_mib = u64::from(self.record.config.resources.memory_mb.get());
+        copy::PausedMemory::open(pid, memory_mib * MIB)
+    }
+
     fn create_sleep_files(&self) -> io::Result<[File; 2]> {
         let root = self.root();
         Ok([
@@ -1965,7 +2148,7 @@ impl Machine {
 
     fn save_sleep_files(
         &self,
-        [memory, state]: [File; 2],
+        [memory, state]: &[File; 2],
         timeout: Duration,
         capture: Capture,
     ) -> io::Result<(u64, u64)> {
@@ -1973,7 +2156,10 @@ impl Machine {
         #[cfg(test)]
         if FILL_SLEEP_DISK.with(std::cell::Cell::get) {
             use std::io::Write;
-            (&memory).write_all(b"partial memory image")?;
+            {
+                let mut memory = memory;
+                memory.write_all(b"partial memory image")?;
+            }
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         #[cfg(test)]
@@ -1982,13 +2168,16 @@ impl Machine {
         } else {
             timeout
         };
-        self.checkpoint_api(
-            CheckpointCall::Save {
-                timeout,
-                partial: capture != Capture::Full,
-            },
-            CreateCheck::default(),
-        )?;
+        // The copy has already saved both.
+        if capture != Capture::Copy {
+            self.checkpoint_api(
+                CheckpointCall::Save {
+                    timeout,
+                    partial: capture != Capture::Full,
+                },
+                CreateCheck::default(),
+            )?;
+        }
         #[cfg(test)]
         if let Some(barrier) = PAUSE_SAVE_TEST.with(|slot| slot.borrow_mut().take()) {
             barrier.entered.send(()).unwrap();
@@ -2002,8 +2191,8 @@ impl Machine {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Reopen after the API call so we verify the same files that restore will open.
-        let memory = seal_snapshot(&root.join(SLEEP_MEMORY), &memory, self.uid())?;
-        let state = seal_snapshot(&root.join(SLEEP_VMSTATE), &state, self.uid())?;
+        let memory = seal_snapshot(&root.join(SLEEP_MEMORY), memory, self.uid())?;
+        let state = seal_snapshot(&root.join(SLEEP_VMSTATE), state, self.uid())?;
         if memory != u64::from(self.record.config.resources.memory_mb.get()) * MIB
             || state == 0
             || state > STATE_BUDGET_MIB * MIB
@@ -2022,6 +2211,36 @@ impl Machine {
             .sync_all()?;
         File::open(root)?.sync_all()?;
         Ok((memory, state))
+    }
+}
+
+// Only this one answer means that the state file is complete.
+fn only_state_saved(answer: io::Result<serde_json::Value>) -> io::Result<serde_json::Value> {
+    const EXPECTED: &str = "Cannot perform open on the memory backing file: Is a directory";
+    match answer {
+        Err(error) if error.to_string().contains(EXPECTED) => Ok(serde_json::Value::Null),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other(
+            "Firecracker saved memory that it was not given a file for",
+        )),
+    }
+}
+
+const ROLLBACK_PREFIX: &str = ".sleep-rollback-";
+
+// Removes what a save left behind when its node process died. The caller holds the
+// lifecycle lock, so no other save uses one. They are small, so a failure can wait.
+fn discard_rollbacks(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(ROLLBACK_PREFIX)
+            && let Err(error) = fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, "could not remove a leftover of an interrupted sleep");
+        }
     }
 }
 
@@ -2311,23 +2530,45 @@ fn verified_snapshot(
     Ok(valid)
 }
 
+/// After this many quick tries the pauses get long.
+const QUICK_DISK_STARTS: u8 = 3;
+
+/// How long a hosted sandbox rests after `attempts` failed starts from disk. It is
+/// never given up: a busy server can be too slow for a while.
+fn pause_after_disk_starts(attempts: u8) -> Duration {
+    Duration::from_secs(match attempts {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 60,
+        4 => 2 * 60,
+        5 => 5 * 60,
+        _ => 15 * 60,
+    })
+}
+
+/// Whether a wake from disk starts the count again, or an error while the sandbox rests.
 fn reset_cold_retry(
     attempts: u8,
     retry_at: u64,
     now: u64,
     management: bool,
 ) -> Result<bool, VmmError> {
-    if attempts >= 3 {
-        return if management {
-            Ok(true)
-        } else {
-            Err(VmmError::ColdWakeExhausted)
-        };
+    let resting = attempts >= QUICK_DISK_STARTS;
+    if resting && management {
+        return Ok(true);
     }
-    if retry_at > now {
-        return Err(VmmError::SleepBusy);
+    // A pause cannot be longer than the last one that was set. If it is, the clock
+    // was set back.
+    let left = Duration::from_millis(retry_at.saturating_sub(now));
+    if left.is_zero() || left > pause_after_disk_starts(attempts) {
+        return Ok(false);
     }
-    Ok(false)
+    Err(if resting {
+        VmmError::DiskStartResting { left }
+    } else {
+        VmmError::SleepBusy
+    })
 }
 
 /// Hands out the wake slots in the order in which sandboxes first asked.
@@ -2602,7 +2843,7 @@ impl Firecracker {
                 return Err(VmmError::Driver("missing sleep journal".into()));
             }
         };
-        let result = (|| {
+        let result = (|| -> Result<(), VmmError> {
             let running = state.map_err(driver_error)? == "Running";
             // Startup could not set this limit while Firecracker was saving.
             vm.update_internet_rate_limit(self.logical_cpus, CreateCheck::default())
@@ -2619,7 +2860,9 @@ impl Firecracker {
             }
             journal.phase = Phase::Awake;
             journal.forget_memory();
-            journal.save(&vm.directory).map_err(driver_error)
+            journal.save(&vm.directory).map_err(driver_error)?;
+            discard_rollbacks(&vm.directory);
+            Ok(())
         })();
         if let Err(error) = &result
             && retry
@@ -2659,6 +2902,12 @@ impl Firecracker {
     pub fn set_sleep_options(&mut self, enabled: bool, reserve_slots: u32) {
         self.sleep_enabled = enabled;
         self.wake_reserve_slots = reserve_slots.min(self.limits.max_sandboxes.get());
+    }
+
+    /// Lets automatic sleep copy guest memory itself where a save by Firecracker
+    /// would keep a request waiting for too long.
+    pub fn set_sleep_copies_memory(&mut self, enabled: bool) {
+        self.sleep_copies_memory = enabled;
     }
 
     pub fn set_sleep_cpu_percent(&mut self, percent: u8) {
@@ -3110,14 +3359,56 @@ impl Firecracker {
                 check_lease(lease, pause)
             })
         };
+        // As for other saves, only a configured limit counts as the disk's speed.
+        let copy_limit = DiskLimit {
+            mib_per_sec: budget.write_mib_per_sec.map_or_else(
+                || save.mib_per_sec.min(INITIAL_SAVE_MIB_PER_SEC as u32),
+                |_| save.mib_per_sec,
+            ),
+            ..save
+        };
+        // Firecracker would keep a request waiting for too long, so let the node
+        // copy the memory. It can stop at once.
+        let plan_copy = |rates: &SaveRates| {
+            let (work, from_file) = vm
+                .memory_to_copy()
+                .and_then(|memory| Ok((memory.work()?, memory.is_from_a_file())))
+                .inspect_err(|error| {
+                    tracing::warn!(sandbox = %id, %error, "guest memory cannot be copied");
+                })
+                .ok()?;
+            let limit = DiskLimit {
+                mib_per_sec: rates.slowed(copy_limit.mib_per_sec, Instant::now()),
+                ..copy_limit
+            };
+            // The comparison reads the image, which is then cached for the digest. Guest
+            // memory is only read from the disk if it came from a file. A copy that takes
+            // longer all the same stops when its time is up.
+            let save_mib = work.bytes.div_ceil(MIB) + STATE_BUDGET_MIB;
+            let reads = verify_time(save_mib, read_limit) * if from_file { 2 } else { 1 };
+            Some(CapturePlan {
+                capture: Capture::Copy,
+                save_mib,
+                abort: IDLE_RESUME_ALLOWANCE,
+                pause: limit.copy_time(work, (0, 0)) + reads + CAPTURE_HEADROOM,
+            })
+        };
         let plan_capture = |rates: &mut SaveRates| {
-            plan_capture(rates).inspect_err(|error| {
-                if matches!(
+            plan_capture(rates).or_else(|error| {
+                if !matches!(
                     error,
                     VmmError::IdleSleepRefused(IdleSleepRefusal::AbortTooSlow)
                 ) {
-                    self.measure_disk(rates, image_mib, peak);
+                    return Err(error);
                 }
+                if self.sleep_copies_memory
+                    && let Some(copy) = plan_copy(rates)
+                {
+                    let lease = current_lease()?;
+                    return choose_plan(vec![copy], true, |pause| check_lease(lease, pause));
+                }
+                self.measure_disk(rates, image_mib, peak);
+                Err(error)
             })
         };
         if automatic.is_some() && keep_memory {
@@ -3167,6 +3458,11 @@ impl Firecracker {
                 tracing::debug!(name: "sleep_refused", sandbox = %id, ?reason, sync_disks,
                     cpu_busy_percent = ?activity.cpu_busy_percent, ?usage, background_processes = ?activity.background_processes,
                     connections = ?activity.network_may_be_active, "sleep refused");
+                if automatic.is_none() {
+                    tracing::info!(sandbox = %id, reason = reason.as_str(),
+                        cpu_busy_percent = ?activity.cpu_busy_percent, ?usage,
+                        "a requested sleep found the sandbox in use");
+                }
                 // An explicit sleep tries again after `CpuBusy` and reports
                 // `SleepBusy` in the end.
                 return Err(
@@ -3273,8 +3569,9 @@ impl Firecracker {
         let mut awake = journal.clone();
         awake.phase = Phase::Awake;
         awake.memory_dropped = false;
+        discard_rollbacks(&vm.directory);
         let rollback = tempfile::Builder::new()
-            .prefix(".sleep-rollback-")
+            .prefix(ROLLBACK_PREFIX)
             .tempfile_in(&vm.directory)
             .map_err(capture_error)?;
         serde_json::to_writer(rollback.as_file(), &awake)
@@ -3339,7 +3636,7 @@ impl Firecracker {
             if let Some(writer) = &mut writer {
                 // The plan can also be a full capture where a smaller one is possible.
                 let (possible, now_mib) = vm.capture_plan();
-                let mut capture = if possible == planned {
+                let mut capture = if possible == planned || planned == Capture::Copy {
                     planned
                 } else {
                     Capture::Full
@@ -3360,6 +3657,8 @@ impl Firecracker {
                     Capture::Full => full_pause,
                     Capture::Fresh => fresh_pause(full_pause, now_mib, save, read),
                     Capture::OnBase => vm.repeat_work(now_mib).pause(save, read),
+                    // It stops by itself when its time is up.
+                    Capture::Copy => pause_budget,
                 };
                 if pause > pause_budget.max(pause_limit) {
                     return Err(VmmError::SleepBusy);
@@ -3373,6 +3672,54 @@ impl Firecracker {
                     gate.entered.send(()).unwrap();
                     gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
                 }
+                let check = || {
+                    check_pause()?;
+                    self.check_capture_cancelled(vm, automatic)
+                };
+                if capture == Capture::Copy {
+                    let mut written = copy::CopyWork::default();
+                    let started = Instant::now();
+                    vm.checkpoint_api(
+                        CheckpointCall::SaveState(ABORT_TIMEOUT.min(pause_limit)),
+                        CreateCheck::default(),
+                    )
+                    .map_err(storage_error)?;
+                    #[cfg(test)]
+                    checkpoint_test_fault("state_saved");
+                    check()?;
+                    let memory = vm.memory_to_copy().map_err(storage_error)?;
+                    let used = || disk_use(&host::cgroup_root()).unwrap_or_default();
+                    let before = used();
+                    let others = std::cell::Cell::new((Instant::now(), (0, 0)));
+                    let pace = |work| {
+                        let (at, mut known) = others.get();
+                        if at.elapsed() > Duration::from_millis(100) {
+                            let now = used();
+                            let since = |index: usize| now[index].saturating_sub(before[index]);
+                            known = (since(0) + since(2), since(1) + since(3));
+                            others.set((Instant::now(), known));
+                        }
+                        copy_limit.copy_time(work, known)
+                    };
+                    memory
+                        .copy(
+                            &files[0],
+                            (image_mib - STATE_BUDGET_MIB) * MIB,
+                            &mut written,
+                            &pace,
+                            &check,
+                            &storage_error,
+                        )
+                        .inspect_err(|error| {
+                            if matches!(error, VmmError::SleepStorageBusy) {
+                                let mib = written.bytes / MIB;
+                                let reached = mib as f64 / started.elapsed().as_secs_f64().max(1.0);
+                                writer.failed(save_mib, Some(reached as u64), Instant::now());
+                            }
+                        })?;
+                    #[cfg(test)]
+                    checkpoint_test_fault("copied");
+                }
                 // Copying the base says nothing about the speed of the disk.
                 let saving = Instant::now();
                 let cgroup = host::cgroup_root().join(vm.record.id.to_string());
@@ -3384,7 +3731,7 @@ impl Firecracker {
                 #[cfg(test)]
                 LAST_SAVE_TIMEOUT.with(|value| value.set(timeout));
                 (journal.memory_bytes, journal.state_bytes) = vm
-                    .save_sleep_files(files, timeout, capture)
+                    .save_sleep_files(&files, timeout, capture)
                     .inspect_err(|error| {
                         if !matches!(
                             error.kind(),
@@ -3428,6 +3775,8 @@ impl Firecracker {
                         Some((memory.metadata().map_err(storage_error)?.blocks() * 512, 0))
                     }
                     Capture::OnBase => extents::unshared_bytes(&memory).map_err(storage_error)?,
+                    // It kept to a limit of its own.
+                    Capture::Copy => None,
                 };
                 // A save that a request interrupts still measured the disk.
                 if let Some((written, pieces)) = written {
@@ -3443,7 +3792,9 @@ impl Firecracker {
                     );
                 }
                 // Pages moved to swap during the save would be missing from it.
-                if capture != Capture::Full && vm.capture_plan().0 != capture {
+                if matches!(capture, Capture::Fresh | Capture::OnBase)
+                    && vm.capture_plan().0 != capture
+                {
                     return Err(VmmError::SleepBusy);
                 }
                 self.check_idle_capture(vm, automatic, false)?;
@@ -3453,16 +3804,13 @@ impl Firecracker {
                         "digest must not start after cancellation".into(),
                     ));
                 }
-                let check = || {
-                    check_pause()?;
-                    self.check_capture_cancelled(vm, automatic)
-                };
                 let scan_deadline = zero_scan_deadline(
                     pause_limit,
                     verify_time(image_mib, read_limit),
                     saved.duration_since(saving),
                 );
-                let out_of_time = || paused_for() >= scan_deadline;
+                // The copy has left out zeroes already.
+                let out_of_time = || capture == Capture::Copy || paused_for() >= scan_deadline;
                 // The next sleep can copy this image, and would add to its pieces.
                 // Short holes in a copy would do the same.
                 let shortest_hole = if capture == Capture::OnBase {
@@ -3479,6 +3827,16 @@ impl Firecracker {
                     &check,
                     &storage_error,
                 )?;
+                if capture == Capture::Copy {
+                    let guest = vm.memory_to_copy().map_err(storage_error)?;
+                    if let Some(offset) = guest.difference(&memory, &check, &storage_error)? {
+                        tracing::error!(sandbox = %id, offset,
+                            "sleep image has a wrong page; keeping the guest awake");
+                        return Err(VmmError::SleepBusy);
+                    }
+                    #[cfg(test)]
+                    checkpoint_test_fault("copy_compared");
+                }
                 let mut joined_bytes = 0;
                 if capture == Capture::OnBase {
                     // Leave time to compare what is rewritten, and for the digest. It
@@ -3512,7 +3870,7 @@ impl Firecracker {
                 }
                 let capture_bytes = match capture {
                     Capture::Full => journal.memory_bytes,
-                    Capture::Fresh => capture_bytes.unwrap_or(allocated_bytes),
+                    Capture::Fresh | Capture::Copy => capture_bytes.unwrap_or(allocated_bytes),
                     Capture::OnBase => written.map_or(allocated_bytes, |(bytes, _)| bytes),
                 };
                 let (digests, bytes_read) =
@@ -3950,7 +4308,8 @@ impl Firecracker {
             Phase::Loading
         } else {
             if hosted {
-                journal.cold_attempts += 1;
+                // Saved before the start, so a node that dies here counts it too.
+                journal.count_disk_start(now);
             }
             // A partially started disk boot may change the writable drive.
             journal.invalidate_backup_epoch(now);
@@ -4077,16 +4436,17 @@ impl Firecracker {
                     .map_err(driver_error)?;
             } else {
                 if hosted && !memory_restored {
-                    journal.retry_cold_at_ms = crate::unix_millis()?
-                        .saturating_add(1000 * (1 << journal.cold_attempts.saturating_sub(1)));
+                    journal.rest_after_disk_start(crate::unix_millis()?);
                 }
                 self.fail_sleep(&vm, &mut journal, RemoveCheckpoint::Incomplete)
                     .map_err(driver_error)?;
             }
             if hosted && !memory_restored {
                 tracing::warn!(sandbox = %id, %error, attempts = journal.cold_attempts, "hosted disk start failed");
-                return Err(if journal.cold_attempts >= 3 {
-                    VmmError::ColdWakeExhausted
+                return Err(if journal.cold_attempts >= QUICK_DISK_STARTS {
+                    VmmError::DiskStartResting {
+                        left: pause_after_disk_starts(journal.cold_attempts),
+                    }
                 } else {
                     VmmError::SleepBusy
                 });
@@ -4454,7 +4814,7 @@ impl Firecracker {
     pub(super) fn keep_sleeper_after_reboot(
         &self,
         id: Uuid,
-        generation: u64,
+        kept: crate::KeptPlacement,
     ) -> Result<bool, VmmError> {
         let vm = match self.machine(id) {
             Ok(vm) => vm,
@@ -4484,7 +4844,10 @@ impl Firecracker {
             return Ok(false);
         };
         if captured_boot != self.boot_id {
-            let window = current.window.after_reboot().map_err(driver_error)?;
+            let window = current
+                .window
+                .after_reboot(kept.lease_maximum_ms)
+                .map_err(driver_error)?;
             let Some(boot_ms) = window.deadline(current.lease) else {
                 return Ok(false);
             };
@@ -4500,6 +4863,7 @@ impl Firecracker {
             journal.asleep_until_ms = u64::MAX;
             journal.cold_attempts = 0;
             journal.retry_cold_at_ms = 0;
+            journal.supply_on_wake(kept.on_wake);
             journal.save(&vm.directory).map_err(driver_error)?;
             #[cfg(test)]
             checkpoint_test_fault("reboot_kept");
@@ -4514,7 +4878,7 @@ impl Firecracker {
         }
         #[cfg(test)]
         checkpoint_test_fault("reboot_lease_moved");
-        self.move_placement_to_this_boot(id, generation)?;
+        self.move_placement_to_this_boot(id, kept.generation)?;
         vm.set_sleep_state(vm.sleep_state_before_wake(&journal));
         tracing::info!(sandbox = %id, "sandbox stays asleep after a reboot and will start from disk");
         Ok(true)
@@ -4580,7 +4944,7 @@ impl Firecracker {
         if let Ok(Some(mut journal)) = read_journal(&vm.directory)
             && (vm.finishing_save.load(Ordering::Acquire)
                 || vm.sleep_state() == Some(SleepState::Sleeping)
-                    && journal.phase == Phase::Capturing)
+                    && matches!(journal.phase, Phase::Capturing | Phase::AbortingCapture))
         {
             // A killed Firecracker exits once the disk has what it wrote so far.
             // Its guest is gone then, so an owner who has to ask again succeeds.
@@ -4920,17 +5284,30 @@ mod tests {
     }
 
     #[test]
-    fn only_management_can_restart_an_exhausted_cold_wake() {
-        assert!(matches!(
-            reset_cold_retry(3, 100, 100, false),
-            Err(VmmError::ColdWakeExhausted)
-        ));
-        assert!(reset_cold_retry(3, 100, 100, true).unwrap());
-        assert!(matches!(
-            reset_cold_retry(2, 101, 100, false),
-            Err(VmmError::SleepBusy)
-        ));
-        assert!(!reset_cold_retry(2, 100, 100, false).unwrap());
+    fn failed_disk_starts_rest_longer_each_time_and_never_end() {
+        let rest = |attempts, retry_at, now| reset_cold_retry(attempts, retry_at, now, false);
+        let mut now = 1_000_000;
+        for (attempts, seconds) in [(3, 60), (4, 120), (5, 300), (6, 900), (7, 900), (255, 900)] {
+            let retry_at = now + seconds * 1000;
+            assert!(matches!(
+                rest(attempts, retry_at, now + 1000),
+                Err(VmmError::DiskStartResting { left }) if left.as_secs() == seconds - 1
+            ));
+            assert!(!rest(attempts, retry_at, retry_at).unwrap());
+            // Someone who asks for the wake does not have to wait.
+            assert!(reset_cold_retry(attempts, retry_at, now, true).unwrap());
+            now = retry_at;
+        }
+        // The first tries follow quickly, also for that caller.
+        for management in [false, true] {
+            assert!(matches!(
+                reset_cold_retry(2, 1100, 100, management),
+                Err(VmmError::SleepBusy)
+            ));
+            assert!(!reset_cold_retry(2, 100, 100, management).unwrap());
+        }
+        // A clock that was set back does not hold a sandbox for longer.
+        assert!(!rest(3, now, 0).unwrap());
     }
 
     #[test]
@@ -5649,6 +6026,46 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_shares_the_disk_with_running_sandboxes() {
+        let limit = DiskLimit::new(100, Some(1_000));
+        let time = |mib, runs, others: (u64, u64)| {
+            let work = copy::CopyWork {
+                bytes: mib * MIB,
+                runs,
+            };
+            limit
+                .copy_time(work, (others.0 * MIB, others.1))
+                .as_secs_f64()
+        };
+        assert_eq!(time(0, 0, (900, 0)), 0.0);
+        assert_eq!(time(300, 0, (0, 0)), 4.0);
+        assert_eq!(time(300, 0, (300, 0)), 6.0);
+        assert_eq!(time(300, 0, (9_000, 0)), 12.0);
+        // Many small pieces take operations, and so do the others.
+        assert_eq!(time(1, 2_996, (0, 0)), 4.0);
+        assert_eq!(time(1, 2_996, (0, 3_000)), 6.0);
+    }
+
+    #[test]
+    fn only_a_refused_memory_file_means_that_the_state_is_saved() {
+        let answer = |text: &str| only_state_saved(Err(io::Error::other(text.to_owned())));
+        assert!(
+            answer(
+                "400: Cannot perform open on the memory backing file: Is a directory (os error 21)"
+            )
+            .is_ok()
+        );
+        for other in [
+            "400: Cannot perform open on the snapshot backing file: Is a directory (os error 21)",
+            "400: Cannot perform open on the memory backing file: No space left on device",
+            "timed out",
+        ] {
+            assert!(answer(other).is_err());
+        }
+        assert!(only_state_saved(Ok(serde_json::Value::Null)).is_err());
+    }
+
+    #[test]
     fn a_save_is_no_faster_than_its_sandbox_may_write() {
         assert_eq!(sandbox_write_limit(500, None), 500);
         assert_eq!(sandbox_write_limit(500, NonZeroU32::new(60)), 60);
@@ -6010,6 +6427,24 @@ mod tests {
             assert_eq!(vm.guest_operations.load(Ordering::Acquire), 0);
             assert!(!keeps_jail(&vm.directory).unwrap());
             vm.terminate_process().unwrap();
+        }
+    }
+
+    // A node restart records the interrupted save as aborting.
+    #[test]
+    fn a_delete_ends_a_given_up_save_also_after_a_node_restart() {
+        for phase in [Phase::Capturing, Phase::AbortingCapture] {
+            let root = tempfile::tempdir().unwrap();
+            let (node, _, vm) =
+                node_with_awake_journal(root.path(), Command::new("sleep").arg("30"));
+            let mut journal = read_journal(&vm.directory).unwrap().unwrap();
+            journal.phase = phase;
+            journal.save(&vm.directory).unwrap();
+            vm.set_sleep_state(Some(SleepState::Sleeping));
+            assert!(!vm.finishing_save.load(Ordering::Acquire));
+            node.stop_transition_for_delete(&vm).unwrap();
+            assert!(!vm.alive().unwrap(), "{phase:?}");
+            assert_eq!(vm.sleep_state(), Some(SleepState::Failed), "{phase:?}");
         }
     }
 

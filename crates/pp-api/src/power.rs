@@ -222,5 +222,8 @@ fn idle_health_accepts_new_refusal_reasons() {
 pub struct HostedCapacity {
     #[serde(flatten)]
     pub capacity: crate::hosted::AdmissionCapacity,
-    pub power: PowerCapacity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerCapacity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::hosted::ImageCheck>,
 }

@@ -23,8 +23,8 @@ NO_BASE_CHARGE = {
     "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream",
     "aws_iam_instance_profile", "aws_iam_role", "aws_iam_role_policy",
     "aws_internet_gateway", "aws_key_pair", "aws_launch_template", "aws_lb_listener",
-    "aws_lb_listener_rule", "aws_lb_target_group", "aws_lb_target_group_attachment",
-    "aws_route53_record", "aws_route_table", "aws_route_table_association",
+    "aws_lb_listener_certificate", "aws_lb_listener_rule", "aws_lb_target_group", "aws_lb_target_group_attachment",
+    "aws_network_interface", "aws_route53_record", "aws_route_table", "aws_route_table_association",
     "aws_security_group", "aws_subnet", "aws_vpc",
     "aws_vpc_security_group_egress_rule", "aws_vpc_security_group_ingress_rule",
 }
@@ -178,6 +178,12 @@ def usd(value):
     return None if value is None else float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
+def free_s3_gateway(endpoint, region):
+    # Other endpoints can have an hourly price, so they stay unknown.
+    return (endpoint.get("vpc_endpoint_type") == "Gateway"
+            and endpoint.get("service_name") == f"com.amazonaws.{region}.s3")
+
+
 def costs(plan):
     deployment = plan["variables"]["deployment"]["value"]
     rates = PRICES["regions"].get(deployment["region"], {})
@@ -250,7 +256,7 @@ def costs(plan):
         elif kind in by_type:
             price = rate(*by_type[kind])
             add(address, kind, actions, price, price)
-        elif kind in NO_BASE_CHARGE:
+        elif kind in NO_BASE_CHARGE or kind == "aws_vpc_endpoint" and free_s3_gateway(change["after"], deployment["region"]):
             add(address, kind, actions, Decimal(0), Decimal(0))
         else:
             add(address, kind, actions, None, None)
@@ -378,7 +384,7 @@ EC2_INVENTORY = {
 }
 NON_OBJECT_RESOURCES = {
     "aws_acm_certificate_validation", "aws_iam_role_policy",
-    "aws_lb_target_group_attachment", "aws_route53_record",
+    "aws_lb_listener_certificate", "aws_lb_target_group_attachment", "aws_route53_record",
 }
 # EC2 Describe APIs below verify these resource kinds directly. Resource
 # Groups Tagging can retain deleted resource ARNs after EC2 reports absence.
@@ -469,11 +475,16 @@ def receipt(args):
     for kind, values in resources:
         if kind not in NON_OBJECT_RESOURCES:
             ids.setdefault(kind, []).append(values["key_pair_id"] if kind == "aws_key_pair" else values["id"])
+    # The only interface that Terraform tracks by itself is the one for the extra server.
+    for interface in ids.get("aws_network_interface", []):
+        attached = aws(region, "ec2", "describe-network-interfaces", "--network-interface-ids", interface)
+        if attached["NetworkInterfaces"][0].get("Attachment"):
+            raise ValueError("An extra server is still running. End it before you remove this installation.")
     if host:
         ids["aws_ebs_volume"] = [
             block["volume_id"] for key in ("root_block_device", "ebs_block_device") for block in host[key]
         ]
-        ids["aws_network_interface"] = [host["primary_network_interface_id"]]
+        ids.setdefault("aws_network_interface", []).append(host["primary_network_interface_id"])
     certificate = deployment["endpoint"].get("public_certificate_arn")
     if certificate:
         attached = {values["certificate_arn"] for kind, values in resources if kind == "aws_lb_listener"}

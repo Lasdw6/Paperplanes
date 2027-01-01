@@ -1,22 +1,55 @@
 locals {
+  servers = merge({
+    main = {
+      hostname   = local.hostname
+      sandboxes  = var.deployment.max_sandboxes
+      gib        = var.deployment.sandbox_volume_gib
+      iops       = var.deployment.sandbox_volume_iops
+      throughput = var.deployment.sandbox_volume_throughput
+      spot       = var.deployment.purchase == "spot"
+      extra      = false
+    }
+    }, { for type, server in local.extra_servers : type => {
+      hostname   = local.extra_hostname
+      sandboxes  = server.max_sandboxes
+      gib        = server.sandbox_volume_gib
+      iops       = server.sandbox_volume_iops
+      throughput = server.sandbox_volume_throughput
+      spot       = false
+      extra      = true
+  } })
+  # Reads and writes share the limits of the volume, so writes get four fifths:
+  # saving a sandbox's memory then leaves room for the others. gp3 volumes have
+  # 125 MiB/s and 3,000 IOPS unless more is bought.
+  node_disk_settings = { for key, server in local.servers : key => concat(
+    var.deployment.sandbox_disk_limits ? [
+      "PP_NODE_DISK_READ_MIB_PER_SEC=${coalesce(server.throughput, 125)}",
+      "PP_NODE_DISK_WRITE_MIB_PER_SEC=${floor(coalesce(server.throughput, 125) * 4 / 5)}",
+      "PP_NODE_DISK_WRITE_IOPS=${floor(coalesce(server.iops, 3000) * 4 / 5)}",
+    ] : [],
+    var.deployment.sleep_copy_memory ? ["PP_NODE_SLEEP_COPY_MEMORY=true"] : [],
+    var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : [],
+  ) }
+  # A change to these bytes replaces the servers of existing deployments. Add new
+  # content only behind a setting that is off by default.
   # The outer gzip compresses shell text directly and avoids nested base64.
-  cloud_init = base64gzip("#cloud-config\n${yamlencode({
+  cloud_init = { for key, server in local.servers : key => base64gzip("#cloud-config\n${yamlencode({
     write_files = concat([
       {
         path        = "/etc/paperplanes-bootstrap.json"
         permissions = "0600"
         content = jsonencode({ for key, value in {
           endpoint_mode      = var.deployment.endpoint.mode
-          data_origin        = local.data_origin
-          hostname           = local.hostname
+          data_origin        = "https://${server.hostname}"
+          hostname           = server.hostname
           region             = var.deployment.region
-          max_sandboxes      = var.deployment.max_sandboxes
+          max_sandboxes      = server.sandboxes
           pin_agent_capacity = var.deployment.pin_agent_capacity
-          sandbox_gib        = var.deployment.sandbox_volume_gib
+          sandbox_gib        = server.gib
           guest_egress       = local.internet ? "internet" : null
           runtime            = { for key, value in var.deployment.runtime : key => value if value != null }
           pilot              = var.deployment.pilot
-          spot_log_group     = one(aws_cloudwatch_log_group.spot[*].name)
+          spot_log_group     = server.spot ? one(aws_cloudwatch_log_group.spot[*].name) : null
         } : key => value if key != "guest_egress" || value != null })
       },
       {
@@ -50,7 +83,13 @@ locals {
         permissions = "0644"
         content     = file("${path.module}/host/30-managed-guest-access.conf")
       }
-      ] : [], var.deployment.purchase == "spot" ? [
+      ] : [], length(local.node_disk_settings[key]) > 0 ? [
+      {
+        path        = "/etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf"
+        permissions = "0644"
+        content     = join("\n", concat(["[Service]"], [for setting in local.node_disk_settings[key] : "Environment=${setting}"], [""]))
+      }
+      ] : [], server.spot ? [
       for target_path, name in {
         "/usr/local/lib/paperplanes/aws-cli.sh"        = "aws-cli.sh"
         "/usr/local/sbin/paperplanes-spot"             = "spot.sh"
@@ -61,9 +100,23 @@ locals {
         permissions = name == "spot.sh" ? "0750" : "0644"
         content     = file("${path.module}/host/${name}")
       }
+      ] : [], server.extra ? [
+      for target_path, name in {
+        "/usr/local/sbin/paperplanes-extra"             = "extra.sh"
+        "/etc/systemd/system/paperplanes-extra.service" = "paperplanes-extra.service"
+        "/etc/systemd/system/paperplanes-extra.timer"   = "paperplanes-extra.timer"
+        } : {
+        path        = target_path
+        permissions = name == "extra.sh" ? "0750" : "0644"
+        content     = file("${path.module}/host/${name}")
+      }
     ] : []),
-    runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]
-  })}")
+    # An extra server knows its own end before it installs anything.
+    runcmd = concat(
+      server.extra ? [["/usr/local/sbin/paperplanes-extra", "prepare"]] : [],
+      [["/usr/local/sbin/paperplanes-bootstrap"]],
+    )
+  })}") }
 }
 
 resource "aws_key_pair" "operator" {
@@ -196,7 +249,7 @@ resource "aws_instance" "host" {
     create = var.deployment.virtualization == "metal" ? "30m" : null
   }
 
-  user_data_base64 = local.cloud_init
+  user_data_base64 = local.cloud_init["main"]
 
   lifecycle {
     precondition {
@@ -204,7 +257,7 @@ resource "aws_instance" "host" {
       error_message = "The host subnet must be in the selected VPC."
     }
     precondition {
-      condition     = length(local.cloud_init) <= 21844
+      condition     = alltrue([for user_data in values(local.cloud_init) : length(user_data) <= 21844])
       error_message = "The host bootstrap scripts are too large for EC2 user data."
     }
   }

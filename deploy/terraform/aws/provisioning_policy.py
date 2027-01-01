@@ -14,13 +14,19 @@ def workspace_key_prefix(state_key):
     return f"{state_key}.workspaces"
 
 
-def managed_id(resources, resource_type, pattern):
+def managed_ids(resources, resource_type, pattern, most):
     if resource_type not in resources:
-        return None
+        return []
     ids = resources[resource_type]
-    if not isinstance(ids, list) or len(ids) != 1 or not isinstance(ids[0], str) or not re.fullmatch(pattern, ids[0]):
-        raise ValueError(f"The teardown receipt must identify exactly one owned {resource_type}.")
-    return ids[0]
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= most or len(set(map(str, ids))) != len(ids)
+            or not all(isinstance(value, str) and re.fullmatch(pattern, value) for value in ids)):
+        raise ValueError(f"The teardown receipt must identify {'exactly one' if most == 1 else f'at most {most}'} "
+                         f"owned {resource_type}.")
+    return ids
+
+
+def managed_id(resources, resource_type, pattern):
+    return next(iter(managed_ids(resources, resource_type, pattern, 1)), None)
 
 
 def policies(deployment, *, managed_resources=None, phase=None):
@@ -37,6 +43,9 @@ def policies(deployment, *, managed_resources=None, phase=None):
     existing = deployment.get("existing_network")
     zone = endpoint.get("public_zone_id" if public else "private_zone_id")
     managed_zone = guided and not public and zone is None
+    extra = bool(deployment.get("extra_server"))
+    # An extra server has its own address in front of the main one.
+    hostnames = [endpoint["hostname"], *(["extra." + endpoint["hostname"]] if extra else [])]
     if not managed_zone and not (isinstance(zone, str) and re.fullmatch(ZONE_ID, zone)):
         raise ValueError("Supply the approved hosted zone ID.")
     if not public and not managed_zone and not existing:
@@ -128,12 +137,12 @@ def policies(deployment, *, managed_resources=None, phase=None):
                 allow(runner, "route53:ChangeTagsForResource", zone_arn)
             else:
                 allow(runner, "route53:DeleteHostedZone", zone_arn)
-        records = [("A", endpoint["hostname"])]
+        records = [("A", hostnames)]
         if public:
-            records.append(("CNAME", f"_*.{endpoint['hostname']}"))
-        for record_type, name_pattern in records:
+            records.append(("CNAME", [f"_*.{endpoint['hostname']}"]))
+        for record_type, name_patterns in records:
             condition = {
-                "ForAllValues:StringLike": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": [name_pattern]},
+                "ForAllValues:StringLike": {"route53:ChangeResourceRecordSetsNormalizedRecordNames": name_patterns},
                 "ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsRecordTypes": [record_type]},
             }
             if managed_zone:
@@ -203,6 +212,17 @@ def policies(deployment, *, managed_resources=None, phase=None):
             "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress",
         ]},
     })
+    if extra:
+        interface = f"{ec2}:network-interface/*"
+        allow(runner, "ec2:CreateNetworkInterface", interface, new_tags)
+        allow(runner, "ec2:CreateNetworkInterface", f"{ec2}:security-group/*", existing_tags)
+        allow(runner, "ec2:CreateNetworkInterface",
+              f"{ec2}:subnet/{existing['host_subnet_id']}" if existing else f"{ec2}:subnet/*",
+              None if existing else existing_tags)
+        allow(runner, ["ec2:DeleteNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute"], interface, existing_tags)
+        allow(runner, "ec2:CreateTags", interface, {
+            "StringEquals": {**new_tags["StringEquals"], "ec2:CreateAction": "CreateNetworkInterface"},
+        })
     if spot or guided:
         template = f"{ec2}:launch-template/*"
         allow(runner, "ec2:CreateLaunchTemplate", template, new_tags)
@@ -227,9 +247,9 @@ def policies(deployment, *, managed_resources=None, phase=None):
         if guided and endpoint.get("certificate_mode") == "acm-dns":
             if acm is not None:
                 raise ValueError("Managed ACM mode takes its certificate ARN from Terraform.")
-            if managed_resources is not None:
-                acm = managed_id(managed_resources, "aws_acm_certificate", acm_pattern)
-            if phase == "provision" and acm is None:
+            certificates = [] if managed_resources is None else managed_ids(
+                managed_resources, "aws_acm_certificate", acm_pattern, len(hostnames))
+            if phase == "provision" and len(certificates) < len(hostnames):
                 owner = deployment.get("owner")
                 if not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", owner):
                     raise ValueError("Supply the approved deployment owner for the managed certificate.")
@@ -238,7 +258,7 @@ def policies(deployment, *, managed_resources=None, phase=None):
                 allow(public_endpoint, "acm:RequestCertificate", "*", {
                     "StringEquals": {**tags, "aws:RequestedRegion": region, "acm:ValidationMethod": "DNS"},
                     "StringEqualsIfExists": {"acm:Export": "DISABLED"},
-                    "ForAllValues:StringEquals": {"acm:DomainNames": [endpoint["hostname"]], "aws:TagKeys": tag_keys},
+                    "ForAllValues:StringEquals": {"acm:DomainNames": hostnames, "aws:TagKeys": tag_keys},
                     "Null": {"acm:DomainNames": "false", "acm:CertificateAuthority": "true"},
                 })
                 # ACM uses this dependent action to tag a certificate whose
@@ -248,10 +268,11 @@ def policies(deployment, *, managed_resources=None, phase=None):
                 })
                 allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"],
                       acm_prefix + "*", existing_tags)
-            elif acm:
-                allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"], acm)
+            if certificates:
+                owned = certificates if extra else certificates[0]
+                allow(public_endpoint, ["acm:DescribeCertificate", "acm:ListTagsForCertificate"], owned)
                 if phase == "teardown":
-                    allow(public_endpoint, "acm:DeleteCertificate", acm, existing_tags)
+                    allow(public_endpoint, "acm:DeleteCertificate", owned, existing_tags)
         else:
             if not isinstance(acm, str) or not re.fullmatch(acm_pattern, acm):
                 raise ValueError("Supply the approved ACM certificate ARN in this AWS account and region.")
@@ -260,14 +281,15 @@ def policies(deployment, *, managed_resources=None, phase=None):
             f"{elb}:{kind}/{name}-data/*"
             for kind in ("loadbalancer/app", "targetgroup", "listener/app", "listener-rule/app")
         ]
+        groups = [group, *([f"{elb}:targetgroup/{name}-extra/*"] if extra else [])]
         child_tags = {"StringEquals": {**new_tags["StringEquals"], **existing_tags["StringEquals"]}}
         allow(public_endpoint, "elasticloadbalancing:Describe*", "*",
               {"StringEquals": {"aws:RequestedRegion": region}})
         allow(public_endpoint, "elasticloadbalancing:CreateLoadBalancer", alb, new_tags)
-        allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", group, new_tags)
+        allow(public_endpoint, "elasticloadbalancing:CreateTargetGroup", groups if extra else group, new_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateListener", alb, child_tags)
         allow(public_endpoint, "elasticloadbalancing:CreateRule", listener, child_tags)
-        allow(public_endpoint, "elasticloadbalancing:AddTags", [alb, group, listener, rule], {
+        allow(public_endpoint, "elasticloadbalancing:AddTags", [alb, *groups, listener, rule], {
             "StringEquals": {**new_tags["StringEquals"], "elasticloadbalancing:CreateAction": [
                 "CreateLoadBalancer", "CreateTargetGroup", "CreateListener", "CreateRule",
             ]},
@@ -276,7 +298,8 @@ def policies(deployment, *, managed_resources=None, phase=None):
             "DeleteLoadBalancer", "ModifyLoadBalancerAttributes", "SetSecurityGroups", "SetSubnets",
             "DeleteTargetGroup", "ModifyTargetGroupAttributes", "ModifyTargetGroup", "RegisterTargets",
             "DeregisterTargets", "DeleteListener", "ModifyListener", "DeleteRule", "ModifyRule",
-        )], [alb, group, listener, rule], existing_tags)
+            *(("AddListenerCertificates", "RemoveListenerCertificates") if extra else ()),
+        )], [alb, *groups, listener, rule], existing_tags)
     rendered = {
         "provisioner": {"Version": "2012-10-17", "Statement": runner},
         "public_endpoint": {"Version": "2012-10-17", "Statement": public_endpoint},

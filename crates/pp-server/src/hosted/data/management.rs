@@ -1,3 +1,4 @@
+mod elastic;
 mod placement;
 
 use super::*;
@@ -5,8 +6,15 @@ use pp_store::JournalUpdate;
 use std::collections::HashSet;
 
 pub(super) fn router(state: DataState) -> Router {
+    // Without the switch these paths stay unknown, as on earlier runtimes.
+    let elastic = if state.host.elastic.is_some() {
+        elastic::router()
+    } else {
+        Router::new()
+    };
     Router::new()
         .merge(placement::router())
+        .merge(elastic)
         .route("/hosted/v1/revocations", post(revoke))
         .route("/hosted/v1/signer-set", put(install))
         .route("/hosted/v1/local-revocations", post(local_revoke))

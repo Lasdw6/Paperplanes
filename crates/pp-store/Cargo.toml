@@ -12,6 +12,7 @@ serde.workspace = true
 rusqlite = { version = "0.38", features = ["bundled", "uuid"] }
 serde_json.workspace = true
 thiserror.workspace = true
+time = { version = "0.3", features = ["formatting"] }
 uuid.workspace = true
 
 [dev-dependencies]

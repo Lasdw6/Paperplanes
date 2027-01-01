@@ -1,6 +1,9 @@
 mod data;
 mod types;
-pub use data::{DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers};
+pub use data::{
+    DataTrust, HostedDataCredentials, HostedOptions, HostedRouters, hosted_routers,
+    hosted_routers_with_elastic,
+};
 
 use super::*;
 use axum::routing::put;
@@ -25,6 +28,8 @@ struct HostedState {
     lifecycle: RuntimeToken,
     customer_delete: RuntimeToken,
     placements: bool,
+    /// This process's ID when server retirement is switched on.
+    elastic: Option<Uuid>,
 }
 
 pub fn hosted_lifecycle(
@@ -82,6 +87,7 @@ fn lifecycle_state(
         lifecycle: credentials.lifecycle,
         customer_delete: credentials.customer_delete,
         placements: false,
+        elastic: None,
     })
 }
 
@@ -119,6 +125,7 @@ enum HostedFailureCode {
     Capacity,
     ImageNotInstalled,
     Conflict,
+    SleepUnavailable,
     LifecycleBusy,
     CreateQueueFull,
     CreateQueueTimeout,
@@ -134,6 +141,7 @@ impl HostedFailureCode {
             Self::Capacity => "capacity",
             Self::ImageNotInstalled => "image_not_installed",
             Self::Conflict => "conflict",
+            Self::SleepUnavailable => "sleep_unavailable",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::CreateQueueFull => "create_queue_full",
             Self::CreateQueueTimeout => "create_queue_timeout",
@@ -178,6 +186,18 @@ impl HostedFailure {
     }
 }
 
+/// A sleep order or policy that this server cannot carry out. Asking again changes nothing.
+fn sleep_failure(error: HttpError) -> HostedFailure {
+    if *error.code() == ErrorCode::NotImplemented {
+        return HostedFailure::new(
+            StatusCode::CONFLICT,
+            HostedFailureCode::SleepUnavailable,
+            error.api_error().message,
+        );
+    }
+    error.into()
+}
+
 impl IntoResponse for HostedFailure {
     fn into_response(self) -> Response {
         let mut response = (
@@ -194,7 +214,7 @@ impl IntoResponse for HostedFailure {
                 | HostedFailureCode::CreateQueueFull
                 | HostedFailureCode::CreateQueueTimeout
         ) {
-            http_error::set_retry_after(&mut response);
+            http_error::set_retry_after(&mut response, None);
         }
         response
     }
@@ -285,6 +305,81 @@ fn hosted_error_codes_are_listed_in_the_schema() {
     }
 }
 
+/// The saved reason can say more than callers may see: released Pilots refuse a whole
+/// answer with a reason that `hosted-v1` does not list. Runtime 0.1.0-alpha.27 also
+/// saved such reasons.
+fn published(mut outcome: wire::CreateOutcome) -> wire::CreateOutcome {
+    if let wire::CreateOutcome::Failed { reason, .. } = &mut outcome {
+        *reason = published_reason(reason).into();
+    }
+    outcome
+}
+
+fn published_reason(saved: &str) -> &str {
+    match saved {
+        "readiness_failed" | "creation_failed" | "interrupted_create" | "policy_denied" => saved,
+        "deadline_exceeded" => "readiness_failed",
+        "placement_interrupted" | "deleted_during_placement" => "interrupted_create",
+        // Listed by the contracts for revision-changing restores and for placements.
+        "restore_disk_size_mismatch" => saved,
+        _ if saved.starts_with("newer_snapshot:") || saved.starts_with("unreadable_snapshot:") => {
+            saved
+        }
+        _ => "creation_failed",
+    }
+}
+
+#[test]
+fn create_answers_only_have_reasons_that_the_schema_lists() {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/hosted-v1/schema.json"
+    ))
+    .unwrap();
+    let listed = |values: &serde_json::Value, reason: &str| {
+        let values = values["enum"].as_array().unwrap();
+        values.iter().any(|value| value == reason)
+    };
+    // Every `fail_hosted` in this workspace, and one that nobody has written yet.
+    for saved in [
+        "deadline_exceeded",
+        "readiness_failed",
+        "policy_denied",
+        "interrupted_create",
+        "deleted_during_placement",
+        "placement_interrupted",
+        "a_later_reason",
+    ] {
+        let failed = &schema["$defs"]["Failed"]["properties"]["reason"];
+        let reason = published_reason(saved);
+        assert!(listed(failed, reason), "{saved}: {reason}");
+    }
+    let types: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../contracts/runtime-api/sandbox-types/v1/hosted-types.schema.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        types["$defs"]["RestoreDiskSizeMismatchOutcome"]["properties"]["reason"]["const"],
+        published_reason("restore_disk_size_mismatch")
+    );
+    use wire::RejectionReason::*;
+    for reason in [
+        Capacity,
+        ProfileUnavailable,
+        PolicyDenied,
+        InvalidLease,
+        IdempotencyConflict,
+        Draining,
+        TeardownDraining,
+        DeadlineExceeded,
+    ] {
+        let reason = serde_json::to_value(reason).unwrap();
+        assert!(listed(
+            &schema["$defs"]["RejectionReason"],
+            reason.as_str().unwrap()
+        ));
+    }
+}
+
 type Payload<T> = Result<Json<T>, JsonRejection>;
 type HostedResponse<T> = Result<Json<T>, HostedFailure>;
 
@@ -367,14 +462,14 @@ async fn admit_create(
     }
     let deadline = cap_budget(&mut request.budget)?;
     if snapshot.is_some() {
-        return Ok(Json(
+        return Ok(Json(published(
             state
                 .app
                 .backup(move |runtime| {
                     runtime.hosted_create(&state.enrollment, request, snapshot, deadline)
                 })
                 .await?,
-        ));
+        )));
     }
     // The short guard caps local queuing. The caller's bounded operation deadline
     // includes that time and remains authoritative for actual provisioning.
@@ -384,7 +479,7 @@ async fn admit_create(
         .await?;
     // Unlike the standalone create handler, a disconnected caller does not cancel
     // this blocking worker. The durable attempt remains available for lookup.
-    Ok(Json(
+    Ok(Json(published(
         state
             .app
             .run(move |runtime| {
@@ -392,7 +487,7 @@ async fn admit_create(
                 runtime.hosted_create(&state.enrollment, request, None, deadline)
             })
             .await?,
-    ))
+    )))
 }
 
 #[derive(serde::Deserialize)]
@@ -507,7 +602,7 @@ async fn status(
         }));
     }
     if request.fence_if_missing {
-        return Ok(Json(
+        return Ok(Json(published(
             state
                 .app
                 .mutate(move |runtime| {
@@ -517,14 +612,14 @@ async fn status(
                     )?)
                 })
                 .await?,
-        ));
+        )));
     }
-    Ok(Json(
+    Ok(Json(published(
         state
             .app
             .run(move |runtime| Ok(runtime.read_store()?.hosted_attempt(&request.attempt)?))
             .await?,
-    ))
+    )))
 }
 
 async fn get_sandbox(
@@ -556,6 +651,16 @@ struct Features {
     #[serde(skip_serializing_if = "Option::is_none")]
     boot_id: Option<Uuid>,
     sandbox_types: SandboxTypeFeatures,
+    // Released Pilots refuse a reply with a field they do not know, so this is only
+    // for callers that ask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<PlacementFeatures>,
+}
+
+#[derive(serde::Serialize)]
+struct PlacementFeatures {
+    boot_id: Uuid,
+    waits_for_confirmation: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -566,29 +671,52 @@ struct SandboxTypeFeatures {
 async fn features(
     State(state): State<HostedState>,
     headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> HostedResponse<Features> {
     if !state.lifecycle.permits_admin(&headers) {
         return Err(HostedFailure::denied());
     }
     let placements = state.placements;
-    let (supported, boot_id) = state
+    let include_placement = query_flag(query.as_deref(), "placement=1");
+    let ((understood, offered), boot_id, placement) = state
         .app
         .run(move |runtime| {
-            Ok((
-                runtime.sleep_enabled(),
-                placements.then(|| runtime.placement_boot_id()).flatten(),
-            ))
+            let boot_id = placements.then(|| runtime.placement_boot_id()).flatten();
+            let placement = match boot_id.filter(|_| include_placement) {
+                Some(boot_id) => {
+                    let store = runtime.read_store()?;
+                    Some(PlacementFeatures {
+                        boot_id,
+                        waits_for_confirmation: store.boot_confirmation_required(
+                            &state.enrollment.account_id,
+                            &state.enrollment.host_id,
+                        )?,
+                    })
+                }
+                None => None,
+            };
+            let sleep = (runtime.understands_sleep(), runtime.offers_sleep());
+            Ok((sleep, boot_id, placement))
         })
         .await?;
     let mut capabilities = vec!["backup_self_test", "sandbox_types"];
-    if supported {
+    // What this version understands. Sleeping sandboxes stay visible and can wake with
+    // sleep off.
+    if understood {
         capabilities.insert(1, "sandbox_sleep_wake");
         capabilities.push("sandbox_on_wake");
-        capabilities.push("sandbox_type_sleep");
         capabilities.push("sandbox_cannot_sleep");
+    }
+    // What the configuration allows: orders, policies and types that make them sleep.
+    if offered {
+        capabilities.push("sandbox_type_sleep");
+        capabilities.push("sandbox_sleep_enabled");
     }
     if boot_id.is_some() {
         capabilities.push(pp_api::placement::CAPABILITY);
+    }
+    if state.elastic.is_some() {
+        capabilities.push(pp_api::elastic::CAPABILITY);
     }
     Ok(Json(Features {
         capabilities,
@@ -596,6 +724,7 @@ async fn features(
         sandbox_types: SandboxTypeFeatures {
             restore_source_revision: true,
         },
+        placement,
     }))
 }
 
@@ -623,7 +752,7 @@ async fn set_sleep_policy(
         state
             .app
             .mutate(move |runtime| {
-                if !runtime.sleep_enabled() {
+                if !runtime.offers_sleep() {
                     return Err(pp_vmm::VmmError::SleepUnavailable.into());
                 }
                 runtime.set_hosted_baseline_sleep_policy(
@@ -633,7 +762,8 @@ async fn set_sleep_policy(
                 )?;
                 Ok(request.policy)
             })
-            .await?,
+            .await
+            .map_err(sleep_failure)?,
     ))
 }
 
@@ -658,7 +788,8 @@ async fn sleep(
                 power.on_wake = None;
                 Ok(power)
             })
-            .await?,
+            .await
+            .map_err(sleep_failure)?,
     ))
 }
 
@@ -756,16 +887,23 @@ async fn capacity(
         "host capacity requires an enrolled profile named 'default' when multiple profiles are enrolled",
     ))?;
     let include_power = query_flag(query.as_deref(), "power=1");
-    let (capacity, power) = state
+    let include_image = query_flag(query.as_deref(), "image=1");
+    let (capacity, power, image) = state
         .app
         .run(move |runtime| {
+            // First, so that a check which ends now cannot leave "0 free" as the last word.
+            let image = if include_image {
+                runtime.hosted_image_check(&profile_id)?
+            } else {
+                None
+            };
             let capacity = runtime.hosted_capacity(&state.enrollment, &profile_id)?;
             let power = load_opt_in_power(
                 include_power,
-                || runtime.sleep_enabled(),
+                || runtime.reports_power(),
                 || runtime.power_capacity(),
             )?;
-            Ok((capacity, power))
+            Ok((capacity, power, image))
         })
         .await?;
     let capacity = capacity.ok_or(HostedFailure::new(
@@ -773,10 +911,12 @@ async fn capacity(
         HostedFailureCode::ServiceUnavailable,
         "host capacity unavailable",
     ))?;
-    if let Some(power) = power {
-        return Ok(Json(pp_api::power::HostedCapacity { capacity, power }).into_response());
-    }
-    Ok(Json(capacity).into_response())
+    Ok(Json(pp_api::power::HostedCapacity {
+        capacity,
+        power,
+        image,
+    })
+    .into_response())
 }
 
 fn query_flag(query: Option<&str>, flag: &str) -> bool {
@@ -845,7 +985,7 @@ async fn list(
                             {
                                 item["disk_released"] = true.into();
                             }
-                            if include_power && runtime.sleep_enabled() {
+                            if include_power && runtime.reports_power() {
                                 match runtime.power(*id) {
                                     Ok(mut power) => {
                                         if !include_on_wake {

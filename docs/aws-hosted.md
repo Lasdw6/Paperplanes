@@ -102,6 +102,38 @@ same count for the profile and the runtime server. The Firecracker node still
 checks CPU, memory, disk, network slots, and file descriptors before admitting
 each sandbox.
 
+With `sandbox_disk_limits`, the host tells the runtime what the sandbox volume can
+do, in `paperplanes-node.service.d/30-disk-limits.conf`. Set it for new
+deployments, as in the example manifest. Reads may use the full
+throughput. Writes may use four fifths of the throughput and IOPS, so saving the
+memory of one sandbox leaves room for the others. A volume without its own
+values counts as a default gp3 volume: 125 MiB/s and 3,000 IOPS.
+
+`sleep_copy_memory` is off by default. It lets sandboxes sleep automatically
+whose memory takes long to save. It needs a runtime that supports it; older ones
+ignore it.
+
+`sleep_enabled` turns sandbox sleep on for the server. It is off by default. Each
+sandbox profile or type still decides whether its sandboxes sleep. See
+[Same-host sandbox sleep](sleep-wake.md).
+
+All three are off unless you set them, because they change the instance's user data.
+**On an existing deployment, setting any of them makes Terraform replace the server and
+delete its sandbox volume.** To keep the server, leave them out and create the same
+file on it by hand:
+
+```ini
+# /etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
+# For a gp3 volume with default settings
+[Service]
+Environment=PP_NODE_DISK_READ_MIB_PER_SEC=125
+Environment=PP_NODE_DISK_WRITE_MIB_PER_SEC=100
+Environment=PP_NODE_DISK_WRITE_IOPS=2400
+```
+
+For sleep, add `Environment=PP_NODE_SLEEP_ENABLED=true`. Then run
+`systemctl daemon-reload && systemctl restart paperplanes-node paperplanes-server`.
+
 [Session Manager plugin]: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
 
 Set up a versioned, encrypted S3 bucket and DynamoDB lock table once. If you

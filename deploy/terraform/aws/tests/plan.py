@@ -2,8 +2,10 @@
 """Validate real, offline Terraform plans with synthetic credentials."""
 import base64
 import gzip
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +15,7 @@ from required_actions import check_plan_actions
 
 MODULE = Path(__file__).resolve().parents[1]
 CLI = MODULE / "deployment.py"
+RELEASED_USER_DATA = MODULE / "tests/released-user-data.json"
 
 
 def run(cwd, *args):
@@ -25,6 +28,23 @@ def configured_reads(module):
             yield f"data.{resource['type']}.{resource['name']}"
     for call in module.get("module_calls", {}).values():
         yield from configured_reads(call["module"])
+
+
+def check_disk_limits(cloud_config, deployment):
+    # Existing deployments set none of them and must keep their user data.
+    limits, copy, sleep = (deployment.get(key, False) for key in ("sandbox_disk_limits", "sleep_copy_memory", "sleep_enabled"))
+    assert ("30-disk-limits.conf" in cloud_config) is (limits or copy or sleep)
+    throughput, iops = deployment.get("sandbox_volume_throughput", 125), deployment.get("sandbox_volume_iops", 3000)
+    expected = {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": throughput if limits else None,
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": throughput * 4 // 5 if limits else None,
+        "PP_NODE_DISK_WRITE_IOPS": iops * 4 // 5 if limits else None,
+        "PP_NODE_SLEEP_COPY_MEMORY": "true" if copy else None,
+        "PP_NODE_SLEEP_ENABLED": "true" if sleep else None,
+    }
+    for name, value in expected.items():
+        assert (name in cloud_config) is (value is not None), name
+        assert value is None or re.search(rf"Environment={name}={value}\b", cloud_config), name
 
 
 def check_plan(root, deployment, case):
@@ -62,6 +82,7 @@ def check_plan(root, deployment, case):
         assert host[key][0]["encrypted"] and host[key][0]["delete_on_termination"]
     cloud_config = gzip.decompress(base64.b64decode(host["user_data_base64"])).decode()
     assert report["data_origin"] in cloud_config
+    check_disk_limits(cloud_config, deployment)
     assert all(r["actions"] == ["create"] for r in report["resources"])
     assert len(report["resources"]) == len(changes) + 2
     disks = [row for row in report["resources"] if row["type"] == "ebs_gp3"]
@@ -171,6 +192,7 @@ def check_pilot_plan(root, manifest, case):
     assert ("/usr/local/sbin/paperplanes-sandbox-internet" in cloud_config) is managed
     assert ("30-managed-guest-access.conf" in cloud_config) is managed
     assert ("/etc/systemd/system/paperplanes-spot.timer" in cloud_config) is spot
+    check_disk_limits(cloud_config, deployment)
     if managed:
         size = len(host["user_data_base64"])
         assert size <= 20800, f"managed {deployment['purchase']} user data has only {21844 - size} characters of headroom"
@@ -189,7 +211,140 @@ def check_pilot_plan(root, manifest, case):
     print(f"Pilot {case}: {len(resources)} Terraform resource types, tagged host and v1 handoff")
 
 
+def check_extra_plan(root, manifest, case):
+    """Terraform prepares the extra server and never starts it."""
+    path, tfvars, plan_path = (root / f"extra-{case}.{end}" for end in ("json", "tfvars.json", "tfplan"))
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    tfvars.write_text(run(root, sys.executable, str(CLI), "compile-manifest", str(path)), encoding="utf-8")
+    run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color", f"-var-file={tfvars}", f"-out={plan_path}")
+    plan = json.loads(run(root, "terraform", "show", "-json", str(plan_path)))
+    deployment = manifest["deployment"]
+    name, types = deployment["name"], deployment["extra_server"]["types"]
+    rows = [row for row in plan["resource_changes"] if row["mode"] == "managed"]
+    check_plan_actions({row["type"] for row in rows}, set(configured_reads(plan["configuration"]["root_module"])), deployment)
+    planned = {row["address"].removeprefix("module.host."): row["change"]["after"] for row in rows}
+    main, = (value for key, value in planned.items() if key.startswith("aws_instance."))
+    assert main["instance_type"] == deployment["instance_type"]
+    interface = planned["aws_network_interface.extra[0]"]
+    assert interface["tags"]["PaperplanesElasticSlot"] == name and interface["tags"]["PaperplanesDeployment"] == name
+    templates = {key: value for key, value in planned.items() if key.startswith("aws_launch_template.extra[")}
+    assert {template["instance_type"] for template in templates.values()} == set(types)
+    for template in templates.values():
+        size = types[template["instance_type"]]
+        assert template["instance_initiated_shutdown_behavior"] == "terminate"
+        assert not template.get("instance_market_options")
+        assert template["cpu_options"][0]["nested_virtualization"] == "enabled"
+        assert template["metadata_options"][0]["http_tokens"] == "required"
+        assert template["metadata_options"][0]["instance_metadata_tags"] == "enabled"
+        network, = template["network_interfaces"]
+        assert (network["device_index"], network["delete_on_termination"]) == (0, "false")
+        disks = [row["ebs"][0] for row in template["block_device_mappings"]]
+        assert [disk["volume_size"] for disk in disks] == [24, size["sandbox_volume_gib"]]
+        assert all(disk["encrypted"] == disk["delete_on_termination"] == "true" for disk in disks)
+        assert [tags["resource_type"] for tags in template["tag_specifications"]] == ["instance", "volume"]
+        assert all(tags["tags"]["PaperplanesElasticSlot"] == name for tags in template["tag_specifications"])
+        cloud_config = gzip.decompress(base64.b64decode(template["user_data"])).decode()
+        commands = cloud_config[cloud_config.index('"runcmd"'):cloud_config.index('"write_files"')]
+        assert commands.index("paperplanes-extra") < commands.index("prepare") < commands.index("paperplanes-bootstrap")
+        settings = cloud_config.replace(r'\"', '"')
+        assert f'"max_sandboxes":{size["max_sandboxes"]}' in settings
+        assert f'"sandbox_gib":{size["sandbox_volume_gib"]}' in settings
+        assert f'"hostname":"extra.{deployment["endpoint"]["hostname"]}"' in settings
+        assert "/usr/local/sbin/paperplanes-spot" not in cloud_config
+        # The volume speed belongs to the type, not to the main server.
+        shared = {key: value for key, value in deployment.items() if not key.startswith("sandbox_volume_")}
+        check_disk_limits(cloud_config, {**shared, **size})
+        assert len(template["user_data"]) <= 21844
+    main_data = gzip.decompress(base64.b64decode(main["user_data_base64"])).decode()
+    assert "paperplanes-extra" not in main_data and "extra." + deployment["endpoint"]["hostname"] not in main_data
+    if case == "public":
+        assert planned["aws_lb_target_group.extra[0]"]["target_type"] == "ip"
+        assert planned["aws_acm_certificate.extra[0]"]["domain_name"] == "extra." + deployment["endpoint"]["hostname"]
+        assert planned["aws_route53_record.extra_public[0]"]["name"] == "extra." + deployment["endpoint"]["hostname"]
+        assert planned["aws_lb_listener_rule.extra[0]"]["priority"] == 11
+        assert "aws_lb_listener_certificate.extra[0]" in planned
+    else:
+        assert "aws_route53_record.extra_private[0]" in planned and "aws_lb" not in {row["type"] for row in rows}
+    assert set(plan["output_changes"]["handoff"]["after"]["extra_server"]["types"]) == set(types)
+    report = json.loads(run(root, sys.executable, str(CLI), "summary", str(plan_path)))
+    extra = [row for row in report["resources"] if ".extra" in row["address"]]
+    assert extra and all(row["monthly_usd"] == {"on_demand": 0.0, "spot": 0.0} for row in extra), extra
+    for kind in ("provisioner", "public_endpoint", "runtime_boundary"):
+        if kind == "public_endpoint" and case == "private":
+            continue
+        run(root, sys.executable, str(CLI), "provisioning-policy", str(tfvars), "--kind", kind)
+    sizes = sorted(len(template["user_data"]) for template in templates.values())
+    print(f"Extra server, {case}: {len(templates)} types, {len(extra)} resources without a base charge, "
+          f"up to {sizes[-1]} characters of user data")
+
+
+def released_deployments():
+    """Settings that deployments of the last release can have. Do not follow the examples."""
+    private = {
+        "name": "paperplanes-host", "account_id": "123456789012", "region": "us-east-2",
+        "ami_id": "ami-0123456789abcdef0", "instance_type": "c8i.8xlarge", "virtualization": "nested",
+        "ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC",
+        "purchase": "on-demand", "sandbox_volume_gib": 289, "max_sandboxes": 32,
+        "availability_zones": ["us-east-2a"],
+        "endpoint": {"mode": "private", "hostname": "sandbox.runtime.example.com"},
+        "runtime": {"tag": "v1.0.0", "commit": "a" * 40, "checksums_sha256": "a" * 64},
+        "pilot": {"tag": "v1.0.0", "archive_sha256": "b" * 64},
+        "state": {"bucket": "bucket", "key": "host.tfstate", "region": "us-east-2", "dynamodb_table": "table"},
+    }
+    public = {**private, "availability_zones": ["us-east-2a", "us-east-2b"], "endpoint": {
+        "mode": "public", "hostname": "sandboxes.example.org", "public_zone_id": "Z0123456789",
+        "public_certificate_arn": "arn:aws:acm:us-east-2:123456789012:certificate/00000000-0000-0000-0000-000000000001"}}
+    metal = {"instance_type": "c5n.metal", "virtualization": "metal"}
+    volume = {"pin_agent_capacity": True, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267}
+    return {
+        "private": private,
+        "private-spot": {**private, "purchase": "spot"},
+        "public": public,
+        "public-sized": {**public, **volume},
+        "public-spot": {**public, "purchase": "spot"},
+        "public-metal": {**public, **metal},
+        "public-internet": {**public, "guest_egress": "internet"},
+        "public-managed": {**public, **volume, "managed_guest_egress": True},
+        "public-managed-spot": {**public, **volume, "managed_guest_egress": True, "purchase": "spot"},
+        "public-managed-internet": {**public, **volume, "managed_guest_egress": True, "guest_egress": "internet"},
+    }
+
+
+def check_released_user_data(root, update):
+    """Terraform replaces a running server, and deletes its sandboxes, when its user data changes."""
+    digests = {}
+    for name, deployment in released_deployments().items():
+        tfvars = root / f"released-{name}.tfvars.json"
+        tfvars.write_text(json.dumps({"deployment": deployment}), encoding="utf-8")
+        plan = root / f"released-{name}.tfplan"
+        run(root, "terraform", "plan", "-input=false", "-refresh=false", "-no-color",
+            f"-var-file={tfvars}", f"-out={plan}")
+        shown = json.loads(run(root, "terraform", "show", "-json", str(plan)))
+        host = next(r["change"]["after"] for r in shown["resource_changes"] if r["type"] == "aws_instance")
+        assert host["user_data_replace_on_change"] is True
+        # Compression can differ between Terraform versions, so compare what it holds.
+        digests[name] = hashlib.sha256(gzip.decompress(base64.b64decode(host["user_data_base64"]))).hexdigest()
+    if update:
+        released = {"release": update, "user_data_sha256": digests}
+        RELEASED_USER_DATA.write_text(json.dumps(released, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"Recorded the user data of {len(digests)} deployments for {update}.")
+        return
+    released = json.loads(RELEASED_USER_DATA.read_text(encoding="utf-8"))
+    expected = released["user_data_sha256"]
+    changed = sorted(name for name in expected.keys() | digests.keys() if expected.get(name) != digests.get(name))
+    assert not changed, f"""This will replace running servers and delete their sandboxes.
+The user data differs from {released['release']} for: {', '.join(changed)}.
+Put new content behind a setting that is off by default, or in a file that is not in the user data.
+If servers really must be replaced, say so in the upgrade notes of the next release, with the
+steps to drain them first. Then record the new user data:
+  python3 deploy/terraform/aws/tests/plan.py --record-user-data NEXT_RELEASE"""
+    print(f"The user data of {len(digests)} deployments is unchanged since {released['release']}.")
+
+
 def main():
+    if len(sys.argv) not in (1, 3) or sys.argv[1:2] not in ([], ["--record-user-data"]):
+        sys.exit("usage: plan.py [--record-user-data RELEASE]")
+    record = sys.argv[2] if len(sys.argv) == 3 else None
     # Deliberately isolate this process from any AWS account or configured endpoint.
     for name in list(os.environ):
         if name.startswith(("AWS_", "TF_CLI_ARGS")):
@@ -249,6 +404,9 @@ def main():
         existing = run(module, "terraform", "test", "-no-color").strip()
         assert "1 passed, 0 failed" in existing, existing
         print(existing)
+        check_released_user_data(root, record)
+        if record:
+            return
         deployment = json.loads((root / "deployment.example.tfvars.json").read_text())["deployment"]
         deployment["ami_id"] = "ami-0123456789abcdef0"
         deployment["ssh_public_key"] = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbNm9sYk6spqwGe5/J0KLGK1QmRSOKJ7TEBC6P6SfoC"
@@ -266,7 +424,12 @@ def main():
 
         pilot = json.loads((module / "deployment-v1.example.json").read_text())
         check_pilot_plan(root, pilot, "private")
+        pilot["deployment"]["sleep_enabled"] = True
+        check_pilot_plan(root, pilot, "private")
+        pilot["deployment"]["sleep_copy_memory"] = True
+        check_pilot_plan(root, pilot, "private")
         pilot["deployment"].update(
+            sandbox_disk_limits=True,
             instance_type="c5n.metal",
             virtualization="metal",
             availability_zones=["us-east-2a", "us-east-2b"],
@@ -284,6 +447,15 @@ def main():
         check_pilot_plan(root, pilot, "public")
         pilot["deployment"]["guest_egress"] = "internet"
         check_pilot_plan(root, pilot, "public")
+        pilot["deployment"]["extra_server"] = {"types": {
+            "c8i.2xlarge": {"max_sandboxes": 7, "sandbox_volume_gib": 89},
+            "m8i.4xlarge": {"max_sandboxes": 16, "sandbox_volume_gib": 161, "sandbox_volume_iops": 3200,
+                            "sandbox_volume_throughput": 267},
+        }}
+        check_extra_plan(root, pilot, "public")
+        private = json.loads((module / "deployment-v1.example.json").read_text())
+        private["deployment"]["extra_server"] = pilot["deployment"].pop("extra_server")
+        check_extra_plan(root, private, "private")
         pilot["deployment"]["endpoint"]["hostname"] = "another.example.org"
         tfvars = root / "mismatched-zone.tfvars.json"
         tfvars.write_text(json.dumps(pilot), encoding="utf-8")
