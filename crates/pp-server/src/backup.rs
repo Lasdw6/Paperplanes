@@ -273,9 +273,9 @@ pub(crate) enum Request {
     SettleSleepCopies,
     /// Shows the last backups of deleted sandboxes that are not stored yet, or lost.
     FinalBackups {
-        /// Only those of this account. Without one, all that this server has.
+        /// Only theirs. Without this, all that this server has.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        account: Option<String>,
+        owner: Option<Owner>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         give_up: Option<GiveUp>,
     },
@@ -307,6 +307,13 @@ pub enum GiveUp {
     /// Also what nobody can read any more. Only for somebody on the server itself.
     All,
     Sandboxes(Vec<Uuid>),
+}
+
+/// Whose last backup it is. A server without accounts has neither.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Owner {
+    pub account: Option<String>,
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -587,10 +594,10 @@ pub struct BackupService {
 /// and nobody knows whose they are.
 pub(crate) fn final_disks_without_backups(
     vmm: &dyn Vmm,
-    account: Option<&str>,
+    owner: Option<&Owner>,
     give_up: Option<&GiveUp>,
 ) -> Reply {
-    if account.is_some() || matches!(give_up, Some(GiveUp::Sandboxes(_))) {
+    if owner.is_some() || matches!(give_up, Some(GiveUp::Sandboxes(_))) {
         return Reply::Error(BackupError::Disabled);
     }
     let discard = give_up.is_some();
@@ -1053,8 +1060,8 @@ impl BackupService {
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),
-            Request::FinalBackups { account, give_up } => self
-                .list_final_backups(vmm, account.as_deref(), give_up.as_ref())
+            Request::FinalBackups { owner, give_up } => self
+                .list_final_backups(vmm, owner.as_ref(), give_up.as_ref())
                 .map(Reply::FinalBackups),
             Request::MarkDeleted { account, placement } => {
                 self.mark_retired(&account, &placement, None)
