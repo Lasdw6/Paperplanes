@@ -50,6 +50,10 @@ allows the additional IPv4 TCP and UDP ports needed for guests. Host processes
 share that security group. On public deployments, the ALB refuses requests
 from the server's NAT IP before they reach the runtime.
 
+Known problem in runtime `v0.1.0-alpha.28`: with `guest_egress = "internet"` in a
+manual deployment, the API service can't restart. Keep the default until a
+later release fixes it. Servers set up through the Console aren't affected.
+
 Guests can reach public IPv4 TCP and UDP services, including public DNS. Private
 and special-use ranges, the AWS VPC and its resolver, instance metadata, the
 runtime host, other sandboxes, IPv6 and port 25 stay blocked.
@@ -223,11 +227,11 @@ includes the installer that accepts the checksum pin, so omit
 (
 set -euo pipefail
 umask 077
-runtime_tag='v0.1.0-alpha.27'
-runtime_checksums_sha256='1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee'
-pilot_tag='v0.1.0-alpha.16'
+runtime_tag='v0.1.0-alpha.28'
+runtime_checksums_sha256='3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c'
+pilot_tag='v0.1.0-alpha.18'
 pilot_archive=pilot-linux-x86_64.tar.gz
-pilot_archive_sha256='533913d965822fef8b7deeb721eb88817610bf8666481cb79b4e3afec3cbce18'
+pilot_archive_sha256='51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39'
 downloads=$(mktemp -d)
 runtime_release="https://github.com/Lasdw6/Paperplanes/releases/download/$runtime_tag"
 pilot_release="https://github.com/Lasdw6/paperplanes-pilot/releases/download/$pilot_tag"
@@ -246,15 +250,15 @@ sha256sum --check --strict pilot-SHA256SUMS
 ~~~
 
 After both checks pass, set these fields under `deployment` in
-`deployment.tfvars.json`. [Pilot source commit](https://github.com/Lasdw6/paperplanes-pilot/commit/02bff10f98c5ba17b0c00255b8c69dfa21fb1409)
+`deployment.tfvars.json`. [Pilot source commit](https://github.com/Lasdw6/paperplanes-pilot/commit/642059f7f62d6a893d64bc6961f65e74947befbf)
 
 | Field | Value |
 | --- | --- |
-| `runtime.tag` | `v0.1.0-alpha.27` |
-| `runtime.commit` | `7eafa71e286301052a61428aa84fc208cb606dfb` |
-| `runtime.checksums_sha256` | `1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee` |
-| `pilot.tag` | `v0.1.0-alpha.16` |
-| `pilot.archive_sha256` | `533913d965822fef8b7deeb721eb88817610bf8666481cb79b4e3afec3cbce18` |
+| `runtime.tag` | `v0.1.0-alpha.28` |
+| `runtime.commit` | `7cb48b9e9996546c79d41b5acb25846b0a937b5f` |
+| `runtime.checksums_sha256` | `3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c` |
+| `pilot.tag` | `v0.1.0-alpha.18` |
+| `pilot.archive_sha256` | `51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39` |
 
 Seed the exact S3 state key with your customer setup identity before you
 switch to scoped Pilot credentials. The conditional write creates a zero-byte
@@ -394,9 +398,9 @@ sudo -u pilot pilot check-config &&
 For delegated deletes, [register an approval passkey][Pilot policy and approval guide].
 Each delegated delete requires fresh approval.
 
-[Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.16/docs/hosted-enrollment.md
-[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.16/docs/hosted-enrollment.md#provision-the-host-authority-key
-[Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.16/docs/install.md#3-enroll-a-passkey-while-pilot-runs
+[Pilot hosted enrollment contract]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.18/docs/hosted-enrollment.md
+[Pilot host authority key]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.18/docs/hosted-enrollment.md#provision-the-host-authority-key
+[Pilot policy and approval guide]: https://github.com/Lasdw6/paperplanes-pilot/blob/v0.1.0-alpha.18/docs/install.md#3-enroll-a-passkey-while-pilot-runs
 
 ## 5. Create your first sandbox
 
