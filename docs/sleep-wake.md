@@ -148,6 +148,8 @@ other sleeps, and sleeps you ask for, work as before.
   this setting. Turn it off and restart the node to go back. A runtime with another
   Firecracker version cannot load their memory.
 
+For alpha.29, see the [open AWS sleep checks](validation/v0.1.0-alpha.29.md#sleep-and-first-boot).
+
 ### Many sandboxes at once
 
 - Two sandboxes can wake at the same time. The others get a slot in the order in

@@ -50,9 +50,9 @@ allows the additional IPv4 TCP and UDP ports needed for guests. Host processes
 share that security group. On public deployments, the ALB refuses requests
 from the server's NAT IP before they reach the runtime.
 
-Known problem in runtime `v0.1.0-alpha.28`: with `guest_egress = "internet"` in a
-manual deployment, the API service can't restart. Keep the default until a
-later release fixes it. Servers set up through the Console aren't affected.
+Starting with runtime `v0.1.0-alpha.29`, the module applies this setting before
+the first start. Alpha.28 manual deployments with Internet mode can fail to
+restart the API.
 
 Guests can reach public IPv4 TCP and UDP services, including public DNS. Private
 and special-use ranges, the AWS VPC and its resolver, instance metadata, the
@@ -233,18 +233,17 @@ For an existing VPC, remove `availability_zones` and
 supply `existing_network.vpc_id` and `existing_network.host_subnet_id`.
 Public mode also needs two `existing_network.public_subnet_ids`.
 
-Download the runtime checksum file and the Pilot archive with its checksum
-file. These releases have published checksums but no GitHub build attestation.
-Run this Bash block to check the files against the pins below. The runtime tag
-includes the installer that accepts the checksum pin, so omit
-`runtime.installer_commit` for this pair.
+Obtain the expected SHA-256 for the runtime's `SHA256SUMS` independently.
+Run this Bash block to check the downloaded file and the Pilot archive
+against their expected digests. The runtime tag includes the installer
+that accepts the checksum pin, so omit `runtime.installer_commit`.
 
 ~~~bash
 (
 set -euo pipefail
 umask 077
-runtime_tag='v0.1.0-alpha.28'
-runtime_checksums_sha256='3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c'
+runtime_tag='v0.1.0-alpha.29'
+read -r -p 'Expected alpha.29 SHA256SUMS SHA-256: ' runtime_checksums_sha256
 pilot_tag='v0.1.0-alpha.18'
 pilot_archive=pilot-linux-x86_64.tar.gz
 pilot_archive_sha256='51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39'
@@ -270,9 +269,9 @@ After both checks pass, set these fields under `deployment` in
 
 | Field | Value |
 | --- | --- |
-| `runtime.tag` | `v0.1.0-alpha.28` |
-| `runtime.commit` | `7cb48b9e9996546c79d41b5acb25846b0a937b5f` |
-| `runtime.checksums_sha256` | `3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c` |
+| `runtime.tag` | `v0.1.0-alpha.29` |
+| `runtime.commit` | Full source commit of the verified `v0.1.0-alpha.29` tag |
+| `runtime.checksums_sha256` | Verified SHA-256 of the runtime's `SHA256SUMS` file |
 | `pilot.tag` | `v0.1.0-alpha.18` |
 | `pilot.archive_sha256` | `51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39` |
 
