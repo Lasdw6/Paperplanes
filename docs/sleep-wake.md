@@ -546,11 +546,23 @@ A hosted upgrade can carry a sleeping checkpoint when both runtimes
 verify the same checkpoint and the release preserves the guest protocol,
 kernel, Firecracker, and catalog formats. Start while the checkpoint and
 lease have time for the required storage checks. A near-expiry checkpoint
-or a sleep or wake in progress can delay or block cutover. An upgrade checks
-at most 7 GiB of saved data: the full memory size of each sandbox that sleeps
-with its memory, and each of their images once. Above that it is refused before
-anything stops. Delete some of these sandboxes, or wake them and let them
-finish. Resolve an
+or a sleep or wake in progress can delay or block cutover.
+
+Before anything stops, the new program reads everything that is saved once: the full
+memory of each sandbox that sleeps with its memory, and each of their images. After the
+files are replaced, the upgrade only compares the size, times and owner of each file,
+so the server is not down for longer because of them. A wake checks the memory and the
+VM state again, but not the image and not the writable disk.
+The time is planned with a quarter of `PP_NODE_DISK_READ_MIB_PER_SEC`, or of 125 MiB/s
+without that setting, and never with more than 100 MiB/s. At most 90 minutes are planned,
+which is about 160 GiB at 125 MiB/s. Above that the upgrade is refused and nothing stops.
+Delete some of these sandboxes, or wake them and let them finish.
+
+If a sleeping sandbox is extended, woken or deleted during this read, the read starts
+again from the beginning, for all of them. With much saved data, upgrade when nobody
+extends or wakes sandboxes: new ones are refused during the read, and each lease must last
+longer than the read. An upgrade that has not started to replace files by its deadline
+ends without a change. Resolve an
 incompatible checkpoint while the runtime is online. If the host reboots
 during a held cutover, the executor rolls back to the previous runtime and
 the hosted wake path requires its usual after-reboot confirmation.

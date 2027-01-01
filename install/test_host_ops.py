@@ -90,6 +90,39 @@ class HostOperationsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ops.ConfirmedSleeperDamage, "missing sleep.json"):
                     check()
 
+    def test_real_reader_notices_a_changed_byte_without_reading_the_contents(self):
+        writer = os.environ.get("PP_TEST_SLEEP_WRITER")
+        binary = os.environ.get("PP_TEST_RUNTIME_BINARY")
+        if not writer or not binary or os.geteuid() != 0:
+            self.skipTest("requires built root sleep fixture")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "firecracker").touch()
+        (root / "paperplanes").symlink_to(Path(binary).resolve(strict=True))
+        self.enterContext(patch.multiple(ops, BIN=root, STATE=root, CONFIG=root, check_offline_archives=Mock(),
+                                         sleep_read_rate=Mock(return_value=100 << 20),
+                                         sandbox_path=Mock(return_value=root)))
+        subprocess.run([writer, "--ignored", "--exact", "firecracker::sleep::cutover::tests::executor_fixture"],
+                       env=dict(os.environ, PP_SLEEP_FIXTURE_DIR=str(root), PP_SLEEP_FIXTURE_ID=str(uuid4()),
+                                PP_SLEEP_FIXTURE_FIRECRACKER=str(root / "firecracker")), check=True, capture_output=True)
+        # As in an upgrade: everything is read once, then only the facts are compared.
+        evidence = ops.check_sleep_cohort(verify_data=True)
+        work = root / "work" / OPERATION
+        ops.save(ops.retained_hold_path(), {"operation": OPERATION, "sleepers": evidence})
+        ops.check_held_storage(work, None)
+        memory = root / "jails/firecracker" / next(iter(evidence)) / "root/sleep-memory"
+        before = memory.stat()
+        with memory.open("r+b") as handle:
+            first = handle.read(1)
+            handle.seek(0)
+            handle.write(bytes([first[0] ^ 1]))
+        # Even with the old times put back.
+        os.utime(memory, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual((memory.stat().st_size, memory.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "checkpoint or lease evidence changed"):
+            ops.check_held_storage(work, None)
+        with self.assertRaises(ValueError):
+            ops.check_sleep_cohort(verify_data=True)
+
     def test_clear_damage_table_with_real_reader(self):
         writer = os.environ.get("PP_TEST_SLEEP_WRITER")
         binary = os.environ.get("PP_TEST_RUNTIME_BINARY")
@@ -120,7 +153,8 @@ class HostOperationsTest(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, stdout=value + "\n")
                     return subprocess.run(args, check=True, **kwargs)
 
-                with (patch.multiple(ops, BIN=root, ASSETS=root, STATE=root, CONFIG=root, run=run),
+                with (patch.multiple(ops, BIN=root, ASSETS=root, STATE=root, CONFIG=root, run=run,
+                                     sleep_read_rate=Mock(return_value=100 << 20)),
                       patch.object(ops, "sandbox_path", return_value=root),
                       patch.object(ops, "check_offline_archives") as verify_catalog):
                     env = dict(os.environ, PP_SLEEP_FIXTURE_DIR=str(root),
@@ -396,6 +430,8 @@ class CutoverTest(unittest.TestCase):
         self.healthy = Mock()
         self.real_migration = ops.test_migration
         self.real_hold_probe = ops.supports_retained_hold
+        self.real_read_rate = ops.sleep_read_rate.__wrapped__
+        self.real_cohort = ops.check_sleep_cohort
         self.migration = Mock(side_effect=self.migrate)
         self.cordon = Mock(side_effect=self.set_drain)
         self.host_config = directory / "hosted.json"
@@ -403,10 +439,12 @@ class CutoverTest(unittest.TestCase):
         self.enterContext(patch.multiple(
             ops, STATE=self.state, CONFIG=directory, HOST_CONFIG=self.host_config, DATABASE=db_path, RUNTIME=directory, BIN=directory, ASSETS=directory,
             SYSTEMD=directory, SPOT=directory / "spot", SPOT_LOCK=directory / "spot.lock",
+            SERVICE_LIMIT=directory / "run/host-ops.service.d/sleepers.conf",
             sandbox_path=Mock(return_value=self.sandboxes),
             check_pins=Mock(return_value=set()), stage=self.stage, supports_retained_hold=Mock(return_value=True),
             enrollment_state=Mock(return_value={"identity": {}}), version=Mock(return_value="1.0.0"),
             node_call=Mock(return_value=EMPTY_NODE), probe_pilot=Mock(return_value=True),
+            sleep_read_rate=Mock(return_value=125 * (1 << 20) // 4),
             run=self.systemctl, wait_healthy=self.healthy, test_migration=self.migration, cordon=self.cordon,
         ))
         self.enterContext(patch.object(ops.shutil, "chown"))
@@ -1340,9 +1378,10 @@ class CutoverTest(unittest.TestCase):
     def test_tick_budget_accounts_for_elapsed_work(self):
         now = time.monotonic()
         pair = {"fixture": {"sandbox_id": "fixture", "verify_bytes": (7 << 30) - (64 << 20)}}
-        ops.check_sleep_budget(pair, now - 1, passes=4)
+        ops.check_sleep_budget(pair, now - 1160, reading=True)
         with self.assertRaisesRegex(ops.SleepCutoverBlocked, "no longer fit"):
-            ops.check_sleep_budget(pair, now - 45, passes=4)
+            ops.check_sleep_budget(pair, now - 1180, reading=True)
+        ops.check_sleep_budget(pair, now - 1180, reading=False)
 
     def test_elapsed_backup_budget_refuses_cutover_before_stopping_services(self):
         _, _, proof = self.seed_sleeping_sandbox()
@@ -1350,14 +1389,14 @@ class CutoverTest(unittest.TestCase):
         tick = 0
         def backup(*_):
             nonlocal tick
-            tick = 800
+            tick = 1180 + ops.sleep_check_timeout(proof)
         with (patch.object(ops.time, "monotonic", side_effect=lambda: tick),
               patch.object(ops, "backup", side_effect=backup)):
             self.execute()
         self.assertEqual(self.phase(), "failed")
         self.assertFalse(ops.already_draining())
         self.assertIn("no longer fit", json.loads(self.result.read_text())["reason"])
-        self.systemctl.assert_not_called()
+        self.assertEqual([item.args for item in self.systemctl.call_args_list], [("systemctl", "daemon-reload")])
 
     def test_slow_staging_gives_checkpoint_verification_a_fresh_tick(self):
         _, _, proof = self.seed_sleeping_sandbox()
@@ -1368,7 +1407,7 @@ class CutoverTest(unittest.TestCase):
         def slow_stage(work, releases):
             nonlocal tick
             self.stage(work, releases)
-            tick += 100
+            tick += 1180
 
         with (patch.object(ops.time, "monotonic", side_effect=lambda: tick),
               patch.object(ops, "stage", side_effect=slow_stage) as stage):
@@ -1391,7 +1430,7 @@ class CutoverTest(unittest.TestCase):
         def read_inventory():
             nonlocal tick
             result = read()
-            tick = 33
+            tick = 1180
             return result
 
         with (patch.object(ops.time, "monotonic", side_effect=lambda: tick),
@@ -1411,24 +1450,80 @@ class CutoverTest(unittest.TestCase):
         base = {"dev": 1, "inode": 5, "size": 512 << 20}
         evidence = {"files": [[{}]] * 7 + [[base]]}
         sleepers = {id: {"verify_bytes": 1 << 30, "evidence": evidence} for id in ("a", "b")}
-        self.assertEqual(ops.sleep_read_seconds(sleepers), 48)
+        self.assertEqual(ops.sleep_read_seconds(sleepers), 50)  # 1,536 MiB at a quarter of 125 MiB/s
 
     def test_too_much_saved_memory_says_how_much_and_what_to_do(self):
         files = [[{}]] * 7 + [[{"dev": 1, "inode": 5, "size": 4 << 30}]]
-        sleepers = {id: {"verify_bytes": (5 << 30) + 43008, "evidence": {"files": files}} for id in "abc"}
+        sleepers = {id: {"verify_bytes": (5 << 30) + 43008, "evidence": {"files": files}} for id in range(160)}
         sleepers["after-reboot"] = {"verify_bytes": 0, "evidence": {"files": files[:4]}}
         with self.assertRaises(ops.SleepCutoverBlocked) as refused:
-            ops.check_sleep_budget(sleepers, time.monotonic(), passes=4)
+            ops.check_sleep_budget(sleepers, time.monotonic(), reading=True)
         self.assertEqual(str(refused.exception), (
-            "Too much saved data to check during an upgrade: 7.1 GiB, the limit is 7.0 GiB. "
-            "Sleeping sandboxes with saved memory: 3 (3.1 GiB). Their images: 4.0 GiB. "
+            "Too much saved data to check during an upgrade: 164.1 GiB, the limit is 163.0 GiB. "
+            "Sleeping sandboxes with saved memory: 160 (160.1 GiB). Their images: 4.0 GiB. "
             "Delete some of these sandboxes, or wake them and let them finish. Then start the upgrade again."))
-        del sleepers["c"]
-        ops.check_sleep_budget(sleepers, time.monotonic(), passes=4)
+        del sleepers[0], sleepers[1]
+        ops.check_sleep_budget(sleepers, time.monotonic(), reading=True)
+
+    def test_the_service_gets_the_time_to_read_what_is_saved_and_the_next_run_starts_without_it(self):
+        sleepers = {"fixture": {"sandbox_id": "fixture", "verify_bytes": 100 << 30}}
+        ops.check_sleep_budget(sleepers, time.monotonic() - 100, reading=True)
+        read = ops.sleep_check_timeout(sleepers)
+        self.assertGreater(read, 50 * 60)
+        # systemd counts from the start of the service, so the time that has passed changes nothing.
+        self.assertEqual(ops.SERVICE_LIMIT.read_text(), f"[Service]\nTimeoutStartSec={30 * 60 + read}s\n")
+        self.systemctl.assert_called_once_with("systemctl", "daemon-reload")
+        ops.check_sleep_budget(sleepers, time.monotonic() - 100 - read, reading=False)
+        self.systemctl.assert_called_once()
+        ops.poll_inbox()
+        self.assertFalse(ops.SERVICE_LIMIT.exists())
+        self.assertEqual(self.systemctl.call_count, 2)
+        ops.poll_inbox()
+        self.assertEqual(self.systemctl.call_count, 2)
+
+    def test_comparing_facts_has_its_own_short_limit(self):
+        sleepers = {"fixture": {"sandbox_id": "fixture", "verify_bytes": 100 << 30}}
+        self.systemctl.return_value = Mock(stdout="{}")
+        for verify_data, expected in ((False, 60), (True, ops.sleep_check_timeout(sleepers))):
+            with self.subTest(verify_data=verify_data):
+                self.real_cohort(verify_data=verify_data, sleepers=sleepers)
+                self.assertEqual(self.systemctl.call_args.kwargs["timeout"], expected)
+
+    def test_the_read_is_planned_with_a_quarter_of_the_nodes_limit_up_to_a_fixed_rate(self):
+        for setting, expected in (("1000", 100), ("200", 50), ("125", 31.25), (None, 31.25)):
+            env = {} if setting is None else {"PP_NODE_DISK_READ_MIB_PER_SEC": setting}
+            node = subprocess.Popen(["/bin/sleep", "60"], env=env)
+            self.addCleanup(node.wait)
+            self.addCleanup(node.kill)
+            with self.subTest(setting=setting), patch.object(ops, "run", return_value=Mock(stdout=f"{node.pid}\n")):
+                # Until the exec, a new process shows the environment of this one.
+                while Path(f"/proc/{node.pid}/comm").read_text() != "sleep\n":
+                    time.sleep(0.01)
+                self.assertEqual(self.real_read_rate(), expected * (1 << 20))
+
+    def test_saved_data_is_read_once_by_the_new_program_before_anything_stops(self):
+        _, _, proof = self.seed_sleeping_sandbox()
+        reads = []
+
+        def verify(*, verify_data, binary=None, **_):
+            if verify_data:
+                reads.append((binary, self.runtime.read_bytes(), list(self.systemctl.call_args_list)))
+                self.assertTrue(ops.SERVICE_LIMIT.exists())
+            return proof
+
+        ops.check_sleep_cohort.side_effect = verify
+        self.execute()
+        self.assertEqual(self.phase(), "succeeded")
+        self.assertEqual(len(reads), 1)
+        binary, installed, commands = reads[0]
+        self.assertEqual(binary, self.state / "work" / OPERATION / "paperplanes")
+        self.assertEqual(installed, OLD)
+        self.assertFalse([call for call in commands if "stop" in call.args])
 
     def test_sleep_verification_does_not_exceed_the_service_budget(self):
         _, _, proof = self.seed_sleeping_sandbox()
-        next(iter(proof.values()))["verify_bytes"] = 16 << 30
+        next(iter(proof.values()))["verify_bytes"] = 40 << 30
+        self.enterContext(patch.object(ops, "MAX_SLEEP_READ", 20 * 60))
         self.execute()
         self.assertEqual(self.phase(), "failed")
         self.assertIn("Too much saved data", json.loads(self.result.read_text())["reason"])
@@ -1449,7 +1544,7 @@ class CutoverTest(unittest.TestCase):
         self.execute()
         self.assertEqual(self.phase(), "draining")
         self.assertIn("installed sleep inventory changed", json.loads(self.result.read_text())["reason"])
-        self.systemctl.assert_not_called()
+        self.assertEqual([item.args for item in self.systemctl.call_args_list], [("systemctl", "daemon-reload")])
 
     def test_a_delete_finishing_during_verification_returns_to_the_drain(self):
         sandbox, _, proof = self.seed_sleeping_sandbox()
@@ -1465,7 +1560,7 @@ class CutoverTest(unittest.TestCase):
         self.execute()
         self.assertEqual(self.phase(), "draining")
         self.assertIn(str(sandbox), json.loads(self.result.read_text())["reason"])
-        self.systemctl.assert_not_called()
+        self.assertEqual([item.args for item in self.systemctl.call_args_list], [("systemctl", "daemon-reload")])
 
     def test_sleep_lease_renewal_while_reading_is_a_drain_blocker(self):
         sandbox, _, _ = self.seed_sleeping_sandbox()
@@ -1561,7 +1656,7 @@ class CutoverTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(ops.RetainedArchiveUncertain, "checkpoint or lease evidence changed"):
             ops.check_held_storage(work, None, rollback=True, isolated=isolated)
-        ops.check_sleep_cohort.assert_called_once_with(verify_data=True, sleepers=proof, rollback=True)
+        ops.check_sleep_cohort.assert_called_once_with(verify_data=False, sleepers=proof, rollback=True)
         self.assertEqual(ops.retained_hold_owner(), OPERATION)
 
     def test_checkpoint_that_expires_during_pilot_wait_prevents_commit(self):
