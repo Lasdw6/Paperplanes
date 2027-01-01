@@ -128,6 +128,7 @@ enum HostedFailureCode {
     Conflict,
     SleepUnavailable,
     LifecycleBusy,
+    BackupUnavailable,
     CreateQueueFull,
     CreateQueueTimeout,
     ServiceUnavailable,
@@ -144,6 +145,7 @@ impl HostedFailureCode {
             Self::Conflict => "conflict",
             Self::SleepUnavailable => "sleep_unavailable",
             Self::LifecycleBusy => "lifecycle_busy",
+            Self::BackupUnavailable => "backup_unavailable",
             Self::CreateQueueFull => "create_queue_full",
             Self::CreateQueueTimeout => "create_queue_timeout",
             Self::ServiceUnavailable => "service_unavailable",
@@ -193,6 +195,18 @@ fn sleep_failure(error: HttpError) -> HostedFailure {
         return HostedFailure::new(
             StatusCode::CONFLICT,
             HostedFailureCode::SleepUnavailable,
+            error.api_error().message,
+        );
+    }
+    error.into()
+}
+
+/// The sandbox still sleeps, and only the storage with its files did not answer.
+fn wake_failure(error: HttpError) -> HostedFailure {
+    if *error.code() == ErrorCode::BackupUnavailable {
+        return HostedFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            HostedFailureCode::BackupUnavailable,
             error.api_error().message,
         );
     }
@@ -294,6 +308,7 @@ fn hosted_error_codes_are_listed_in_the_schema() {
         HostedFailureCode::ImageNotInstalled,
         HostedFailureCode::Conflict,
         HostedFailureCode::LifecycleBusy,
+        HostedFailureCode::BackupUnavailable,
         HostedFailureCode::CreateQueueFull,
         HostedFailureCode::CreateQueueTimeout,
         HostedFailureCode::ServiceUnavailable,
@@ -884,7 +899,8 @@ async fn wake(
         state
             .app
             .mutate(move |runtime| runtime.wake_hosted(&request.target, request.allow_memory_loss))
-            .await?,
+            .await
+            .map_err(wake_failure)?,
     ))
 }
 

@@ -101,6 +101,8 @@ runtime indicates no optional capabilities.
 | `sandbox_sleep_storage` | The server has a backup bucket and can [wake sandboxes from it](state-backup.md#waking-from-the-bucket), also if it no longer moves any there. `power.in_storage` in the capacity report says how many of `asleep` are only there. If it is missing, the number is unknown. |
 
 With sleep off, a sleep order or sleep policy is refused with 409 `sleep_unavailable`.
+A wake order is refused with 503 `backup_unavailable` if the backup storage that has the
+files of the sandbox does not answer. The sandbox stays asleep, and a later order can work.
 
 ### Finished sandbox disks
 

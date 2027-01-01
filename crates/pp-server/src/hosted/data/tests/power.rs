@@ -420,6 +420,10 @@ async fn a_sandbox_that_cannot_come_back_is_not_a_full_queue() {
             assert_eq!(answer.body["code"], code);
             assert!(!answer.headers.contains_key("x-paperplanes-queue-reason"));
         }
+        // The Console asks here.
+        let order = json!({"target": client.target});
+        let answer = manage(&client.host, "wake", order).await;
+        assert_eq!((answer.0, &answer.1["code"]), (status, &json!(code)));
     }
     *client.fixture.control.not_back.lock().unwrap() = None;
     check_wake(&client.send("wake").await.unwrap(), 1, false, false);

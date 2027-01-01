@@ -1877,6 +1877,7 @@
             "capacity",
             "sleep_unavailable",
             "lifecycle_busy",
+            "backup_unavailable",
             "create_queue_full",
             "create_queue_timeout",
             "service_unavailable"
