@@ -93,6 +93,55 @@ test('public error codes match the OpenAPI and runtime schemas', () => {
   checkSchema('Error', fixture.quotaExceeded);
 });
 
+test('waits with the client deadline and keeps the idempotency key through polling', async t => {
+  const posts = [];
+  const control = await listen(t, async (req, res) => {
+    if (req.method === 'GET') {
+      assert.equal(req.url, createPath);
+      return json(res, 200, complete);
+    }
+    if (req.method === 'DELETE') {
+      assert.equal(req.url, createPath);
+      res.writeHead(204).end();
+      return;
+    }
+    assert.equal(req.url, '/v1/sandboxes?wait_for_capacity=3000');
+    assert.deepEqual(await jsonBody(req), { profile_id: 'agent' });
+    posts.push(req.headers['idempotency-key']);
+    if (posts.length === 1) return json(res, 202, pending, { Location: createPath, 'Retry-After': '1' });
+    return json(res, 201, sandbox, { ETag: '"1"' });
+  });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1',
+    apiKey: accountKey('wait-test'), timeoutMs: 3000 });
+  t.after(() => client.close());
+  await assert.rejects(client.prepareCreate({ profile_id: 'agent' }, { waitForCapacity: 0 }), RangeError);
+  const handle = await client.prepareCreate({ profile_id: 'agent' }, { waitForCapacity: true, idempotencyKey: 'wait-test' });
+  assert.equal((await client.resumeCreate(new CreateHandle(handle.snapshot()))).sandbox.id, id);
+  assert.deepEqual(posts, ['wait-test', 'wait-test']);
+  await client.cancelCapacityWait(pending.id);
+});
+
+test('capacity opt-in preserves a legacy API 503 when the API ignores the wait query', async t => {
+  const requests = [];
+  const control = await listen(t, async (req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    requests.push({ method: req.method, path: url.pathname, optedIn: url.searchParams.has('wait_for_capacity') });
+    assert.deepEqual(await jsonBody(req), { profile_id: 'agent' });
+    return json(res, 503, {
+      error: { code: 'capacity_exhausted', message: 'No capacity', request_id: fixture.revisionMismatch.error.request_id },
+    }, { 'Retry-After': '2' });
+  });
+  const client = new PaperplanesClient({ allowInsecureLoopback: true, baseUrl: control.url + '/v1',
+    apiKey: accountKey('legacy-capacity'), timeoutMs: 3000 });
+  t.after(() => client.close());
+  await assert.rejects(client.createSandbox({ profile_id: 'agent' }), { code: 'capacity_exhausted' });
+  await assert.rejects(client.createSandbox({ profile_id: 'agent' }, { waitForCapacity: true }), { code: 'capacity_exhausted' });
+  assert.deepEqual(requests, [
+    { method: 'POST', path: '/v1/sandboxes', optedIn: false },
+    { method: 'POST', path: '/v1/sandboxes', optedIn: true },
+  ]);
+});
+
 test('create retains its body and key after a lost reply and polls before replaying', async t => {
   const seen = new Set();
   const create = [];

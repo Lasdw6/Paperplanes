@@ -550,6 +550,17 @@
           },
           {
             "$ref": "#/components/parameters/CreateDpop"
+          },
+          {
+            "name": "wait_for_capacity",
+            "in": "query",
+            "description": "Wait for room when enabled for the setup. Use true for up to five minutes or pass a shorter duration in milliseconds.",
+            "schema": {
+              "oneOf": [
+                { "type": "string", "enum": ["true"] },
+                { "type": "integer", "minimum": 1, "maximum": 300000 }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -2447,6 +2458,16 @@
           "$ref": "#/components/parameters/OperationId"
         }
       ],
+      "delete": {
+        "operationId": "cancelCapacityWait",
+        "description": "Cancel a create that is still waiting for room. Authorize against its originating operation.",
+        "x-required-scopes": "originating_operation_scope",
+        "responses": {
+          "204": { "description": "The wait has been cancelled." },
+          "404": { "description": "No accessible capacity wait has this ID." },
+          "409": { "description": "The wait has expired or the operation already left the queue." }
+        }
+      },
       "get": {
         "operationId": "getOperation",
         "description": "Require the original operation authorization boundary, including principal and key lineage, and current scope. Pending and reconciling results supply Retry-After. Operation polling never delivers credentials.",
@@ -3435,6 +3456,7 @@
                   "not_found",
                   "idempotency_conflict",
                   "invalid_state",
+                  "operation_cancelled",
                   "sandbox_gone",
                   "revision_mismatch",
                   "rate_limited",

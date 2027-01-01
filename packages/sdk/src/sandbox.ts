@@ -19,6 +19,7 @@ export interface SandboxOptions extends Omit<PaperplanesClientOptions, 'apiKey'>
 export interface SandboxCreateOptions extends SandboxOptions, RequestOptions {
   profileId?: string;
   timeoutSeconds?: number;
+  waitForCapacity?: true | number;
   key?: DpopKey;
   operations?: readonly DataOperation[];
 }
@@ -159,14 +160,15 @@ function pinError(error: unknown): unknown {
 
 export const sandbox = {
   async create(options: SandboxCreateOptions = {}): Promise<ConnectedSandbox> {
-    const { profileId = process.env.PAPERPLANES_PROFILE, timeoutSeconds, operations: allowed = operations, key, signal } = options;
+    const { profileId = process.env.PAPERPLANES_PROFILE, timeoutSeconds, waitForCapacity,
+      operations: allowed = operations, key, signal } = options;
     if (!profileId) throw new TypeError('Set profileId or PAPERPLANES_PROFILE to an installed profile');
     const { client, deletion, pins } = credentials(options);
     try {
       if (!pins.length) throw new TypeError('Set PAPERPLANES_RUNTIME_ORIGIN or runtimeOrigins to your enrolled HTTPS origin');
       const result = await client.createSandbox({
         profile_id: profileId, timeout_seconds: timeoutSeconds, access: { operations: allowed },
-      }, { key, signal });
+      }, { key, signal, waitForCapacity });
       return new ConnectedSandbox(result.sandbox.id, result.runtime!, client, deletion);
     } catch (error) {
       await client.close();

@@ -352,3 +352,13 @@ against the runtime's local development driver and a loopback control API.
 Set `PP_CLI_LIVE=1` to exercise the CLI against a real Linux node and its guest
 assets. The harness accepts `PP_SDK_NODE_SOCKET`, `PP_SDK_NODE_TOKEN_FILE` and
 `PP_SDK_PROFILES_DIR` for an isolated local node.
+
+
+### Wait for room
+
+Pass `{ waitForCapacity: true }` as the second argument to `client.createSandbox`, or
+set `waitForCapacity` in `Sandbox.create` options. The setup must allow waiting.
+A number sets a shorter wait in milliseconds. The SDK polls the same operation
+and reuses the same idempotency key. To cancel an operation that is still
+waiting, call `client.cancelCapacityWait(operationId)`. If you stop polling or
+exit the process, the wait remains available for recovery until its deadline.
