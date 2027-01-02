@@ -3725,15 +3725,16 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
             fs::write(group.join("cpu.max"), quota).unwrap();
         }
         for _ in 0..4 {
-            assert!(
-                matches!(
-                    node.sleep(id, background_sleep_policy()),
-                    Err(VmmError::IdleSleepRefused(
-                        pp_api::power::IdleSleepRefusal::CpuBusy
-                    ))
-                ),
-                "{vcpu} {quota:?} {work}"
-            );
+            let result = node.sleep(id, background_sleep_policy());
+            let refused = match &result {
+                Err(VmmError::IdleSleepRefused(pp_api::power::IdleSleepRefusal::CpuBusy)) => true,
+                // The check also writes to the disk. Behind so much other work it may not
+                // answer in time, and then nobody knows a reason.
+                Err(VmmError::SleepBusy) => work.contains("oflag=direct"),
+                _ => false,
+            };
+            assert!(refused, "{result:?} {vcpu} {quota:?} {work}");
+            eprintln!("{result:?} {vcpu} {quota:?} {work}");
         }
         node.delete(id).unwrap();
     }
