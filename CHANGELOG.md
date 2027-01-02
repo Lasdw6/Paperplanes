@@ -7,6 +7,10 @@
   without it until then, and `warm_pools` says `preparing`. Before, the next create had to
   build it in its own time. If that took too long, every later create of this profile
   could fail until the node restarted.
+- A warm template that gives its room to a new sandbox or a wake is built again about a
+  second after there is room. Before, this counted as a failed build, so the next try came
+  after 5 seconds and then later and later, up to a minute. On a server that filled up
+  right after its start, more sandboxes than needed started without the template.
 
 ## v0.1.0-alpha.31
 
