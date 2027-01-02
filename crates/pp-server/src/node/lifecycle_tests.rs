@@ -4838,6 +4838,8 @@ async fn an_order_without_a_valid_signer_changes_nothing_unless_it_took_effect()
         let confirmed =
             runtime.confirm_placement(&target, crate::machine_boot_id().unwrap(), revoked);
         assert!(matches!(confirmed, Err(RuntimeError::Forbidden(_))));
+        // It only asked if the sandbox is still here.
+        assert_eq!(operations(), ["placement_given_up"]);
         let successor = hosted::Target {
             generation: target.generation + 1,
             host_id: "elsewhere".into(),
