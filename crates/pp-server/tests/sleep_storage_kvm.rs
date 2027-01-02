@@ -1158,8 +1158,8 @@ fn a_moved_sandbox_outlives_two_reboots_and_a_lost_answer() {
         let second = scope.spawn(|| host.order("place", &moved, &order));
         until("the start", Duration::from_secs(60), || {
             assert!(!second.is_finished(), "the order was refused");
-            let started = saved(&host)?["generation"] == moved["generation"];
-            started.then_some(())
+            let mut owners = host.vms().into_values();
+            owners.any(|owner| owner["sandbox"] == id).then_some(())
         });
         // The node goes on without it.
         signal(&host.server, "-STOP");
