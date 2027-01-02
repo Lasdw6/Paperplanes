@@ -2688,6 +2688,10 @@ pub(super) mod tests {
                 .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
+            // Nothing new was stored, but a restore still loads both blocks.
+            let found = service.lookup(repeat.id, None).unwrap();
+            assert_eq!(found.uploaded_bytes, Some(0));
+            assert_eq!(found.restore_bytes, Some(CHUNK + MIB));
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
             let encrypted = handle
                 .block_on(

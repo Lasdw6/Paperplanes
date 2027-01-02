@@ -480,8 +480,17 @@ impl Manifest {
             captured_at_ms: self.captured_at_ms,
             checked_at_ms: None,
             uploaded_bytes: Some(self.uploaded_bytes),
+            restore_bytes: Some(self.restore_bytes()),
             error: None,
         }
+    }
+
+    /// The length of all blocks. Only the last one of the disk can be shorter.
+    fn restore_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .map(|chunk| (self.disk.bytes - chunk.index * CHUNK).min(CHUNK))
+            .sum()
     }
 }
 
@@ -1278,6 +1287,7 @@ impl BackupService {
             captured_at_ms,
             checked_at_ms: None,
             uploaded_bytes: None,
+            restore_bytes: None,
             error: None,
         };
         if options.remember {

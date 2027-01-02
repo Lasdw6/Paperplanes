@@ -2116,6 +2116,15 @@ components:
         id:
           type: string
           format: uuid
+        restore_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            What a restore has to load. Unlike `uploaded_bytes`, it also counts data that an
+            earlier backup had already stored. Only a complete backup has it.
+          minimum: 0
         source:
           $ref: '#/components/schemas/Sandbox'
         status:

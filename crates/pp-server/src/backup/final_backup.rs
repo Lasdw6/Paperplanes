@@ -71,6 +71,7 @@ impl Lost {
             status: BackupStatus::Failed,
             error: Some(error),
             uploaded_bytes: None,
+            restore_bytes: None,
             ..backup.clone()
         };
         if backup.captured_at_ms == 0 {
@@ -292,6 +293,7 @@ impl BackupService {
         let mut summary = manifest.summary();
         summary.status = BackupStatus::Pending;
         summary.uploaded_bytes = None;
+        summary.restore_bytes = None;
         let room = match &disk {
             Captured::File(_) => vmm.has_free_disk(DEFAULT_SANDBOX_MIB),
             Captured::Away(_) => Ok(true),
@@ -438,6 +440,7 @@ impl BackupService {
             let mut summary = kept.manifest.summary();
             summary.status = BackupStatus::Pending;
             summary.uploaded_bytes = None;
+            summary.restore_bytes = None;
             self.jobs().push_back(summary);
             let waiting = Waiting::new(&kept, true);
             self.finals().waiting.insert(kept.manifest.id, waiting);

@@ -5,6 +5,8 @@
 - Moving a sandbox to another server now ends with `deadline_exceeded` if its data could
   not be loaded in the time that the order gives. Before, every repeated order started the
   same load again, and no final answer ever came.
+- A complete backup now says with `restore_bytes` how much data a restore has to load.
+  `uploaded_bytes` only counts what that backup added to the storage.
 
 ## v0.1.0-alpha.31
 
