@@ -273,6 +273,7 @@ pub(crate) enum NodeReply {
     },
     SleepBusy,
     SleepStorageBusy,
+    RoomBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
     // From a node that has not restarted since the update.
@@ -678,6 +679,7 @@ impl NodeClient {
             NodeReply::SleepTooSlow { mib } => Err(VmmError::SleepTooSlow { mib }),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
+            NodeReply::RoomBusy => Err(VmmError::RoomBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
             NodeReply::WakeMemoryLossRequired => Err(VmmError::WakeMemoryLossRequired),
             NodeReply::ColdWakeExhausted => Err(VmmError::DiskStartResting {
@@ -1372,6 +1374,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepTooSlow { mib }) => NodeReply::SleepTooSlow { mib },
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
+        Err(VmmError::RoomBusy) => NodeReply::RoomBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
         Err(VmmError::WakeMemoryLossRequired) => NodeReply::WakeMemoryLossRequired,
         Err(VmmError::DiskStartResting { left }) => NodeReply::DiskStartResting {
@@ -1818,7 +1821,7 @@ fn start_placement(
                 | backup::RestoreError::Backup(
                     BackupError::Busy | BackupError::Unavailable | BackupError::Capture
                 )
-                | backup::RestoreError::Driver(VmmError::HostCapacity { .. }))
+                | backup::RestoreError::Driver(VmmError::HostCapacity { .. } | VmmError::RoomBusy))
         ) && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;

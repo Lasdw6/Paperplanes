@@ -175,7 +175,7 @@ fn restore_state_snapshot() {}
         (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
         (status = 422, description = "The selected profile requires an image that is not installed on this server (image_not_installed)", body = ErrorEnvelope),
         (status = 429, description = "Sandbox create queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
-        (status = 503, description = "Runtime state storage is unavailable, the create worker wait expired, the server is still checking its sandbox image (lifecycle_busy), or that image is missing or damaged (image_unusable)", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired create wait or during the image check"))),
+        (status = 503, description = "Runtime state storage is unavailable, the create worker wait expired, the server is still checking its sandbox image or making room (lifecycle_busy), or that image is missing or damaged (image_unusable)", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired create wait or while the server is busy"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]
@@ -197,7 +197,7 @@ fn create_sandbox() {}
         (status = 409, description = "Idempotency conflict or capacity exceeded", body = ErrorEnvelope),
         (status = 422, description = "The selected profile requires an image that is not installed on this server (image_not_installed)", body = ErrorEnvelope),
         (status = 429, description = "Sandbox create queue is full", body = ErrorEnvelope, headers(("Retry-After" = u32, description = "Retry delay in seconds"))),
-        (status = 503, description = "Runtime state storage is unavailable, the create worker wait expired, the server is still checking its sandbox image (lifecycle_busy), or that image is missing or damaged (image_unusable)", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired create wait or during the image check"))),
+        (status = 503, description = "Runtime state storage is unavailable, the create worker wait expired, the server is still checking its sandbox image or making room (lifecycle_busy), or that image is missing or damaged (image_unusable)", body = ErrorEnvelope, headers(("Retry-After" = Option<u32>, description = "Retry delay in seconds after an expired create wait or while the server is busy"))),
         (status = 500, description = "Internal error", body = ErrorEnvelope)
     )
 )]

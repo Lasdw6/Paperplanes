@@ -1031,7 +1031,7 @@ async fn a_sandbox_that_does_not_sleep_here_is_not_copied() {
         request.parked_at_ms = sleep;
         let reply = server.ask(Request::CopySleep(Box::new(request))).await;
         assert!(
-            matches!(reply, Reply::SleepCopy(SleepCopied::NotNow)),
+            matches!(reply, Reply::SleepCopy(SleepCopied::NotNow(_))),
             "{reply:?}"
         );
     }

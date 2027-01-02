@@ -993,6 +993,7 @@ impl Firecracker {
             _ => cold_warm_profile.map(|(profile, admission)| (profile, Some(admission))),
         };
         let warm_profile = warm.map(|(profile, _)| profile.to_owned());
+        let refill = internal && warm_profile.is_some();
         let disk_to_reserve = match snapshot {
             Some(SnapshotFiles::PortableDisk(_, credit)) => requested_disk.saturating_sub(credit),
             _ => requested_disk,
@@ -1009,7 +1010,7 @@ impl Firecracker {
             check.check()?;
             if !internal {
                 check_spot_drain()?;
-            } else if warm_profile.is_some() {
+            } else if refill {
                 // A refill may have started before a claimant began reclaiming
                 // capacity. Check again while holding the reservation lock.
                 self.warm.check_refill_admission()?;
@@ -1027,7 +1028,11 @@ impl Firecracker {
             }
             let slot = self
                 .claim_slot(&machines, id, config, &memory, disk_to_reserve)
-                .inspect_err(|_| CreatePhase::record(id, "host_admit_wait", waited))?;
+                .inspect_err(|_| {
+                    if !refill {
+                        CreatePhase::record(id, "host_admit_wait", waited);
+                    }
+                })?;
             Ok((machines, slot, memory.swap_mib(policy, config), waited))
         };
         let (mut machines, (slot, network, prepared, numa_node), swap_mib, waited) =
@@ -1044,7 +1049,13 @@ impl Firecracker {
                     |check, _| claim(check),
                 )?
             } else {
-                claim(check)?
+                match claim(check) {
+                    Err(error) if refill => {
+                        admission.end_quietly();
+                        return Err(error);
+                    }
+                    claimed => claimed?,
+                }
             };
         let record = MachineRecord {
             id,

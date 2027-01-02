@@ -205,6 +205,7 @@ struct TestVmm {
     guest_disconnect: Option<Arc<GuestDisconnect>>,
     missing_browser_image: Option<Arc<AtomicBool>>,
     capacity_resource: Option<&'static str>,
+    room_busy: Arc<AtomicBool>,
     type_capacity: Option<hosted::Resources>,
     capacity_unavailable: Arc<AtomicBool>,
     launch_asset_unusable: Arc<AtomicBool>,
@@ -241,6 +242,7 @@ impl TestVmm {
             guest_disconnect: None,
             missing_browser_image: None,
             capacity_resource: None,
+            room_busy: Arc::default(),
             type_capacity: None,
             capacity_unavailable: Arc::default(),
             launch_asset_unusable: Arc::default(),
@@ -376,6 +378,9 @@ impl Vmm for TestVmm {
     }
 
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
+        if self.room_busy.load(Ordering::Acquire) {
+            return Err(VmmError::RoomBusy);
+        }
         if let Some(resource) = self.capacity_resource {
             return Err(VmmError::HostCapacity {
                 resource,
@@ -2004,6 +2009,112 @@ async fn host_capacity_resource_reaches_the_create_response() {
             "details": {"scope": "host", "limit": 118, "current": 118, "resource": "file descriptors"}
         }})
     );
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_got_its_room_too_late_can_be_sent_again() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.allow_hosted_leases = true;
+    let busy = Arc::clone(&fixture.room_busy);
+    busy.store(true, Ordering::Release);
+    let (address, node) = serve_fixture(fixture).await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = StartMode::Cold;
+    let state = spawn_blocking({
+        let profile = profile.clone();
+        move || {
+            crate::runtime_state(
+                Store::in_memory("room-busy").unwrap(),
+                &[profile],
+                Some(client(address)),
+                // One place, so a refused create that kept it would block the next one.
+                NonZeroU32::MIN,
+            )
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let create = || {
+        let request = Request::post("/v0/sandboxes")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "room")
+            .body(Body::from(format!(r#"{{"profile_id":"{}"}}"#, profile.id)))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    for _ in 0..2 {
+        let response = create().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "2");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"error": {
+                "code": "lifecycle_busy",
+                "message": "the server is still making room for the sandbox; try again shortly",
+            }})
+        );
+    }
+
+    let hosted = {
+        let state = state.clone();
+        let busy = Arc::clone(&busy);
+        let profile = profile.clone();
+        move || {
+            let runtime = &state.runtime;
+            let enrollment = idle_enrollment(&profile.id);
+            runtime.pin_hosted(&enrollment).unwrap();
+            let attempt = hosted::Attempt {
+                account_id: "acct".into(),
+                host_id: "host".into(),
+                operation_id: "op".into(),
+                attempt_key: "key".into(),
+            };
+            let create = || {
+                let request = hosted::Create {
+                    attempt: attempt.clone(),
+                    budget: idle_request_budget(),
+                    profile_id: profile.id.clone(),
+                    profile_revision: "1".into(),
+                    metadata: BTreeMap::new(),
+                    timeout_seconds: None,
+                    binding: None,
+                };
+                let deadline = Instant::now() + Duration::from_secs(10);
+                runtime.hosted_create(&enrollment, request, None, deadline)
+            };
+            for _ in 0..2 {
+                let error = crate::HttpError::from(create().unwrap_err()).api_error();
+                assert_eq!(error.code, pp_api::ErrorCode::LifecycleBusy);
+                // Neither a failed attempt nor a used place stays behind.
+                let store = runtime.read_store().unwrap();
+                assert!(matches!(
+                    store.hosted_attempt(&attempt).unwrap(),
+                    hosted::CreateOutcome::Unknown { .. }
+                ));
+                assert!(store.sandboxes().unwrap().is_empty());
+                assert!(store.pending_sandboxes().unwrap().is_empty());
+            }
+            busy.store(false, Ordering::Release);
+            let hosted::CreateOutcome::Ready { sandbox, .. } = create().unwrap() else {
+                panic!("the same attempt did not work once there was room");
+            };
+            runtime.delete(sandbox.target.sandbox_id).unwrap();
+        }
+    };
+    spawn_blocking(hosted).await.unwrap();
+    assert_eq!(create().await.unwrap().status(), StatusCode::CREATED);
     node.abort();
 }
 
