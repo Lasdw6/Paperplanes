@@ -108,7 +108,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
             process::CommandExt,
         },
     },
@@ -3806,15 +3806,14 @@ fn prepare_guest_image(assets: &Path, guest: &Guest) -> Result<PreparedImage, Vm
             "Firecracker image and kernel references must be local asset names".into(),
         ));
     }
-    let (image, rootfs) = resolve_asset(assets, &guest.image_ref, "ext4").map_err(|error| {
+    let image = resolve_asset(assets, &guest.image_ref, "ext4").map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             VmmError::ImageNotInstalled(guest.image_ref.clone())
         } else {
             launch_asset_error(error)
         }
     })?;
-    let (kernel, _) =
-        resolve_asset(assets, &guest.kernel_ref, "vmlinux").map_err(launch_asset_error)?;
+    let kernel = resolve_asset(assets, &guest.kernel_ref, "vmlinux").map_err(launch_asset_error)?;
     let sidecar = image.with_extension("pp-guest");
     let agent_protocol = match open_launch_file(&sidecar) {
         Ok(file) => {
@@ -3832,9 +3831,6 @@ fn prepare_guest_image(assets: &Path, guest: &Guest) -> Result<PreparedImage, Vm
                 && fs::symlink_metadata(&sidecar)
                     .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
         {
-            if is_bundled_rootfs(&rootfs).map_err(launch_asset_error)? {
-                return Err(launch_asset_error(error));
-            }
             0
         }
         Err(error) => return Err(launch_asset_error(error)),
@@ -3848,25 +3844,10 @@ fn prepare_guest_image(assets: &Path, guest: &Guest) -> Result<PreparedImage, Vm
     })
 }
 
-fn is_bundled_rootfs(file: &File) -> io::Result<bool> {
-    // The bundled ext4 image has the fixed UUID set by images/build-rootfs.sh.
-    // Custom images that have never used the guest protocol can omit the sidecar.
-    const BUNDLED_UUID: [u8; 16] = [
-        0x00, 0xd9, 0x9c, 0x6c, 0x80, 0xfe, 0x49, 0x4a, 0xaf, 0x21, 0x37, 0xb3, 0x9d, 0xbb, 0x68,
-        0x70,
-    ];
-    let mut superblock = [0; 0x78];
-    match file.read_exact_at(&mut superblock, 1024) {
-        Ok(()) => Ok(superblock[0x38..0x3a] == [0x53, 0xef] && superblock[0x68..] == BUNDLED_UUID),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<(PathBuf, File)> {
+fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<PathBuf> {
     let path = directory.join(format!("{name}.{extension}"));
-    let file = open_launch_file(&path)?;
-    Ok((path, file))
+    open_launch_file(&path)?;
+    Ok(path)
 }
 
 fn open_launch_file(path: &Path) -> io::Result<File> {
@@ -5018,7 +4999,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_image_requires_a_readable_protocol_sidecar() {
+    fn custom_image_can_omit_its_protocol_sidecar() {
         let assets = tempfile::tempdir().unwrap();
         let assets = assets.path();
         let guest = Guest {
@@ -5029,26 +5010,21 @@ mod tests {
         let image = assets.join("agent-rootfs.ext4");
         let sidecar = assets.join("agent-rootfs.pp-guest");
         fs::write(assets.join("linux-x86_64.vmlinux"), []).unwrap();
-        fs::write(&image, []).unwrap();
-        assert_eq!(
-            prepare_guest_image(assets, &guest).unwrap().agent_protocol,
-            0
-        );
-
-        // The ext4 UUID set by images/build-rootfs.sh.
-        let file = File::create(&image).unwrap();
-        file.write_all_at(&[0x53, 0xef], 1024 + 0x38).unwrap();
+        // A custom image derived from the bundled ext4 may retain its UUID.
         let uuid = include_str!("../../../images/build-rootfs.sh")
             .lines()
             .find_map(|line| line.strip_prefix("uuid="))
             .unwrap()
             .parse::<Uuid>()
             .unwrap();
-        file.write_all_at(uuid.as_bytes(), 1024 + 0x68).unwrap();
-        assert!(matches!(
-            prepare_guest_image(assets, &guest),
-            Err(VmmError::ImageUnusable)
-        ));
+        let mut bytes = [0; 1024 + 0x78];
+        bytes[1024 + 0x38..1024 + 0x3a].copy_from_slice(&[0x53, 0xef]);
+        bytes[1024 + 0x68..].copy_from_slice(uuid.as_bytes());
+        fs::write(&image, bytes).unwrap();
+        assert_eq!(
+            prepare_guest_image(assets, &guest).unwrap().agent_protocol,
+            0
+        );
         fs::write(&sidecar, b"broken").unwrap();
         assert!(matches!(
             prepare_guest_image(assets, &guest),

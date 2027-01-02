@@ -265,24 +265,25 @@ impl VerifiedBases {
         thread::Builder::new()
             .name("base-image-check".into())
             .spawn(move || {
-                let result = (|| {
-                    let verified = bases.verify_open(file, &name, CreateCheck::default(), rate)?;
-                    if BaseStamp::from(verified.metadata()?) != stamp
-                        || BaseStamp::from(open(&path, &name)?.metadata()?) != stamp
-                    {
-                        return Err(io::Error::other(
-                            "shared base image changed during verification",
-                        ));
-                    }
-                    Ok(())
-                })();
+                let result = bases.verify_open(file, &name, CreateCheck::default(), rate);
+                let matches_stamp = |file: &File| {
+                    file.metadata()
+                        .is_ok_and(|metadata| BaseStamp::from(metadata) == stamp)
+                };
+                let stale = result.as_ref().is_ok_and(|verified| {
+                    !matches_stamp(verified)
+                        || !open(&path, &name).is_ok_and(|current| matches_stamp(&current))
+                });
                 if let Err(error) = &result {
                     tracing::error!(digest = %name, %error, "could not verify the base image");
                 }
-                if let Ok(mut checks) = bases.0.checks.lock()
-                    && let Some(check) = checks.get_mut(&name)
-                {
-                    (check.running, check.failed) = (false, result.is_err());
+                if let Ok(mut checks) = bases.0.checks.lock() {
+                    if stale {
+                        // The verified bytes no longer describe the path. Retry on the next poll.
+                        checks.remove(&name);
+                    } else if let Some(check) = checks.get_mut(&name) {
+                        (check.running, check.failed) = (false, result.is_err());
+                    }
                 }
             })?;
         let started = Instant::now();
@@ -738,15 +739,52 @@ mod tests {
             fs::metadata(&old_image).unwrap().ino(),
             fs::metadata(&base).unwrap().ino()
         );
+    }
 
-        replace(original);
+    #[test]
+    fn an_image_renamed_during_verification_can_be_checked_again_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = b"valid base image";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let base = temp.path().join(base_name(&digest).unwrap());
+        let aside = temp.path().join("aside");
+        fs::write(&base, bytes).unwrap();
+        let bases = VerifiedBases::default();
+        let state = || {
+            bases.state_after(
+                &base,
+                &digest,
+                Duration::from_secs(10),
+                CHECK_AGAIN,
+                |path, _| File::open(path),
+            )
+        };
+        let wait = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while bases
+                .0
+                .checks
+                .lock()
+                .unwrap()
+                .get(&digest)
+                .is_some_and(|check| check.running)
+            {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
         let reading = bases.0.pinned.lock().unwrap();
-        assert_eq!(state(), ImageCheck::Checking);
-        fs::remove_file(&base).unwrap();
+        assert_eq!(state().unwrap(), ImageCheck::Checking);
+        fs::rename(&base, &aside).unwrap();
         drop(reading);
         wait();
-        assert!(bases.0.checks.lock().unwrap()[&digest].failed);
-        assert!(bases.state(&base, &digest, Duration::ZERO).is_err());
+        assert_eq!(state().unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        fs::rename(&aside, &base).unwrap();
+        assert_eq!(state().unwrap(), ImageCheck::Checking);
+        wait();
+        assert_eq!(state().unwrap(), ImageCheck::Ready);
     }
 
     #[test]
