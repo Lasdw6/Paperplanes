@@ -4639,10 +4639,10 @@ impl Firecracker {
             match probe.observe() {
                 Ok(true) => {}
                 Ok(false) => {
-                    tracing::warn!(name: "wake_network_no_reply", sandbox = %vm.record.id, "wake network probe did not receive a reply");
+                    tracing::warn!(name: "wake_network_no_reply", instance = %vm.record.id, "wake network probe did not receive a reply");
                 }
                 Err(error) => {
-                    tracing::warn!(sandbox = %vm.record.id, %error, "wake network probe could not observe a reply");
+                    tracing::warn!(instance = %vm.record.id, %error, "wake network probe could not observe a reply");
                 }
             }
         }

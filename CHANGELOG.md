@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- With `PP_BACKUP_SLEEP_COPIES`, sleeping sandboxes that started from the warm template
+  were never copied to the backup storage, and that is how most sandboxes start. With
+  `PP_BACKUP_SLEEP_RELEASE` they also kept their disk and memory on the server. They are
+  copied now, also the ones that are asleep already.
+
+- When a sleeping sandbox cannot be copied for 15 minutes, the log now has one warning with
+  the reason. Backup health counts these sandboxes in `sleepers_not_copied`.
+
+- A server without room for more warm VMs wrote a log line four times a second. Now it
+  says so once.
+
 - After a save ran out of time, large sandboxes waited 15 minutes for their next
   try, even when the disk was fast again. With `PP_NODE_SLEEP_COPY_MEMORY`, other
   large saves were then copies, and those did not count as proof. Now they do.

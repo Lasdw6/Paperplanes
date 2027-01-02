@@ -50,6 +50,7 @@ struct ProfileSlot {
     #[cfg(test)]
     before_refill_publish: TestHook,
 }
+const REFILL: &str = "warm refill";
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
@@ -62,6 +63,8 @@ const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
 struct WarmRetry {
     next: Instant,
     failures: u32,
+    /// Said once, until there is room again.
+    no_room: bool,
 }
 
 impl WarmRetry {
@@ -69,7 +72,13 @@ impl WarmRetry {
         Self {
             next: now,
             failures: 0,
+            no_room: false,
         }
+    }
+
+    /// Whether that is news.
+    fn found_no_room(&mut self) -> bool {
+        !std::mem::replace(&mut self.no_room, true)
     }
 
     fn failed(&mut self, now: Instant, random: u64) {
@@ -671,7 +680,7 @@ impl WarmStarts {
     pub(super) fn check_refill_admission(&self) -> Result<(), VmmError> {
         if self.demand.load(Ordering::Acquire) != 0 {
             return Err(VmmError::HostCapacity {
-                resource: "warm refill",
+                resource: REFILL,
                 limit: 0,
                 current: 0,
             });
@@ -1096,6 +1105,11 @@ impl WarmStarts {
                             match &result {
                                 Err(_) => retry.failed(Instant::now(), Uuid::new_v4().as_u128() as u64),
                                 Ok(Refill::Added | Refill::Satisfied) => *retry = WarmRetry::new(Instant::now()),
+                                Ok(Refill::NoRoom(error)) => {
+                                    if retry.found_no_room() {
+                                        tracing::info!(profile = %pool.id, %error, "no room for more warm VMs");
+                                    }
+                                }
                                 Ok(Refill::Deferred) => {}
                             }
                             filled |= vmm.warm.record_refill(&pool.id, result);
@@ -1254,7 +1268,7 @@ impl WarmStarts {
                 }
                 false
             }
-            Ok(Refill::Deferred) => false,
+            Ok(Refill::Deferred | Refill::NoRoom(_)) => false,
             Err(error) => {
                 self.record_health(profile, Err(RecoveryErrorClass::WarmRefill));
                 tracing::warn!(%profile, %error, "warm pool refill failed");
@@ -1609,6 +1623,7 @@ enum Refill {
     Added,
     Satisfied,
     Deferred,
+    NoRoom(VmmError),
 }
 
 fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result<Refill, VmmError> {
@@ -1679,7 +1694,11 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
     let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
     let machine = match restored {
         Ok(machine) => machine,
-        Err(VmmError::HostCapacity { .. }) => return Ok(Refill::Deferred),
+        // Only for as long as a create or a wake takes the room.
+        Err(VmmError::HostCapacity {
+            resource: REFILL, ..
+        }) => return Ok(Refill::Deferred),
+        Err(error @ VmmError::HostCapacity { .. }) => return Ok(Refill::NoRoom(error)),
         Err(error) => return Err(error),
     };
     if !vmm.warm.stopping.load(Ordering::Acquire)
@@ -2114,6 +2133,16 @@ mod tests {
         retry = WarmRetry::new(now);
         retry.failed(now, 0);
         assert_eq!(retry.next - now, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_full_server_is_news_only_once() {
+        let mut retry = WarmRetry::new(Instant::now());
+        assert!(retry.found_no_room());
+        assert!(!retry.found_no_room());
+        // There was room in between.
+        retry = WarmRetry::new(Instant::now());
+        assert!(retry.found_no_room());
     }
 
     #[test]

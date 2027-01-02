@@ -26,6 +26,7 @@ pub struct CreatePhase {
     sandbox: Uuid,
     phase: &'static str,
     start: Instant,
+    quiet: bool,
     _span: tracing::span::EnteredSpan,
 }
 
@@ -36,8 +37,14 @@ impl CreatePhase {
             sandbox,
             phase,
             start: Instant::now(),
+            quiet: false,
             _span: span.entered(),
         }
+    }
+
+    /// Ends the phase of background work that is tried again all the time.
+    pub fn end_quietly(mut self) {
+        self.quiet = true;
     }
 
     pub fn record(sandbox: Uuid, phase: &'static str, elapsed: Duration) {
@@ -66,7 +73,12 @@ impl CreatePhase {
 
 impl Drop for CreatePhase {
     fn drop(&mut self) {
-        Self::record(self.sandbox, self.phase, self.start.elapsed());
+        let elapsed = self.start.elapsed();
+        if self.quiet {
+            Self::record_debug(self.sandbox, self.phase, elapsed);
+        } else {
+            Self::record(self.sandbox, self.phase, elapsed);
+        }
     }
 }
 

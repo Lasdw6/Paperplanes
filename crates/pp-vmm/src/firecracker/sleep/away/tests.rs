@@ -38,7 +38,7 @@ fn hosted(format: u32) -> Sleeper {
     });
     sleeper.save();
     let record = serde_json::json!({
-        "sandbox_id": sleeper.vm.record.id, "disk_mib": DISK_MIB, "lease": first,
+        "sandbox_id": sleeper.id, "disk_mib": DISK_MIB, "lease": first,
     });
     write_json(&sleeper.vm.directory.join("retain.json"), &record).unwrap();
     fs::write(disk(&sleeper), LOCAL).unwrap();
@@ -92,7 +92,7 @@ fn away(sleeper: &Sleeper) -> SleepAway {
 /// The storage has the only copy, and nothing here is right any more.
 fn sent_away(format: u32) -> Sleeper {
     let sleeper = hosted(format);
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     let away = away(&sleeper);
     sleeper.node.leave(id, PARKED, &away).unwrap();
     sleeper.node.confirm_left(id, away.copy).unwrap();
@@ -106,10 +106,7 @@ fn sent_away(format: u32) -> Sleeper {
 fn removed(format: u32) -> Sleeper {
     let sleeper = sent_away(format);
     let copy = journal(&sleeper).away.unwrap().copy;
-    sleeper
-        .node
-        .remove_left(sleeper.vm.record.id, copy)
-        .unwrap();
+    sleeper.node.remove_left(sleeper.id, copy).unwrap();
     assert_removed(&sleeper);
     sleeper
 }
@@ -126,7 +123,7 @@ fn journal(sleeper: &Sleeper) -> Journal {
 }
 
 fn open(sleeper: &Sleeper) -> Result<Box<dyn SleepReturn>, VmmError> {
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     sleeper.node.open_return(id).map(Option::unwrap)
 }
 
@@ -185,7 +182,7 @@ fn assert_still_away(sleeper: &Sleeper) {
 #[test]
 fn files_of_a_sleep_that_left_never_start_a_vm() {
     let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
-    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    let (node, id) = (&sleeper.node, sleeper.id);
     assert!(node.open_return(id).unwrap().is_none());
     let away = away(&sleeper);
     node.leave(id, PARKED, &away).unwrap();
@@ -216,7 +213,7 @@ fn files_of_a_sleep_that_left_never_start_a_vm() {
 #[test]
 fn a_sleep_that_did_not_leave_goes_on_here() {
     let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
-    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    let (node, id) = (&sleeper.node, sleeper.id);
     let away = away(&sleeper);
     // This server claimed it back before it was sure.
     node.leave(id, PARKED, &away).unwrap();
@@ -234,7 +231,7 @@ fn a_sleep_that_did_not_leave_goes_on_here() {
 #[test]
 fn only_a_current_hosted_sleep_can_leave() {
     let mut sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     let away = away(&sleeper);
     let refused = |sleeper: &Sleeper, parked_at_ms| {
         assert!(sleeper.node.leave(id, parked_at_ms, &away).is_err());
@@ -362,7 +359,7 @@ fn a_delete_or_an_expiry_ends_the_download_and_nothing_is_installed() {
 #[test]
 fn a_lease_renewed_during_the_download_counts() {
     let sleeper = sent_away(SLEEP_CHECKPOINT_FORMAT);
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     let arriving = open(&sleeper).unwrap();
     download(&*arriving);
     assert!(sleeper.node.persist_lease(id, lease(2, 1200)).unwrap());
@@ -426,8 +423,8 @@ fn an_abandoned_download_leaves_nothing_behind() {
     assert_still_away(&sleeper);
 
     // After a crash, the next start removes them.
-    let id = sleeper.vm.record.id;
-    let directory = sleeper.node.instances().join(id.to_string());
+    let vm = sleeper.vm.record.id;
+    let directory = sleeper.node.instances().join(vm.to_string());
     fs::create_dir_all(&directory).unwrap();
     for name in [ARRIVING_DISK, ARRIVING_MEMORY, ARRIVING_STATE] {
         fs::write(directory.join(name), b"part").unwrap();
@@ -476,7 +473,7 @@ fn useless_memory_is_gone_before_the_sandbox_counts_as_back() {
 fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
     let case = "a_crash_before_the_last_step_leaves_the_sandbox_away";
     let sleeper = crashed(case, "arrived_files", Some(STATE));
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     // The files are complete, but that is not written down.
     assert!(fs::read(disk(&sleeper)).unwrap().starts_with(STORED));
     assert_eq!(journal(&sleeper).away.unwrap().stage, AwayStage::Away);
@@ -494,7 +491,7 @@ fn a_crash_before_the_last_step_leaves_the_sandbox_away() {
 #[test]
 fn files_go_only_after_the_sandbox_has_left() {
     let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
-    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    let (node, id) = (&sleeper.node, sleeper.id);
     let before = room(&sleeper.vm);
     assert!(before.0 == DISK_MIB && before.1 > 0);
     let kept = |copy| {
@@ -570,7 +567,7 @@ fn a_restarted_server_counts_no_room_for_files_that_are_gone() {
         } else {
             sent_away(SLEEP_CHECKPOINT_FORMAT)
         };
-        let id = sleeper.vm.record.id;
+        let id = sleeper.id;
         let directory = sleeper.node.instances().join(id.to_string());
         fs::create_dir_all(&directory).unwrap();
         let sleepers = vec![(sleeper.vm.record.clone(), journal(&sleeper))];
@@ -590,7 +587,7 @@ fn a_deleted_sandbox_without_files_keeps_no_room() {
         } else {
             sent_away(SLEEP_CHECKPOINT_FORMAT)
         };
-        let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+        let (node, id) = (&sleeper.node, sleeper.id);
         let away = node.away(id).unwrap();
         let before = node.retained_disk_mib.load(Ordering::Acquire);
         node.retire_retained(id).unwrap();
@@ -625,7 +622,7 @@ fn a_crash_while_files_are_removed_loses_no_room_and_no_sandbox() {
     if std::env::var_os("PP_SLEEP_TEST_FAULT").is_some() {
         let sleeper = sent_away(SLEEP_CHECKPOINT_FORMAT);
         let copy = journal(&sleeper).away.unwrap().copy;
-        let _ = sleeper.node.remove_left(sleeper.vm.record.id, copy);
+        let _ = sleeper.node.remove_left(sleeper.id, copy);
         panic!("fault was not reached");
     }
     for remove_first in [false, true] {
@@ -638,7 +635,7 @@ fn a_crash_while_files_are_removed_loses_no_room_and_no_sandbox() {
             .unwrap();
         assert_eq!(status.code(), Some(72));
         let sleeper = Sleeper::reopen(directory);
-        let id = sleeper.vm.record.id;
+        let id = sleeper.id;
         // The files are gone, but that is not written down, so their room is still counted.
         assert_eq!(local_files(&sleeper), 0);
         let away = journal(&sleeper).away.unwrap();
@@ -661,7 +658,7 @@ fn a_crash_while_files_are_removed_loses_no_room_and_no_sandbox() {
 #[test]
 fn the_inventory_says_where_the_files_are() {
     let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
-    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    let (node, id) = (&sleeper.node, sleeper.id);
     sleeper.vm.set_sleep_state(Some(SleepState::Asleep));
     let stage = || {
         let inventory = node.power_inventory().unwrap();
@@ -689,7 +686,7 @@ fn the_inventory_says_where_the_files_are() {
 fn the_disk_can_be_read_without_a_readable_journal() {
     for ended in [false, true] {
         let sleeper = hosted(SLEEP_CHECKPOINT_FORMAT);
-        let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+        let (node, id) = (&sleeper.node, sleeper.id);
         let bytes = u64::from(sleeper.vm.record.config.resources.disk_mb.get()) * MIB;
         let file = File::options().write(true).open(disk(&sleeper)).unwrap();
         file.set_len(bytes).unwrap();
@@ -749,7 +746,7 @@ fn a_spare_gives_its_room_to_a_sandbox_that_comes_back() {
 #[test]
 fn a_delete_during_a_download_removes_what_arrived() {
     let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
-    let (node, id) = (&sleeper.node, sleeper.vm.record.id);
+    let (node, id) = (&sleeper.node, sleeper.id);
     let arriving = open(&sleeper).unwrap();
     download(&*arriving);
     assert_eq!(arriving_files(&sleeper), 2);
@@ -766,7 +763,7 @@ fn a_delete_during_a_download_removes_what_arrived() {
 #[test]
 fn a_replaced_journal_does_not_end_a_sleep_whose_disk_is_only_in_the_storage() {
     let sleeper = removed(SLEEP_CHECKPOINT_FORMAT);
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     let ended = || sleeper.node.notes_of_ended_sleeps().unwrap();
     assert!(ended().is_empty());
     // As after a reboot that found the journal damaged.

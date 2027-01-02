@@ -493,3 +493,44 @@ fn refill_leaves_reclaimed_capacity_to_the_template() {
     vmm.shutdown_warm_pool().unwrap();
     vmm.delete(customer).unwrap();
 }
+
+/// The pool asks again four times a second for as long as the server is full.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_refill_without_room_leaves_no_line_in_the_log() {
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for Lines {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() <= tracing::Level::INFO {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(3);
+    let (mut profile, _) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 8_u32.try_into().unwrap();
+    let pool = pool_for(&vmm, &profile, 8);
+    let lines = Lines::default();
+    let subscriber = tracing_subscriber::registry().with(lines.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        while let Refill::Added = refill_one(&vmm, &pool, false).unwrap() {}
+        let added = idle(&vmm).len();
+        assert!(added > 0 && lines.0.load(Ordering::Relaxed) > 0);
+        lines.0.store(0, Ordering::Relaxed);
+        let refill = refill_one(&vmm, &pool, false).unwrap();
+        assert!(matches!(refill, Refill::NoRoom(_)));
+        assert_eq!(lines.0.load(Ordering::Relaxed), 0);
+        // As soon as there is room, the next try takes it.
+        let spare = *idle(&vmm).iter().next().unwrap();
+        vmm.delete(spare).unwrap();
+        let refill = refill_one(&vmm, &pool, false).unwrap();
+        assert!(matches!(refill, Refill::Added));
+        assert_eq!(idle(&vmm).len(), added);
+    });
+    vmm.shutdown_warm_pool().unwrap();
+}
