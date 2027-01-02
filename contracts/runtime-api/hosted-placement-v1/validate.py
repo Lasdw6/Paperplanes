@@ -103,6 +103,7 @@ failure = {
     "released_at": "2026-12-28T16:00:00Z",
 }
 for reason, message in (
+    ("order_withdrawn", "The order was withdrawn."),
     ("image_unusable", "The server cannot use this sandbox image."),
     (f"newer_snapshot:{snapshot}", "A newer backup is available."),
     (f"unreadable_snapshot:{snapshot}", "The selected backup could not be read."),

@@ -659,7 +659,7 @@ impl Runtime {
             Ok(_) => {
                 return Err(VmmError::Driver("unexpected placement settlement".into()).into());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
         let mut store = self.store()?;
         if store.placement_fenced(&target)? {

@@ -342,6 +342,7 @@ fn failure_details(saved: &str) -> (&str, &'static str) {
         "interrupted_create" | "placement_interrupted" | "deleted_during_placement" => {
             return ("interrupted_create", "The sandbox start was interrupted.");
         }
+        "order_withdrawn" => "The order was withdrawn.",
         "image_unusable" => "The server cannot use this sandbox image.",
         "backups_disabled" => "State backups are disabled on this server.",
         "backup_busy" => "The backup service is busy.",
@@ -397,6 +398,7 @@ fn create_answers_only_have_reasons_that_the_schema_lists() {
         "interrupted_create",
         "deleted_during_placement",
         "placement_interrupted",
+        "order_withdrawn",
         "a_later_reason",
         "image_unusable",
         "backups_disabled",

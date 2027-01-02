@@ -637,6 +637,7 @@
                 "interrupted_create",
                 "policy_denied",
                 "deadline_exceeded",
+                "order_withdrawn",
                 "image_unusable",
                 "backups_disabled",
                 "backup_busy",
