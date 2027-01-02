@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- After a save ran out of time, large sandboxes waited 15 minutes for their next
+  try, even when the disk was fast again. With `PP_NODE_SLEEP_COPY_MEMORY`, other
+  large saves were then copies, and those did not count as proof. Now they do.
+
 - A new sandbox no longer waits for a template that the server prepares in the
   background, for example right after a reboot. If that template has the last free room,
   the server stops preparing it, starts the sandbox and prepares the template later.
