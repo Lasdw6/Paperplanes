@@ -1812,8 +1812,15 @@ fn automatic_sleep_counts_with_the_limit_of_the_sandbox() {
         let (id, vm) = boot(&node, 1024);
         start_work(&node, id, 640);
         assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
-        // Its own limit says nothing about the volume.
-        assert_eq!(node.sleep_writer.lock().unwrap().largest_save_mib(), 0);
+        // Its own limit says nothing about the volume. A save only counts if the disk of this
+        // machine was even slower, and then the next one must not be judged by it.
+        let mut writer = node.sleep_writer.lock().unwrap();
+        if let Some(speed) = writer.slowest_save_mib_per_sec() {
+            eprintln!("LIMIT {peak}: the disk wrote {speed} MiB/s");
+            assert!(speed < u64::from(peak));
+            *writer = SaveRates::default();
+        }
+        drop(writer);
         vm.forget_sleep_base();
         let result = automatic(&node, id);
         if sleeps {

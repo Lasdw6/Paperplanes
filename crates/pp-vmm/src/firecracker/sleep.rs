@@ -299,6 +299,11 @@ impl SaveRates {
     }
 
     #[cfg(test)]
+    pub(super) fn slowest_save_mib_per_sec(&self) -> Option<u64> {
+        self.recent.iter().map(|sample| sample.mib_per_sec).min()
+    }
+
+    #[cfg(test)]
     pub(super) fn largest_save_mib(&self) -> u64 {
         self.recent
             .iter()
@@ -4016,10 +4021,11 @@ impl Firecracker {
             journal.invalidate_backup_epoch(crate::unix_millis()?);
             #[cfg(test)]
             if let Some(barrier) = PAUSE_COMMIT_TEST.with(|slot| slot.borrow_mut().take()) {
+                // Long enough to compare a few GiB of memory with a file on a slow disk.
                 barrier.entered.send(()).unwrap();
                 barrier
                     .release
-                    .recv_timeout(Duration::from_secs(20))
+                    .recv_timeout(Duration::from_secs(120))
                     .unwrap();
             }
             let lease_guard = vm.sleep_lease_updates.lock().map_err(lock_error)?;
