@@ -841,8 +841,15 @@ fn a_sleeping_sandbox_survives_the_way_to_the_storage_and_back() {
     });
 }
 
-/// The VM of a sandbox, found without the code under test.
-fn crash(id: &str) {
+/// The VM of a sandbox, found without the code under test. A sandbox from the warm pool
+/// runs in a VM that was started under another ID, and its record names the sandbox.
+fn crash(host: &Host, id: &str) {
+    let jails = fs::read_dir(host.directory.join("s/jails/firecracker")).unwrap();
+    let jail = jails.flatten().find(|jail| {
+        fs::read_to_string(jail.path().join("vm.json")).is_ok_and(|record| record.contains(id))
+    });
+    let name = jail.expect("its record").file_name();
+    let id = name.to_str().unwrap();
     let found = fs::read_dir("/proc").unwrap().flatten().find(|process| {
         let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
         let line = String::from_utf8_lossy(&line);
@@ -879,7 +886,7 @@ fn a_release_takes_the_last_disk_along() {
     let (status, answer) = host.release(&crashed, None);
     assert_eq!((status, &answer["code"]), (409, &json!("sandbox_awake")));
     assert_eq!(host.run(&crashed, PRINT), contents);
-    crash(id);
+    crash(&host, id);
 
     // This one sleeps with changes that are in no backup.
     let changed = host.create(None);
