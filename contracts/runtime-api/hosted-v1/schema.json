@@ -128,6 +128,24 @@
       },
       "additionalProperties": false
     },
+    "HostedCapacity": {
+      "type": "object",
+      "required": ["capacity", "headroom"],
+      "properties": {
+        "capacity": { "$ref": "#/$defs/Resources" },
+        "headroom": { "$ref": "#/$defs/Resources" },
+        "image": { "enum": ["checking", "ready", "failed", "timed_out"] },
+        "power": { "$ref": "hosted-power-v1/power.schema.json#/$defs/PowerCapacity" }
+      },
+      "additionalProperties": false,
+      "if": {
+        "required": ["image"],
+        "properties": { "image": { "enum": ["checking", "failed", "timed_out"] } }
+      },
+      "then": {
+        "properties": { "headroom": { "properties": { "slots": { "const": 0 } } } }
+      }
+    },
     "Resources": {
       "type": "object",
       "required": [
