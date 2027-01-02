@@ -395,7 +395,7 @@ impl Runtime {
         };
         let mut failed = None;
         for (order, start) in sent {
-            if signer_active(&self.read_store()?, &start.target, start.signer.as_ref())? {
+            if signer_active(&*self.read_store()?, &start.target, start.signer.as_ref())? {
                 continue;
             }
             let id = start.target.sandbox_id;
@@ -653,7 +653,9 @@ impl Runtime {
                 (false, format!("unreadable_snapshot:{snapshot_id}"))
             }
             // Its last start has not ended yet.
-            Ok(NodeReply::SleepBusy) | Err(VmmError::SleepBusy) => return Ok(()),
+            Ok(NodeReply::SleepBusy) | Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
+                return Ok(());
+            }
             Ok(_) => {
                 return Err(VmmError::Driver("unexpected placement settlement".into()).into());
             }
@@ -738,7 +740,7 @@ impl Runtime {
             // sandbox stays asleep, or counts as asleep if it was awake, and its
             // next request starts it. Without a disk ready here it is retired, and
             // starting it again requires a new placement order.
-            require_signer(&self.store()?, target, signer)?;
+            require_signer(&*self.store()?, target, signer)?;
             if !self.keep_sleeping_placement(&record, deadline)? {
                 self.stop_placement(target, None, deadline)?;
             }

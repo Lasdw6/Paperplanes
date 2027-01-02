@@ -1949,8 +1949,8 @@ pub(super) mod recovery_tests;
 pub(super) mod tests {
     use super::*;
     use crate::backup::{
-        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, Disk, MIB,
-        Policy, checksum, tests::manifest,
+        BackupService, CHUNK, DEFAULT_COORDINATION_STALE_SECONDS, DEFAULT_FULL_VERIFY, Disk,
+        DownloadError, MIB, Policy, checksum, tests::manifest,
     };
     use axum::{
         Router,

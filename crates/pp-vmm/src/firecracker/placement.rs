@@ -426,6 +426,7 @@ impl Firecracker {
                     fenced: false,
                     retryable: false,
                     delete_after_us: None,
+                    released: None,
                 },
             )
             .map_err(driver_error)?;
