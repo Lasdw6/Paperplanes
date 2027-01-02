@@ -128,6 +128,79 @@ fn a_running_template_neither_delays_eviction_nor_hides_an_impossible_request() 
     assert!(after_admission.is_empty());
 }
 
+// After a reboot the server prepares its template while customers already create.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_create_takes_the_room_of_a_template_that_is_being_built() {
+    let fixture = Fixture::from_env();
+    let mut vmm = fixture.open_with_density(8);
+    Arc::get_mut(&mut vmm).unwrap().logical_cpus = 2;
+    let (mut profile, initial) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 8_u32.try_into().unwrap();
+    set_pool(&mut profile, 1);
+    let config = profile_machine_config(&profile, initial.image);
+    hash_image_first(&vmm, &config);
+    let live = Uuid::new_v4();
+    vmm.create(live, &config).unwrap();
+    vmm.start(live).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let check =
+        |seconds: u64| CreateCheck::new(&cancelled, crate::create_clock_us() + seconds * 1_000_000);
+    let failures = || vmm.warm_pool_health()[&profile.id].consecutive_failures;
+
+    // A build that stops when it is told to gives its room to the customer.
+    let (building, ready) = mpsc::channel();
+    let node = Arc::downgrade(&vmm);
+    *vmm.warm.before_template_capture.lock().unwrap() = Some(Box::new(move || {
+        building.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline
+            && node
+                .upgrade()
+                .is_some_and(|node| !node.warm.template_cancelled.load(Ordering::Acquire))
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(30)).unwrap();
+    let customer = Uuid::new_v4();
+    vmm.create_checked(customer, &config, check(14)).unwrap();
+    vmm.start(customer).unwrap();
+    assert_eq!(failures(), 0);
+
+    // Now the server really is full, and says so at once.
+    let started = Instant::now();
+    let full = vmm.create_checked(Uuid::new_v4(), &config, check(14));
+    assert!(
+        matches!(full, Err(VmmError::HostCapacity { .. })),
+        "{full:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // A build that cannot stop in time: the customer hears "busy", not "full", and
+    // early enough to ask again.
+    let (waiting, release) = hold(&vmm.warm.before_template_capture);
+    vmm.delete(customer).unwrap();
+    waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+    let started = Instant::now();
+    let busy = vmm.create_checked(Uuid::new_v4(), &config, check(4));
+    assert!(matches!(busy, Err(VmmError::RoomBusy)), "{busy:?}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    release.send(()).unwrap();
+
+    // The template is built once there is room.
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while slot.preparing.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    vmm.shutdown_warm_pool().unwrap();
+    vmm.delete(live).unwrap();
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn wake_reserved_slot_refusal_keeps_the_idle_pool() {

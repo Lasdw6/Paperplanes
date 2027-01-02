@@ -200,6 +200,11 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::LifecycleBusy,
                 "checkpoint storage did not respond in time; retry sleep",
             ),
+            RuntimeError::Driver(error @ VmmError::RoomBusy) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::LifecycleBusy,
+                format!("{error}; try again shortly"),
+            ),
             RuntimeError::Driver(VmmError::CaptureUnconfirmed) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::BackupBusy,
