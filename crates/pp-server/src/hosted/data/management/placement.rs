@@ -1,6 +1,7 @@
 use super::*;
-use crate::{hosted::published, runtime::placement::OrderGuard};
+use crate::hosted::published;
 use pp_api::placement;
+use pp_store::OrderSigner;
 use serde::de::DeserializeOwned;
 
 pub(super) fn router() -> Router<DataState> {
@@ -10,14 +11,14 @@ pub(super) fn router() -> Router<DataState> {
         .route("/hosted/v1/placements/supersede", post(supersede))
 }
 
-/// The order counts until the guard is dropped. Meanwhile a revocation of its signer
-/// stops it.
-fn authorize<'a, T: DeserializeOwned>(
-    runtime: &'a Runtime,
+/// The signer can lose its rights after this, so the order is checked again where it takes
+/// effect.
+fn authorize<T: DeserializeOwned>(
+    runtime: &Runtime,
     state: &DataState,
     raw: &str,
     kind: &str,
-) -> Result<(placement::Claims<T>, OrderGuard<'a>), RuntimeError> {
+) -> Result<(placement::Claims<T>, OrderSigner), RuntimeError> {
     let denied = || RuntimeError::Forbidden("placement order denied");
     if !state.host.placements {
         return Err(denied());
@@ -30,15 +31,14 @@ fn authorize<'a, T: DeserializeOwned>(
     }
     let enrollment = &state.host.enrollment;
     let store = runtime.read_store()?;
-    let signer = |store: &pp_store::Store| {
-        store.active_hosted_signer(
+    let jwk = store
+        .active_hosted_signer(
             &enrollment.account_id,
             &enrollment.host_id,
             &enrollment.trust_root_id,
             &header.kid,
-        )
-    };
-    let jwk = signer(&store)?.ok_or_else(denied)?;
+        )?
+        .ok_or_else(denied)?;
     let key = jws::point(&jwk).ok_or_else(denied)?;
     let claims: placement::Claims<T> = signed.verify(&key).ok_or_else(denied)?;
     let now = now_ms()? / 1000;
@@ -69,13 +69,11 @@ fn authorize<'a, T: DeserializeOwned>(
     if boot_id != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
     }
-    let order = runtime.begin_order(&claims.target, header.kid.clone(), kind == placement::PLACE);
-    let store = runtime.read_store()?;
-    if signer(&store)?.is_none() {
-        return Err(denied());
-    }
-    drop(store);
-    Ok((claims, order))
+    let signer = OrderSigner {
+        trust_root: enrollment.trust_root_id.clone(),
+        kid: header.kid,
+    };
+    Ok((claims, signer))
 }
 
 fn placement_failure(error: HttpError) -> HostedFailure {
@@ -99,9 +97,15 @@ async fn place(
             .app
             .clone()
             .backup(move |runtime| {
-                let (claims, _order) =
+                let (claims, signer) =
                     authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
-                runtime.place(&state.host.enrollment, claims, request.budget, deadline)
+                runtime.place(
+                    &state.host.enrollment,
+                    claims,
+                    request.budget,
+                    deadline,
+                    Some(signer),
+                )
             })
             .await
             .map_err(placement_failure)?,
@@ -121,12 +125,12 @@ async fn confirm(
             .app
             .clone()
             .mutate(move |runtime| {
-                let (claims, _order): (placement::Claims<placement::Confirm>, _) =
+                let (claims, signer): (placement::Claims<placement::Confirm>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::CONFIRM)?;
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                runtime.confirm_placement(&claims.target, claims.boot_id)?;
+                runtime.confirm_placement(&claims.target, claims.boot_id, Some(&signer))?;
                 Ok(placement::Acknowledged {
                     target: claims.target,
                     boot_id: claims.boot_id,
@@ -150,7 +154,7 @@ async fn supersede(
             .app
             .clone()
             .mutate(move |runtime| {
-                let (claims, _order): (placement::Claims<placement::Supersede>, _) =
+                let (claims, signer): (placement::Claims<placement::Supersede>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::SUPERSEDE)?;
                 let successor = claims.order.successor;
                 if !valid_target(&successor)
@@ -163,8 +167,12 @@ async fn supersede(
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                let final_snapshot =
-                    runtime.supersede_placement(&claims.target, &successor, deadline)?;
+                let final_snapshot = runtime.supersede_placement(
+                    &claims.target,
+                    &successor,
+                    deadline,
+                    Some(&signer),
+                )?;
                 Ok(placement::Superseded {
                     final_snapshot,
                     target: claims.target,

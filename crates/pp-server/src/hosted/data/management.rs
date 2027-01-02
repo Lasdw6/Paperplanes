@@ -81,7 +81,6 @@ async fn install(
         }
     }
     let digest = jws::digest(&request.signed_set);
-    let enrolled = state.host.enrollment.clone();
     Ok(Json(
         state
             .host
@@ -98,7 +97,7 @@ async fn install(
                 )? {
                     JournalUpdate::Applied(applied_at) => {
                         drop(store);
-                        runtime.withdraw_orders(&enrolled)?;
+                        runtime.withdraw_orders()?;
                         Ok(wire::SignerSetApplied {
                             account_id: request.account_id,
                             host_id: request.host_id,
@@ -231,9 +230,7 @@ async fn apply(
             wire::RevocationKind::Signer | wire::RevocationKind::TrustRoot
         ) {
             // A repeated revocation comes here again, also if this fails.
-            runtime
-                .withdraw_orders(&state.host.enrollment)
-                .map_err(|_| unavailable())?;
+            runtime.withdraw_orders().map_err(|_| unavailable())?;
         }
         Ok((at, sessions))
     })

@@ -299,6 +299,12 @@ pub(crate) enum Request {
     CopySleep(Box<CopySleep>),
     /// Tells the storage which copies are not needed, because the sandbox ran again.
     SettleSleepCopies,
+    /// Which server this is for the control plane. It says so again and again, because the
+    /// node does not keep it.
+    Enrolled {
+        account: String,
+        host_id: String,
+    },
     /// Shows the last backups of deleted sandboxes that are not stored yet, or lost.
     FinalBackups {
         /// Only theirs. Without this, all that this server has.
@@ -607,6 +613,8 @@ pub struct BackupService {
     sleep_copy: Arc<Semaphore>,
     /// Since when this process knows that the process of a transfer has exited.
     dead_transfers: Mutex<HashMap<Uuid, Instant>>,
+    /// The name of this server at the control plane, once the runtime has said it.
+    enrolled_host: Mutex<Option<String>>,
     /// Sandboxes on their way back from the backup storage.
     sleep_returns: Mutex<HashMap<Uuid, sleep_return::Progress>>,
     sleep_return_slots: Arc<Semaphore>,
@@ -802,6 +810,7 @@ impl BackupService {
             transfer: Arc::new(Semaphore::new(1)),
             sleep_copy: Arc::new(Semaphore::new(1)),
             dead_transfers: Mutex::default(),
+            enrolled_host: Mutex::default(),
             sleep_returns: Mutex::default(),
             sleep_return_slots: Arc::new(Semaphore::new(sleep_return::AT_ONCE)),
             disk_access: Mutex::default(),
@@ -860,6 +869,12 @@ impl BackupService {
         self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn enrolled_host(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.enrolled_host
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     async fn end_dead_cleanups(&self, store: &S3) {
         let next = |next: Option<Instant>| {
             let mut slot = self
@@ -888,7 +903,9 @@ impl BackupService {
     /// a registration, and no cleanup can run until it is gone. The last request of the
     /// earlier process may still arrive for a while.
     async fn end_dead_transfers(&self, store: &S3, wait: Duration) {
-        let dead = match store.dead_local_transfers().await {
+        let enrolled = self.enrolled_host().clone();
+        let enrolled = enrolled.as_deref();
+        let dead = match store.dead_local_transfers(enrolled).await {
             Ok(dead) => dead,
             Err(error) => {
                 tracing::debug!(?error, "could not look for transfers of an earlier process");
@@ -910,7 +927,7 @@ impl BackupService {
         };
         for holder in due {
             let cleared = store
-                .clear_local_holder(holder, false, std::future::ready(()))
+                .clear_local_holder(holder, false, enrolled, std::future::ready(()))
                 .await;
             if let Err(error) = cleared {
                 tracing::debug!(%holder, ?error, "could not end a transfer of an earlier process");
@@ -1188,6 +1205,12 @@ impl BackupService {
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),
+            Request::Enrolled { account, host_id } => {
+                self.check_account(Some(&account)).map(|()| {
+                    *self.enrolled_host() = Some(host_id);
+                    Reply::Checked(true)
+                })
+            }
             Request::FinalBackups { owner, give_up } => self
                 .list_final_backups(vmm, owner.as_ref(), give_up.as_ref())
                 .map(Reply::FinalBackups),
@@ -2231,16 +2254,18 @@ impl BackupService {
             let turn = self.transfer.acquire();
             tokio::pin!(turn);
             loop {
-                if let Ok(permit) =
-                    tokio::time::timeout(Duration::from_millis(100), &mut turn).await
-                {
-                    return permit.ok();
-                }
+                let left = end.saturating_duration_since(Instant::now());
+                let turn =
+                    tokio::time::timeout(left.min(Duration::from_millis(100)), &mut turn).await;
+                // A turn that comes too late is given back.
                 if Instant::now() >= end
                     || check.check().is_err()
                     || self.stopping.load(Ordering::Acquire)
                 {
                     return None;
+                }
+                if let Ok(permit) = turn {
+                    return permit.ok();
                 }
             }
         })

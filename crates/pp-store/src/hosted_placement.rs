@@ -269,40 +269,43 @@ impl Store {
             .optional()?)
     }
 
-    /// The same order came again, with its own time.
+    /// The same order came again, with its own time and signer.
     pub fn repeat_placement_order(
         &self,
         target: &Target,
         ends_at_ms: u64,
+        signer: Option<&OrderSigner>,
     ) -> Result<(), StoreError> {
         self.db.execute(
-            "UPDATE hosted_placement_orders SET order_ends_at_ms=?4
+            "UPDATE hosted_placement_orders SET order_ends_at_ms=?4, order_signer=?5
              WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3",
             params![
                 self.account_id,
                 target.sandbox_id,
                 i64::try_from(target.generation).map_err(|_| StoreError::PlacementConflict)?,
                 i64::try_from(ends_at_ms).map_err(|_| StoreError::Timestamp)?,
+                signer.map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
     }
 
     /// A start without an answer whose lease is over, or whose last order ended before
-    /// `ended_by_ms`. And what to publish if its disk is still here.
+    /// `ended_by_ms`. And what to publish if its disk is still here, and who signed it.
     pub fn unanswered_placement(
         &self,
         id: Uuid,
         now_ms: u64,
         ended_by_ms: u64,
-    ) -> Result<Option<(Attempt, HostedRecord)>, StoreError> {
+    ) -> Result<Option<(Attempt, HostedRecord, Option<OrderSigner>)>, StoreError> {
         let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
         let ended_by_ms = i64::try_from(ended_by_ms).map_err(|_| StoreError::Timestamp)?;
         Ok(self
             .db
             .query_row(
                 "SELECT a.account_id,a.host_id,a.operation_id,a.attempt_key,
-                        p.stopped_sandbox,p.lease_expires_at_ms,p.boot_id,p.start_grant
+                        p.stopped_sandbox,p.lease_expires_at_ms,p.boot_id,p.start_grant,
+                        p.order_signer
                  FROM hosted_placement_orders p
                  JOIN hosted_attempts a ON a.account_id=p.account_id AND a.host_id=p.host_id
                     AND a.attempt_key=p.attempt_key
@@ -314,6 +317,7 @@ impl Store {
                 params![self.account_id, id, now_ms, ended_by_ms],
                 |row| {
                     let grant: Option<String> = row.get(7)?;
+                    let signer: Option<String> = row.get(8)?;
                     Ok((
                         Attempt {
                             account_id: row.get(0)?,
@@ -329,6 +333,9 @@ impl Store {
                             expires_at_ms: row.get::<_, i64>(5)? as u64,
                             boot_id: row.get(6)?,
                         },
+                        signer
+                            .map(|_| super::hosted::deserialize_column(row, 8))
+                            .transpose()?,
                     ))
                 },
             )
@@ -420,6 +427,29 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Whether the release to this successor has taken effect. It may still have to end.
+    pub fn placement_release_recorded(
+        &self,
+        target: &Target,
+        successor: &Target,
+    ) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
+               WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
+                 AND account_id=?4 AND host_id=?5 AND successor_host_id=?6
+                 AND disposition='superseded')",
+            params![
+                self.account_id,
+                target.sandbox_id,
+                target.generation as i64,
+                target.account_id,
+                target.host_id,
+                successor.host_id,
+            ],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn placement_retirement_confirmed(
@@ -717,11 +747,18 @@ mod tests {
             );
             assert!(matches!(admitted, Ok(HostedAdmission::Launch)));
             let end = stopped.expires_at_ms;
-            store.repeat_placement_order(&target, 5_000).unwrap();
+            let signer = OrderSigner {
+                trust_root: "root".into(),
+                kid: "key".into(),
+            };
+            store
+                .repeat_placement_order(&target, 5_000, Some(&signer))
+                .unwrap();
             let due = |now, ended_by| store.unanswered_placement(id, now, ended_by).unwrap();
             assert!(due(end - 1, 4_999).is_none());
             assert!(due(end - 1, 5_000).is_some());
-            let (attempt, found) = due(end, 0).unwrap();
+            let (attempt, found, signed_by) = due(end, 0).unwrap();
+            assert_eq!(signed_by, Some(signer));
             assert_eq!(found.grant, stopped.grant);
             assert_eq!(attempt, placement_attempt(&target, "restore"));
             assert_eq!(found.sandbox, stopped.sandbox);

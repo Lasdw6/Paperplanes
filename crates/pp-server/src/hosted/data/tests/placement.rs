@@ -1306,3 +1306,47 @@ async fn a_revoked_signer_finishes_neither_its_start_nor_its_release() {
     let released = signed(app, &signer, SUPERSEDE, &new, &order).await;
     assert_eq!(released.0, StatusCode::OK, "{released:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_signer_stops_its_own_start_only() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.start_runs.store(true, Ordering::SeqCst);
+    let order = place(&target(2));
+    let (valid, revoked) = (
+        signed_by("next", wire_placement::PLACE),
+        header(wire_placement::PLACE),
+    );
+    let first = signed(app, &signer, PLACE, &valid, &order);
+    let second = async {
+        until(&node.starts, 1).await;
+        // It waits for the first one, which has the sandbox.
+        signed(app, &signer, PLACE, &revoked, &order).await
+    };
+    let revocation = async {
+        until(&node.starts, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(revoke(app, 1, "signer", "key").await, StatusCode::OK);
+        assert_eq!(node.withdrawals.load(Ordering::SeqCst), 0);
+        assert_eq!(revoke(app, 2, "signer", "next").await, StatusCode::OK);
+        assert_eq!(node.withdrawals.load(Ordering::SeqCst), 1);
+    };
+    let (first, _, ()) = tokio::join!(first, second, revocation);
+    assert_eq!(first.1["reason"], "order_withdrawn", "{first:?}");
+    assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_without_an_answer_can_still_be_withdrawn() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.restore_busy.store(true, Ordering::SeqCst);
+    let order = place(&target(2));
+    let place_header = header(wire_placement::PLACE);
+    let start = signed(app, &signer, PLACE, &place_header, &order).await;
+    assert_eq!(start.1["state"], "pending", "{start:?}");
+    assert_eq!(revoke(app, 1, "signer", "key").await, StatusCode::OK);
+    assert_eq!(node.withdrawals.load(Ordering::SeqCst), 1);
+}

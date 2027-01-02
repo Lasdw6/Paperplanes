@@ -865,7 +865,8 @@ pub trait Vmm: Send + Sync {
     }
 
     /// Ends a start that nobody asks for any more, so that it can never run later. Says if
-    /// its sandbox runs after all, or why the start had failed before.
+    /// its sandbox runs after all, or why the start had failed before. It can only run if
+    /// the boot of `placement_boot_id` started it.
     fn settle_placement(
         &self,
         id: Uuid,

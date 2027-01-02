@@ -4746,7 +4746,7 @@ async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
                 .require_boot_confirmation(&target.account_id, &target.host_id)
                 .unwrap();
             *retired.operations.lock().unwrap() = Some(Vec::new());
-            let confirmed = runtime.confirm_placement(&target, boot);
+            let confirmed = runtime.confirm_placement(&target, boot, None);
             let operations = retired.operations.lock().unwrap().take().unwrap();
             let record = runtime
                 .read_store()
@@ -4759,7 +4759,7 @@ async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
                 assert_eq!(operations, ["keep_sleeping_placement"]);
                 assert_eq!(record.sandbox.state, hosted::SandboxState::Running);
                 assert_eq!(record.boot_id, Some(boot));
-                runtime.confirm_placement(&target, boot).unwrap();
+                runtime.confirm_placement(&target, boot, None).unwrap();
                 runtime.wake_hosted(&target, true).unwrap();
             } else {
                 // This driver cannot retire a placement, so nothing is confirmed.
@@ -4774,6 +4774,61 @@ async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
         .await
         .unwrap();
     }
+}
+
+/// As if its signer was revoked after the order came in, and nobody was told yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_order_without_a_valid_signer_changes_nothing_unless_it_took_effect() {
+    let fixture = IdleTestRuntime::new(None, false).await;
+    let target = create_idle_hosted(&fixture).await;
+    let runtime = Arc::clone(&fixture.state.runtime);
+    let control = Arc::clone(&fixture.control);
+    spawn_blocking(move || {
+        let revoked = pp_store::OrderSigner {
+            trust_root: "root".into(),
+            kid: "revoked".into(),
+        };
+        let revoked = Some(&revoked);
+        let store = runtime.store().unwrap();
+        store.confirm_placement(&target, Uuid::new_v4()).unwrap();
+        drop(store);
+        *control.operations.lock().unwrap() = Some(Vec::new());
+        let operations = || {
+            let mut operations = control.operations.lock().unwrap();
+            operations.replace(Vec::new()).unwrap()
+        };
+        let confirmed =
+            runtime.confirm_placement(&target, crate::machine_boot_id().unwrap(), revoked);
+        assert!(matches!(confirmed, Err(RuntimeError::Forbidden(_))));
+        let successor = hosted::Target {
+            generation: target.generation + 1,
+            host_id: "elsewhere".into(),
+            ..target.clone()
+        };
+        let release = |signer| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            runtime.supersede_placement(&target, &successor, deadline, signer)
+        };
+        assert!(matches!(release(revoked), Err(RuntimeError::Forbidden(_))));
+        assert!(operations().is_empty());
+        let fenced = || {
+            let store = runtime.read_store().unwrap();
+            store.placement_fenced(&target).unwrap()
+        };
+        assert!(!fenced());
+        // This driver cannot retire a placement, so the release takes effect but does not
+        // end. Its repeat goes on with that.
+        for signer in [None, revoked] {
+            assert!(matches!(
+                release(signer),
+                Err(RuntimeError::Backup(BackupError::Busy))
+            ));
+            assert!(fenced());
+            assert_eq!(operations(), ["supersede_placement"]);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4795,7 +4850,7 @@ async fn an_older_node_blocks_the_confirmation_instead_of_losing_a_sleeper() {
         control.before_kept_sleepers.store(true, Ordering::Release);
         *control.operations.lock().unwrap() = Some(Vec::new());
         for _ in 0..2 {
-            let error = runtime.confirm_placement(&target, boot).unwrap_err();
+            let error = runtime.confirm_placement(&target, boot, None).unwrap_err();
             assert!(matches!(error, RuntimeError::NodeOutdated));
             let response =
                 axum::response::IntoResponse::into_response(crate::HttpError::from(error));
@@ -4820,7 +4875,7 @@ async fn an_older_node_blocks_the_confirmation_instead_of_losing_a_sleeper() {
 
         // The node restarts on the new release, and the same request works.
         control.before_kept_sleepers.store(false, Ordering::Release);
-        runtime.confirm_placement(&target, boot).unwrap();
+        runtime.confirm_placement(&target, boot, None).unwrap();
         assert_eq!(record(&runtime).boot_id, Some(boot));
         assert_eq!(
             runtime.power(id).unwrap().power,
@@ -5052,8 +5107,8 @@ async fn a_kept_sleeper_frees_its_slot_and_is_counted_once() {
         };
         assert_eq!(counts(), (0, 1));
         let boot = crate::machine_boot_id().unwrap();
-        runtime.confirm_placement(&kept, boot).unwrap();
-        runtime.confirm_placement(&kept, boot).unwrap();
+        runtime.confirm_placement(&kept, boot, None).unwrap();
+        runtime.confirm_placement(&kept, boot, None).unwrap();
         assert_eq!(counts(), (0, 1));
     })
     .await
@@ -5929,6 +5984,7 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
         let place = |seconds| {
             node.call(NodeRequest::StartPlacement {
                 id,
+                order: Uuid::new_v4(),
                 source: PlacementSource::RetainedDisk,
                 lease: pp_vmm::PlacementLease {
                     generation: 2,
@@ -5986,9 +6042,11 @@ async fn a_withdrawn_order_ends_its_start_for_good() {
     let profile = pp_profile::built_in_profiles().unwrap().remove(0);
     spawn_blocking(move || {
         let node = client(address);
-        let place = |id| {
+        let register_by_us = node.create_deadline_us();
+        let place = |id, order| {
             node.call(NodeRequest::StartPlacement {
                 id,
+                order,
                 source: PlacementSource::RetainedDisk,
                 lease: pp_vmm::PlacementLease {
                     generation: 2,
@@ -6000,23 +6058,31 @@ async fn a_withdrawn_order_ends_its_start_for_good() {
                     maximum_expires_at_ms: u64::MAX,
                 },
                 profile: Box::new(profile.clone()),
-                register_by_us: node.create_deadline_us(),
+                register_by_us,
                 expires_at_us: node.bounded_restore_deadline_us(Duration::from_secs(60)),
             })
         };
-        let withdraw = |id| {
-            let reply = node.call(NodeRequest::WithdrawStart { id });
+        let withdraw = |id, order| {
+            let reply = node.call(NodeRequest::WithdrawStart {
+                id,
+                order,
+                register_by_us,
+            });
             assert!(matches!(reply, Ok(NodeReply::Ok)));
         };
-        let id = Uuid::new_v4();
+        let (id, order) = (Uuid::new_v4(), Uuid::new_v4());
         std::thread::scope(|scope| {
-            let start = scope.spawn(|| place(id));
+            let start = scope.spawn(|| place(id, order));
             let deadline = Instant::now() + Duration::from_secs(5);
             while steps.lock().unwrap().is_empty() {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            withdraw(id);
+            // An order of somebody else for the same sandbox does not touch it.
+            withdraw(id, Uuid::new_v4());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!start.is_finished());
+            withdraw(id, order);
             let reply = start.join().unwrap();
             assert!(
                 matches!(reply, Ok(NodeReply::PlacementStopped { reason: Some(reason), .. })
@@ -6027,14 +6093,46 @@ async fn a_withdrawn_order_ends_its_start_for_good() {
 
         // It overtook the start.
         steps.lock().unwrap().clear();
-        let id = Uuid::new_v4();
-        withdraw(id);
-        assert!(place(id).is_err());
+        let (id, order) = (Uuid::new_v4(), Uuid::new_v4());
+        withdraw(id, order);
+        assert!(place(id, order).is_err());
         assert!(steps.lock().unwrap().is_empty());
     })
     .await
     .unwrap();
     server.abort();
+}
+
+#[test]
+fn a_withdrawal_holds_for_as_long_as_its_start_can_arrive() {
+    let claims = Arc::new(Mutex::new(CreateClaims::default()));
+    let (withdrawn, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let now = create_clock_us();
+    let by = now + REQUEST_WINDOW_US;
+    {
+        let mut claims = claims.lock().unwrap();
+        claims.withdrawn.insert(withdrawn, by);
+        claims.prune(by - 1);
+        assert!(claims.withdrawn.contains_key(&withdrawn));
+    }
+    let register = |order, register_by_us| {
+        let order = Some((order, register_by_us));
+        ClaimGuard::register(
+            &claims,
+            Uuid::new_v4(),
+            order,
+            now + 60_000_000,
+            REQUEST_WINDOW_US,
+        )
+    };
+    assert!(register(withdrawn, by).is_err());
+    assert!(register(other, by).is_ok());
+    // One that comes too late does not need the withdrawal any more.
+    assert!(register(other, now).is_err());
+    let mut claims = claims.lock().unwrap();
+    claims.prune_after_us = 0;
+    claims.prune(by);
+    assert!(claims.withdrawn.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

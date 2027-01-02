@@ -810,7 +810,7 @@ async fn a_hosted_sandbox_starts_from_disk_after_a_confirmed_reboot() {
     assert!(parked.lock().unwrap().contains_key(&target.sandbox_id));
     tokio::task::spawn_blocking(move || {
         let boot = crate::machine_boot_id().unwrap();
-        runtime.confirm_placement(&target, boot).unwrap();
+        runtime.confirm_placement(&target, boot, None).unwrap();
     })
     .await
     .unwrap();

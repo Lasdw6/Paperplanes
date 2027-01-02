@@ -3,7 +3,7 @@ use crate::backup::{HostedSource, SnapshotType};
 use crate::node::PlacementSource;
 use hosted::{HostedEnrollment, continuation, from_ms, identifier, parse_ms};
 use pp_api::{hosted as wire, placement as wire_placement};
-use pp_store::{HostedRecord, PlacementAdmission};
+use pp_store::{HostedRecord, OrderSigner, PlacementAdmission};
 use pp_vmm::{PlacementLease, VmLease};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
@@ -37,27 +37,42 @@ impl WaitingPlacements {
     }
 }
 
-/// Signed orders that run now. A revoked key must not finish one.
+/// Starts that were sent to the node and may still run there, by the ID of the sent order.
+/// Each stays until the node answers, or until it cannot run any more.
 #[derive(Default)]
-pub(crate) struct RunningOrders(HashMap<Uuid, RunningOrder>);
+pub(crate) struct SentStarts(HashMap<Uuid, SentStart>);
 
-struct RunningOrder {
-    sandbox: Uuid,
-    generation: u64,
-    signer: String,
-    starts: bool,
-    withdrawn: bool,
+#[derive(Clone)]
+struct SentStart {
+    target: wire::Target,
+    signer: Option<OrderSigner>,
+    register_by_us: u64,
+    expires_at_us: u64,
 }
 
-/// The order ends when this is dropped.
-pub(crate) struct OrderGuard<'a> {
-    runtime: &'a Runtime,
-    id: Uuid,
+/// Whether the order may still change something. The caller keeps the store until it has
+/// recorded the change, so that no revocation comes in between. Only tests have orders
+/// without a signer.
+fn signer_active(
+    store: &Store,
+    target: &wire::Target,
+    signer: Option<&OrderSigner>,
+) -> Result<bool, StoreError> {
+    match signer {
+        Some(signer) => store.order_signer_active(target, signer),
+        None => Ok(cfg!(test)),
+    }
 }
 
-impl Drop for OrderGuard<'_> {
-    fn drop(&mut self) {
-        self.runtime.running_orders().0.remove(&self.id);
+fn require_signer(
+    store: &Store,
+    target: &wire::Target,
+    signer: Option<&OrderSigner>,
+) -> Result<(), RuntimeError> {
+    if signer_active(store, target, signer)? {
+        Ok(())
+    } else {
+        Err(RuntimeError::Forbidden("placement order denied"))
     }
 }
 
@@ -77,6 +92,8 @@ pub(super) struct PlacementStart {
     fallback: Option<wire_placement::SnapshotFallback>,
     #[serde(skip)]
     boot_id: Uuid,
+    #[serde(skip)]
+    signer: Option<OrderSigner>,
     revision: u64,
     expires_at_ms: u64,
     maximum_at_ms: u64,
@@ -240,6 +257,7 @@ impl Runtime {
         claims: wire_placement::Claims<wire_placement::Place>,
         budget: wire::Budget,
         deadline: Instant,
+        signer: Option<OrderSigner>,
     ) -> Result<wire::CreateOutcome, RuntimeError> {
         self.require_storage()?;
         if pp_vmm::retained_cutover_held() {
@@ -318,6 +336,7 @@ impl Runtime {
             fence: order.fence,
             fallback: order.fallback,
             boot_id,
+            signer,
             revision: order.revision_floor + 1,
             expires_at_ms,
             maximum_at_ms,
@@ -352,93 +371,47 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn running_orders(&self) -> std::sync::MutexGuard<'_, RunningOrders> {
-        self.running_orders
+    fn sent_starts(&self) -> std::sync::MutexGuard<'_, SentStarts> {
+        self.sent_starts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Check the signer again after this. A revocation that came before it did not see the
-    /// order.
-    pub(crate) fn begin_order(
-        &self,
-        target: &wire::Target,
-        signer: String,
-        starts: bool,
-    ) -> OrderGuard<'_> {
-        let id = Uuid::new_v4();
-        let order = RunningOrder {
-            sandbox: target.sandbox_id,
-            generation: target.generation,
-            signer,
-            starts,
-            withdrawn: false,
-        };
-        self.running_orders().0.insert(id, order);
-        OrderGuard { runtime: self, id }
-    }
-
-    fn order_withdrawn(&self, target: &wire::Target, starts: bool) -> bool {
-        self.running_orders().0.values().any(|order| {
-            order.withdrawn
-                && order.starts == starts
-                && order.sandbox == target.sandbox_id
-                && order.generation == target.generation
-        })
-    }
-
-    fn require_order(&self, target: &wire::Target) -> Result<(), RuntimeError> {
-        if self.order_withdrawn(target, false) {
-            return Err(RuntimeError::Forbidden("placement order denied"));
-        }
-        Ok(())
-    }
-
-    /// Call this after a signer may have lost its rights. Its releases and confirmations
-    /// are refused if they have not taken effect, and its starts are stopped.
-    pub(crate) fn withdraw_orders(
-        &self,
-        enrollment: &HostedEnrollment,
-    ) -> Result<(), RuntimeError> {
-        let signers: BTreeSet<String> = self
-            .running_orders()
-            .0
-            .values()
-            .map(|order| order.signer.clone())
-            .collect();
-        let mut ended = BTreeSet::new();
-        for signer in signers {
-            let active = self.read_store()?.active_hosted_signer(
-                &enrollment.account_id,
-                &enrollment.host_id,
-                &enrollment.trust_root_id,
-                &signer,
-            )?;
-            if active.is_none() {
-                ended.insert(signer);
-            }
-        }
-        let mut starts = BTreeSet::new();
-        for order in self.running_orders().0.values_mut() {
-            if ended.contains(&order.signer) {
-                order.withdrawn = true;
-                if order.starts {
-                    starts.insert(order.sandbox);
-                }
-            }
-        }
+    /// Call this after a signer may have lost its rights, without the store. Its starts that
+    /// still run are stopped. Other orders ask for their signer before they take effect.
+    /// After an error, call it again.
+    pub(crate) fn withdraw_orders(&self) -> Result<(), RuntimeError> {
         let Backend::Node(node) = &self.backend else {
             return Ok(());
         };
-        for id in starts {
+        let sent: Vec<_> = {
+            let now = pp_vmm::create_clock_us();
+            let mut sent = self.sent_starts();
+            sent.0.retain(|_, start| start.expires_at_us > now);
+            let starts = sent.0.iter();
+            starts
+                .map(|(order, start)| (*order, start.clone()))
+                .collect()
+        };
+        let mut failed = None;
+        for (order, start) in sent {
+            if signer_active(&self.read_store()?, &start.target, start.signer.as_ref())? {
+                continue;
+            }
+            let id = start.target.sandbox_id;
             tracing::warn!(sandbox = %id, "stopping a start because its signer was revoked");
-            let request = NodeRequest::WithdrawStart { id };
+            let request = NodeRequest::WithdrawStart {
+                id,
+                order,
+                register_by_us: start.register_by_us,
+            };
             // If it starts anyway, it gets no grant.
             if let Err(error) = node.call_with_timeout(request, Some(Duration::from_secs(3))) {
                 tracing::warn!(sandbox = %id, %error, "could not stop the start of a revoked signer");
+                failed = Some(error);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), |error| Err(error.into()))
     }
 
     pub(super) fn launch_placement(
@@ -464,21 +437,36 @@ impl Runtime {
                 attempt: request.attempt.clone(),
             }
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        self.store()?.repeat_placement_order(
-            &placement.target,
-            now_ms()?.saturating_add(left.as_millis() as u64),
-        )?;
         const FENCED: &str = "the sandbox was given up here in the meantime";
-        if self.read_store()?.placement_fenced(&placement.target)? {
-            return Ok(pending(FENCED));
-        }
-        if Instant::now() >= deadline {
-            return Ok(pending("the time of the order was over before the start"));
-        }
-        if self.order_withdrawn(&placement.target, true) {
-            return Ok(pending("the key that signed the order was revoked"));
-        }
+        let sent = Uuid::new_v4();
+        let expires_at_us = {
+            let store = self.store()?;
+            if !signer_active(&store, &placement.target, placement.signer.as_ref())? {
+                return Ok(pending("the key that signed the order was revoked"));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            store.repeat_placement_order(
+                &placement.target,
+                now_ms()?.saturating_add(left.as_millis() as u64),
+                placement.signer.as_ref(),
+            )?;
+            if store.placement_fenced(&placement.target)? {
+                return Ok(pending(FENCED));
+            }
+            if left.is_zero() {
+                return Ok(pending("the time of the order was over before the start"));
+            }
+            let expires_at_us = node.bounded_restore_deadline_us(left);
+            // While the store is locked, so that a revocation after this finds it here.
+            let start = SentStart {
+                target: placement.target.clone(),
+                signer: placement.signer.clone(),
+                register_by_us,
+                expires_at_us,
+            };
+            self.sent_starts().0.insert(sent, start);
+            expires_at_us
+        };
         let source = match placement.source {
             wire_placement::Source::Snapshot {
                 snapshot_id,
@@ -501,6 +489,7 @@ impl Runtime {
         };
         let result = node.call(NodeRequest::StartPlacement {
             id,
+            order: sent,
             source,
             profile: Box::new(profile.clone()),
             lease: PlacementLease {
@@ -513,9 +502,12 @@ impl Runtime {
                 maximum_expires_at_ms: placement.maximum_at_ms,
             },
             register_by_us,
-            expires_at_us: node
-                .bounded_restore_deadline_us(deadline.saturating_duration_since(Instant::now())),
+            expires_at_us,
         });
+        // Without an answer it may still run.
+        if result.is_ok() {
+            self.sent_starts().0.remove(&sent);
+        }
         let (ready_at, stopped, retained, reason) = match result {
             Ok(NodeReply::HostedReady { ready_at_ms }) => (ready_at_ms, false, true, None),
             Ok(NodeReply::PlacementUnreadableSnapshot { snapshot_id }) => {
@@ -581,9 +573,9 @@ impl Runtime {
         };
         // A revocation can arrive during the restore. Publish the disk without
         // access if it did, just as a customer without a binding has no grant.
-        let withdrawn = self.order_withdrawn(&placement.target, true);
+        let signed = signer_active(&store, &placement.target, placement.signer.as_ref())?;
         let grant = match grant {
-            Some(grant) if !withdrawn && !store.hosted_grant_revoked(&grant, None)? => Some(grant),
+            Some(grant) if signed && !store.hosted_grant_revoked(&grant, None)? => Some(grant),
             _ => None,
         };
         let record = HostedRecord {
@@ -622,7 +614,7 @@ impl Runtime {
     /// caller holds the sandbox lock, so no order runs.
     pub(super) fn settle_unanswered_placement(&self, id: Uuid) -> Result<(), RuntimeError> {
         let now = now_ms()?;
-        let (attempt, mut record) = {
+        let (attempt, mut record, signer) = {
             let store = self.read_store()?;
             let ended_by = now.saturating_sub(REPEAT_WAIT_MS);
             let Some(found) = store.unanswered_placement(id, now, ended_by)? else {
@@ -641,8 +633,14 @@ impl Runtime {
         // Without one of these answers the node does not know what is there. So its room
         // stays taken, and the next pass asks again.
         let (retained, reason) = match reply {
-            Ok(NodeReply::HostedReady { ready_at_ms }) => {
-                return self.publish_started_placement(&attempt, record, ready_at_ms);
+            Ok(NodeReply::PlacementRuns {
+                ready_at_ms,
+                boot_id,
+            }) => {
+                // The order is from the boot that it first came to. A later boot can have
+                // started it.
+                record.boot_id = Some(boot_id);
+                return self.publish_started_placement(&attempt, record, signer, ready_at_ms);
             }
             Ok(NodeReply::PlacementStopped { retained, reason }) => (
                 retained,
@@ -685,6 +683,7 @@ impl Runtime {
         &self,
         attempt: &wire::Attempt,
         mut record: HostedRecord,
+        signer: Option<OrderSigner>,
         ready_at_ms: u64,
     ) -> Result<(), RuntimeError> {
         let id = record.sandbox.target.sandbox_id;
@@ -692,9 +691,11 @@ impl Runtime {
         if store.placement_fenced(&record.sandbox.target)? {
             return Ok(());
         }
-        // As for every start, a grant that was revoked in the meantime is left out.
+        // As for every start, a grant that was revoked in the meantime is left out, and
+        // also one whose order has no valid signer any more.
+        let signed = signer_active(&store, &record.sandbox.target, signer.as_ref())?;
         record.grant = match record.grant.take() {
-            Some(grant) if !store.hosted_grant_revoked(&grant, None)? => Some(grant),
+            Some(grant) if signed && !store.hosted_grant_revoked(&grant, None)? => Some(grant),
             _ => None,
         };
         record.sandbox.state = wire::SandboxState::Running;
@@ -712,6 +713,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         boot_id: Uuid,
+        signer: Option<&OrderSigner>,
     ) -> Result<(), RuntimeError> {
         let lock = self.sandbox_lock(target.sandbox_id, "confirm_placement")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
@@ -731,13 +733,15 @@ impl Runtime {
             // sandbox stays asleep, or counts as asleep if it was awake, and its
             // next request starts it. Without a disk ready here it is retired, and
             // starting it again requires a new placement order.
+            require_signer(&self.store()?, target, signer)?;
             let deadline = Instant::now() + Duration::from_secs(15);
             if !self.keep_sleeping_placement(&record, deadline)? {
                 self.stop_placement(target, deadline)?;
             }
         }
-        self.require_order(target)?;
-        if !self.store()?.confirm_placement(target, boot_id)? {
+        let store = self.store()?;
+        require_signer(&store, target, signer)?;
+        if !store.confirm_placement(target, boot_id)? {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
         Ok(())
@@ -797,6 +801,7 @@ impl Runtime {
         target: &wire::Target,
         successor: &wire::Target,
         deadline: Instant,
+        signer: Option<&OrderSigner>,
     ) -> Result<wire_placement::FinalSnapshot, RuntimeError> {
         let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
@@ -825,8 +830,11 @@ impl Runtime {
             let earlier = local
                 .as_ref()
                 .filter(|current| current.generation < target.generation);
-            // The last moment at which nothing has happened yet.
-            self.require_order(target)?;
+            // A release that has taken effect still ends. Any other one changes nothing
+            // without a valid signer.
+            if !store.placement_release_recorded(target, successor)? {
+                require_signer(&store, target, signer)?;
+            }
             store
                 .supersede_placement(target, successor, earlier)
                 .map_err(placement_conflict)?;

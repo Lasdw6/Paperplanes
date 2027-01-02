@@ -115,6 +115,8 @@ pub(crate) enum NodeRequest {
     },
     StartPlacement {
         id: Uuid,
+        /// Another one each time that the order is sent.
+        order: Uuid,
         source: PlacementSource,
         lease: pp_vmm::PlacementLease,
         profile: Box<Profile>,
@@ -125,9 +127,12 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         generation: u64,
     },
-    /// Stops a start that has not ended yet.
+    /// Stops this start, but no other one of the sandbox. If it is not here yet, it is
+    /// refused when it arrives, which it can until `register_by_us`.
     WithdrawStart {
         id: Uuid,
+        order: Uuid,
+        register_by_us: u64,
     },
     SupersedePlacement {
         id: Uuid,
@@ -265,6 +270,11 @@ pub(crate) enum NodeReply {
     Ok,
     HostedReady {
         ready_at_ms: u64,
+    },
+    /// The sandbox of a start without an answer runs, and this boot started it.
+    PlacementRuns {
+        ready_at_ms: u64,
+        boot_id: Uuid,
     },
     LeaseUpdated(bool),
     LeaseStatus(LeaseStatus),
@@ -721,13 +731,13 @@ fn node_config() -> ureq::config::Config {
 }
 
 const REQUEST_WINDOW_US: u64 = NODE_REQUEST_TIMEOUT.as_secs() * 1_000_000;
-/// Longer than a start needs from the API to this process.
-const WITHDRAW_WINDOW_US: u64 = 5_000_000;
 
 #[derive(Default)]
 struct CreateClaims {
     active: HashMap<Uuid, Arc<CreateClaim>>,
     cancelled: HashMap<Uuid, u64>,
+    /// Starts that were withdrawn before they came here, and until when they can come.
+    withdrawn: HashMap<Uuid, u64>,
     prune_after_us: u64,
 }
 
@@ -735,6 +745,7 @@ impl CreateClaims {
     fn prune(&mut self, now: u64) {
         if now >= self.prune_after_us {
             self.cancelled.retain(|_, expires| *expires > now);
+            self.withdrawn.retain(|_, expires| *expires > now);
             self.prune_after_us = now + REQUEST_WINDOW_US;
         }
     }
@@ -742,6 +753,7 @@ impl CreateClaims {
 
 #[derive(Default)]
 struct CreateClaim {
+    order: Option<Uuid>,
     cancelled: AtomicBool,
     finished: watch::Sender<bool>,
 }
@@ -756,12 +768,14 @@ impl ClaimGuard {
     fn register(
         state: &Arc<Mutex<CreateClaims>>,
         id: Uuid,
+        order: Option<(Uuid, u64)>,
         expires_at_us: u64,
         window_us: u64,
     ) -> Result<Self, VmmError> {
-        let now = create_clock_us();
         let started = Instant::now();
         let mut claims = state.lock().map_err(driver_error)?;
+        // Not before the lock: a withdrawal is forgotten once its start comes too late.
+        let now = create_clock_us();
         CreatePhase::record_debug(id, "node_create_claim_lock_wait", started.elapsed());
         claims.prune(now);
         if expires_at_us <= now
@@ -770,6 +784,9 @@ impl ClaimGuard {
                 .cancelled
                 .get(&id)
                 .is_some_and(|expires| *expires > now)
+            || order.is_some_and(|(order, register_by_us)| {
+                register_by_us <= now || claims.withdrawn.contains_key(&order)
+            })
         {
             return Err(VmmError::Driver(
                 "sandbox create was cancelled or expired".into(),
@@ -778,7 +795,10 @@ impl ClaimGuard {
         if claims.active.contains_key(&id) {
             return Err(VmmError::AlreadyExists(id));
         }
-        let claim = Arc::new(CreateClaim::default());
+        let claim = Arc::new(CreateClaim {
+            order: order.map(|(order, _)| order),
+            ..CreateClaim::default()
+        });
         claims.active.insert(id, Arc::clone(&claim));
         Ok(Self {
             state: Arc::clone(state),
@@ -1017,20 +1037,26 @@ async fn handle_node(
             return Ok(Json(Envelope::new(retirement::refused(&request))));
         }
     };
-    if let NodeRequest::WithdrawStart { id } = request {
-        let now = create_clock_us();
+    if let NodeRequest::WithdrawStart {
+        id,
+        order,
+        register_by_us,
+    } = request
+    {
         let mut creates = state
             .creates
             .lock()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let creates = &mut *creates;
-        creates.prune(now);
-        if let Some(claim) = creates.active.get(&id) {
-            claim.cancelled.store(true, Ordering::Release);
-        } else {
-            // It may have been sent, but has not arrived yet.
-            let until = creates.cancelled.entry(id).or_default();
-            *until = (*until).max(now + WITHDRAW_WINDOW_US);
+        creates.prune(create_clock_us());
+        match creates.active.get(&id) {
+            Some(claim) if claim.order == Some(order) => {
+                claim.cancelled.store(true, Ordering::Release);
+            }
+            // It ended, or it is still on its way.
+            _ => {
+                creates.withdrawn.insert(order, register_by_us);
+            }
         }
         return Ok(Json(Envelope::new(NodeReply::Ok)));
     }
@@ -1117,7 +1143,15 @@ async fn handle_node(
                 return Ok(Json(Envelope::new(NodeReply::RegistrationExpired)));
             }
         }
-        match ClaimGuard::register(&state.creates, *id, *expires_at_us, window) {
+        let order = match &request {
+            NodeRequest::StartPlacement {
+                order,
+                register_by_us,
+                ..
+            } => Some((*order, *register_by_us)),
+            _ => None,
+        };
+        match ClaimGuard::register(&state.creates, *id, order, *expires_at_us, window) {
             Ok(claim) => Some((claim, *expires_at_us)),
             Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
         }
@@ -1331,7 +1365,13 @@ async fn handle_node(
                 vmm.settle_placement(id, generation)
                     .and_then(|settled| match settled {
                         pp_vmm::PlacementPreparation::Ready(ready_at_ms) => {
-                            Ok(NodeReply::HostedReady { ready_at_ms })
+                            let boot_id = vmm
+                                .placement_boot_id()
+                                .ok_or(VmmError::BootConfirmationRequired)?;
+                            Ok(NodeReply::PlacementRuns {
+                                ready_at_ms,
+                                boot_id,
+                            })
                         }
                         pp_vmm::PlacementPreparation::Failed(failure) => {
                             placement_stopped(vmm, id, Some(failure))

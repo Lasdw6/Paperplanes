@@ -251,16 +251,20 @@ fn name_machine(hardware: &str, system: &str) -> Option<String> {
 }
 
 /// Whether the owner ran on this server and is gone, because its process exited or the
-/// server was started again since.
+/// server was started again since. The latter also takes the `enrolled` name of this server.
 #[cfg(target_os = "linux")]
-pub(super) fn require_local_exit(owner: &Owner) -> Result<(), FenceError> {
+pub(super) fn require_local_exit(owner: &Owner, enrolled: Option<&str>) -> Result<(), FenceError> {
     let (Some(boot), Some(current)) = (owner.boot_id, crate::machine_boot_id()) else {
         return Err(FenceError::Mismatch);
     };
     if boot != current {
-        // Another server has another boot, too, and its process may be alive.
+        // Another server has another boot, too, and its process may be alive. Two virtual
+        // machines can even have the same hardware and system IDs.
         let machine = owner.extra.get("machine").and_then(|name| name.as_str());
-        return if machine.is_some() && machine == local_machine().as_deref() {
+        return if enrolled == Some(owner.host_id.as_str())
+            && machine.is_some()
+            && machine == local_machine().as_deref()
+        {
             Ok(())
         } else {
             Err(FenceError::Mismatch)
@@ -321,7 +325,10 @@ pub(super) fn publication_writer_quiesced(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn require_local_exit(_owner: &Owner) -> Result<(), FenceError> {
+pub(super) fn require_local_exit(
+    _owner: &Owner,
+    _enrolled: Option<&str>,
+) -> Result<(), FenceError> {
     Err(FenceError::Unfenced)
 }
 
@@ -357,7 +364,7 @@ pub async fn clear_local_backup_registration(
     let config = Config::from_env()?.ok_or(BackupError::Disabled)?;
     S3::new(config)
         .await
-        .clear_local_holder(holder, cleanup, async {
+        .clear_local_holder(holder, cleanup, None, async {
             tokio::time::sleep(FENCE_WAIT).await
         })
         .await
@@ -389,7 +396,7 @@ mod tests {
                 )]),
             };
             assert!(matches!(
-                require_local_exit(&owner),
+                require_local_exit(&owner, None),
                 Err(FenceError::Mismatch)
             ));
         }
@@ -462,21 +469,21 @@ mod tests {
         };
         if current.time_namespace.is_none() {
             assert!(matches!(
-                require_local_exit(&owner),
+                require_local_exit(&owner, None),
                 Err(FenceError::Mismatch)
             ));
             return;
         }
         assert!(matches!(
-            require_local_exit(&owner),
+            require_local_exit(&owner, None),
             Err(FenceError::Unfenced)
         ));
         owner.extra.get_mut("process").unwrap()["start_ticks"] =
             json!(current.identity.start_ticks + 1);
-        assert!(require_local_exit(&owner).is_ok());
+        assert!(require_local_exit(&owner, None).is_ok());
         owner.boot_id = Some(Uuid::new_v4());
         assert!(matches!(
-            require_local_exit(&owner),
+            require_local_exit(&owner, None),
             Err(FenceError::Mismatch)
         ));
     }
@@ -493,7 +500,15 @@ mod tests {
                 .collect(),
         };
         let former = Some(Uuid::new_v4());
-        assert!(require_local_exit(&owner(former, local_machine())).is_ok());
+        let enrolled = Some("test-host");
+        let clone = owner(former, local_machine());
+        assert!(require_local_exit(&clone, enrolled).is_ok());
+        for name in [None, Some("another server")] {
+            assert!(matches!(
+                require_local_exit(&clone, name),
+                Err(FenceError::Mismatch)
+            ));
+        }
         for other in [
             owner(former, Some("another server".into())),
             owner(former, None),
@@ -502,7 +517,7 @@ mod tests {
             owner(crate::machine_boot_id(), local_machine()),
         ] {
             assert!(matches!(
-                require_local_exit(&other),
+                require_local_exit(&other, enrolled),
                 Err(FenceError::Mismatch)
             ));
         }

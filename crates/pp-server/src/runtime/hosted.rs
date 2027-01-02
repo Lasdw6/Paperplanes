@@ -290,6 +290,7 @@ impl Runtime {
         self.hosted_disk_limit_mib
             .store(enrollment.retained_disk_limit_mib.get(), Ordering::Release);
         self.hosted_enabled.store(true, Ordering::Release);
+        self.set_enrolled(&enrollment.account_id, &enrollment.host_id);
         Ok(())
     }
 

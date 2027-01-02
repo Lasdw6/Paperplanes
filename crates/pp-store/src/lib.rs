@@ -14,7 +14,7 @@ pub use hosted::{
     BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
     HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
-pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
+pub use hosted_data::{JournalUpdate, NonceUse, OrderSigner, ProofUse};
 pub use hosted_types::{HostedTypeAdmission, HostedTypeState, HostedTypeUpdate, HostedTypeVersion};
 pub use teardown_fence::{
     TEARDOWN_FENCE_MAX_LEASE_MS, TEARDOWN_FENCE_MIN_LEASE_MS, TeardownFence, TeardownFenceInventory,

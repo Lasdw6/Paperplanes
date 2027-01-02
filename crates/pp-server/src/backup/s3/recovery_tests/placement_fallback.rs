@@ -23,6 +23,8 @@ struct RvVmm {
     captures: AtomicUsize,
     crashed: AtomicBool,
     started: AtomicBool,
+    /// The boot of the node, if it is another one than the order came to first.
+    boot: std::sync::Mutex<Option<Uuid>>,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -100,7 +102,7 @@ impl Vmm for RvVmm {
         Ok(!self.live.load(Ordering::SeqCst))
     }
     fn placement_boot_id(&self) -> Option<Uuid> {
-        crate::machine_boot_id()
+        self.boot.lock().unwrap().or_else(crate::machine_boot_id)
     }
     fn prepare_placement(
         &self,
@@ -332,6 +334,7 @@ async fn place_with_budget(
                     remaining_ms: ms,
                 },
                 Instant::now() + Duration::from_millis(u64::from(ms)),
+                None,
             )
             .map_err(|error| format!("{error:?}"))
     })
@@ -776,7 +779,7 @@ async fn a_start_ends_when_its_order_does_not_come_again() {
                 if let Some(ago) = ago {
                     let end = crate::runtime::now_ms().unwrap() - ago;
                     let store = runtime.store().unwrap();
-                    store.repeat_placement_order(&target, end).unwrap();
+                    store.repeat_placement_order(&target, end, None).unwrap();
                 }
                 runtime.reconcile_node().unwrap();
             })
@@ -800,25 +803,30 @@ async fn a_start_ends_when_its_order_does_not_come_again() {
             let end = crate::runtime::now_ms().unwrap() - WAIT_MS;
             let store = h.runtime.store().unwrap();
             let target = target(id, 2, "replacement");
-            store.repeat_placement_order(&target, end).unwrap();
+            store.repeat_placement_order(&target, end, None).unwrap();
         }
         pending(&order(2_000).await.unwrap());
         pending(&after(None).await);
         drop(busy);
 
+        // The last repeat can start it on another boot than the order came to first.
+        let boot = Uuid::new_v4();
+        *h.vmm.boot.lock().unwrap() = Some(boot);
         h.vmm.started.store(started, Ordering::SeqCst);
         let ended = after(Some(WAIT_MS)).await;
-        let state = {
+        let record = {
             let store = h.runtime.read_store().unwrap();
-            let record = store.hosted_record(&target(id, 2, "replacement")).unwrap();
-            record.map(|record| record.sandbox.state)
+            store.hosted_record(&target(id, 2, "replacement")).unwrap()
         };
+        let state = record.as_ref().map(|record| record.sandbox.state);
         if started {
             assert!(
                 matches!(ended, wire::CreateOutcome::Ready { .. }),
                 "{ended:?}"
             );
             assert_eq!(state, Some(wire::SandboxState::Running));
+            // With the first boot, the next confirmation would stop it.
+            assert_eq!(record.unwrap().boot_id, Some(boot));
         } else {
             assert!(
                 matches!(&ended, wire::CreateOutcome::Failed { reason, released_at: Some(_), .. }
@@ -939,6 +947,7 @@ async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> ord
             &target(id, generation, "replacement"),
             &target(id, generation + 1, "elsewhere"),
             Instant::now() + budget,
+            None,
         )
     })
     .await
@@ -1153,7 +1162,7 @@ async fn confirm_after_a_reboot_stops_the_old_copy_even_when_storage_is_down() {
     rules.deny_list.store(true, Ordering::SeqCst);
     let runtime = h.runtime.clone();
     tokio::task::spawn_blocking(move || {
-        runtime.confirm_placement(&target, crate::machine_boot_id().unwrap())
+        runtime.confirm_placement(&target, crate::machine_boot_id().unwrap(), None)
     })
     .await
     .unwrap()

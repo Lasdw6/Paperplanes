@@ -587,14 +587,18 @@ impl S3 {
     }
 
     /// Transfers of processes on this server that have exited, also because the server was
-    /// started again. Nobody else ends them.
-    pub(super) async fn dead_local_transfers(&self) -> Result<Vec<Uuid>, BackupError> {
+    /// started again. Nobody else ends them. From before a restart, only those that this
+    /// server made under its `enrolled` name count.
+    pub(super) async fn dead_local_transfers(
+        &self,
+        enrolled: Option<&str>,
+    ) -> Result<Vec<Uuid>, BackupError> {
         let key = format!("{}{COORDINATION}", self.prefix);
         let (state, _) = self.read_coordination(&key).await?;
         let dead = state.transfers.iter().filter(|entry| {
             entry
                 .owner()
-                .is_some_and(|owner| require_local_exit(owner).is_ok())
+                .is_some_and(|owner| require_local_exit(owner, enrolled).is_ok())
         });
         Ok(dead.map(Registration::holder).collect())
     }
@@ -603,6 +607,7 @@ impl S3 {
         &self,
         holder: Uuid,
         cleanup: bool,
+        enrolled: Option<&str>,
         wait: impl Future<Output = ()>,
     ) -> Result<(), FenceError> {
         let key = format!("{}{COORDINATION}", self.prefix);
@@ -613,13 +618,13 @@ impl S3 {
             .find(|entry| entry.holder() == holder)
             .and_then(Registration::owner)
             .ok_or(FenceError::Mismatch)?;
-        require_local_exit(owner)?;
+        require_local_exit(owner, enrolled)?;
         wait.await;
         self.clear_holder(holder, cleanup, |entry| {
             if entry.owner() != Some(owner) {
                 return Err(FenceError::Mismatch);
             }
-            require_local_exit(owner)
+            require_local_exit(owner, enrolled)
         })
         .await?;
         tracing::warn!(host = %owner.host_id, registration = %holder, cleanup, "cleared registration of a local process that ended");

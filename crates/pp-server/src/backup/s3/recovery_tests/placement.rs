@@ -256,6 +256,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                         remaining_ms: 120_000,
                     },
                     Instant::now() + Duration::from_secs(120),
+                    None,
                 )
                 .unwrap()
         };
@@ -322,6 +323,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     ..target.clone()
                 },
                 Instant::now() + Duration::from_secs(30),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -355,6 +357,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                         &target,
                         &actual_successor,
                         Instant::now() + Duration::from_secs(30),
+                        None,
                     )
                     .unwrap(),
                 order::FinalSnapshot::Known {
@@ -426,6 +429,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     ..legacy.clone()
                 },
                 Instant::now() + Duration::from_secs(30),
+                None,
             )
             .unwrap();
         assert!(matches!(runtime.hosted_delete(wire::Delete {
