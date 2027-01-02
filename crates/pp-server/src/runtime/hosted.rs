@@ -12,7 +12,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) const INITIAL_GENERATION: u64 = 1;
 // Longer than the Retry-After of a refused restore.
-const RESTORE_TURN: Duration = Duration::from_secs(5);
+pub(super) const RESTORE_TURN: Duration = Duration::from_secs(5);
 const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
 const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);

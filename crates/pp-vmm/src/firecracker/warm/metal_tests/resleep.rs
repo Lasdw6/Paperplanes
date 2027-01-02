@@ -1546,7 +1546,7 @@ fn die_after_freeing(case: &str, fixture: &Fixture, id: Uuid) {
     assert_eq!(journal["phase"], "capturing");
 }
 
-fn kill_guest(id: Uuid) {
+pub(super) fn kill_guest(id: Uuid) {
     let cgroup = cgroup_root().join(id.to_string());
     fs::write(cgroup.join("cgroup.kill"), "1").unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);

@@ -150,7 +150,13 @@ impl Firecracker {
         generation: u64,
     ) -> Result<(), VmmError> {
         match read_json::<Launch>(&self.placement_path(id)) {
-            Ok(saved) if saved.fenced || saved.generation != generation => {
+            // A fence without a release only stopped the copy, and its disk may hold changes
+            // that no backup has. An older generation here means that the start of this one
+            // never came, so the disk is still the last one.
+            Ok(saved)
+                if saved.generation > generation
+                    || saved.generation == generation && saved.released.is_some() =>
+            {
                 Err(VmmError::NotFound(id))
             }
             Ok(_) => Ok(()),
@@ -813,15 +819,19 @@ mod tests {
         let id = Uuid::new_v4();
         let released = || node.placement_given_up(id, 2).unwrap().unwrap().released;
         assert!(node.placement_given_up(id, 2).unwrap().is_none());
-        // Stopped after a reboot, and released only then.
+        // Stopped after a reboot, and released only then. Its disk can be backed up until
+        // then, also for a later copy whose start never came here.
+        let may_read = |generation| node.check_placement_capture(id, generation).is_ok();
         node.retire_placement_through(id, 2, None).unwrap();
         assert_eq!(released(), None);
+        assert!(!may_read(1) && may_read(2) && may_read(3));
         let first = to("first", LastDisk::Missing(DiskGap::Crashed));
         // A repeat cannot say later that the disk was saved.
         let repeat = to("first", LastDisk::Saved(None));
         for release in [Some(&first), Some(&repeat), None] {
             node.retire_placement_through(id, 2, release).unwrap();
             assert_eq!(released().as_ref(), Some(&first));
+            assert!(!may_read(1) && !may_read(2));
         }
         let second = to("second", LastDisk::Saved(None));
         assert!(node.retire_placement_through(id, 2, Some(&second)).is_err());

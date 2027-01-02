@@ -335,7 +335,7 @@ fn a_sandbox_that_crashes_during_its_release_keeps_its_disk() {
         vmm.retire_placement_through(id, 2, Some(&seen_running)),
         Err(VmmError::PlacementAwake)
     ));
-    vmm.machine(id).unwrap().terminate().unwrap();
+    resleep::kill_guest(id);
     wait_for(|| matches!(vmm.machine(id), Err(VmmError::NotFound(_))));
     assert!(matches!(
         vmm.retire_placement_through(id, 2, Some(&seen_running)),

@@ -47,10 +47,13 @@ pub(super) struct Schedule {
     policy: Option<Policy>,
     next_due: HashMap<Uuid, Instant>,
     stop_retries: HashMap<Uuid, StopRetry>,
-    /// A refused restore comes again soon. No scheduled backup starts before this.
+    /// A refused restore comes again soon, and so does a release whose backup found no
+    /// place. No scheduled backup starts before this.
     restore_first_until: Option<Instant>,
     /// Since when scheduled backups wait for restores, until one had its turn.
     restore_first_since: Option<Instant>,
+    /// Sandboxes with a failed backup of the disk state that is to be released.
+    failed_releases: HashMap<Uuid, Uuid>,
 }
 
 struct StopRetry {
@@ -120,7 +123,25 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn restores_go_first(&self) -> bool {
+    /// Keeps or forgets that a backup of this disk state failed. Returns whether one did.
+    pub(super) fn release_backup_failed(&self, id: Uuid, state: Uuid, ended: Option<bool>) -> bool {
+        let mut schedule = self
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match ended {
+            Some(true) => {
+                schedule.failed_releases.insert(id, state);
+            }
+            Some(false) => {
+                schedule.failed_releases.remove(&id);
+            }
+            None => {}
+        }
+        schedule.failed_releases.get(&id) == Some(&state)
+    }
+
+    pub(crate) fn restores_go_first(&self) -> bool {
         self.backup
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -607,21 +628,28 @@ impl Runtime {
         purpose: Purpose,
     ) -> Result<(CapturePlacement, Option<crate::backup::SnapshotType>), RuntimeError> {
         let store = self.read_store()?;
-        let target = store
-            .hosted_target(id)?
+        // A release is signed for this boot, and only the disk is read for it.
+        let release = purpose == Purpose::Release;
+        let mut target = store.hosted_target(id)?;
+        if release && target.is_none() {
+            // Its start from the kept disk is not finished.
+            target = store.pending_placement(id)?;
+        }
+        let target = target
             .filter(|target| target.account_id == account)
-            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-        let record = store
-            .hosted_record(&target)?
             .ok_or(RuntimeError::NotFound("sandbox not found"))?;
         // A customer delete can retry its final backup after the node
         // refuses deletion. Superseded placements must never export.
         if store.placement_superseded(&target)? {
             return Err(RuntimeError::Conflict("placement is superseded"));
         }
-        // A release is signed for this boot, and only the disk is read for it.
-        if purpose != Purpose::Release && !super::placement::placement_confirmed(&store, &record)? {
-            return Err(VmmError::BootConfirmationRequired.into());
+        if !release {
+            let record = store
+                .hosted_record(&target)?
+                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+            if !super::placement::placement_confirmed(&store, &record)? {
+                return Err(VmmError::BootConfirmationRequired.into());
+            }
         }
         let sandbox_type = store
             .hosted_sandbox_type(id)?

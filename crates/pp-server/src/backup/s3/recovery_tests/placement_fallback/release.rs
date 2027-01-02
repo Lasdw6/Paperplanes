@@ -91,6 +91,21 @@ async fn sleeper(endpoint: Option<String>) -> (S3, Host, Uuid, Manifest) {
         Some(endpoint) => host(&via(&store, ACCOUNT, Some(endpoint)).await).await,
         None => host(&store).await,
     };
+    // Every sandbox that can sleep has one, and its backups are recorded there.
+    let policy = pp_profile::SleepPolicy {
+        enabled: true,
+        idle_seconds: NonZeroU32::MIN,
+        allow_background: false,
+        allow_connections: false,
+        max_sleep_seconds: NonZeroU32::new(3_600).unwrap(),
+    };
+    assert!(
+        h.runtime
+            .store()
+            .unwrap()
+            .set_profile_sleep_policy(&h.profile, policy)
+            .unwrap()
+    );
     let ready = place(&h, id, 2, "a", (&initial, 1), None).await.unwrap();
     assert!(matches!(ready, wire::CreateOutcome::Ready { .. }));
     h.vmm.capture_time.store(20_000, Ordering::SeqCst);
@@ -410,4 +425,221 @@ async fn the_last_backup_of_an_earlier_copy_does_not_cover_this_one() {
         (DiskGap::Crashed, at(11_000))
     );
     assert_not_released(&h, id);
+}
+
+/// The order for generation 3 never left, because this server came back first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_release_can_skip_a_generation_that_was_never_sent() {
+    for never_sent_to in ["elsewhere", "next"] {
+        let (store, h, id, initial) = sleeper(None).await;
+        let (runtime, unused) = (h.runtime.clone(), target(id, 3, "replacement"));
+        let released = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            runtime.supersede_placement(&unused, &target(id, 4, "next"), None, deadline)
+        })
+        .await
+        .unwrap();
+        let (saved, disk) = receipt(released);
+        assert_eq!(disk, covered());
+        assert_ne!(saved, initial.id);
+
+        let next = host_named(&store, "next").await;
+        let saved = store.manifest(saved, Some(id)).await.unwrap();
+        let origin = order::Origin::Snapshot {
+            snapshot_id: initial.id,
+        };
+        let chain = Some(vec![(3, never_sent_to, origin)]);
+        let ready = place(&next, id, 4, never_sent_to, (&saved, 2), chain)
+            .await
+            .unwrap();
+        assert!(
+            matches!(ready, wire::CreateOutcome::Ready { .. }),
+            "{ready:?}"
+        );
+    }
+}
+
+/// Only an operator can repair it, and nobody can accept a gap meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_disk_that_was_set_aside_is_unknown_also_if_the_sandbox_counts_as_dead() {
+    for dead in [false, true] {
+        let (_, h, id, _) = sleeper(None).await;
+        h.vmm.live.store(false, Ordering::SeqCst);
+        h.vmm.quarantined.store(true, Ordering::SeqCst);
+        if dead {
+            h.runtime.mark_sandbox_dead(id).unwrap();
+        }
+        match release(&h, id, None).await {
+            Ok(Released::NotBackedUp(refusal)) => {
+                assert_eq!(refusal.reason, DiskGap::Unknown);
+                assert_eq!(refusal.disk_state, None);
+            }
+            Ok(Released::To(found)) => panic!("released with {found:?}"),
+            Err(error) => panic!("{error:?}"),
+        }
+        assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 0);
+        assert_not_released(&h, id);
+    }
+}
+
+/// Starts generation 3 from the disk that is still here. The server is full.
+async fn start_again(h: &Host, id: Uuid) -> wire::CreateOutcome {
+    let now = crate::runtime::now_ms().unwrap();
+    let ts = crate::runtime::hosted::from_ms;
+    let claims = order::Claims {
+        iss: "x".into(),
+        aud: order::AUDIENCE.into(),
+        iat: now / 1000,
+        exp: now / 1000 + 100,
+        target: target(id, 3, "replacement"),
+        boot_id: crate::machine_boot_id().unwrap(),
+        order: order::Place {
+            operation_id: "again".into(),
+            profile_id: h.profile.clone(),
+            profile_revision: "rev-1".into(),
+            source: order::Source::RetainedDisk,
+            predecessor: target(id, 2, "replacement"),
+            fence: order::Fence::LocalRetainedDisk,
+            fallback: None,
+            revision_floor: 10,
+            lease_expires_at: ts(h.lease_base + 170_000).unwrap(),
+            lease_maximum_at: ts(h.lease_base + 190_000).unwrap(),
+            metadata: BTreeMap::new(),
+            binding: None,
+        },
+    };
+    let (runtime, enrollment) = (h.runtime.clone(), h.enrollment.clone());
+    tokio::task::spawn_blocking(move || {
+        let budget = wire::Budget {
+            deadline_ms: now + 20_000,
+            remaining_ms: 20_000,
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        runtime.place(&enrollment, claims, budget, deadline)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// Its new start here has no answer yet, and the disk was not backed up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn an_unfinished_start_from_the_kept_disk_can_be_released() {
+    for storage_works in [true, false] {
+        let (_, h, id, initial) = sleeper(None).await;
+        crash(&h);
+        h.runtime.mark_sandbox_dead(id).unwrap();
+        let pending = start_again(&h, id).await;
+        assert!(
+            matches!(pending, wire::CreateOutcome::Pending { .. }),
+            "{pending:?}"
+        );
+        h.vmm.capture_fails.store(!storage_works, Ordering::SeqCst);
+        let order = |accept| {
+            let runtime = h.runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                runtime.supersede_placement(
+                    &target(id, 3, "replacement"),
+                    &target(id, 4, "elsewhere"),
+                    accept,
+                    Instant::now() + Duration::from_secs(20),
+                )
+            })
+        };
+        let released = order(None).await.unwrap();
+        if storage_works {
+            let (saved, disk) = receipt(released);
+            assert_ne!(saved, initial.id);
+            assert_eq!(disk, covered());
+            continue;
+        }
+        let Ok(Released::NotBackedUp(refusal)) = released else {
+            panic!("no refusal")
+        };
+        assert_eq!(refusal.reason, DiskGap::BackupFailed);
+        let (saved, disk) = receipt(order(refusal.disk_state).await.unwrap());
+        assert_eq!(
+            (saved, disk),
+            (initial.id, gap(DiskGap::NotBackedUp, 10_000))
+        );
+    }
+}
+
+/// A server that restarted stops a copy that it cannot keep, before anybody releases it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_copy_that_was_only_stopped_is_backed_up_before_its_release() {
+    let (_, h, id, initial) = sleeper(None).await;
+    h.vmm.retire_placement_through(id, 2, None).unwrap();
+    h.vmm.crashed.store(true, Ordering::SeqCst);
+    let (saved, disk) = receipt(release(&h, id, None).await);
+    assert_ne!(saved, initial.id);
+    assert_eq!(disk, covered());
+}
+
+/// There is only one place for uploads, and scheduled backups want it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_release_waits_for_its_turn_to_back_up() {
+    for crashed in [false, true] {
+        let (_, h, id, _) = sleeper(None).await;
+        if crashed {
+            crash(&h);
+        }
+        let other = h.service.transfer.clone().try_acquire_owned().unwrap();
+        assert!(!h.runtime.restores_go_first());
+        let end = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(h.runtime.restores_go_first());
+            drop(other);
+        };
+        let (released, ()) = tokio::join!(release(&h, id, None), end);
+        assert_eq!(receipt(released).1, covered());
+    }
+}
+
+/// Otherwise nobody learns that the storage does not work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_storage_that_hangs_again_after_a_failure_is_reported_as_failed() {
+    const HANGS: usize = 3;
+    for crashed in [false, true] {
+        let rules = Arc::new(Rules::default());
+        let (_, h, id, _) = sleeper(Some(proxy(rules.clone()).await)).await;
+        if crashed {
+            crash(&h);
+        }
+        rules.manifest_put.store(HANGS, Ordering::SeqCst);
+        let first = refusal(release(&h, id, None).await).0;
+        assert_eq!(first, DiskGap::InProgress);
+        rules.manifest_put.store(403, Ordering::SeqCst);
+        let failed = |job: &pp_api::StateSnapshot| job.status == pp_api::BackupStatus::Failed;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !h.service.jobs().iter().all(failed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the first backup ends");
+        rules.manifest_put.store(HANGS, Ordering::SeqCst);
+        for _ in 0..2 {
+            let again = refusal(release(&h, id, None).await).0;
+            assert_eq!(again, DiskGap::BackupFailed);
+        }
+        rules.manifest_put.store(0, Ordering::SeqCst);
+        // The upload that hung still needs to end.
+        let started = Instant::now();
+        let released = loop {
+            let released = release(&h, id, None).await;
+            if !matches!(released, Ok(Released::NotBackedUp(_)))
+                || started.elapsed() > Duration::from_secs(60)
+            {
+                break released;
+            }
+        };
+        assert_eq!(receipt(released).1, covered());
+    }
 }

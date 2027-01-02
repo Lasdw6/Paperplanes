@@ -37,6 +37,8 @@ struct RvVmm {
     /// The VM ends by itself after the server looked at it.
     crashes_before_fence: AtomicBool,
     capture_fails: AtomicBool,
+    /// The node set it aside, because a record was damaged.
+    quarantined: AtomicBool,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -73,7 +75,9 @@ impl Vmm for RvVmm {
         self.vm.inventory()
     }
     fn hosted_lease_status(&self, _: Uuid) -> Result<LeaseStatus, VmmError> {
-        Ok(if self.crashed.load(Ordering::SeqCst) {
+        Ok(if self.quarantined.load(Ordering::SeqCst) {
+            LeaseStatus::Quarantined { expired: false }
+        } else if self.crashed.load(Ordering::SeqCst) {
             LeaseStatus::Retired {
                 lease: None,
                 expired: false,
@@ -145,7 +149,9 @@ impl Vmm for RvVmm {
         Ok(true)
     }
     fn check_placement_capture(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
-        if generation <= self.fenced.load(Ordering::SeqCst) {
+        let given_up = self.given_up.lock().unwrap();
+        let released = given_up.as_ref().is_some_and(|it| it.released.is_some());
+        if released && generation <= self.fenced.load(Ordering::SeqCst) {
             return Err(VmmError::NotFound(id));
         }
         Ok(())
@@ -192,6 +198,16 @@ impl Vmm for RvVmm {
     }
     fn finish_placement(&self, _: Uuid, _: bool) -> Result<u64, VmmError> {
         Ok(crate::runtime::now_ms().unwrap())
+    }
+    fn stage_retained_placement(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout), VmmError> {
+        Err(VmmError::HostCapacity {
+            resource: "memory",
+            limit: 1,
+            current: 1,
+        })
     }
     fn stage_backup_disk(&self, bytes: u64) -> Result<pp_vmm::BackupDisk, VmmError> {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -547,6 +563,9 @@ async fn proxy(rules: Arc<Rules>) -> String {
                         n = c.read(&mut a) => { let Ok(n) = n else { return }; if n == 0 { return }
                             let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap_or_default().to_owned();
                             if line.starts_with("PUT ") && line.contains("/manifests/") {
+                                while rules.manifest_put.load(Ordering::SeqCst) == 3 {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
                                 match rules.manifest_put.load(Ordering::SeqCst) {
                                     1 => return,
                                     2 => lose_response = true,

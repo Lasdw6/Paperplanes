@@ -38,6 +38,8 @@ struct Found {
     running: bool,
     /// Something may still be saved here, so a gap is not final.
     here: bool,
+    /// Or another backup is, and this one waits for it.
+    uploading: bool,
     state: Option<Uuid>,
     /// The owner gave up just this state of the disk.
     accepted: bool,
@@ -101,7 +103,7 @@ impl Runtime {
             && !found.accepted
         {
             // The newest backup is not known yet while one is being made.
-            let newest = (reason != DiskGap::InProgress)
+            let newest = (!found.uploading)
                 .then(|| self.newest_backup(target, deadline))
                 .flatten();
             tracing::info!(sandbox = %target.sandbox_id, reason = reason.as_str(),
@@ -167,6 +169,7 @@ impl Runtime {
         // The owner does not wait for a backup of what was given up.
         let capture = !accepted;
         let found = |disk, here| Found {
+            uploading: false,
             disk,
             parked_at_ms,
             running: matches!(local_state, LocalState::Awake),
@@ -187,6 +190,13 @@ impl Runtime {
                 );
             return Ok(found(nothing_known, here));
         };
+        // Nobody could accept a gap, so the server must not say anything else about it.
+        let Some(state) = state.or(match local_state {
+            LocalState::Awake => Some(Uuid::nil()),
+            _ => None,
+        }) else {
+            return Ok(found(nothing_known, true));
+        };
         let until = deadline
             .checked_sub(RELEASE_TIME)
             .unwrap_or_else(Instant::now)
@@ -201,15 +211,21 @@ impl Runtime {
                 self.back_up_stopped(local, lease, capture, until, deadline)?
             }
         };
-        Ok(found(
-            match result {
-                Ok(snapshot) => LastDisk::Saved(Some(snapshot.id)),
-                // The owner does not wait for it.
-                Err(DiskGap::InProgress) if !capture => LastDisk::Missing(DiskGap::NotBackedUp),
-                Err(reason) => LastDisk::Missing(reason),
-            },
-            true,
-        ))
+        let uploading = result.as_ref().err() == Some(&DiskGap::InProgress);
+        let ended = (!uploading).then(|| result.as_ref().err() == Some(&DiskGap::BackupFailed));
+        let failed = self.release_backup_failed(id, state, ended);
+        let disk = match result {
+            Ok(snapshot) => LastDisk::Saved(Some(snapshot.id)),
+            // The owner does not wait for it.
+            Err(DiskGap::InProgress) if !capture => LastDisk::Missing(DiskGap::NotBackedUp),
+            // With a storage that hangs, no backup would ever end in time to say so.
+            Err(DiskGap::InProgress) if failed => LastDisk::Missing(DiskGap::BackupFailed),
+            Err(reason) => LastDisk::Missing(reason),
+        };
+        Ok(Found {
+            uploading,
+            ..found(disk, true)
+        })
     }
 
     /// The disk of a sleeping sandbox cannot change, so one backup since it fell asleep
@@ -223,24 +239,28 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Result<StateSnapshot, DiskGap>, RuntimeError> {
         let id = target.sandbox_id;
+        let earlier = self.read_store()?.parked_backup_snapshot(id, epoch)?;
         let attempt = if capture {
             let sandbox = self.stored_sandbox(id)?;
-            match self.capture_parked(
-                sandbox,
-                Some(target.account_id.clone()),
-                epoch,
-                true,
-                Purpose::Release,
-            ) {
-                Ok(snapshot) => snapshot.id,
-                Err(error) => return capture_gap(id, error).map(Err),
+            let account = Some(target.account_id.clone());
+            let attempt = self.capture_in_turn(id, until, || {
+                let (sandbox, account) = (sandbox.clone(), account.clone());
+                self.capture_parked(sandbox, account, epoch, true, Purpose::Release)
+            })?;
+            match attempt {
+                Ok(attempt) => attempt,
+                Err(gap) => return Ok(Err(gap)),
             }
         } else {
-            match self.read_store()?.parked_backup_snapshot(id, epoch)? {
+            match earlier {
                 Some(attempt) => attempt,
                 None => return Ok(Err(DiskGap::NotBackedUp)),
             }
         };
+        if earlier.is_some_and(|earlier| earlier != attempt) {
+            // That one failed, or this one would not have been made.
+            self.release_backup_failed(id, disk_state(target, Some(epoch)), Some(true));
+        }
         Ok(self.wait_for_backup(target, attempt, until, deadline))
     }
 
@@ -255,18 +275,25 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Result<StateSnapshot, DiskGap>, RuntimeError> {
         let id = target.sandbox_id;
-        if self.stored_sandbox(id)?.state != SandboxState::Dead {
-            match status {
-                LeaseStatus::Live | LeaseStatus::Quarantined { .. } => {
-                    return Ok(Err(DiskGap::Unknown));
+        let pending = self.read_store()?.pending_sandboxes()?;
+        let sandbox = match pending.into_iter().find(|sandbox| sandbox.id == id) {
+            // Its start from the kept disk has no answer, and may have written. So the
+            // backup of the copy before it does not count, but the disk can be saved.
+            Some(sandbox) => Sandbox {
+                state: SandboxState::Dead,
+                ..sandbox
+            },
+            None => {
+                if self.stored_sandbox(id)?.state != SandboxState::Dead {
+                    if matches!(status, LeaseStatus::Retired { expired: true, .. }) {
+                        self.store()?.finish_hosted_expiry(id)?;
+                    } else {
+                        self.mark_sandbox_dead(id)?;
+                    }
                 }
-                LeaseStatus::Retired { expired: true, .. } => {
-                    self.store()?.finish_hosted_expiry(id)?;
-                }
-                LeaseStatus::Retired { .. } | LeaseStatus::Missing => self.mark_sandbox_dead(id)?,
+                self.stored_sandbox(id)?
             }
-        }
-        let sandbox = self.stored_sandbox(id)?;
+        };
         let disk = self.read_store()?.hosted_disk(target)?;
         let after_stop = |snapshot: &StateSnapshot| snapshot.source.state == SandboxState::Dead;
         let mut gap = match disk {
@@ -279,7 +306,11 @@ impl Runtime {
                     Ok(snapshot) if after_stop(&snapshot) => return Ok(Ok(snapshot)),
                     Ok(_) => DiskGap::NotBackedUp,
                     Err(DiskGap::InProgress) => return Ok(Err(DiskGap::InProgress)),
-                    Err(gap) => gap,
+                    Err(gap) => {
+                        let state = disk_state(target, None);
+                        self.release_backup_failed(id, state, Some(gap == DiskGap::BackupFailed));
+                        gap
+                    }
                 }
             }
         };
@@ -296,28 +327,53 @@ impl Runtime {
                 gap = DiskGap::Crashed;
             }
         } else if capture {
-            let account = target.account_id.clone();
-            return match self.track_hosted_capture(id, true, || {
-                self.submit_capture_request(
-                    sandbox,
-                    Some(account),
-                    true,
-                    true,
-                    Some(deadline),
-                    Purpose::Release,
-                )
-            }) {
-                Ok(snapshot) => Ok(self
-                    .wait_for_backup(target, snapshot.id, until, deadline)
-                    .and_then(|snapshot| {
-                        after_stop(&snapshot)
-                            .then_some(snapshot)
-                            .ok_or(DiskGap::Unknown)
-                    })),
-                Err(error) => capture_gap(id, error).map(Err),
-            };
+            let attempt = self.capture_in_turn(id, until, || {
+                let (sandbox, account) = (sandbox.clone(), target.account_id.clone());
+                self.track_hosted_capture(id, true, || {
+                    self.submit_capture_request(
+                        sandbox,
+                        Some(account),
+                        true,
+                        true,
+                        Some(deadline),
+                        Purpose::Release,
+                    )
+                })
+            })?;
+            return Ok(attempt
+                .and_then(|attempt| self.wait_for_backup(target, attempt, until, deadline))
+                .and_then(|snapshot| {
+                    after_stop(&snapshot)
+                        .then_some(snapshot)
+                        .ok_or(DiskGap::Unknown)
+                }));
         }
         Ok(Err(gap))
+    }
+
+    /// Only one backup can be uploaded at a time. Scheduled ones wait meanwhile, and a
+    /// little longer, so that the next try of this order comes first.
+    fn capture_in_turn(
+        &self,
+        id: Uuid,
+        until: Instant,
+        capture: impl Fn() -> Result<StateSnapshot, RuntimeError>,
+    ) -> Result<Result<Uuid, DiskGap>, RuntimeError> {
+        loop {
+            let gap = match capture() {
+                Ok(snapshot) => return Ok(Ok(snapshot.id)),
+                Err(error) => capture_gap(id, error)?,
+            };
+            if gap != DiskGap::InProgress {
+                return Ok(Err(gap));
+            }
+            self.let_restore_go_first(hosted::RESTORE_TURN)?;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(Err(gap));
+            }
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
     }
 
     fn wait_for_backup(
