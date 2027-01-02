@@ -468,7 +468,8 @@ impl Manifest {
         Ok(())
     }
 
-    fn summary(&self) -> StateSnapshot {
+    /// `generation` is the one that made the backup. The manifest does not contain it.
+    fn summary(&self, generation: NonZeroU64) -> StateSnapshot {
         let source = match &self.sandbox_type {
             Some(sandbox_type) => sandbox_type.public_source(self.source.clone()),
             None => self.source.clone(),
@@ -481,6 +482,7 @@ impl Manifest {
             checked_at_ms: None,
             uploaded_bytes: Some(self.uploaded_bytes),
             restore_bytes: Some(self.restore_bytes()),
+            generation: self.account_id.as_ref().map(|_| generation.get()),
             error: None,
         }
     }
@@ -492,6 +494,10 @@ impl Manifest {
             .map(|chunk| (self.disk.bytes - chunk.index * CHUNK).min(CHUNK))
             .sum()
     }
+}
+
+fn generation(placement: Option<&CapturePlacement>) -> NonZeroU64 {
+    placement.map_or(INITIAL_GENERATION, |placement| placement.generation)
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -1288,6 +1294,9 @@ impl BackupService {
             checked_at_ms: None,
             uploaded_bytes: None,
             restore_bytes: None,
+            generation: account
+                .as_ref()
+                .map(|_| generation(placement.as_ref()).get()),
             error: None,
         };
         if options.remember {
@@ -1686,11 +1695,12 @@ impl BackupService {
     ) -> Result<Instant, BackupError> {
         let attempt = manifest.id;
         let at = manifest.captured_at_ms;
+        let generation = generation(placement);
         if reuse_unchanged {
             let checked =
                 self.confirm_unchanged(may_go_on, &mut disk, manifest, base, placement)?;
             if let Some((canonical, verified_at, verified_at_ms)) = checked {
-                self.save_check(attempt, &canonical, at, verified_at_ms)?;
+                self.save_check(attempt, &canonical, generation, at, verified_at_ms)?;
                 *manifest = canonical;
                 tracing::info!(%attempt, snapshot = %manifest.id, checked_at_ms = at, "backup checked unchanged");
                 return Ok(verified_at);
@@ -1703,7 +1713,7 @@ impl BackupService {
         let verified_at_ms = pp_vmm::unix_millis()
             .unwrap_or(at)
             .saturating_sub(verified_at.elapsed().as_millis() as u64);
-        if let Err(error) = self.save_check(attempt, manifest, at, verified_at_ms) {
+        if let Err(error) = self.save_check(attempt, manifest, generation, at, verified_at_ms) {
             // Snapshot publication is already durable. A missing index forces a
             // normal export next time instead of guessing that data is unchanged.
             tracing::warn!(snapshot = %manifest.id, ?error, "could not save backup check index");
@@ -1715,11 +1725,12 @@ impl BackupService {
         &self,
         attempt: Uuid,
         manifest: &Manifest,
+        generation: NonZeroU64,
         at: u64,
         verified_at_ms: u64,
     ) -> Result<(), BackupError> {
         self.checks_dir.as_deref().map_or(Ok(()), |dir| {
-            Checked::save(dir, attempt, manifest, at, verified_at_ms)
+            Checked::save(dir, attempt, manifest, generation, at, verified_at_ms)
         })
     }
 
@@ -1735,7 +1746,7 @@ impl BackupService {
             return Ok(None);
         };
         let source = request.account_id.as_ref().map(|_| request.source.id);
-        let generation = placement.map_or(INITIAL_GENERATION, |p| p.generation);
+        let generation = generation(placement);
         let Ok((previous, modified_ms)) = Handle::current().block_on(
             self.store()?
                 .manifest_for_generation(last.snapshot, source, generation),
@@ -1885,10 +1896,10 @@ impl BackupService {
             .filter(|check| check.attempt == id)
             .map_or(id, |check| check.snapshot);
         let result = Handle::current()
-            .block_on(self.store()?.manifest(id_to_fetch, source))
-            .map(|manifest| {
+            .block_on(self.store()?.manifest_and_generation(id_to_fetch, source))
+            .map(|(manifest, generation)| {
                 let checked = checked.or_else(|| self.checked(manifest.source.id));
-                let mut summary = manifest.summary();
+                let mut summary = manifest.summary(generation);
                 summary.checked_at_ms = checked
                     .filter(|check| check.snapshot == summary.id)
                     .map(|check| check.at_ms);
@@ -2006,7 +2017,7 @@ impl BackupService {
             };
             let publication_result = handle.block_on(guard.commit_sequenced(
                 manifest,
-                placement.map_or(INITIAL_GENERATION, |p| p.generation),
+                generation(placement),
                 publication.as_ref().map(|(_, _, record)| record.sequence),
             ));
             if let Some((dir, key, record)) = &mut publication {
@@ -2891,7 +2902,7 @@ mod tests {
             let id = backup.source.id;
             let job = StateSnapshot {
                 status,
-                ..backup.summary()
+                ..backup.summary(INITIAL_GENERATION)
             };
             service.jobs().push_back(job);
             assert_eq!(
@@ -2921,15 +2932,17 @@ mod tests {
             revision: format!("sha256:{}", "a".repeat(64)),
         });
         let id = backup.source.id;
-        Checked::save(dir.path(), Uuid::new_v4(), &backup, 3, 2).unwrap();
+        let generation = NonZeroU64::new(3).unwrap();
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, generation, 3, 2).unwrap();
         assert!(service.disk_capture_for_release(id, true).is_none());
 
         backup.source.state = pp_api::SandboxState::Dead;
-        Checked::save(dir.path(), Uuid::new_v4(), &backup, 4, 3).unwrap();
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, generation, 4, 3).unwrap();
         assert!(service.disk_capture_for_release(id, false).is_none());
         let completed = service.disk_capture_for_release(id, true).unwrap();
         assert_eq!(completed.id, backup.id);
         assert_eq!(completed.status, BackupStatus::Complete);
+        assert_eq!(completed.generation, Some(3));
         assert_eq!(completed.source.profile_id, "backup-alias");
         assert_eq!(completed.source.template_id, "backup-alias");
     }

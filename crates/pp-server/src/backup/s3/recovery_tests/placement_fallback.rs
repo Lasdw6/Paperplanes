@@ -938,6 +938,7 @@ async fn committed_capture(h: &Host, source: &Manifest, at: u64) -> Uuid {
     let crate::backup::Reply::Snapshot(queued) = capture(h, source, at).await else {
         panic!("capture was not queued");
     };
+    assert_eq!(queued.generation, Some(2));
     // Publication releases the permit only after writing the durable receipt.
     let permit = tokio::time::timeout(Duration::from_secs(30), h.service.transfer.acquire())
         .await
@@ -967,6 +968,16 @@ async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_c
     assert_eq!(first_object.sequence().unwrap().unwrap().get(), 1);
     assert_eq!(last_object.sequence().unwrap().unwrap().get(), 2);
     assert!(last.captured_at_ms < first.captured_at_ms);
+    // The number that the next place order has to name for each backup.
+    for (backup, generation) in [(initial.id, 1), (first.id, 2), (last.id, 2)] {
+        let service = h.service.clone();
+        let found = tokio::task::spawn_blocking(move || service.lookup(backup, Some(id)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.status, pp_api::BackupStatus::Complete);
+        assert_eq!(found.generation, Some(generation));
+    }
 
     rules.deny_list.store(true, Ordering::SeqCst);
     assert_eq!(

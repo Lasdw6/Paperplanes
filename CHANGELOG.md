@@ -7,6 +7,8 @@
   same load again, and no final answer ever came.
 - A complete backup now says with `restore_bytes` how much data a restore has to load.
   `uploaded_bytes` only counts what that backup added to the storage.
+- A hosted backup now says with `generation` which generation of the sandbox made it. An
+  order to place the backup has to name that number.
 
 ## v0.1.0-alpha.31
 

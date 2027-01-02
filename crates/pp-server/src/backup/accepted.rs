@@ -150,7 +150,7 @@ impl BackupService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::tests::manifest;
+    use crate::backup::{INITIAL_GENERATION, tests::manifest};
     use std::{path::Path, sync::Arc};
 
     fn service(address: std::net::SocketAddr, dir: &Path) -> Arc<BackupService> {
@@ -171,7 +171,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interrupted_backup_blocks_until_storage_says_that_it_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let mut snapshot = manifest().summary();
+        let mut snapshot = manifest().summary(INITIAL_GENERATION);
         snapshot.status = BackupStatus::Pending;
         let id = snapshot.id;
 
@@ -223,7 +223,7 @@ mod tests {
     async fn a_damaged_record_is_an_error_and_an_ended_backup_leaves_none() {
         let dir = tempfile::tempdir().unwrap();
         let service = service("127.0.0.1:1".parse().unwrap(), dir.path());
-        let snapshot = manifest().summary();
+        let snapshot = manifest().summary(INITIAL_GENERATION);
         service.record_accepted(&snapshot, false).unwrap();
         service.forget_accepted(snapshot.id);
         service.forget_accepted(snapshot.id);

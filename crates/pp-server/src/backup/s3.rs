@@ -938,6 +938,15 @@ impl S3 {
         self.read_manifest(id, source).await.map(|(m, _)| m)
     }
 
+    pub(super) async fn manifest_and_generation(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<(Manifest, NonZeroU64), BackupError> {
+        let (manifest, object) = self.read_manifest(id, source).await?;
+        Ok((manifest, object.generation()?))
+    }
+
     pub(super) async fn manifest_for_generation(
         &self,
         id: Uuid,
@@ -2692,6 +2701,7 @@ pub(super) mod tests {
             let found = service.lookup(repeat.id, None).unwrap();
             assert_eq!(found.uploaded_bytes, Some(0));
             assert_eq!(found.restore_bytes, Some(CHUNK + MIB));
+            assert_eq!(found.generation, None);
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
             let encrypted = handle
                 .block_on(
@@ -2899,7 +2909,13 @@ pub(super) mod tests {
             service.checks_dir = Some(checks.path().into());
             let checked_at = pp_vmm::unix_millis().unwrap();
             service
-                .save_check(first.manifest.id, &first.manifest, checked_at, checked_at)
+                .save_check(
+                    first.manifest.id,
+                    &first.manifest,
+                    INITIAL_GENERATION,
+                    checked_at,
+                    checked_at,
+                )
                 .unwrap();
             let mut still_shared = tempfile::tempfile_in(&directory).unwrap();
             assert_eq!(

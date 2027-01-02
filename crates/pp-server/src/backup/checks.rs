@@ -44,6 +44,7 @@ impl Checked {
         dir: &Path,
         attempt: Uuid,
         snapshot: &Manifest,
+        generation: NonZeroU64,
         at_ms: u64,
         verified_at_ms: u64,
     ) -> Result<(), BackupError> {
@@ -57,7 +58,7 @@ impl Checked {
                 verified_at_ms: Some(verified_at_ms),
                 stopped_snapshot: (snapshot.account_id.is_some()
                     && snapshot.source.state == SandboxState::Dead)
-                    .then(|| snapshot.summary()),
+                    .then(|| snapshot.summary(generation)),
             },
         )
         .map_err(|_| BackupError::Capture)

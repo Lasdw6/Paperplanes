@@ -1157,6 +1157,7 @@ async fn idle_fixture_node(
                 checked_at_ms: None,
                 uploaded_bytes: None,
                 restore_bytes: None,
+                generation: None,
                 error: None,
             };
             control
@@ -6166,6 +6167,7 @@ async fn retained_expired_disk_retries_failed_upload_without_sleep_or_disk_relea
             checked_at_ms: None,
             uploaded_bytes: None,
             restore_bytes: None,
+            generation: None,
             error: Some(BackupError::Unavailable),
         },
     );
@@ -6488,6 +6490,7 @@ async fn a_sweep_recovers_an_already_completed_final_upload() {
             checked_at_ms: None,
             uploaded_bytes: None,
             restore_bytes: None,
+            generation: None,
             error: None,
         },
     );
@@ -6875,6 +6878,7 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 checked_at_ms: None,
                 uploaded_bytes: None,
                 restore_bytes: None,
+                generation: None,
                 error: None,
                 status: if matches!(case, "pending" | "disappeared" | "scheduled") {
                     BackupStatus::Pending

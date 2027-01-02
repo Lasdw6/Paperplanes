@@ -46,6 +46,10 @@ impl Kept {
     fn owner(&self) -> Owner {
         owner(&self.manifest, self.placement.as_ref())
     }
+
+    fn summary(&self) -> StateSnapshot {
+        self.manifest.summary(generation(self.placement.as_ref()))
+    }
 }
 
 fn owner(manifest: &Manifest, placement: Option<&CapturePlacement>) -> Owner {
@@ -251,6 +255,7 @@ impl BackupService {
     ) -> Result<Reply, BackupError> {
         let (id, sandbox) = (manifest.id, manifest.source.id);
         let owner = owner(&manifest, placement.as_ref());
+        let generation = generation(placement.as_ref());
         {
             let access = self
                 .disk_access
@@ -281,16 +286,16 @@ impl BackupService {
             Err(VmmError::SleepBusy) => return Ok(Reply::CaptureBusy),
             Err(error) => {
                 tracing::error!(%sandbox, %error, "could not copy the disk for the final backup");
-                self.final_backup_lost(&manifest.summary(), &owner, BackupError::Capture);
+                self.final_backup_lost(&manifest.summary(generation), &owner, BackupError::Capture);
                 return Err(BackupError::Capture);
             }
         };
         if layout.bytes > MAX_DISK_BYTES {
-            self.final_backup_lost(&manifest.summary(), &owner, BackupError::Limit);
+            self.final_backup_lost(&manifest.summary(generation), &owner, BackupError::Limit);
             return Err(BackupError::Limit);
         }
         (manifest.disk, manifest.captured_at_ms) = (layout, captured_at_ms);
-        let mut summary = manifest.summary();
+        let mut summary = manifest.summary(generation);
         summary.status = BackupStatus::Pending;
         summary.uploaded_bytes = None;
         summary.restore_bytes = None;
@@ -437,7 +442,7 @@ impl BackupService {
                 self.forget_final(&kept);
                 continue;
             }
-            let mut summary = kept.manifest.summary();
+            let mut summary = kept.summary();
             summary.status = BackupStatus::Pending;
             summary.uploaded_bytes = None;
             summary.restore_bytes = None;
@@ -696,7 +701,7 @@ impl BackupService {
         for (id, owner) in &chosen {
             let kept = self.load_final(&id.to_string());
             let job = self.jobs().iter().find(|job| job.id == *id).cloned();
-            let summary = job.or_else(|| Some(kept.as_ref().ok()?.manifest.summary()));
+            let summary = job.or_else(|| Some(kept.as_ref().ok()?.summary()));
             #[cfg(test)]
             if let Some(before_loss) = &*self.before_loss.lock().unwrap() {
                 before_loss(*id);
@@ -821,7 +826,7 @@ impl BackupService {
             Ok(()) => self.final_backup_found(id),
             Err(error) => {
                 if !self.finals().lost.contains_key(&id) {
-                    self.final_backup_lost(&kept.manifest.summary(), &kept.owner(), error);
+                    self.final_backup_lost(&kept.summary(), &kept.owner(), error);
                 }
             }
         }

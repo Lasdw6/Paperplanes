@@ -2113,6 +2113,15 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/BackupError'
+        generation:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            The generation of the sandbox that made this backup. An order to place the backup on
+            another server has to name it. Only hosted backups have it.
+          minimum: 1
         id:
           type: string
           format: uuid

@@ -1512,7 +1512,13 @@ async fn minio_state_backup_round_trip_due_verification_repairs_missing_unchange
         // A due verification advances the stored verification time even
         // when the snapshot itself can be reused.
         service
-            .save_check(repair.id, &repair, repair.captured_at_ms, 1)
+            .save_check(
+                repair.id,
+                &repair,
+                INITIAL_GENERATION,
+                repair.captured_at_ms,
+                1,
+            )
             .unwrap();
         let mut unchanged = repair.clone();
         unchanged.id = Uuid::new_v4();
@@ -1536,6 +1542,7 @@ async fn minio_state_backup_round_trip_due_verification_repairs_missing_unchange
             .save_check(
                 stale.id,
                 &stale,
+                INITIAL_GENERATION,
                 stale.captured_at_ms,
                 pp_vmm::unix_millis().unwrap(),
             )
