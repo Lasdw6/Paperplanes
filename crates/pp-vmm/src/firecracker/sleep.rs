@@ -2408,7 +2408,7 @@ fn retry_busy_guest(
         match attempt(until) {
             Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy)) => {
                 if Instant::now() + pause + least > deadline {
-                    return Err(VmmError::SleepBusy);
+                    return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy));
                 }
                 thread::sleep(pause);
                 until = Some(deadline);
@@ -3232,7 +3232,7 @@ impl Firecracker {
         ) {
             tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "guest_operation", guest_operations = active, "sleep refused");
             vm.sleep_demand.store(0, Ordering::Release);
-            return Err(VmmError::SleepBusy);
+            return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Busy));
         }
         vm.set_sleep_state(Some(SleepState::Sleeping));
         let result = self.park_quiesced(id, &vm, policy, automatic, until);
@@ -3545,15 +3545,8 @@ impl Firecracker {
                         cpu_busy_percent = ?activity.cpu_busy_percent, ?usage,
                         "a requested sleep found the sandbox in use");
                 }
-                // An explicit sleep tries again after `CpuBusy` and reports
-                // `SleepBusy` in the end.
-                return Err(
-                    if automatic.is_some() || reason == IdleSleepRefusal::CpuBusy {
-                        VmmError::IdleSleepRefused(reason)
-                    } else {
-                        VmmError::SleepBusy
-                    },
-                );
+                // An explicit sleep tries again after `CpuBusy`.
+                return Err(VmmError::IdleSleepRefused(reason));
             }
             Ok(())
         };
@@ -5681,7 +5674,13 @@ mod tests {
             }
             busy()
         });
-        assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
+            ),
+            "{result:?}"
+        );
         assert!(calls > 1);
         assert!(started.elapsed() < wait);
 
@@ -5691,7 +5690,10 @@ mod tests {
             calls += 1;
             busy()
         });
-        assert!(matches!(result, Err(VmmError::SleepBusy)));
+        assert!(matches!(
+            result,
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
+        ));
         assert_eq!(calls, 1);
 
         // Every other result ends it at once.

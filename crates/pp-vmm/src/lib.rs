@@ -309,7 +309,9 @@ pub enum VmmError {
     SleepStorageBusy,
     #[error("the node did not confirm whether disk capture finished")]
     CaptureUnconfirmed,
-    #[error("automatic sleep refused: {0:?}")]
+    /// Nothing was saved or changed, and the sandbox runs on. An order to sleep gets this
+    /// only for a reason with an `in_use_message`.
+    #[error("sleep refused: {0:?}")]
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,

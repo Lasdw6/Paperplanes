@@ -9,6 +9,11 @@
   `sandbox_awake`, records nothing, and the sandbox runs on. Before this, a sandbox
   that woke just before the order lost everything since its last backup. A sleeping,
   stopped or absent sandbox is given up as before.
+- An order to put a sandbox to sleep that finds it in use now says why. The hosted
+  management API answers 409 with the new code `sandbox_in_use` and a `reason`:
+  `background`, `connections`, `busy` (a command or file transfer), `cpu_busy` or
+  `activity_unknown`. The sandbox stays awake and nothing was changed. Before this, the
+  answer was the general `conflict`.
 
 ## v0.1.0-alpha.30
 

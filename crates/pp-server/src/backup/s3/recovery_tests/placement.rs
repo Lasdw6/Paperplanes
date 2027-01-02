@@ -301,7 +301,9 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 );
                 match result {
                     Ok(()) => break,
-                    Err(pp_vmm::VmmError::SleepBusy) if Instant::now() < sleep_deadline => {
+                    Err(pp_vmm::VmmError::SleepBusy | pp_vmm::VmmError::IdleSleepRefused(_))
+                        if Instant::now() < sleep_deadline =>
+                    {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                     error => panic!("could not sleep restored sandbox: {error:?}"),

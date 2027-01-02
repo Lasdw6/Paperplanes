@@ -1877,6 +1877,7 @@
             "capacity",
             "sleep_unavailable",
             "sandbox_awake",
+            "sandbox_in_use",
             "lifecycle_busy",
             "backup_unavailable",
             "create_queue_full",
@@ -1888,6 +1889,16 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 512
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "background",
+            "connections",
+            "busy",
+            "cpu_busy",
+            "activity_unknown"
+          ]
         }
       },
       "additionalProperties": false

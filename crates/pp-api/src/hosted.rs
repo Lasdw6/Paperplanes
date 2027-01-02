@@ -563,4 +563,7 @@ pub struct UsageEvent {
 pub struct HostedError {
     pub code: String,
     pub message: String,
+    /// What keeps the sandbox in use. Only with the code `sandbox_in_use`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::power::IdleSleepRefusal>,
 }

@@ -128,6 +128,7 @@ enum HostedFailureCode {
     Conflict,
     SleepUnavailable,
     SandboxAwake,
+    SandboxInUse,
     LifecycleBusy,
     BackupUnavailable,
     CreateQueueFull,
@@ -146,6 +147,7 @@ impl HostedFailureCode {
             Self::Conflict => "conflict",
             Self::SleepUnavailable => "sleep_unavailable",
             Self::SandboxAwake => "sandbox_awake",
+            Self::SandboxInUse => "sandbox_in_use",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::BackupUnavailable => "backup_unavailable",
             Self::CreateQueueFull => "create_queue_full",
@@ -155,7 +157,12 @@ impl HostedFailureCode {
     }
 }
 
-struct HostedFailure(StatusCode, HostedFailureCode, Cow<'static, str>);
+struct HostedFailure(
+    StatusCode,
+    HostedFailureCode,
+    Cow<'static, str>,
+    Option<pp_api::power::IdleSleepRefusal>,
+);
 
 impl HostedFailure {
     fn new(
@@ -163,7 +170,7 @@ impl HostedFailure {
         code: HostedFailureCode,
         message: impl Into<Cow<'static, str>>,
     ) -> Self {
-        Self(status, code, message.into())
+        Self(status, code, message.into(), None)
     }
 
     fn invalid() -> Self {
@@ -222,6 +229,7 @@ impl IntoResponse for HostedFailure {
             Json(wire::HostedError {
                 code: self.1.as_str().into(),
                 message: self.2.into(),
+                reason: self.3,
             }),
         )
             .into_response();
@@ -310,6 +318,7 @@ fn hosted_error_codes_are_listed_in_the_schema() {
         HostedFailureCode::ImageNotInstalled,
         HostedFailureCode::Conflict,
         HostedFailureCode::SandboxAwake,
+        HostedFailureCode::SandboxInUse,
         HostedFailureCode::LifecycleBusy,
         HostedFailureCode::BackupUnavailable,
         HostedFailureCode::CreateQueueFull,
@@ -870,13 +879,30 @@ async fn sleep(
             .app
             .mutate(move |runtime| {
                 runtime.hosted_get(&request.target)?;
-                let mut power = runtime.sleep(request.target.sandbox_id, true)?;
-                // Only the list reports it, to clients that ask.
-                power.on_wake = None;
-                Ok(power)
+                match runtime.sleep(request.target.sandbox_id, true) {
+                    Ok(mut power) => {
+                        // Only the list reports it, to clients that ask.
+                        power.on_wake = None;
+                        Ok(Ok(power))
+                    }
+                    Err(RuntimeError::Driver(pp_vmm::VmmError::IdleSleepRefused(reason)))
+                        if let Some(message) = reason.in_use_message() =>
+                    {
+                        Ok(Err((reason, message)))
+                    }
+                    Err(error) => Err(error),
+                }
             })
             .await
-            .map_err(sleep_failure)?,
+            .map_err(sleep_failure)?
+            .map_err(|(reason, message)| HostedFailure {
+                3: Some(reason),
+                ..HostedFailure::new(
+                    StatusCode::CONFLICT,
+                    HostedFailureCode::SandboxInUse,
+                    message,
+                )
+            })?,
     ))
 }
 

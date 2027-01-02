@@ -74,7 +74,7 @@ pub(crate) struct IdleSleepFixture {
     refuse: Mutex<Option<Uuid>>,
     hold: Mutex<Option<IdleSleepGate>>,
     pub(crate) explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
-    in_use: AtomicBool,
+    pub(crate) in_use: AtomicBool,
     pub(crate) wake_output: Mutex<HashMap<Uuid, pp_api::power::OnWakeRun>>,
     pub(crate) lost_memory: Mutex<std::collections::HashSet<Uuid>>,
     disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
@@ -524,8 +524,12 @@ impl Vmm for TestVmm {
     fn sleep(&self, id: Uuid, _: pp_profile::SleepPolicy) -> Result<(), VmmError> {
         let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
         let started = pp_vmm::create_clock_us();
-        if fixture.in_use.load(Ordering::Acquire) || fixture.preparing.lock().unwrap().contains(&id)
-        {
+        if fixture.in_use.load(Ordering::Acquire) {
+            return Err(VmmError::IdleSleepRefused(
+                pp_api::power::IdleSleepRefusal::Background,
+            ));
+        }
+        if fixture.preparing.lock().unwrap().contains(&id) {
             return Err(VmmError::SleepBusy);
         }
         if fixture.parked.lock().unwrap().contains_key(&id) {

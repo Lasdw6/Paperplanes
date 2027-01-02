@@ -381,6 +381,7 @@ fn resleep_after_a_cancelled_or_full_disk_capture_loses_nothing() {
             matches!(
                 result,
                 Err(VmmError::SleepBusy
+                    | VmmError::IdleSleepRefused(_)
                     | VmmError::HostCapacity {
                         resource: "disk",
                         ..
@@ -1283,7 +1284,10 @@ fn die_in_a_save(fixture: &Fixture, ids: &str, in_firecracker: bool) -> ! {
             std::process::exit(72);
         });
         while let Err(error) = node.sleep(ids[1], background_sleep_policy()) {
-            assert!(matches!(error, VmmError::SleepBusy), "{error}");
+            assert!(
+                matches!(error, VmmError::SleepBusy | VmmError::IdleSleepRefused(_)),
+                "{error}"
+            );
             thread::sleep(Duration::from_millis(250));
         }
     });

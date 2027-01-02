@@ -165,7 +165,12 @@ async fn die_in_a_save(directory: &Path) -> ! {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let result = vmm.sleep(id, policy);
-            if Instant::now() > deadline || !matches!(result, Err(pp_vmm::VmmError::SleepBusy)) {
+            if Instant::now() > deadline
+                || !matches!(
+                    result,
+                    Err(pp_vmm::VmmError::SleepBusy | pp_vmm::VmmError::IdleSleepRefused(_))
+                )
+            {
                 return result;
             }
             std::thread::sleep(Duration::from_millis(250));

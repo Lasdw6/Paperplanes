@@ -1250,7 +1250,7 @@ impl Runtime {
         let mut awake_since = None;
         loop {
             match self.sleep(id, hosted) {
-                Err(RuntimeError::Driver(VmmError::SleepBusy)) => {}
+                Err(RuntimeError::Driver(VmmError::SleepBusy | VmmError::IdleSleepRefused(_))) => {}
                 result => return result.map(Some),
             }
             let sleeping = lock_requests(&self.requested_sleeps).contains(&id);

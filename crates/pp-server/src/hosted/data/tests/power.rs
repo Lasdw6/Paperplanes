@@ -1018,3 +1018,36 @@ async fn an_order_during_the_first_confirmation_after_a_reboot_decides() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleep_order_for_a_sandbox_in_use_says_what_keeps_it_awake() {
+    use super::placement::post_json;
+    use std::sync::atomic::Ordering;
+
+    let client = Client::new().await;
+    let id = client.target.sandbox_id;
+    let management = management_router(client.host.clone());
+    let sleep = async || {
+        let order = json!({"target": client.target});
+        post_json(
+            &management,
+            "/hosted/v1/sandboxes/sleep",
+            "lifecycle",
+            order,
+        )
+        .await
+    };
+    let control = &client.fixture.control;
+    control.in_use.store(true, Ordering::Release);
+    for _ in 0..2 {
+        let (status, body) = sleep().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "sandbox_in_use", "{body}");
+        assert_eq!(body["reason"], "background", "{body}");
+        assert!(!control.parked.lock().unwrap().contains_key(&id));
+    }
+    control.in_use.store(false, Ordering::Release);
+    let (status, body) = sleep().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["power"], "asleep", "{body}");
+}
