@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- If the kernel or image file behind a warm template changes, or is only moved away and
+  back, the server now builds the template again in the background. New sandboxes start
+  without it until then, and `warm_pools` says `preparing`. Before, the next create had to
+  build it in its own time. If that took too long, every later create of this profile
+  could fail until the node restarted.
+
 ## v0.1.0-alpha.31
 
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping

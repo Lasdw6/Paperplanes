@@ -504,6 +504,10 @@ a cold boot from the verified base image and run the same identity initializatio
 and warmup checks. Once the template is ready, the node can restore it even
 when the idle pool is empty.
 
+If the kernel or image file behind a template changes, or is only moved away and back, the
+next create starts cold and the node builds the template again in the background.
+`recovery.warm_pools` says `preparing` until that is done.
+
 Saving a template writes all of the guest's memory. It gets twice the time that
 takes at the disk's write limit, plus 10 seconds: at least 30 seconds and at most
 five minutes. Without a configured limit the node counts with 125 MiB/s. If the

@@ -177,6 +177,77 @@ fn warm_create_cold_boots_while_template_preparation_is_blocked() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_template_whose_files_changed_is_rebuilt_in_the_background() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(4);
+    let (mut profile, _) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 4_u32.try_into().unwrap();
+    let StartMode::Warm { pool_size, warmup } = &mut profile.start else {
+        unreachable!()
+    };
+    *pool_size = Some(1);
+    let warmup = warmup.clone();
+    let config = profile_machine_config(&profile, vmm.prepare_image(&profile.guest).unwrap());
+    hash_image_first(&vmm, &config);
+    let create = || {
+        let id = Uuid::new_v4();
+        let cancelled = AtomicBool::new(false);
+        let deadline = crate::create_clock_us() + 15_000_000;
+        let check = CreateCheck::new(&cancelled, deadline);
+        vmm.start_warm(id, &profile.id, &warmup, &config, check)
+            .unwrap();
+        assert_eq!(exec(&vmm, id, "printf works"), "works");
+        // A clone keeps the ID that it was prepared under.
+        let warm = vmm.machine(id).unwrap().record.id != id;
+        vmm.delete(id).unwrap();
+        warm
+    };
+    let status = || vmm.warm_pool_health()[&profile.id].status;
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let filled =
+        || !slot.preparing.load(Ordering::Acquire) && slot.cache.lock().unwrap().pool.len() == 1;
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    wait_for(filled);
+    assert_eq!(status(), WarmPoolStatus::Ready);
+
+    // The file is the same again, but nobody can know that.
+    let kernel = PathBuf::from(&config.image.kernel_ref);
+    let away = kernel.with_extension("away");
+    fs::rename(&kernel, &away).unwrap();
+    fs::rename(&away, &kernel).unwrap();
+    let (building, started) = std::sync::mpsc::channel();
+    let (resume, blocked) = std::sync::mpsc::channel::<()>();
+    *vmm.warm.before_template_capture.lock().unwrap() = Some(Box::new(move || {
+        building.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(60));
+    }));
+    assert!(!create());
+    assert_eq!(status(), WarmPoolStatus::Preparing);
+    // A build that hangs holds up nobody.
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    thread::scope(|scope| {
+        let creates = [scope.spawn(create), scope.spawn(create)];
+        for create in creates {
+            assert!(!create.join().unwrap());
+        }
+    });
+    assert_eq!(status(), WarmPoolStatus::Preparing);
+
+    // It fails, and the next try works.
+    let template = vmm.warm.background.lock().unwrap().machine.unwrap();
+    vmm.stop_template(template).unwrap();
+    resume.send(()).unwrap();
+    wait_for(|| status() == WarmPoolStatus::Failing);
+    assert!(!create());
+    wait_for(filled);
+    assert_eq!(status(), WarmPoolStatus::Ready);
+    assert!(create());
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn retained_hold_allows_real_warm_template_cleanup_and_node_restart() {
     let fixture = Fixture::from_env();
     let hold = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";

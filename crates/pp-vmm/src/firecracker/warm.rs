@@ -44,6 +44,10 @@ fn run_test_hook(hook: &TestHook) {
 struct ProfileSlot {
     cache: Mutex<ProfileCache>,
     preparing: AtomicBool,
+    /// The background worker builds this template, so a create never has to.
+    managed: AtomicBool,
+    /// What the next template is for, if a create found that the last one does not fit.
+    wanted: Mutex<Option<MachineConfig>>,
     recovered: OnceLock<IdleClone>,
     #[cfg(test)]
     before_recovered_template: TestHook,
@@ -890,9 +894,17 @@ impl WarmStarts {
             return cold_start();
         }
         let mut cache = slot.lock_cache(id, check)?;
-        if preparing && cache.base.is_none() {
+        let signature = Signature::new(config)?;
+        let fits = cache.matching_base(&signature).is_some();
+        if !fits && slot.managed.load(Ordering::Acquire) {
+            // Another create can have asked for it since this one looked.
+            if !slot.preparing.load(Ordering::Acquire) {
+                self.request_template(profile, &slot, config)?;
+            }
+            // Spares of a template that does not fit are no use either.
             let adopted = if let Some(recovered) = recovered
-                && recovered.signature == Signature::new(config)?
+                && cache.base.is_none()
+                && recovered.signature == signature
             {
                 cache
                     .claim(id, &vmm.machines, check, &abandon, |machines| {
@@ -982,6 +994,28 @@ impl WarmStarts {
         launch.cold(vmm, profile, admission)
     }
 
+    /// The worker builds the template again. Until then sandboxes start without one. A
+    /// create must not build it, because it would fail if that takes longer than it has.
+    fn request_template(
+        &self,
+        profile: &str,
+        slot: &ProfileSlot,
+        config: &MachineConfig,
+    ) -> Result<(), VmmError> {
+        *slot.wanted.lock().map_err(lock_error)? = Some(config.clone());
+        if let Some(check) = self
+            .health
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(profile)
+        {
+            check.status = WarmPoolStatus::Preparing;
+        }
+        tracing::warn!(%profile, "the warm template is missing or its files changed, so it is built again");
+        slot.preparing.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub fn prepare_profiles(
         &self,
         vmm: &Arc<Firecracker>,
@@ -1002,6 +1036,7 @@ impl WarmStarts {
                 .min(u32::from(MAX_SLOTS)) as usize;
             let slot = self.slot(&profile.id)?;
             slot.preparing.store(true, Ordering::Release);
+            slot.managed.store(true, Ordering::Release);
             self.health
                 .lock()
                 .map_err(lock_error)?
@@ -1319,12 +1354,24 @@ impl WarmStarts {
         profile
             .validate()
             .map_err(|error| VmmError::Driver(error.to_string()))?;
-        let config = vmm.configure_warm_root(profile_machine_config(
-            profile,
-            vmm.prepare_image(&profile.guest)?,
-        ))?;
-        let check = CreateCheck::cancellable(&self.template_cancelled);
         let slot = self.slot(&profile.id)?;
+        // If this try fails, the next one uses the profile as the node knows it.
+        let wanted = slot.wanted.lock().map_err(lock_error)?.take();
+        let config = match wanted {
+            Some(config) => config,
+            None => vmm.configure_warm_root(profile_machine_config(
+                profile,
+                vmm.prepare_image(&profile.guest)?,
+            ))?,
+        };
+        let check = CreateCheck::cancellable(&self.template_cancelled);
+        let signature = Signature::new(&config)?;
+        {
+            let mut cache = slot.cache.lock().map_err(lock_error)?;
+            if cache.base.is_some() && cache.matching_base(&signature).is_none() {
+                cache.discard_template(|id| vmm.delete(id))?;
+            }
+        }
         if let Some(recovered) = slot.recovered.get() {
             #[cfg(test)]
             run_test_hook(&slot.before_recovered_template);
@@ -1351,17 +1398,21 @@ impl WarmStarts {
             drop(cache);
             return Ok(slot);
         }
-        {
-            let mut cache = slot.cache.lock().map_err(lock_error)?;
-            self.base(
-                vmm,
-                id,
-                &config,
-                &mut cache,
-                prefetch,
-                check.for_sandbox(id),
-            )?;
-        }
+        // Creates that looked before the build began wait for this lock. So it is not held
+        // during the build.
+        let mut built = ProfileCache {
+            base: slot.cache.lock().map_err(lock_error)?.base.clone(),
+            ..ProfileCache::default()
+        };
+        let base = self.base(
+            vmm,
+            id,
+            &config,
+            &mut built,
+            prefetch,
+            check.for_sandbox(id),
+        )?;
+        slot.cache.lock().map_err(lock_error)?.base = Some(base);
         Ok(slot)
     }
 
