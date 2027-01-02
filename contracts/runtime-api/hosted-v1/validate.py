@@ -2,6 +2,7 @@
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urljoin
 
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
@@ -9,9 +10,12 @@ from referencing import Registry, Resource
 
 ROOT = Path(__file__).resolve().parent
 schema = json.loads((ROOT / "schema.json").read_text(encoding="utf-8"))
+power_path = "hosted-power-v1/power.schema.json"
+power_schema = json.loads((ROOT.parent / power_path).read_text(encoding="utf-8"))
 fixture = json.loads((ROOT / "conformance.json").read_text(encoding="utf-8"))
 Draft202012Validator.check_schema(schema)
 registry = Registry().with_resource(schema["$id"], Resource.from_contents(schema))
+registry = registry.with_resource(urljoin(schema["$id"], power_path), Resource.from_contents(power_schema))
 
 
 def validator(name):

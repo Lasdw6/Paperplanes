@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- A server with a missing sandbox image reports the problem and zero free slots
+  to Pilot. It reports available capacity again when the image is restored.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database

@@ -66,7 +66,7 @@ pub struct Budget {
     pub remaining_ms: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resources {
     pub slots: u64,

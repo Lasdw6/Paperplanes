@@ -949,6 +949,10 @@ pub trait Vmm: Send + Sync {
     ) -> Result<Option<pp_api::hosted::AdmissionCapacity>, VmmError> {
         Ok(None)
     }
+    /// Host resource totals when the profile's image cannot be prepared.
+    fn capacity_without_image(&self) -> Result<Option<pp_api::hosted::Resources>, VmmError> {
+        Ok(None)
+    }
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
         Ok(NodeDiagnostics::default())
     }

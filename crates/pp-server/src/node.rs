@@ -84,6 +84,8 @@ pub(crate) enum NodeRequest {
     },
     AdmissionCapacity {
         profile: Box<Profile>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_image: bool,
     },
     ImageCheck {
         profile: Box<Profile>,
@@ -311,6 +313,10 @@ pub(crate) enum NodeReply {
     },
     Diagnostics(NodeDiagnostics),
     AdmissionCapacity(Option<pp_api::hosted::AdmissionCapacity>),
+    AdmissionCapacityWithImage {
+        report: pp_api::hosted::AdmissionCapacity,
+        image: ImageCheck,
+    },
     ImageCheck(ImageCheck),
     TypeProfileCheck(Option<TypeProfileRejection>),
     TypeApprovalVerified(bool),
@@ -1544,18 +1550,40 @@ pub(crate) fn apply(
         } => {
             return check_type_profile(vmm, &profile, check_internet);
         }
-        NodeRequest::AdmissionCapacity { profile } => {
-            let config = machine_config(vmm, &profile)?;
+        NodeRequest::AdmissionCapacity {
+            profile,
+            include_image,
+        } => {
+            let config = match machine_config(vmm, &profile) {
+                Err(VmmError::ImageNotInstalled(_)) if include_image => {
+                    let Some(mut capacity) = vmm.capacity_without_image()? else {
+                        return Ok(NodeReply::AdmissionCapacity(None));
+                    };
+                    capacity.slots = 0;
+                    return Ok(NodeReply::AdmissionCapacityWithImage {
+                        report: pp_api::hosted::AdmissionCapacity {
+                            capacity,
+                            headroom: pp_api::hosted::Resources::default(),
+                        },
+                        image: ImageCheck::Failed,
+                    });
+                }
+                config => config?,
+            };
             let warm_profile =
                 matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
             let image = vmm.image_check(&config);
-            let mut report = vmm.admission_capacity(&config, warm_profile)?;
-            if image != ImageCheck::Ready
-                && let Some(report) = &mut report
-            {
+            let Some(mut report) = vmm.admission_capacity(&config, warm_profile)? else {
+                return Ok(NodeReply::AdmissionCapacity(None));
+            };
+            if image != ImageCheck::Ready {
                 report.headroom.slots = 0;
             }
-            return Ok(NodeReply::AdmissionCapacity(report));
+            return Ok(if include_image {
+                NodeReply::AdmissionCapacityWithImage { report, image }
+            } else {
+                NodeReply::AdmissionCapacity(Some(report))
+            });
         }
         NodeRequest::ImageCheck { profile } => {
             let state = match machine_config(vmm, &profile) {

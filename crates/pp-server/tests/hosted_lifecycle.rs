@@ -571,9 +571,11 @@ async fn measured_capacity_survives_hosted_drain_and_teardown_fence() {
         capacity(&app).await,
         json!({"capacity": totals, "headroom": totals})
     );
+    let mut checking_headroom = totals.clone();
+    checking_headroom["slots"] = json!(0);
     assert_eq!(
         capacity_at(&app, "/hosted/v1/capacity?power=1&image=1").await,
-        json!({"capacity": totals, "headroom": totals, "image": "checking"})
+        json!({"capacity": totals, "headroom": checking_headroom, "image": "checking"})
     );
     let response = request(
         &app,

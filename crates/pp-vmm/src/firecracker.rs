@@ -2405,6 +2405,19 @@ impl Vmm for Firecracker {
         }))
     }
 
+    fn capacity_without_image(&self) -> Result<Option<pp_api::hosted::Resources>, VmmError> {
+        let policy = self.limits.oversubscription;
+        let memory = Memory::read(policy).map_err(driver_error)?;
+        let (disk, _) =
+            disk_budget_mib(&self.jails, self.limits.disk_reserve_mib).map_err(driver_error)?;
+        Ok(Some(pp_api::hosted::Resources {
+            slots: 0,
+            cpu_millis: self.logical_cpus * u64::from(policy.cpu) * 1000,
+            memory_bytes: memory.memory_limit(self.limits.memory_reserve_mib, policy.memory) * MIB,
+            disk_bytes: disk * MIB,
+        }))
+    }
+
     fn diagnostics(&self) -> Result<NodeDiagnostics, VmmError> {
         let machines = self.machines()?;
         let policy = self.limits.oversubscription;
