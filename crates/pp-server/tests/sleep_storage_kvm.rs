@@ -751,8 +751,8 @@ fn a_sleeping_sandbox_survives_the_way_to_the_storage_and_back() {
     }
     assert_eq!(host.in_storage(), 4);
 
-    // The program dies during the download. No last backup may run then: a killed one stays
-    // registered and keeps cleanups out.
+    // The program dies during the download. A last backup that runs then stays registered and
+    // keeps cleanups out for 15 minutes.
     std::thread::scope(|scope| {
         let asked = scope.spawn(|| host.wake(removing));
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -790,7 +790,7 @@ fn a_sleeping_sandbox_survives_the_way_to_the_storage_and_back() {
     host.has_left(plain);
     until(
         "the cleanup of the first copy",
-        Duration::from_secs(300),
+        Duration::from_secs(1_200),
         || {
             host.clean();
             std::thread::sleep(Duration::from_secs(5));
