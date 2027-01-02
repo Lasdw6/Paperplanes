@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.31
+
+Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping
+sandbox to S3 if it had started from the warm template, and that is how most sandboxes
+start. The database schema stays at version 15. See the
+[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+
+### Fixed
+
 - With `PP_BACKUP_SLEEP_COPIES`, sleeping sandboxes that started from the warm template
   were never copied to the backup storage, and that is how most sandboxes start. With
   `PP_BACKUP_SLEEP_RELEASE` they also kept their disk and memory on the server. They are
@@ -36,7 +45,7 @@
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database
-schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.30.md).
+schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.31.md).
 
 ### Fixed
 
@@ -50,7 +59,7 @@ schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alp
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
 or snapshots from 1.14.1. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.30.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
 
 ### Sleep and wake
 
