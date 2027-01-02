@@ -73,9 +73,10 @@ impl BackupService {
             // Whatever the switches say now, what began is finished. Otherwise the sandbox
             // has its room here and a copy that no cleanup removes for as long as it sleeps.
             Ok(Some(away)) => {
+                let copy = away.copy;
                 let release =
                     move |service: &Self, vmm: &dyn Vmm| service.finish_leaving(vmm, id, &away);
-                return Ok(self.release_in_background(vmm, id, away.copy, permit, release));
+                return Ok(self.release_in_background(vmm, id, copy, permit, release));
             }
             Err(error) => return Ok(SleepCopied::not_now(&error)),
         }
