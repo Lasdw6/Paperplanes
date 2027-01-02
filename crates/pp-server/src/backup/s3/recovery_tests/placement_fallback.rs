@@ -37,6 +37,8 @@ struct RvVmm {
     /// The VM ends by itself after the server looked at it.
     crashes_before_fence: AtomicBool,
     capture_fails: AtomicBool,
+    /// For a start from the kept disk.
+    has_room: AtomicBool,
     /// The node set it aside, because a record was damaged.
     quarantined: AtomicBool,
 }
@@ -203,6 +205,10 @@ impl Vmm for RvVmm {
         &self,
         _: Uuid,
     ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout), VmmError> {
+        if self.has_room.load(Ordering::SeqCst) {
+            let layout = manifest().disk;
+            return Ok((self.stage_backup_disk(layout.bytes)?, layout));
+        }
         Err(VmmError::HostCapacity {
             resource: "memory",
             limit: 1,
@@ -747,10 +753,13 @@ async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> ord
     let parked_at_ms = h.vmm.sandbox_power(id).ok().and_then(|it| it.parked_at_ms);
     let released = tokio::task::spawn_blocking(move || {
         let held = target(id, generation, "replacement");
+        // The state is the one of the copy that is here, also if the order names a later one.
+        let here = runtime.store().unwrap().hosted_target(id).unwrap();
+        let state = disk_state(here.as_ref().unwrap_or(&held), parked_at_ms);
         runtime.supersede_placement(
             &held,
             &target(id, generation + 1, "elsewhere"),
-            Some(disk_state(&held, parked_at_ms)),
+            Some(state),
             Instant::now() + budget,
         )
     })

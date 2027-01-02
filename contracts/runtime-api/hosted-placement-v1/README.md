@@ -69,10 +69,10 @@ Before the release, the runtime checks that the newest backup has the last state
 | `in_progress` | The backup is being made now, or waits for another one | Send the order again after a few seconds |
 | `crashed` | The sandbox stopped by itself, and its last disk is gone | Ask the owner |
 | `backup_failed` | The backup failed. A new one may be running already | Try again, or ask the owner |
-| `not_backed_up` | This server has no backup storage | Ask the owner |
+| `not_backed_up` | This server has no backup storage. In a receipt also: the owner went on while the backup was missing or still being made | Ask the owner |
 | `unknown` | There is a disk, but the server does not know whose | Ask the owner |
 
-The refusal also has a `disk_state`, a UUID that names the disk as it is now. It changes whenever the sandbox could have written again: with every sleep, and once more when it stops. It stays the same while nothing can write, also across a restart of the server. Treat it as opaque.
+The refusal also has a `disk_state`, a UUID that names the disk as it is now. It changes whenever the sandbox could have written again: with every sleep, once more when it stops, and when a start that had no answer yet succeeds after all. It stays the same while nothing can write, also across a restart of the server. Treat it as opaque.
 
 If the owner goes on without these changes, sign that value into the order: `"accept_disk_gap": "…"`. The runtime compares it under the same lock as the release. If the disk is still in that state, the sandbox is released without them. Otherwise the order counts as one without an approval: the runtime tries the backup, and a new refusal has the new `disk_state`. So ask the owner again. An approval skips only this refusal. A sandbox that is awake is still refused.
 

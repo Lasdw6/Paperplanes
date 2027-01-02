@@ -673,9 +673,21 @@ impl Runtime {
         request: Request,
         deadline: Option<Instant>,
     ) -> Result<Reply, RuntimeError> {
+        let limit = deadline.map(|deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left.min(super::hosted::DISK_NODE_TIMEOUT)
+        });
+        self.backup_call_within(request, limit)
+    }
+
+    pub(super) fn backup_call_within(
+        &self,
+        request: Request,
+        limit: Option<Duration>,
+    ) -> Result<Reply, RuntimeError> {
         let request = NodeRequest::Backup { request };
-        let reply = match deadline {
-            Some(deadline) => self.hosted_disk_node(request, deadline)?,
+        let reply = match limit {
+            Some(limit) => self.hosted_disk_node_within(request, limit)?,
             None => self.backend.call(request)?,
         };
         match reply {

@@ -524,6 +524,133 @@ async fn start_again(h: &Host, id: Uuid) -> wire::CreateOutcome {
     .unwrap()
 }
 
+async fn release_third(h: &Host, id: Uuid, accept: Option<Uuid>) -> Result<Released, RuntimeError> {
+    let runtime = h.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        runtime.supersede_placement(
+            &target(id, 3, "replacement"),
+            &target(id, 4, "elsewhere"),
+            accept,
+            Instant::now() + Duration::from_secs(20),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// The server has room now, so the same order as before starts it.
+async fn starts_after_all(h: &Host, id: Uuid) {
+    h.vmm.crashed.store(false, Ordering::SeqCst);
+    h.vmm.has_room.store(true, Ordering::SeqCst);
+    let ready = start_again(h, id).await;
+    assert!(
+        matches!(ready, wire::CreateOutcome::Ready { .. }),
+        "{ready:?}"
+    );
+}
+
+/// Commits a backup of a copy that had stopped.
+async fn stopped_backup(store: &S3, like: &Manifest, generation: u64, at: u64) -> Manifest {
+    let mut stopped = like.clone();
+    stopped.id = Uuid::new_v4();
+    stopped.captured_at_ms = at;
+    stopped.source.state = pp_api::SandboxState::Dead;
+    let generation = NonZeroU64::new(generation).unwrap();
+    let mut guard = store.transfer().await.unwrap();
+    guard.commit(&stopped, generation).await.unwrap();
+    guard.release().await.unwrap();
+    stopped
+}
+
+/// The owner gave up what was missing before the sandbox ran, and not what it wrote then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn an_approval_for_an_unfinished_start_does_not_count_once_it_ran() {
+    let (_, h, id, _) = sleeper(None).await;
+    crash(&h);
+    h.runtime.mark_sandbox_dead(id).unwrap();
+    let pending = start_again(&h, id).await;
+    assert!(matches!(pending, wire::CreateOutcome::Pending { .. }));
+    h.vmm.capture_fails.store(true, Ordering::SeqCst);
+    let Ok(Released::NotBackedUp(before)) = release_third(&h, id, None).await else {
+        panic!("no refusal")
+    };
+    starts_after_all(&h, id).await;
+    crash(&h);
+    let Ok(Released::NotBackedUp(after)) = release_third(&h, id, before.disk_state).await else {
+        panic!("released without asking about what it wrote")
+    };
+    assert_eq!(after.reason, DiskGap::BackupFailed);
+    assert_ne!(after.disk_state.unwrap(), before.disk_state.unwrap());
+}
+
+/// It was made for a release, while the start had no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_backup_from_before_the_start_does_not_cover_what_was_written_since() {
+    let (store, h, id, initial) = sleeper(None).await;
+    crash(&h);
+    h.runtime.mark_sandbox_dead(id).unwrap();
+    let pending = start_again(&h, id).await;
+    assert!(matches!(pending, wire::CreateOutcome::Pending { .. }));
+    stopped_backup(&store, &initial, 3, 30_000).await;
+    starts_after_all(&h, id).await;
+    // It ran, and then its disk was lost.
+    h.vmm.live.store(false, Ordering::SeqCst);
+    assert_eq!(
+        refusal(release_third(&h, id, None).await),
+        (DiskGap::Crashed, at(30_000))
+    );
+}
+
+/// The node only says that the sandbox has a backup of its stop, and not of which copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn the_cleanup_does_not_take_the_last_backup_of_an_earlier_copy_for_this_one() {
+    let (_, h, id, initial) = sleeper(None).await;
+    crash(&h);
+    h.runtime.mark_sandbox_dead(id).unwrap();
+    let mut stopped = initial.clone();
+    stopped.source.state = pp_api::SandboxState::Dead;
+    let earlier = committed_capture(&h, &stopped, 25_000).await;
+    starts_after_all(&h, id).await;
+    crash(&h);
+    h.runtime.mark_sandbox_dead(id).unwrap();
+    let third = target(id, 3, "replacement");
+    h.runtime
+        .store()
+        .unwrap()
+        .set_hosted_final_capture(&third, None)
+        .unwrap();
+    let now = crate::runtime::now_ms().unwrap();
+    h.vmm.capture_time.store(now + 1_000, Ordering::SeqCst);
+    let runtime = h.runtime.clone();
+    tokio::task::spawn_blocking(move || runtime.release_finished_hosted_disks())
+        .await
+        .unwrap()
+        .unwrap();
+    let noted = h.runtime.read_store().unwrap().hosted_disk(&third).unwrap();
+    assert!(
+        matches!(noted, pp_store::HostedDisk::Capture(Some(new)) if new != earlier),
+        "{noted:?}"
+    );
+    let (saved, disk) = receipt(release_third(&h, id, None).await);
+    assert_ne!(saved, earlier);
+    assert_eq!(disk, covered());
+}
+
+/// The backup is there. Only the answer takes longer than a look at the node may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_slow_storage_is_not_a_failed_backup() {
+    let rules = Arc::new(Rules::default());
+    let (_, h, id, _) = sleeper(Some(proxy(rules.clone()).await)).await;
+    rules.get_delay_ms.store(3_500, Ordering::SeqCst);
+    if let Ok(Released::NotBackedUp(refusal)) = release(&h, id, None).await {
+        assert_eq!(refusal.reason, DiskGap::InProgress);
+    }
+}
+
 /// Its new start here has no answer yet, and the disk was not backed up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local MinIO fixture"]
@@ -538,18 +665,7 @@ async fn an_unfinished_start_from_the_kept_disk_can_be_released() {
             "{pending:?}"
         );
         h.vmm.capture_fails.store(!storage_works, Ordering::SeqCst);
-        let order = |accept| {
-            let runtime = h.runtime.clone();
-            tokio::task::spawn_blocking(move || {
-                runtime.supersede_placement(
-                    &target(id, 3, "replacement"),
-                    &target(id, 4, "elsewhere"),
-                    accept,
-                    Instant::now() + Duration::from_secs(20),
-                )
-            })
-        };
-        let released = order(None).await.unwrap();
+        let released = release_third(&h, id, None).await;
         if storage_works {
             let (saved, disk) = receipt(released);
             assert_ne!(saved, initial.id);
@@ -560,7 +676,7 @@ async fn an_unfinished_start_from_the_kept_disk_can_be_released() {
             panic!("no refusal")
         };
         assert_eq!(refusal.reason, DiskGap::BackupFailed);
-        let (saved, disk) = receipt(order(refusal.disk_state).await.unwrap());
+        let (saved, disk) = receipt(release_third(&h, id, refusal.disk_state).await);
         assert_eq!(
             (saved, disk),
             (initial.id, gap(DiskGap::NotBackedUp, 10_000))

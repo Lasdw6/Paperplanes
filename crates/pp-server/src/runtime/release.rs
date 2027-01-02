@@ -15,6 +15,8 @@ use pp_vmm::{LeaseStatus, Release};
 const RELEASE_TIME: Duration = Duration::from_secs(4);
 /// A backup that takes longer goes on by itself, and the order comes again.
 const BACKUP_WAIT: Duration = Duration::from_secs(5);
+/// A storage that needs longer to say if it has a backup does not work.
+const STORAGE_ANSWER: Duration = Duration::from_secs(2);
 
 pub(crate) enum Released {
     To(FinalSnapshot),
@@ -57,11 +59,24 @@ enum LocalState {
 /// write: the time of its sleep only goes up, and a stopped one never runs again under its
 /// generation.
 pub(crate) fn disk_state(target: &wire::Target, parked_at_ms: Option<u64>) -> Uuid {
-    let (id, generation) = (target.sandbox_id, target.generation);
-    let name = match parked_at_ms {
-        Some(at) => format!("{id}/{generation}/asleep/{at}"),
-        None => format!("{id}/{generation}/stopped"),
-    };
+    match parked_at_ms {
+        Some(at) => name_state(target, &format!("asleep/{at}")),
+        None => name_state(target, "stopped"),
+    }
+}
+
+/// Without a record, its start has no answer yet. The same order can still start it, and
+/// then it can write.
+fn stopped_disk_state(target: &wire::Target, started: bool) -> Uuid {
+    if started {
+        disk_state(target, None)
+    } else {
+        name_state(target, "waiting")
+    }
+}
+
+fn name_state(target: &wire::Target, state: &str) -> Uuid {
+    let name = format!("{}/{}/{state}", target.sandbox_id, target.generation);
     let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
     let bytes = *digest
         .as_ref()
@@ -125,7 +140,9 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<Found, RuntimeError> {
         let id = target.sandbox_id;
-        let (never_ready, given_up_before) = {
+        // The order can name a generation that never came here. Its disk is the one that is here.
+        let copy = local.unwrap_or(target);
+        let (never_ready, given_up_before, started) = {
             let store = self.read_store()?;
             (
                 store.placement_never_ready(target)?,
@@ -133,6 +150,7 @@ impl Runtime {
                     Some(local) => store.placement_superseded(local)?,
                     None => false,
                 },
+                store.hosted_record(copy)?.is_some(),
             )
         };
         let local_state = match self.power(id) {
@@ -157,9 +175,9 @@ impl Runtime {
             _ => None,
         };
         let state = match local_state {
-            LocalState::Asleep(_)
-            | LocalState::Stopped(LeaseStatus::Retired { .. } | LeaseStatus::Missing) => {
-                Some(disk_state(target, parked_at_ms))
+            LocalState::Asleep(at) => Some(disk_state(copy, Some(at))),
+            LocalState::Stopped(LeaseStatus::Retired { .. } | LeaseStatus::Missing) => {
+                Some(stopped_disk_state(copy, started))
             }
             // Its VM may still be there.
             LocalState::Stopped(LeaseStatus::Live | LeaseStatus::Quarantined { .. })
@@ -294,8 +312,19 @@ impl Runtime {
                 self.stored_sandbox(id)?
             }
         };
-        let disk = self.read_store()?.hosted_disk(target)?;
+        let (disk, record) = {
+            let store = self.read_store()?;
+            (store.hosted_disk(target)?, store.hosted_record(target)?)
+        };
         let after_stop = |snapshot: &StateSnapshot| snapshot.source.state == SandboxState::Dead;
+        // One from before this copy ran can say that the sandbox was stopped, too. Without a
+        // record nobody knows if it ran.
+        let after_run = |snapshot: &StateSnapshot| {
+            after_stop(snapshot)
+                && record
+                    .as_ref()
+                    .is_some_and(|record| made_since(snapshot, &record.sandbox.lease.ready_at))
+        };
         let mut gap = match disk {
             HostedDisk::Lost => DiskGap::Crashed,
             HostedDisk::Released | HostedDisk::Retained | HostedDisk::Capture(None) => {
@@ -303,12 +332,13 @@ impl Runtime {
             }
             HostedDisk::Capture(Some(attempt)) => {
                 match self.wait_for_backup(target, attempt, until, deadline) {
-                    Ok(snapshot) if after_stop(&snapshot) => return Ok(Ok(snapshot)),
+                    Ok(snapshot) if after_run(&snapshot) => return Ok(Ok(snapshot)),
                     Ok(_) => DiskGap::NotBackedUp,
                     Err(DiskGap::InProgress) => return Ok(Err(DiskGap::InProgress)),
                     Err(gap) => {
-                        let state = disk_state(target, None);
-                        self.release_backup_failed(id, state, Some(gap == DiskGap::BackupFailed));
+                        let failed = gap == DiskGap::BackupFailed;
+                        let state = stopped_disk_state(target, record.is_some());
+                        self.release_backup_failed(id, state, Some(failed));
                         gap
                     }
                 }
@@ -319,7 +349,7 @@ impl Runtime {
             // of an earlier copy is only what this copy started from.
             if let Some((generation, snapshot)) = self.newest_backup(target, deadline)
                 && generation == target.generation
-                && after_stop(&snapshot)
+                && after_run(&snapshot)
             {
                 return Ok(Ok(snapshot));
             }
@@ -340,6 +370,7 @@ impl Runtime {
                     )
                 })
             })?;
+            // Just made, so its time does not matter. The clock may have been set back.
             return Ok(attempt
                 .and_then(|attempt| self.wait_for_backup(target, attempt, until, deadline))
                 .and_then(|snapshot| {
@@ -384,12 +415,24 @@ impl Runtime {
         deadline: Instant,
     ) -> Result<StateSnapshot, DiskGap> {
         loop {
-            match self.get_hosted_capture(target, attempt, deadline) {
+            let asked = Instant::now();
+            let limit = until
+                .saturating_duration_since(asked)
+                .max(hosted::DISK_NODE_TIMEOUT)
+                .min(deadline.saturating_duration_since(asked));
+            match self.get_hosted_capture_within(target, attempt, limit) {
                 Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Complete => {
                     return Ok(snapshot);
                 }
                 Ok(Reply::Snapshot(snapshot)) if snapshot.status == BackupStatus::Pending => {}
                 Err(RuntimeError::Backup(BackupError::Busy)) => {}
+                // There was little time left to ask. The next order has more.
+                Err(RuntimeError::Driver(_))
+                    if limit < STORAGE_ANSWER
+                        && asked.elapsed() + Duration::from_millis(20) >= limit =>
+                {
+                    return Err(DiskGap::InProgress);
+                }
                 _ => return Err(DiskGap::BackupFailed),
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -462,6 +505,12 @@ impl Runtime {
     }
 }
 
+/// Whether the disk was read, or checked against this backup, at that time or later.
+pub(super) fn made_since(snapshot: &StateSnapshot, ready_at: &str) -> bool {
+    let at = snapshot.checked_at_ms.unwrap_or(snapshot.captured_at_ms);
+    hosted::parse_ms(ready_at).is_some_and(|ready| at >= ready)
+}
+
 fn disk_time(snapshot: &StateSnapshot) -> Option<String> {
     from_ms(snapshot.checked_at_ms.unwrap_or(snapshot.captured_at_ms)).ok()
 }
@@ -499,6 +548,7 @@ fn every_sleep_and_the_stop_have_another_disk_state() {
         disk_state(&target(1, 2), None),
         disk_state(&target(1, 3), Some(1_000)),
         disk_state(&target(1, 3), None),
+        stopped_disk_state(&target(1, 3), false),
         disk_state(&target(2, 2), Some(1_000)),
     ];
     let different: std::collections::BTreeSet<_> = states.iter().collect();

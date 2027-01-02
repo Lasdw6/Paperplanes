@@ -15,10 +15,10 @@ pub(crate) const INITIAL_GENERATION: u64 = 1;
 pub(super) const RESTORE_TURN: Duration = Duration::from_secs(5);
 const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
-const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
+pub(super) const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
 // The local fake node still crosses the scheduler and socket under parallel test load.
 #[cfg(test)]
-const DISK_NODE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const DISK_NODE_TIMEOUT: Duration = Duration::from_secs(3);
 const DISK_SWEEP_BATCH: u32 = 32;
 const DISK_SWEEP_WORKERS: usize = 4;
 
@@ -943,9 +943,15 @@ impl Runtime {
         request: NodeRequest,
         deadline: Instant,
     ) -> Result<NodeReply, RuntimeError> {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .min(DISK_NODE_TIMEOUT);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.hosted_disk_node_within(request, remaining.min(DISK_NODE_TIMEOUT))
+    }
+
+    pub(super) fn hosted_disk_node_within(
+        &self,
+        request: NodeRequest,
+        remaining: Duration,
+    ) -> Result<NodeReply, RuntimeError> {
         if remaining.is_zero() {
             return Err(VmmError::Driver("hosted disk sweep budget exceeded".into()).into());
         }
@@ -1048,6 +1054,11 @@ impl Runtime {
         let stopped_capture = |snapshot: &pp_api::StateSnapshot| {
             snapshot.source.id == id && snapshot.source.state == SandboxState::Dead
         };
+        // The backup of an earlier copy, or one from before this copy ran, says that too.
+        let of_this_run = |snapshot: &pp_api::StateSnapshot| {
+            stopped_capture(snapshot)
+                && release::made_since(snapshot, &record.sandbox.lease.ready_at)
+        };
         // With backups off, a backup that someone asked for does not lead to another one.
         let owed = on_stop
             || final_capture
@@ -1055,7 +1066,10 @@ impl Runtime {
         let captured = if let HostedDisk::Capture(Some(capture)) = disk {
             match self.get_hosted_capture(target, capture, deadline) {
                 Ok(Reply::Snapshot(snapshot))
-                    if snapshot.status == BackupStatus::Complete && stopped_capture(&snapshot) =>
+                    if snapshot.status == BackupStatus::Complete
+                        && stopped_capture(&snapshot)
+                        // Without backups nothing newer would ever come.
+                        && (!owed || of_this_run(&snapshot)) =>
                 {
                     self.reset_stop_retry(id);
                     if !release {
@@ -1117,7 +1131,7 @@ impl Runtime {
                     deadline,
                 )?
             {
-                let stopped = stopped_capture(&snapshot);
+                let stopped = of_this_run(&snapshot);
                 if stopped {
                     self.store()?
                         .set_hosted_final_capture(target, Some(snapshot.id))?;
@@ -1437,8 +1451,19 @@ impl Runtime {
         capture: Uuid,
         deadline: Instant,
     ) -> Result<crate::backup::Reply, RuntimeError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.get_hosted_capture_within(target, capture, left.min(DISK_NODE_TIMEOUT))
+    }
+
+    /// Reads from the storage if the backup has ended.
+    pub(super) fn get_hosted_capture_within(
+        &self,
+        target: &wire::Target,
+        capture: Uuid,
+        limit: Duration,
+    ) -> Result<crate::backup::Reply, RuntimeError> {
         use crate::backup::{HostedSource, Request};
-        self.backup_call_until(
+        self.backup_call_within(
             Request::Get {
                 id: capture,
                 hosted: Some(HostedSource {
@@ -1449,7 +1474,7 @@ impl Runtime {
                     host_id: None,
                 }),
             },
-            Some(deadline),
+            Some(limit),
         )
     }
 
