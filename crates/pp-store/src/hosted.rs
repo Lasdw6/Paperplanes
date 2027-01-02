@@ -550,6 +550,28 @@ impl Store {
         {
             return Err(StoreError::SandboxMissing(id));
         }
+        // A start from a backup can have protected it from the cleanup of the storage.
+        // Nothing of this generation is left, so the mark of its end lifts that.
+        let CreateOutcome::Failed { attempt, .. } = &outcome else {
+            tx.commit()?;
+            return Ok(Some(outcome));
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO backup_retirements
+             (runtime_account_id, account_id, sandbox_id, generation, expiry_ms)
+             SELECT runtime_account_id, account_id, sandbox_id, generation,
+                    CAST(unixepoch('subsec') * 1000 AS INTEGER)
+             FROM hosted_placement_orders
+             WHERE runtime_account_id=?1 AND sandbox_id=?2 AND account_id=?3 AND host_id=?4
+               AND attempt_key=?5 AND json_extract(started_from, '$.kind')='snapshot'",
+            params![
+                self.account_id,
+                id,
+                attempt.account_id,
+                attempt.host_id,
+                attempt.attempt_key
+            ],
+        )?;
         tx.commit()?;
         Ok(Some(outcome))
     }

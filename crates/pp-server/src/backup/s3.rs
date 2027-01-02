@@ -418,6 +418,16 @@ impl S3 {
     }
 
     async fn read_object(&self, key: &str, limit: usize) -> Result<Object, ReadFailure> {
+        self.read_object_with(key, limit, aws_sdk_s3::config::Builder::new())
+            .await
+    }
+
+    async fn read_object_with(
+        &self,
+        key: &str,
+        limit: usize,
+        config: aws_sdk_s3::config::Builder,
+    ) -> Result<Object, ReadFailure> {
         tokio::time::timeout(OP_TIMEOUT, async {
             let date = S3Date::default();
             let object = self
@@ -426,6 +436,7 @@ impl S3 {
                 .bucket(&self.bucket)
                 .key(key)
                 .customize()
+                .config_override(config)
                 .interceptor(date.clone())
                 .send()
                 .await
@@ -573,6 +584,18 @@ impl S3 {
         tracing::warn!(host = %proof.owner.host_id, registration = %proof.holder, cleanup = proof.cleanup,
             evidence = %proof.reference, "cleared fenced backup registration");
         Ok(())
+    }
+
+    /// Transfers of processes on this server that have exited. Nobody else ends them.
+    pub(super) async fn dead_local_transfers(&self) -> Result<Vec<Uuid>, BackupError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        let (state, _) = self.read_coordination(&key).await?;
+        let dead = state.transfers.iter().filter(|entry| {
+            entry
+                .owner()
+                .is_some_and(|owner| require_local_exit(owner).is_ok())
+        });
+        Ok(dead.map(Registration::holder).collect())
     }
 
     pub(super) async fn clear_local_holder(
@@ -919,7 +942,8 @@ impl S3 {
     }
 
     async fn read_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, ReadFailure> {
-        self.read_object(&self.chunk_key(digest), len)
+        // The restore repeats it by itself. A repeat in the client would hide the fault.
+        self.read_object_with(&self.chunk_key(digest), len, single_attempt())
             .await
             .map(|object| object.data)
             .map_err(|failure| match failure {
@@ -1928,6 +1952,7 @@ pub(super) mod tests {
     use pp_vmm::CreateCheck;
     use serde_json::json;
     use std::{
+        fs::File,
         io::{Read, Seek, SeekFrom, Write},
         sync::{Arc, Mutex},
     };
@@ -2268,6 +2293,8 @@ pub(super) mod tests {
         /// Ends the connection halfway through the data.
         CutOff,
         WrongData,
+        /// No answer and no error.
+        Nothing,
         Data,
     }
 
@@ -2292,7 +2319,16 @@ pub(super) mod tests {
     async fn download_with(
         answers: Vec<Answer>,
         window: Duration,
-    ) -> (Result<(), BackupError>, usize, Duration) {
+    ) -> (Result<(), DownloadError>, usize, Duration) {
+        download_at(tempfile::tempfile().unwrap(), 1024 * MIB, answers, window).await
+    }
+
+    async fn download_at(
+        mut file: File,
+        rate: u64,
+        answers: Vec<Answer>,
+        window: Duration,
+    ) -> (Result<(), DownloadError>, usize, Duration) {
         use axum::body::{Body, Bytes};
 
         let data = [vec![41_u8; CHUNK as usize], vec![73_u8; MIB as usize]];
@@ -2306,16 +2342,7 @@ pub(super) mod tests {
             })
             .collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut store = test_store(listener.local_addr().unwrap());
-        // Count every request, without the repeats of the client itself.
-        store.client = Client::from_conf(
-            store
-                .client
-                .config()
-                .to_builder()
-                .retry_config(RetryConfig::disabled())
-                .build(),
-        );
+        let store = test_store(listener.local_addr().unwrap());
         let key = |index: usize| {
             format!(
                 "/backups/{}",
@@ -2345,6 +2372,7 @@ pub(super) mod tests {
                                 Body::new(CutOffBody(Some(Bytes::from(half))))
                             }
                             Answer::WrongData => Body::from(vec![74_u8; second.len()]),
+                            Answer::Nothing => std::future::pending().await,
                             Answer::Data => Body::from(second),
                         };
                         answer.body(body).unwrap()
@@ -2356,8 +2384,8 @@ pub(super) mod tests {
             let service = BackupService::new(
                 Some(store),
                 Policy::default(),
-                1024 * MIB,
-                1024 * MIB,
+                rate,
+                rate,
                 DEFAULT_FULL_VERIFY,
                 DEFAULT_COORDINATION_STALE_SECONDS,
             );
@@ -2371,7 +2399,6 @@ pub(super) mod tests {
                 pending_deletes: PendingDeletes::default(),
                 change: None,
             };
-            let mut file = tempfile::tempfile().unwrap();
             let cancelled = std::sync::atomic::AtomicBool::new(false);
             let expires = pp_vmm::create_clock_us() + window.as_micros() as u64;
             let started = std::time::Instant::now();
@@ -2429,7 +2456,7 @@ pub(super) mod tests {
         ] {
             let (result, requests, _) =
                 download_with(vec![answer, Answer::Data], Duration::from_secs(60)).await;
-            assert_eq!((result, requests), (Err(expected), 1), "{answer:?}");
+            assert_eq!((result, requests), (Err(expected.into()), 1), "{answer:?}");
         }
     }
 
@@ -2437,10 +2464,58 @@ pub(super) mod tests {
     async fn a_restore_ends_with_its_own_time_while_the_storage_is_away() {
         let away = Answer::Status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
         let (result, requests, took) = download_with(vec![away], Duration::from_secs(2)).await;
-        assert_eq!(result, Err(BackupError::Unavailable));
+        assert_eq!(result, Err(BackupError::Unavailable.into()));
         assert!(requests >= 2);
         // Not after the pause of two seconds that had just begun.
         assert!(took < Duration::from_millis(2900), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_restore_without_a_fault_was_too_slow() {
+        let slow = async |answers, ms| {
+            let file = tempfile::tempfile().unwrap();
+            let window = Duration::from_millis(ms);
+            download_at(file, 2 * MIB, answers, window).await.0
+        };
+        // Its own speed limit is the only reason.
+        assert_eq!(
+            slow(vec![Answer::Data], 3_500).await,
+            Err(DownloadError::TooSlow)
+        );
+        // No answer looks the same as a slow storage.
+        let (result, ..) = download_with(vec![Answer::Nothing], Duration::from_secs(3)).await;
+        assert_eq!(result, Err(DownloadError::TooSlow));
+        // The time ends while the first part is written, and the other one has failed by
+        // then. Or it ends after that, in the pause before the next try.
+        let away = Answer::Status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+        for ms in [3_500, 5_000] {
+            assert_eq!(
+                slow(vec![away, Answer::Data], ms).await,
+                Err(BackupError::Unavailable.into()),
+                "{ms}"
+            );
+        }
+        assert_eq!(
+            slow(vec![Answer::WrongData], 10_000).await,
+            Err(BackupError::Corrupt.into())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_disk_that_cannot_be_written_is_not_a_slow_restore() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let fd = unsafe { libc::memfd_create(c"full".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0);
+        let file = unsafe { File::from_raw_fd(fd) };
+        // It can still grow, but every write fails.
+        let sealed =
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
+        assert_eq!(sealed, 0);
+        let answers = vec![Answer::Nothing];
+        let window = Duration::from_secs(60);
+        let (result, ..) = download_at(file, 1024 * MIB, answers, window).await;
+        assert_eq!(result, Err(BackupError::Capture.into()));
     }
 
     #[tokio::test]
@@ -2760,8 +2835,8 @@ pub(super) mod tests {
             let restore = handle.block_on(maintenance.transfer()).unwrap();
             let failed = service.download(&restore, &mut rejected, &first, CreateCheck::default());
             handle.block_on(restore.release()).unwrap();
-            assert_eq!(failed, Err(BackupError::Corrupt));
-            service.record(failed, RecoveryErrorClass::Backup);
+            assert_eq!(failed, Err(BackupError::Corrupt.into()));
+            service.record(Err(BackupError::Corrupt), RecoveryErrorClass::Backup);
             assert!(service.status(false).1.check.degraded);
             let policy = gc::CleanupPolicy {
                 retention_days: std::num::NonZeroU16::MIN,

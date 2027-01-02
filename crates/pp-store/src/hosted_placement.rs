@@ -12,6 +12,8 @@ pub struct PlacementAdmission<'a> {
     pub started_from: Origin,
     pub profile_id: &'a str,
     pub profile_revision: &'a str,
+    /// Published if the lease ends before the start has an answer, and its disk is here.
+    pub if_stopped: Option<&'a HostedRecord>,
 }
 
 /// Replays must use the same attempt key. A successor or a durable fence always wins,
@@ -144,10 +146,12 @@ pub(super) fn save_order(
     attempt: &Attempt,
 ) -> Result<(), StoreError> {
     let target = placement.target;
+    let stopped = placement.if_stopped;
     db.execute(
         "INSERT INTO hosted_placement_orders
-         (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, started_from, disposition)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed')",
+         (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, started_from,
+          disposition, lease_expires_at_ms, boot_id, stopped_sandbox)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed',?8,?9,?10)",
         params![
             runtime_account,
             target.account_id,
@@ -155,7 +159,15 @@ pub(super) fn save_order(
             target.sandbox_id,
             target.generation as i64,
             attempt.attempt_key,
-            serde_json::to_string(&placement.started_from)?
+            serde_json::to_string(&placement.started_from)?,
+            stopped
+                .map(|record| i64::try_from(record.expires_at_ms))
+                .transpose()
+                .map_err(|_| StoreError::Timestamp)?,
+            stopped.and_then(|record| record.boot_id),
+            stopped
+                .map(|record| serde_json::to_string(&record.sandbox))
+                .transpose()?,
         ],
     )?;
     Ok(())
@@ -244,6 +256,47 @@ impl Store {
                         sandbox_id: id,
                         generation: row.get::<_, i64>(2)? as u64,
                     })
+                },
+            )
+            .optional()?)
+    }
+
+    /// A start without an answer whose lease is over, and what to publish if its disk is
+    /// still here.
+    pub fn expired_placement(
+        &self,
+        id: Uuid,
+        now_ms: u64,
+    ) -> Result<Option<(Attempt, HostedRecord)>, StoreError> {
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT a.account_id,a.host_id,a.operation_id,a.attempt_key,
+                        p.stopped_sandbox,p.lease_expires_at_ms,p.boot_id
+                 FROM hosted_placement_orders p
+                 JOIN hosted_attempts a ON a.account_id=p.account_id AND a.host_id=p.host_id
+                    AND a.attempt_key=p.attempt_key
+                 WHERE p.runtime_account_id=?1 AND p.sandbox_id=?2
+                   AND json_extract(a.outcome,'$.state')='pending'
+                   AND p.stopped_sandbox IS NOT NULL AND p.lease_expires_at_ms<=?3
+                 ORDER BY p.generation DESC LIMIT 1",
+                params![self.account_id, id, now_ms],
+                |row| {
+                    Ok((
+                        Attempt {
+                            account_id: row.get(0)?,
+                            host_id: row.get(1)?,
+                            operation_id: row.get(2)?,
+                            attempt_key: row.get(3)?,
+                        },
+                        HostedRecord {
+                            sandbox: super::hosted::deserialize_column(row, 4)?,
+                            grant: None,
+                            expires_at_ms: row.get::<_, i64>(5)? as u64,
+                            boot_id: row.get(6)?,
+                        },
+                    ))
                 },
             )
             .optional()?)
@@ -581,6 +634,74 @@ mod tests {
         }
     }
 
+    /// The start may have protected its backup from the cleanup of the storage.
+    #[test]
+    fn a_failed_start_from_a_backup_is_marked_as_over_in_the_storage() {
+        let snapshot_id = Uuid::new_v4();
+        for (started_from, marks) in [
+            (Origin::Snapshot { snapshot_id }, 1),
+            (Origin::RetainedDisk, 0),
+        ] {
+            let mut store = Store::in_memory("local").unwrap();
+            store
+                .pin_hosted_enrollment("account", "host", "https://host.example")
+                .unwrap();
+            store
+                .register_catalog(
+                    &pp_profile::built_in_profiles().unwrap(),
+                    &pp_api::Node {
+                        id: "node".into(),
+                        state: pp_api::NodeState::Ready,
+                        protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+                    },
+                )
+                .unwrap();
+            let target = Target {
+                account_id: "account".into(),
+                host_id: "host".into(),
+                sandbox_id: Uuid::new_v4(),
+                generation: 2,
+            };
+            let id = target.sandbox_id;
+            let stopped = record(&target, Uuid::new_v4());
+            let admitted = store.admit_hosted_placement(
+                &placement_attempt(&target, "restore"),
+                b"restore",
+                &reservation(id),
+                limits(),
+                None,
+                PlacementAdmission {
+                    target: &target,
+                    retained_predecessor: None,
+                    revision_floor: 10,
+                    started_from,
+                    profile_id: "agent",
+                    profile_revision: "rev-1",
+                    if_stopped: Some(&stopped),
+                },
+                || Ok(None),
+            );
+            assert!(matches!(admitted, Ok(HostedAdmission::Launch)));
+            let end = stopped.expires_at_ms;
+            assert!(store.expired_placement(id, end - 1).unwrap().is_none());
+            let (attempt, found) = store.expired_placement(id, end).unwrap().unwrap();
+            assert_eq!(attempt, placement_attempt(&target, "restore"));
+            assert_eq!(found.sandbox, stopped.sandbox);
+            assert_eq!(found.boot_id, stopped.boot_id);
+
+            let failed =
+                store.fail_hosted(id, "placement_interrupted", "2027-01-02T00:00:00Z".into());
+            assert!(failed.unwrap().is_some());
+            assert!(store.expired_placement(id, end).unwrap().is_none());
+            let due = store.due_backup_retirements(i64::MAX as u64).unwrap();
+            assert_eq!(due.len(), marks);
+            for mark in due {
+                assert_eq!((mark.sandbox_id, mark.generation), (id, 2));
+                assert!(mark.expired_at_ms.is_some());
+            }
+        }
+    }
+
     #[test]
     fn a_superseded_restore_frees_its_place_but_not_its_disk() {
         // The order that supersedes it names its generation, or a later one that
@@ -625,6 +746,7 @@ mod tests {
                         started_from: Origin::RetainedDisk,
                         profile_id: "agent",
                         profile_revision: "rev-1",
+                        if_stopped: None,
                     },
                     || Ok(None),
                 )
@@ -733,6 +855,7 @@ mod tests {
             started_from: Origin::RetainedDisk,
             profile_id: "agent",
             profile_revision: "rev-1",
+            if_stopped: None,
         };
         let admit = |store: &mut Store, fingerprint: &[u8]| {
             store.admit_hosted_placement(
@@ -842,6 +965,7 @@ mod tests {
                     started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
+                    if_stopped: None,
                 },
                 || Ok(None),
             ),
@@ -952,6 +1076,7 @@ mod tests {
                     started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
+                    if_stopped: None,
                 },
                 || Ok(None),
             );
@@ -1105,6 +1230,7 @@ mod tests {
                     started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
+                    if_stopped: None,
                 },
                 || {
                     Ok(invalid_profile

@@ -274,6 +274,57 @@ impl Firecracker {
         write_json(&path, &launch).map_err(driver_error)
     }
 
+    /// The node calls this while it holds the locks of the sandbox, so no start runs.
+    pub(super) fn settle_expired_launch(
+        &self,
+        id: Uuid,
+        generation: u64,
+        expires_at_ms: u64,
+    ) -> Result<Option<PlacementFailure>, VmmError> {
+        if crate::retained_cutover_held() {
+            return Err(VmmError::SleepBusy);
+        }
+        let refused = VmmError::InvalidState {
+            id,
+            operation: "settle a placement that is not over",
+        };
+        if crate::unix_millis()? < expires_at_ms {
+            return Err(refused);
+        }
+        let path = self.placement_path(id);
+        let spent = match read_json::<Launch>(&path) {
+            Ok(saved)
+                if saved.generation > generation
+                    || saved.generation == generation && saved.fenced =>
+            {
+                return Err(refused);
+            }
+            Ok(saved) if saved.generation == generation && !saved.retryable => Some(saved.failure),
+            Ok(_) => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(driver_error(error)),
+        };
+        if spent.is_none() {
+            // An order that is still on its way must not start it, also if the clock is set
+            // back.
+            write_json(
+                &path,
+                &Launch {
+                    generation,
+                    boot_id: self.boot_id,
+                    ready_at_ms: None,
+                    failure: None,
+                    fenced: false,
+                    retryable: false,
+                    delete_after_us: None,
+                },
+            )
+            .map_err(driver_error)?;
+        }
+        self.complete_placement(id, false)?;
+        Ok(spent.flatten())
+    }
+
     // The node uses this only for an explicit pre-launch refusal while its
     // create claim is still held. An interrupted or unknown launch stays spent.
     pub(super) fn mark_placement_retryable(

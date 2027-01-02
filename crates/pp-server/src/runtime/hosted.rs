@@ -530,6 +530,9 @@ impl Runtime {
             };
             Ok(reason)
         };
+        let if_stopped = placement
+            .map(|placement| placement.stopped(enrollment, &request))
+            .transpose()?;
         let admission = match placement {
             Some(placement) => store
                 .admit_hosted_placement(
@@ -538,7 +541,7 @@ impl Runtime {
                     &local,
                     limits,
                     sandbox_type,
-                    placement.admission(),
+                    placement.admission(if_stopped.as_ref()),
                     reject,
                 )
                 .map_err(super::placement::placement_conflict)?,

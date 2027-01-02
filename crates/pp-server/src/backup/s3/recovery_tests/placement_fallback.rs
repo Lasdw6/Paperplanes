@@ -21,6 +21,7 @@ struct RvVmm {
     fenced: AtomicU64,
     capture_time: AtomicU64,
     captures: AtomicUsize,
+    crashed: AtomicBool,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -57,7 +58,12 @@ impl Vmm for RvVmm {
         self.vm.inventory()
     }
     fn hosted_lease_status(&self, _: Uuid) -> Result<LeaseStatus, VmmError> {
-        Ok(if self.live.load(Ordering::SeqCst) {
+        Ok(if self.crashed.load(Ordering::SeqCst) {
+            LeaseStatus::Retired {
+                lease: None,
+                expired: false,
+            }
+        } else if self.live.load(Ordering::SeqCst) {
             LeaseStatus::Live
         } else {
             LeaseStatus::Missing
@@ -148,6 +154,10 @@ async fn host_named(store: &S3, host_id: &str) -> Host {
 }
 
 async fn host_with_backup(store: &S3, host_id: &str, backup: bool) -> Host {
+    host_at(store, host_id, backup, 500 * crate::backup::MIB).await
+}
+
+async fn host_at(store: &S3, host_id: &str, backup: bool, rate: u64) -> Host {
     use std::os::unix::fs::MetadataExt;
     let host_id = host_id.to_owned();
     let dir = tempfile::tempdir().unwrap();
@@ -155,8 +165,8 @@ async fn host_with_backup(store: &S3, host_id: &str, backup: bool) -> Host {
     let mut service = BackupService::new(
         Some(store.clone()),
         Policy::default(),
-        500 * crate::backup::MIB,
-        500 * crate::backup::MIB,
+        rate,
+        rate,
         DEFAULT_FULL_VERIFY,
         DEFAULT_COORDINATION_STALE_SECONDS,
     );
@@ -432,7 +442,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Rules {
     head_delay_ms: AtomicU64,
     get_delay_ms: AtomicU64,
-    chunk_delay_ms: AtomicU64,
+    fail_chunks: AtomicBool,
     deny_list: AtomicBool,
     manifest_put: AtomicUsize,
     missing_manifest: std::sync::Mutex<Option<Uuid>>,
@@ -489,8 +499,9 @@ async fn proxy(rules: Arc<Rules>) -> String {
                                 let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap().to_owned();
                                 let list = line.contains("list-type=2") && line.contains("manifests");
                                 let head = line.starts_with("HEAD ") && line.contains("manifests");
-                                if line.contains("/chunks/") {
-                                    tokio::time::sleep(Duration::from_millis(rules.chunk_delay_ms.load(Ordering::SeqCst))).await;
+                                if line.contains("/chunks/") && rules.fail_chunks.load(Ordering::SeqCst) {
+                                    send_s3_error(&mut c, 503, "ServiceUnavailable").await;
+                                    return;
                                 }
                                 if head {
                                     rules.heads.fetch_add(1, Ordering::SeqCst);
@@ -550,8 +561,9 @@ async fn a_download_that_needs_more_time_than_the_order_has_fails_for_good() {
     let id = Uuid::new_v4();
     let saved = snapshot(&store, &placement(id, 1), 10, true).await;
     let rules = Arc::new(Rules::default());
-    let slow = via(&store, ACCOUNT, Some(proxy(rules.clone()).await)).await;
-    let h = host(&slow).await;
+    let through = via(&store, ACCOUNT, Some(proxy(rules.clone()).await)).await;
+    // The first block alone takes longer than the first orders have.
+    let h = host_at(&through, "replacement", true, crate::backup::MIB).await;
     let order = |generation, ms| {
         place_with_budget(&h, id, generation, "snapshot-host", (&saved, 1), None, ms)
     };
@@ -565,22 +577,133 @@ async fn a_download_that_needs_more_time_than_the_order_has_fails_for_good() {
     );
     drop(busy);
 
-    rules.chunk_delay_ms.store(60_000, Ordering::SeqCst);
     let late = order(2, 3_000).await.unwrap();
     assert!(
         matches!(&late, wire::CreateOutcome::Failed { reason, .. } if reason == "deadline_exceeded"),
         "{late:?}"
     );
     assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    assert!(pins(&store).await.is_empty());
 
-    // The answer stays, also now that the storage is fast.
-    rules.chunk_delay_ms.store(0, Ordering::SeqCst);
+    // The answer stays, also with more time.
     let again = order(2, 30_000).await.unwrap();
     assert!(
         matches!(&again, wire::CreateOutcome::Failed { reason, .. } if reason == "deadline_exceeded"),
         "{again:?}"
     );
     assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+}
+
+async fn pins(store: &S3) -> Vec<String> {
+    let listed = store
+        .client
+        .list_objects_v2()
+        .bucket(&store.bucket)
+        .send()
+        .await
+        .unwrap();
+    let keys = listed.contents().iter().filter_map(|object| object.key());
+    keys.filter(|key| key.contains("retention/pins/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The same order works as soon as the storage does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_storage_that_fails_does_not_end_an_order() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let through = via(&store, ACCOUNT, Some(proxy(rules.clone()).await)).await;
+    let h = host(&through).await;
+    rules.fail_chunks.store(true, Ordering::SeqCst);
+    let held = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 3_000).await;
+    assert!(
+        matches!(held, Ok(wire::CreateOutcome::Pending { .. })),
+        "{held:?}"
+    );
+    rules.fail_chunks.store(false, Ordering::SeqCst);
+    let ready = place(&h, id, 2, "snapshot-host", (&saved, 1), None).await;
+    assert!(
+        matches!(ready, Ok(wire::CreateOutcome::Ready { .. })),
+        "{ready:?}"
+    );
+}
+
+/// After the lease only the status is asked for, and the order never comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_start_without_an_answer_ends_after_its_lease() {
+    let store = create_bucket().await;
+    for kept in [false, true] {
+        let id = Uuid::new_v4();
+        let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+        let mut h = host(&store).await;
+        // The lease ends in six seconds.
+        h.lease_base = crate::runtime::now_ms().unwrap() - 174_000;
+        let busy = h.service.transfer.try_acquire().unwrap();
+        let waits = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 2_000).await;
+        assert!(
+            matches!(waits, Ok(wire::CreateOutcome::Pending { .. })),
+            "{waits:?}"
+        );
+        drop(busy);
+        let attempt = wire::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: h.enrollment.host_id.clone(),
+            operation_id: "op-2".into(),
+            attempt_key: "op-2".into(),
+        };
+        let status = async || {
+            let runtime = h.runtime.clone();
+            tokio::task::spawn_blocking(move || runtime.reconcile_node())
+                .await
+                .unwrap()
+                .unwrap();
+            let store = h.runtime.read_store().unwrap();
+            let reserved = store.reservation_result(id).unwrap();
+            (store.hosted_attempt(&attempt).unwrap(), reserved)
+        };
+        let (early, _) = status().await;
+        assert!(
+            matches!(early, wire::CreateOutcome::Pending { .. }),
+            "{early:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        // Something is there, so its room stays taken.
+        h.vmm.live.store(true, Ordering::SeqCst);
+        let (unsure, reserved) = status().await;
+        assert!(
+            matches!(unsure, wire::CreateOutcome::Pending { .. }),
+            "{unsure:?}"
+        );
+        assert!(reserved.is_some());
+        h.vmm.live.store(false, Ordering::SeqCst);
+        h.vmm.crashed.store(kept, Ordering::SeqCst);
+        let (ended, reserved) = status().await;
+        let wire::CreateOutcome::Failed {
+            reason,
+            released_at,
+            ..
+        } = ended
+        else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(reason, "placement_interrupted");
+        assert_eq!(released_at.is_none(), kept);
+        assert_eq!(reserved.is_some(), kept);
+        let record = {
+            let store = h.runtime.read_store().unwrap();
+            store.hosted_record(&target(id, 2, "replacement")).unwrap()
+        };
+        assert_eq!(
+            record.map(|record| record.sandbox.state),
+            kept.then_some(wire::SandboxState::Stopped)
+        );
+        assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

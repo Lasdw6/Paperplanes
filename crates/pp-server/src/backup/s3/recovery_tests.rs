@@ -682,12 +682,30 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
             store.transfer().await.unwrap().release().await.unwrap();
         }
 
+        assert!(store.dead_local_transfers().await.unwrap().is_empty());
         worker.0.kill().unwrap();
         assert!(!worker.0.wait().unwrap().success());
-        store
-            .clear_local_holder(holder, cleanup, std::future::ready(()))
-            .await
-            .unwrap();
+        if cleanup {
+            store
+                .clear_local_holder(holder, cleanup, std::future::ready(()))
+                .await
+                .unwrap();
+        } else {
+            let service = BackupService::new(
+                Some(store.clone()),
+                Policy::default(),
+                super::super::MIB,
+                super::super::MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            service
+                .end_dead_transfers(&store, Duration::from_secs(60))
+                .await;
+            assert_eq!(store.dead_local_transfers().await.unwrap(), [holder]);
+            service.end_dead_transfers(&store, Duration::ZERO).await;
+            assert!(store.dead_local_transfers().await.unwrap().is_empty());
+        }
         assert!(matches!(
             store
                 .clear_local_holder(holder, cleanup, std::future::ready(()))

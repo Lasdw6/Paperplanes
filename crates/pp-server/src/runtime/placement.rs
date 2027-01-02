@@ -37,7 +37,39 @@ pub(super) fn placement_conflict(error: StoreError) -> RuntimeError {
 }
 
 impl PlacementStart {
-    pub(super) fn admission(&self) -> PlacementAdmission<'_> {
+    /// What is left of it if it does not start, but its disk is here.
+    pub(super) fn stopped(
+        &self,
+        enrollment: &HostedEnrollment,
+        request: &wire::Create,
+    ) -> Result<HostedRecord, RuntimeError> {
+        let now = now_ms()?;
+        Ok(HostedRecord {
+            sandbox: wire::Sandbox {
+                target: self.target.clone(),
+                profile_id: request.profile_id.clone(),
+                profile_revision: request.profile_revision.clone(),
+                revision: self.revision,
+                state: wire::SandboxState::Stopped,
+                metadata: request.metadata.clone(),
+                data_origin: enrollment.data_origin.clone(),
+                observed_at: from_ms(now)?,
+                lease: wire::Lease {
+                    ready_at: from_ms(now.min(self.expires_at_ms))?,
+                    expires_at: from_ms(self.expires_at_ms)?,
+                    maximum_expires_at: from_ms(self.maximum_at_ms)?,
+                },
+            },
+            grant: None,
+            expires_at_ms: self.expires_at_ms,
+            boot_id: Some(self.boot_id),
+        })
+    }
+
+    pub(super) fn admission<'a>(
+        &'a self,
+        if_stopped: Option<&'a HostedRecord>,
+    ) -> PlacementAdmission<'a> {
         PlacementAdmission {
             target: &self.target,
             retained_predecessor: matches!(self.source, wire_placement::Source::RetainedDisk)
@@ -46,6 +78,7 @@ impl PlacementStart {
             started_from: self.source.origin(),
             profile_id: &self.profile_id,
             profile_revision: &self.profile_revision,
+            if_stopped,
         }
     }
 
@@ -385,6 +418,62 @@ impl Runtime {
             self.idle_sleep.track(&store, id, true);
             Ok(store.publish_hosted(&request.attempt, &record)?)
         }
+    }
+
+    /// Nobody sends an order again after its lease, so a start without an answer would
+    /// keep its room forever. The caller holds the sandbox lock, so no order runs.
+    pub(super) fn settle_expired_placement(&self, id: Uuid) -> Result<(), RuntimeError> {
+        let now = now_ms()?;
+        let (attempt, mut record) = {
+            let store = self.read_store()?;
+            let Some(expired) = store.expired_placement(id, now)? else {
+                return Ok(());
+            };
+            if store.placement_fenced(&expired.1.sandbox.target)? {
+                return Ok(());
+            }
+            expired
+        };
+        let target = record.sandbox.target.clone();
+        let reply = self.backend.call(NodeRequest::SettlePlacement {
+            id,
+            generation: target.generation,
+            expires_at_ms: record.expires_at_ms,
+        });
+        // Without one of these answers the node does not know what is there. So its room
+        // stays taken, and the next pass asks again.
+        let (retained, reason) = match reply {
+            Ok(NodeReply::PlacementStopped { retained, reason }) => (
+                retained,
+                reason.unwrap_or_else(|| "placement_interrupted".into()),
+            ),
+            Ok(NodeReply::PlacementNewerSnapshot { snapshot_id }) => {
+                (false, format!("newer_snapshot:{snapshot_id}"))
+            }
+            Ok(NodeReply::PlacementUnreadableSnapshot { snapshot_id }) => {
+                (false, format!("unreadable_snapshot:{snapshot_id}"))
+            }
+            // Its last start has not ended yet.
+            Ok(NodeReply::SleepBusy) | Err(VmmError::SleepBusy) => return Ok(()),
+            Ok(_) => {
+                return Err(VmmError::Driver("unexpected placement settlement".into()).into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut store = self.store()?;
+        if store.placement_fenced(&target)? {
+            return Ok(());
+        }
+        if retained {
+            record.sandbox.observed_at = from_ms(now)?;
+            record.sandbox.lease.ready_at = record.sandbox.lease.expires_at.clone();
+            store.publish_stopped_placement(&attempt, &record, &reason)?;
+        } else {
+            store.fail_hosted(id, &reason, from_ms(now)?)?;
+        }
+        tracing::warn!(sandbox = %id, generation = target.generation, retained, reason,
+            "ended a start that had no answer when its lease ended");
+        Ok(())
     }
 
     pub(crate) fn confirm_placement(

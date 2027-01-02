@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 const MAX_EVIDENCE: usize = 4096;
 const MAX_VALIDITY_MS: u64 = 5 * 60 * 1_000;
-const FENCE_WAIT: Duration = Duration::from_secs(15 * 60);
+pub(super) const FENCE_WAIT: Duration = Duration::from_secs(15 * 60);
 const AUTHORITY_KEY: &str = "/etc/paperplanes/backup-fence.pub";
 
 #[derive(Debug, thiserror::Error)]

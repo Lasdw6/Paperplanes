@@ -2123,6 +2123,15 @@ impl Vmm for Firecracker {
         self.complete_placement(id, false).map(drop)
     }
 
+    fn settle_placement(
+        &self,
+        id: Uuid,
+        generation: u64,
+        expires_at_ms: u64,
+    ) -> Result<Option<crate::PlacementFailure>, VmmError> {
+        self.settle_expired_launch(id, generation, expires_at_ms)
+    }
+
     fn finish_placement(&self, id: Uuid, ready: bool) -> Result<u64, VmmError> {
         self.complete_placement(id, ready)
     }

@@ -861,6 +861,17 @@ pub trait Vmm: Send + Sync {
         self.finish_placement(id, false).map(drop)
     }
 
+    /// Ends a start whose lease has expired, so that it can never run later. Says why it
+    /// had failed before, if it had.
+    fn settle_placement(
+        &self,
+        id: Uuid,
+        _generation: u64,
+        _expires_at_ms: u64,
+    ) -> Result<Option<PlacementFailure>, VmmError> {
+        self.finish_placement(id, false).map(|_| None)
+    }
+
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {
         Err(VmmError::Driver("hosted placement is unavailable".into()))
     }

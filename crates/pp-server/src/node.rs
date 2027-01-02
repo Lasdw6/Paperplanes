@@ -121,6 +121,11 @@ pub(crate) enum NodeRequest {
         register_by_us: u64,
         expires_at_us: u64,
     },
+    SettlePlacement {
+        id: Uuid,
+        generation: u64,
+        expires_at_ms: u64,
+    },
     SupersedePlacement {
         id: Uuid,
         generation: u64,
@@ -1114,6 +1119,7 @@ async fn handle_node(
     };
     let (placement, changes) = match &request {
         NodeRequest::StartPlacement { id, .. }
+        | NodeRequest::SettlePlacement { id, .. }
         | NodeRequest::SupersedePlacement { id, .. }
         | NodeRequest::KeepSleepingPlacement { id, .. }
         | NodeRequest::HostedCreate { id, .. }
@@ -1295,6 +1301,14 @@ async fn handle_node(
                 }
                 None => NodeReply::Backup(backup::Reply::Error(BackupError::Disabled)),
             },
+            NodeRequest::SettlePlacement {
+                id,
+                generation,
+                expires_at_ms,
+            } => reply_for(
+                vmm.settle_placement(id, generation, expires_at_ms)
+                    .and_then(|failure| placement_stopped(vmm, id, failure)),
+            ),
             NodeRequest::StartPlacement {
                 id,
                 source,
@@ -1748,7 +1762,8 @@ pub(crate) fn apply(
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
         NodeRequest::Backup { .. }
         | NodeRequest::RestoreDisk { .. }
-        | NodeRequest::StartPlacement { .. } => {
+        | NodeRequest::StartPlacement { .. }
+        | NodeRequest::SettlePlacement { .. } => {
             return Ok(NodeReply::Backup(backup::Reply::Error(
                 BackupError::Disabled,
             )));

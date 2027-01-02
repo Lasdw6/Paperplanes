@@ -331,3 +331,44 @@ fn expired_placement_leaves_no_new_intent_after_restart() {
         ));
     }
 }
+
+/// Nobody sends the order again after its lease. Its start must not run later either.
+#[test]
+#[ignore = "requires an isolated root-owned XFS fixture"]
+fn a_start_that_was_settled_after_its_lease_never_runs() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let fresh = Uuid::new_v4();
+    let kept = Uuid::new_v4();
+    original(&vmm, kept);
+    let now = crate::unix_millis().unwrap();
+    for (id, retained) in [(fresh, false), (kept, true)] {
+        let start = order(&vmm, id, 2);
+        assert!(matches!(
+            vmm.prepare_placement(id, start, retained).unwrap(),
+            PlacementPreparation::New
+        ));
+        vmm.retry_placement(id, 2).unwrap();
+        // The lease is not over yet.
+        assert!(vmm.settle_placement(id, 2, now + 60_000).is_err());
+        for _ in 0..2 {
+            assert_eq!(vmm.settle_placement(id, 2, now).unwrap(), None);
+        }
+        assert!(matches!(
+            vmm.prepare_placement(id, start, retained).unwrap(),
+            PlacementPreparation::Stopped
+        ));
+    }
+    drop(vmm);
+    let vmm = fixture.open();
+    assert!(vmm.confirm_hosted_disk_missing(fresh).unwrap());
+    assert!(matches!(
+        vmm.hosted_lease_status(kept).unwrap(),
+        LeaseStatus::Retired { .. }
+    ));
+    assert!(matches!(
+        vmm.prepare_placement(fresh, order(&vmm, fresh, 2), false)
+            .unwrap(),
+        PlacementPreparation::Stopped
+    ));
+}
