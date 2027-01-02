@@ -348,6 +348,9 @@ pub enum VmmError {
     GuestQueueFull,
     #[error("guest operation worker wait expired")]
     GuestQueueTimeout,
+    /// There is room, but background work did not give it up in time. Nothing was created.
+    #[error("the server is still making room for the sandbox")]
+    RoomBusy,
     #[error("host {resource} capacity reached")]
     HostCapacity {
         resource: &'static str,

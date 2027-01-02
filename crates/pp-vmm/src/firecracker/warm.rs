@@ -707,14 +707,29 @@ impl WarmStarts {
             demand: &self.demand,
             pending: Cell::new(false),
         };
+        // For a customer, room that comes too late must never look like a full server.
+        let customer = matches!(
+            request,
+            CapacityRequest::Create {
+                template: false,
+                ..
+            }
+        );
+        let late = |original: Option<VmmError>, error| {
+            if customer {
+                VmmError::RoomBusy
+            } else {
+                original.unwrap_or(error)
+            }
+        };
         let mut wait_limit = None;
         let mut original = None;
         loop {
             if let Err(error) = check.check() {
-                return Err(if check.is_cancelled() {
+                return Err(if check.is_cancelled() || original.is_none() {
                     error
                 } else {
-                    original.unwrap_or(error)
+                    late(original, error)
                 });
             }
             let releases = self.releases.load(Ordering::Acquire);
@@ -751,7 +766,7 @@ impl WarmStarts {
                     if check.is_cancelled() {
                         check.check()?;
                     }
-                    return Err(original.unwrap_or(error));
+                    return Err(late(original, error));
                 }
                 result => result?,
             };
@@ -760,9 +775,13 @@ impl WarmStarts {
                 Recovery::Full => return Err(error),
                 Recovery::Wait(id) => {
                     let timeout = match request {
-                        CapacityRequest::Wake(_) | CapacityRequest::Return { .. } => {
-                            // Wakes have few slots, so none waits for a
-                            // template. The build starts again later.
+                        CapacityRequest::Wake(_)
+                        | CapacityRequest::Return { .. }
+                        | CapacityRequest::Create {
+                            template: false, ..
+                        } => {
+                            // Neither a wake nor a customer's new sandbox waits
+                            // for a template. The build starts again later.
                             let background = self.background.lock().map_err(lock_error)?;
                             let current = background.machine == Some(id);
                             if current {
@@ -772,7 +791,14 @@ impl WarmStarts {
                             if current {
                                 vmm.stop_template(id)?;
                             }
-                            WAKE_BACKGROUND_WAIT
+                            if customer {
+                                // A spare is left to finish, as it may serve this
+                                // request. Keep half of the time for the start.
+                                let left = check.limit(BACKGROUND_WAIT * 2).unwrap_or_default();
+                                left / 2
+                            } else {
+                                WAKE_BACKGROUND_WAIT
+                            }
                         }
                         _ => BACKGROUND_WAIT,
                     };
@@ -787,7 +813,7 @@ impl WarmStarts {
                             ..check
                         },
                     )? {
-                        return Err(original.unwrap_or(error));
+                        return Err(late(original, error));
                     }
                 }
             }
@@ -1038,11 +1064,11 @@ impl WarmStarts {
                                     if vmm.warm.template_cancelled.load(Ordering::Acquire)
                                         && !vmm.warm.stopping.load(Ordering::Acquire) =>
                                 {
-                                    tracing::info!(profile = %pool.id, %error, "a wake took the room of a warm template");
+                                    tracing::info!(profile = %pool.id, %error, "a wake or a new sandbox took the room of a warm template");
                                     *gave_way = true;
                                     continue;
                                 }
-                                // The guest that woke still uses that room. From the
+                                // That sandbox still uses the room. From the
                                 // next try on, pool health shows that it is missing.
                                 Err(VmmError::HostCapacity { .. }) if *gave_way => {
                                     *gave_way = false;
@@ -2312,6 +2338,103 @@ mod tests {
 
     fn ignore_abandon(_: Uuid, _: &Arc<Machine>) -> Result<(), VmmError> {
         panic!("unexpected adoption cleanup")
+    }
+
+    // The admission, the projection and the wait are real. Only the VMs are missing.
+    #[test]
+    fn a_create_gets_the_room_of_a_template_or_hears_that_the_server_is_busy() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Holder {
+            Template,
+            StuckTemplate,
+            Customer,
+        }
+        for (holder, snapshot) in [
+            (Holder::Template, false),
+            (Holder::StuckTemplate, false),
+            (Holder::StuckTemplate, true),
+            (Holder::Customer, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let vmm = super::super::retained::hold_tests::fixture_driver(directory.path());
+            fs::create_dir(&vmm.jails).unwrap();
+            let id = Uuid::new_v4();
+            let mut machine = pooled_machine(id, directory.path());
+            let config = machine.record.config.clone();
+            let vm = Arc::get_mut(&mut machine).unwrap();
+            vm.warm_profile = None;
+            vm.idle_warm = AtomicBool::new(false);
+            vm.internal = AtomicBool::new(holder != Holder::Customer);
+            vmm.machines().unwrap().insert(id, machine);
+            let request = if snapshot {
+                CapacityRequest::Snapshot {
+                    disk: 1,
+                    internal: false,
+                }
+            } else {
+                CapacityRequest::Create {
+                    config: &config,
+                    profile: None,
+                    disk: 1,
+                    template: false,
+                }
+            };
+            let cancelled = AtomicBool::new(false);
+            let started = Instant::now();
+            let expires = create_clock_us() + 2_000_000;
+            let (began, begun) = std::sync::mpsc::channel();
+            let (result, ended) = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let work = (holder != Holder::Customer)
+                        .then(|| vmm.warm.background_work(id).unwrap().unwrap());
+                    began.send(()).unwrap();
+                    if holder == Holder::Template {
+                        while !vmm.warm.template_cancelled.load(Ordering::Acquire) {
+                            assert!(started.elapsed() < Duration::from_secs(10));
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        vmm.machines().unwrap().remove(&id);
+                    } else {
+                        thread::sleep(Duration::from_millis(2_500));
+                    }
+                    drop(work);
+                });
+                begun.recv().unwrap();
+                let result = vmm.warm.prioritize(
+                    &vmm,
+                    CreateCheck::new(&cancelled, expires),
+                    request,
+                    |_, _| {
+                        if vmm.machines()?.is_empty() {
+                            return Ok(());
+                        }
+                        Err(VmmError::HostCapacity {
+                            resource: "vCPU",
+                            limit: 1,
+                            current: 1,
+                        })
+                    },
+                );
+                (result, create_clock_us())
+            });
+            let told_to_stop = vmm.warm.template_cancelled.load(Ordering::Acquire);
+            match (holder, snapshot) {
+                (Holder::Template, _) => result.unwrap(),
+                (Holder::StuckTemplate, false) => {
+                    assert!(matches!(result, Err(VmmError::RoomBusy)), "{result:?}");
+                    // Early enough for the caller to hear it and ask again.
+                    assert!(ended < expires - 500_000);
+                    assert!(told_to_stop);
+                }
+                _ => {
+                    assert!(
+                        matches!(result, Err(VmmError::HostCapacity { .. })),
+                        "{holder:?}: {result:?}"
+                    );
+                    assert!(!told_to_stop);
+                }
+            }
+        }
     }
 
     #[test]

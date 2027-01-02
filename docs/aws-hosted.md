@@ -325,7 +325,11 @@ ssh_options=(-i ~/.ssh/paperplanes-runtime -o IdentitiesOnly=yes \
 ssh "${ssh_options[@]}" "ubuntu@$instance" 'install -d -m 0700 ~/paperplanes-enrollment'
 ~~~
 
-If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session.
+If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session. The last
+line names the step and the script line that failed. The report above it has the reason
+if the setup knows it, the free disk space and memory, and the state of the services. It
+never has text from the service logs. Read those on the server with
+`sudo journalctl -b -u paperplanes-node -u paperplanes-server`.
 
 ## 4. Enroll in the console
 

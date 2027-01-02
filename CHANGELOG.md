@@ -6,6 +6,18 @@
   try, even when the disk was fast again. With `PP_NODE_SLEEP_COPY_MEMORY`, other
   large saves were then copies, and those did not count as proof. Now they do.
 
+- A new sandbox no longer waits for a template that the server prepares in the
+  background, for example right after a reboot. If that template has the last free room,
+  the server stops preparing it, starts the sandbox and prepares the template later.
+  Before, the create could use up its whole time and then fail as if the server were full.
+  If room comes too late anyway, the answer is 503 `lifecycle_busy` with `Retry-After`,
+  and the same request can be sent again.
+
+- When the setup of an AWS server fails, its log now says why. The last line names the
+  step and the script line, and above it are the free disk space and memory and the state
+  of the services. Checks that stopped the setup without a word now have a message. The
+  report never has text from the service logs, as that could hold a secret.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database
