@@ -72,7 +72,13 @@ Before the release, the runtime checks that the newest backup has the last state
 | `not_backed_up` | This server has no backup storage, or it restarted and waits for a confirmation | Confirm the placement first, or ask the owner |
 | `unknown` | There is a disk, but the server does not know whose | Ask the owner |
 
-If the owner goes on without these changes, sign `"accept_disk_gap": true` into the order. It skips only this refusal. A sandbox that is awake is still refused. Sign it also to clean up an old copy that already runs elsewhere.
+The refusal also has a `disk_state`, a UUID that names the disk as it is now. It changes whenever the sandbox could have written again: with every sleep, and once more when it stops. It stays the same while nothing can write, also across a restart of the server. Treat it as opaque.
+
+If the owner goes on without these changes, sign that value into the order: `"accept_disk_gap": "…"`. The runtime compares it under the same lock as the release. If the disk is still in that state, the sandbox is released without them. Otherwise the order counts as one without an approval: the runtime tries the backup, and a new refusal has the new `disk_state`. So ask the owner again. An approval skips only this refusal. A sandbox that is awake is still refused.
+
+Only a refusal with the reason `unknown` can come without a `disk_state`. Then the runtime cannot tell if the disk may still change, and nobody can accept the gap. Send the order again later.
+
+To clean up an old copy that already runs elsewhere, send the order first without an approval. If it is refused, sign the `disk_state` of that refusal.
 
 A sandbox can wake and sleep again while its backup is made. The node compares the sleep that the backup belongs to, and the endpoint then returns a retryable 503.
 

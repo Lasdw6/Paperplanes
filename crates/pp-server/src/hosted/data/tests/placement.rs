@@ -1272,7 +1272,7 @@ async fn release_fixture() -> (
     HostedRouters,
     Arc<NodeFixture>,
     tempfile::TempDir,
-    impl AsyncFn(bool) -> (StatusCode, Value),
+    impl AsyncFn(Option<Uuid>) -> (StatusCode, Value),
     impl AsyncFn() -> (StatusCode, Value),
 ) {
     let (routers, signer, node, directory) = placement_fixture().await;
@@ -1301,8 +1301,11 @@ async fn release_fixture() -> (
     let (this, order) = (held.clone(), Arc::new(order));
     let release = {
         let order = Arc::clone(&order);
-        async move |accept_disk_gap: bool| {
-            let body = json!({"successor":successor, "accept_disk_gap":accept_disk_gap});
+        async move |accept_disk_gap: Option<Uuid>| {
+            let mut body = json!({"successor":successor});
+            if let Some(state) = accept_disk_gap {
+                body["accept_disk_gap"] = json!(state);
+            }
             let claims = claims(&this, body);
             order(SUPERSEDE, wire_placement::SUPERSEDE, claims).await
         }
@@ -1355,7 +1358,7 @@ async fn a_release_with_a_lost_answer_outlives_the_delete_of_the_copy() {
     let (held, routers, _node, _directory, release, _confirm) = release_fixture().await;
     let deleted = delete_target(&routers.management, &held, "remove").await;
     assert_eq!(deleted.1["state"], "absent", "{deleted:?}");
-    let late = release(false).await;
+    let late = release(None).await;
     assert_eq!(late.0, StatusCode::CONFLICT, "{late:?}");
 }
 
@@ -1364,7 +1367,7 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
     let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
     node.awake.store(true, Ordering::SeqCst);
     for _ in 0..2 {
-        let refused = release(false).await;
+        let refused = release(None).await;
         assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
         assert_eq!(refused.1["code"], "sandbox_awake", "{refused:?}");
         // It still belongs here.
@@ -1372,12 +1375,12 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
         assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
     }
     node.awake.store(false, Ordering::SeqCst);
-    let released = release(false).await;
+    let released = release(None).await;
     assert_eq!(released.0, StatusCode::OK, "{released:?}");
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
     // Once accepted, the answer stays the same, and the node is not asked again.
     node.awake.store(true, Ordering::SeqCst);
-    assert_eq!(release(false).await, released);
+    assert_eq!(release(None).await, released);
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
     assert_eq!(confirm().await.0, StatusCode::CONFLICT);
 }
@@ -1386,14 +1389,14 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
 async fn a_release_with_a_lost_answer_is_settled_by_the_same_order() {
     let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
     node.lose_reply.store(true, Ordering::SeqCst);
-    let lost = release(false).await;
+    let lost = release(None).await;
     assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
     // Only the node knows that it is gone.
     let confirmed = confirm().await;
     assert_eq!(confirmed.0, StatusCode::CONFLICT, "{confirmed:?}");
-    let settled = release(false).await;
+    let settled = release(None).await;
     assert_eq!(settled.0, StatusCode::OK, "{settled:?}");
-    assert_eq!(release(false).await, settled);
+    assert_eq!(release(None).await, settled);
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
 }
 
@@ -1414,25 +1417,29 @@ async fn a_release_that_would_lose_changes_is_refused_until_the_owner_accepts_it
         error: None,
     });
     node.backup_fails.store(true, Ordering::SeqCst);
-    for _ in 0..2 {
-        let refused = release(false).await;
+    let mut seen = None;
+    // No answer, and one to another question.
+    for answer in [None, Some(Uuid::new_v4())] {
+        let refused = release(answer).await;
         assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
         assert_eq!(refused.1["code"], "sandbox_not_backed_up", "{refused:?}");
+        let state: Uuid = serde_json::from_value(refused.1["disk_state"].clone()).unwrap();
+        assert_eq!(*seen.get_or_insert(state), state);
         assert_eq!(refused.1["reason"], "backup_failed", "{refused:?}");
         assert_eq!(refused.1["captured_at"], "1970-01-01T00:00:01Z");
         assert_eq!(confirm().await.0, StatusCode::OK);
     }
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 0);
-    let accepted = release(true).await;
+    let accepted = release(seen).await;
     assert_eq!(accepted.0, StatusCode::OK, "{accepted:?}");
     assert_eq!(
         accepted.1["final_snapshot"]["disk"],
         json!({"covered":false,"captured_at":"1970-01-01T00:00:01Z","reason":"not_backed_up"})
     );
-    assert_eq!(release(false).await, accepted);
+    assert_eq!(release(None).await, accepted);
 
     let (_held, _routers, node, _directory, release, _confirm) = release_fixture().await;
-    let released = release(false).await;
+    let released = release(None).await;
     assert_eq!(released.0, StatusCode::OK, "{released:?}");
     let backup = node.backup.lock().unwrap().clone().unwrap();
     assert_eq!(

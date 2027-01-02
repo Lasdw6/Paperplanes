@@ -570,4 +570,8 @@ pub struct HostedError {
     /// The disk state that the newest backup has. Only with `sandbox_not_backed_up`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_at: Option<String>,
+    /// Names the disk as it is now, for `accept_disk_gap`. Only with
+    /// `sandbox_not_backed_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_state: Option<Uuid>,
 }

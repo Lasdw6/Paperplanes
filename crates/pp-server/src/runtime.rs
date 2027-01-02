@@ -5,6 +5,8 @@ mod idle_sleep;
 pub(crate) mod placement;
 mod release;
 pub(crate) use release::Released;
+#[cfg(test)]
+pub(crate) use release::disk_state;
 pub(crate) mod sandbox_types;
 mod sleep_copies;
 

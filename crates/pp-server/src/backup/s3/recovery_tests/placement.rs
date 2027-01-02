@@ -331,18 +331,20 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 reason: Some(order::DiskGap::NotBackedUp),
             }),
         };
+        let superseded = wire::Target {
+            generation: 5,
+            ..target.clone()
+        };
+        let parked_at_ms = vmm.sandbox_power(id).unwrap().parked_at_ms;
         let final_snapshot = runtime
             .supersede_placement(
-                &wire::Target {
-                    generation: 5,
-                    ..target.clone()
-                },
+                &superseded,
                 &wire::Target {
                     host_id: "next-host".into(),
                     generation: 6,
                     ..target.clone()
                 },
-                true,
+                Some(crate::runtime::disk_state(&superseded, parked_at_ms)),
                 Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
@@ -369,7 +371,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 .supersede_placement(
                     &target,
                     &actual_successor,
-                    false,
+                    None,
                     Instant::now() + Duration::from_secs(30),
                 )
                 .unwrap();
@@ -440,7 +442,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     host_id: "next-host".into(),
                     ..legacy.clone()
                 },
-                false,
+                None,
                 Instant::now() + Duration::from_secs(30),
             )
         };
@@ -456,11 +458,20 @@ async fn minio_same_id_restore_from_committed_snapshot() {
         );
         sleep(legacy.sandbox_id);
         // It has no backup of its own yet, so the release makes one.
+        let saved_by = Instant::now() + Duration::from_secs(120);
+        let found = loop {
+            match release().unwrap() {
+                crate::runtime::Released::NotBackedUp(refusal)
+                    if refusal.reason == order::DiskGap::InProgress
+                        && Instant::now() < saved_by => {}
+                found => break released(found),
+            }
+        };
         let order::FinalSnapshot::Known {
             snapshot_id,
             disk: Some(disk),
             ..
-        } = released(release().unwrap())
+        } = found
         else {
             panic!("the release names no backup with its disk");
         };

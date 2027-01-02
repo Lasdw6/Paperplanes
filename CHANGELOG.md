@@ -11,9 +11,9 @@
   stopped or absent sandbox is given up as before.
 - Giving up a sandbox first checks that its newest backup has the last state of the
   disk, and makes that backup if it is missing. If that is not possible, the server
-  answers 409 with the new code `sandbox_not_backed_up`, a `reason` and the time of the
-  newest backup, and the sandbox stays. An order with `accept_disk_gap` goes on
-  without these changes. The receipt says in `final_snapshot.disk` whether the backup
+  answers 409 with the new code `sandbox_not_backed_up`, a `reason`, the time of the
+  newest backup and a `disk_state`, and the sandbox stays. An order that accepts this
+  exact `disk_state` in `accept_disk_gap` goes on without these changes. The receipt says in `final_snapshot.disk` whether the backup
   has everything. Before this, a sandbox that crashed or slept since its last backup
   came back older on the other server, and nobody was told.
 - An order to put a sandbox to sleep that finds it in use now says why. The hosted

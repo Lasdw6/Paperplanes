@@ -1,5 +1,8 @@
 use super::*;
-use crate::{hosted::published, runtime::Released};
+use crate::{
+    hosted::{Detail, published},
+    runtime::Released,
+};
 use pp_api::placement;
 use serde::de::DeserializeOwned;
 
@@ -177,7 +180,11 @@ async fn supersede(
                         HostedFailureCode::SandboxNotBackedUp,
                         "the last changes are not backed up, so the sandbox was not released",
                     )
-                    .because(refusal.reason.as_str(), refusal.captured_at))),
+                    .because(Detail {
+                        reason: refusal.reason.as_str(),
+                        captured_at: refusal.captured_at,
+                        disk_state: refusal.disk_state,
+                    }))),
                     Err(RuntimeError::Driver(VmmError::PlacementAwake)) => {
                         Ok(Err(HostedFailure::new(
                             StatusCode::CONFLICT,

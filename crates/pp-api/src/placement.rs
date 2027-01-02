@@ -126,9 +126,10 @@ pub struct Confirm {}
 #[serde(deny_unknown_fields)]
 pub struct Supersede {
     pub successor: Target,
-    /// The owner gives up the changes that are in no backup.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub accept_disk_gap: bool,
+    /// The owner gives up the changes that this state of the disk has and no backup does.
+    /// It comes from the refusal, and counts only as long as the disk stays like that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_disk_gap: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -1911,6 +1911,11 @@
           "format": "date-time",
           "pattern": "Z$",
           "description": "Only with sandbox_not_backed_up: the time of the disk state in the newest backup."
+        },
+        "disk_state": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Only with sandbox_not_backed_up: names the disk as it is now, for accept_disk_gap. Absent if the server cannot tell it."
         }
       },
       "allOf": [
@@ -1939,7 +1944,19 @@
             },
             "required": [
               "reason"
-            ]
+            ],
+            "if": {
+              "properties": {
+                "reason": {
+                  "const": "unknown"
+                }
+              }
+            },
+            "else": {
+              "required": [
+                "disk_state"
+              ]
+            }
           },
           "else": {
             "properties": {
@@ -1952,7 +1969,8 @@
                   "activity_unknown"
                 ]
               },
-              "captured_at": false
+              "captured_at": false,
+              "disk_state": false
             }
           }
         }

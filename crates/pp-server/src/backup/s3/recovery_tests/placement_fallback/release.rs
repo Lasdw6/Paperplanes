@@ -4,7 +4,11 @@ use super::*;
 use crate::runtime::RuntimeError;
 use order::DiskGap;
 
-async fn release(h: &Host, id: Uuid, accept_disk_gap: bool) -> Result<Released, RuntimeError> {
+async fn release(
+    h: &Host,
+    id: Uuid,
+    accept_disk_gap: Option<Uuid>,
+) -> Result<Released, RuntimeError> {
     let runtime = h.runtime.clone();
     tokio::task::spawn_blocking(move || {
         runtime.supersede_placement(
@@ -16,6 +20,15 @@ async fn release(h: &Host, id: Uuid, accept_disk_gap: bool) -> Result<Released, 
     })
     .await
     .unwrap()
+}
+
+/// The disk state that the owner is asked about.
+async fn asked(h: &Host, id: Uuid) -> Uuid {
+    match release(h, id, None).await {
+        Ok(Released::NotBackedUp(refusal)) => refusal.disk_state.expect("a disk state"),
+        Ok(Released::To(found)) => panic!("released with {found:?}"),
+        Err(error) => panic!("{error:?}"),
+    }
 }
 
 /// The snapshot of a release, and what it says about the disk.
@@ -93,13 +106,13 @@ fn crash(h: &Host) {
 #[ignore = "requires a local MinIO fixture"]
 async fn a_sleeper_without_a_backup_is_backed_up_before_its_release() {
     let (store, h, id, initial) = sleeper(None).await;
-    let (saved, disk) = receipt(release(&h, id, false).await);
+    let (saved, disk) = receipt(release(&h, id, None).await);
     assert_ne!(saved, initial.id);
     assert_eq!(disk, covered());
     let (manifest, _) = store.read_manifest(saved, Some(id)).await.unwrap();
     assert_eq!(manifest.captured_at_ms, 20_000);
     assert_catalog_stopped(&h, id, 2);
-    assert_eq!(receipt(release(&h, id, false).await), (saved, covered()));
+    assert_eq!(receipt(release(&h, id, None).await), (saved, covered()));
     assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 1);
 }
 
@@ -110,18 +123,56 @@ async fn a_release_that_cannot_back_up_changes_nothing_until_the_owner_gives_the
     h.vmm.capture_fails.store(true, Ordering::SeqCst);
     for _ in 0..2 {
         assert_eq!(
-            refusal(release(&h, id, false).await),
+            refusal(release(&h, id, None).await),
             (DiskGap::BackupFailed, at(10_000))
         );
         assert_not_released(&h, id);
     }
     assert!(h.vmm.live.load(Ordering::SeqCst));
+    let seen = asked(&h, id).await;
+    assert_eq!(asked(&h, id).await, seen);
     let given_up = (initial.id, gap(DiskGap::NotBackedUp, 10_000));
-    assert_eq!(receipt(release(&h, id, true).await), given_up);
+    assert_eq!(receipt(release(&h, id, Some(seen)).await), given_up);
     assert_catalog_stopped(&h, id, 2);
     // The receipt stays the same, whatever the next order says.
     h.vmm.capture_fails.store(false, Ordering::SeqCst);
-    assert_eq!(receipt(release(&h, id, false).await), given_up);
+    assert_eq!(receipt(release(&h, id, None).await), given_up);
+}
+
+/// The owner saw one state of the disk and gave up only that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn what_was_written_after_the_question_needs_another_answer() {
+    let (_, h, id, initial) = sleeper(None).await;
+    h.vmm.capture_fails.store(true, Ordering::SeqCst);
+    let mut answers = vec![Uuid::new_v4(), asked(&h, id).await];
+    // It slept again, and crashed in the end.
+    for change in [2_000, 2_001, 0] {
+        match change {
+            0 => crash(&h),
+            at => h.vmm.parked.store(at, Ordering::SeqCst),
+        }
+        for answer in &answers {
+            let refused = release(&h, id, Some(*answer)).await;
+            assert_eq!(refusal(refused), (DiskGap::BackupFailed, at(10_000)));
+            assert_not_released(&h, id);
+        }
+        answers.push(asked(&h, id).await);
+    }
+    let last = answers.pop();
+    assert_eq!(
+        receipt(release(&h, id, last).await),
+        (initial.id, gap(DiskGap::NotBackedUp, 10_000))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_wrong_answer_takes_nothing_that_can_still_be_backed_up() {
+    let (_, h, id, initial) = sleeper(None).await;
+    let (saved, disk) = receipt(release(&h, id, Some(Uuid::new_v4())).await);
+    assert_ne!(saved, initial.id);
+    assert_eq!(disk, covered());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -131,12 +182,12 @@ async fn a_release_succeeds_once_the_storage_takes_the_backup() {
     let (_, h, id, initial) = sleeper(Some(proxy(rules.clone()).await)).await;
     rules.manifest_put.store(403, Ordering::SeqCst);
     assert_eq!(
-        refusal(release(&h, id, false).await).0,
+        refusal(release(&h, id, None).await).0,
         DiskGap::BackupFailed
     );
     assert_not_released(&h, id);
     rules.manifest_put.store(0, Ordering::SeqCst);
-    let (saved, disk) = receipt(release(&h, id, false).await);
+    let (saved, disk) = receipt(release(&h, id, None).await);
     assert_ne!(saved, initial.id);
     assert_eq!(disk, covered());
     assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 2);
@@ -148,12 +199,12 @@ async fn a_release_during_another_backup_is_refused_until_its_turn() {
     let (_, h, id, _) = sleeper(None).await;
     let other = h.service.transfer.clone().try_acquire_owned().unwrap();
     assert_eq!(
-        refusal(release(&h, id, false).await),
+        refusal(release(&h, id, None).await),
         (DiskGap::InProgress, None)
     );
     assert_not_released(&h, id);
     drop(other);
-    assert_eq!(receipt(release(&h, id, false).await).1, covered());
+    assert_eq!(receipt(release(&h, id, None).await).1, covered());
 }
 
 /// The backup has the disk of the first sleep. What was written since then is not in it.
@@ -163,13 +214,13 @@ async fn a_sandbox_that_woke_during_its_backup_is_not_released_with_it() {
     let (_, h, id, _) = sleeper(None).await;
     h.vmm.parks_again.store(2_000, Ordering::SeqCst);
     assert!(matches!(
-        release(&h, id, false).await,
+        release(&h, id, None).await,
         Err(RuntimeError::Backup(BackupError::Busy))
     ));
     assert_not_released(&h, id);
     assert!(h.vmm.live.load(Ordering::SeqCst));
     h.vmm.capture_time.store(30_000, Ordering::SeqCst);
-    let (saved, disk) = receipt(release(&h, id, false).await);
+    let (saved, disk) = receipt(release(&h, id, None).await);
     assert_eq!(disk, covered());
     assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 2);
     let manifest = h.service.store().unwrap().read_manifest(saved, Some(id));
@@ -181,7 +232,7 @@ async fn a_sandbox_that_woke_during_its_backup_is_not_released_with_it() {
 async fn an_awake_sandbox_is_neither_backed_up_nor_released() {
     let (_, h, id, _) = sleeper(None).await;
     h.vmm.parked.store(0, Ordering::SeqCst);
-    for accept in [false, true] {
+    for accept in [None, Some(Uuid::new_v4())] {
         assert!(matches!(
             release(&h, id, accept).await,
             Err(RuntimeError::Driver(VmmError::PlacementAwake))
@@ -198,7 +249,7 @@ async fn a_sandbox_that_crashed_after_its_last_backup_is_backed_up_again() {
     let before = committed_capture(&h, &initial, 15_000).await;
     h.vmm.capture_time.store(20_000, Ordering::SeqCst);
     crash(&h);
-    let (saved, disk) = receipt(release(&h, id, false).await);
+    let (saved, disk) = receipt(release(&h, id, None).await);
     assert_ne!(saved, before);
     assert_eq!(disk, covered());
     let (manifest, _) = store.read_manifest(saved, Some(id)).await.unwrap();
@@ -213,13 +264,14 @@ async fn a_lost_disk_is_reported_and_a_lost_answer_keeps_the_report() {
     let last = committed_capture(&h, &initial, 15_000).await;
     h.vmm.live.store(false, Ordering::SeqCst);
     assert_eq!(
-        refusal(release(&h, id, false).await),
+        refusal(release(&h, id, None).await),
         (DiskGap::Crashed, at(15_000))
     );
     assert_not_released(&h, id);
+    let seen = asked(&h, id).await;
     h.vmm.lose_answer.store(true, Ordering::SeqCst);
-    assert!(release(&h, id, true).await.is_err());
-    for accept in [false, true] {
+    assert!(release(&h, id, Some(seen)).await.is_err());
+    for accept in [None, Some(seen), Some(Uuid::new_v4())] {
         assert_eq!(
             receipt(release(&h, id, accept).await),
             (last, gap(DiskGap::Crashed, 15_000))
@@ -232,10 +284,10 @@ async fn a_lost_disk_is_reported_and_a_lost_answer_keeps_the_report() {
 async fn a_lost_answer_keeps_the_backup_of_the_first_release() {
     let (_, h, id, _) = sleeper(None).await;
     h.vmm.lose_answer.store(true, Ordering::SeqCst);
-    assert!(release(&h, id, false).await.is_err());
-    let first = receipt(release(&h, id, false).await);
+    assert!(release(&h, id, None).await.is_err());
+    let first = receipt(release(&h, id, None).await);
     assert_eq!(first.1, covered());
-    assert_eq!(receipt(release(&h, id, true).await), first);
+    assert_eq!(receipt(release(&h, id, Some(Uuid::new_v4())).await), first);
     assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 1);
 }
 
@@ -249,5 +301,5 @@ async fn a_copy_that_never_started_loses_nothing() {
     let h = host(&store).await;
     let refused = place(&h, id, 2, "source", (&older, 1), None).await.unwrap();
     assert!(matches!(refused, wire::CreateOutcome::Failed { .. }));
-    assert_eq!(receipt(release(&h, id, false).await), (newer.id, covered()));
+    assert_eq!(receipt(release(&h, id, None).await), (newer.id, covered()));
 }

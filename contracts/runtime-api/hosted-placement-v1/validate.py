@@ -58,7 +58,7 @@ claims = {
 validate("PlaceClaims", claims)
 validate("ConfirmClaims", {**claims, "order": {}})
 validate("SupersedeClaims", {**claims, "target": predecessor, "order": {"successor": target}})
-for accept, expected in ((True, True), (False, True), ("yes", False)):
+for accept, expected in ((boot, True), (True, False), (False, False), ("yes", False)):
     validate("SupersedeClaims", {
         **claims, "target": predecessor, "order": {"successor": target, "accept_disk_gap": accept},
     }, expected)
@@ -133,13 +133,18 @@ hosted_error = Draft202012Validator(
     {**hosted, "$ref": "#/$defs/HostedError"},
     format_checker=FormatChecker(),
 )
-gap = {"code": "sandbox_not_backed_up", "message": "The last changes are not backed up."}
+bare = {"code": "sandbox_not_backed_up", "message": "The last changes are not backed up."}
+gap = {**bare, "disk_state": boot}
 for error, expected in (
     *(({**gap, "reason": reason}, True) for reason in (
         "in_progress", "crashed", "backup_failed", "not_backed_up", "unknown",
     )),
     ({**gap, "reason": "crashed", "captured_at": captured}, True),
     (gap, False),
+    ({**bare, "reason": "unknown"}, True),
+    ({**bare, "reason": "crashed"}, False),
+    ({**bare, "reason": "crashed", "disk_state": "stopped"}, False),
+    ({"code": "sandbox_awake", "message": "Awake.", "disk_state": boot}, False),
     ({**gap, "reason": "busy"}, False),
     ({"code": "sandbox_in_use", "message": "In use.", "reason": "busy"}, True),
     ({"code": "sandbox_in_use", "message": "In use.", "reason": "crashed"}, False),

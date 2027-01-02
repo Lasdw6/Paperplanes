@@ -478,7 +478,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         successor: &wire::Target,
-        accept_disk_gap: bool,
+        accept_disk_gap: Option<Uuid>,
         deadline: Instant,
     ) -> Result<Released, RuntimeError> {
         let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;

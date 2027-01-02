@@ -4,7 +4,7 @@ mod release;
 use crate::{
     HostedEnrollment, HostedProfile, RuntimeToken,
     node::NodeClient,
-    runtime::{Released, Runtime},
+    runtime::{Released, Runtime, disk_state},
 };
 use pp_api::{hosted as wire, placement as order};
 use pp_store::Store;
@@ -714,14 +714,16 @@ async fn a_corrupt_manifest_blocks_only_when_it_could_be_newer() {
     }
 }
 
-/// A release whose owner does not ask for the last changes. `release` has the others.
+/// A release whose owner gives up changes that are in no backup. `release` has the others.
 async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> order::FinalSnapshot {
     let runtime = h.runtime.clone();
+    let parked_at_ms = h.vmm.sandbox_power(id).ok().and_then(|it| it.parked_at_ms);
     let released = tokio::task::spawn_blocking(move || {
+        let held = target(id, generation, "replacement");
         runtime.supersede_placement(
-            &target(id, generation, "replacement"),
+            &held,
             &target(id, generation + 1, "elsewhere"),
-            true,
+            Some(disk_state(&held, parked_at_ms)),
             Instant::now() + budget,
         )
     })

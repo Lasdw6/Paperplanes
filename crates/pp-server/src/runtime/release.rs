@@ -25,6 +25,8 @@ pub(crate) struct NotBackedUp {
     pub reason: DiskGap,
     /// The disk state that the newest backup has. None without a backup.
     pub captured_at: Option<String>,
+    /// None if the server cannot tell it, so nobody can accept the gap either.
+    pub disk_state: Option<Uuid>,
 }
 
 struct Found {
@@ -33,6 +35,34 @@ struct Found {
     parked_at_ms: Option<u64>,
     /// Something may still be saved here, so a gap is not final.
     here: bool,
+    state: Option<Uuid>,
+    /// The owner gave up just this state of the disk.
+    accepted: bool,
+}
+
+enum LocalState {
+    /// Or between awake and asleep.
+    Awake,
+    /// Since then.
+    Asleep(u64),
+    Stopped(LeaseStatus),
+}
+
+/// Names what is on the disk. It is another one after every time that the sandbox could
+/// write: the time of its sleep only goes up, and a stopped one never runs again under its
+/// generation.
+pub(crate) fn disk_state(target: &wire::Target, parked_at_ms: Option<u64>) -> Uuid {
+    let (id, generation) = (target.sandbox_id, target.generation);
+    let name = match parked_at_ms {
+        Some(at) => format!("{id}/{generation}/asleep/{at}"),
+        None => format!("{id}/{generation}/stopped"),
+    };
+    let digest = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
+    let bytes = *digest
+        .as_ref()
+        .first_chunk()
+        .expect("a digest has 32 bytes");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
 impl Runtime {
@@ -43,7 +73,7 @@ impl Runtime {
         target: &wire::Target,
         successor: &wire::Target,
         local: Option<&wire::Target>,
-        accept_disk_gap: bool,
+        accept_disk_gap: Option<Uuid>,
         deadline: Instant,
     ) -> Result<Result<Release, NotBackedUp>, RuntimeError> {
         let release = |disk, parked_at_ms| Release {
@@ -57,10 +87,10 @@ impl Runtime {
         {
             return Ok(Ok(release(LastDisk::Missing(DiskGap::Unknown), None)));
         }
-        let found = self.last_disk(target, local, !accept_disk_gap, deadline)?;
+        let found = self.last_disk(target, local, accept_disk_gap, deadline)?;
         if let LastDisk::Missing(reason) = found.disk
             && found.here
-            && !accept_disk_gap
+            && !found.accepted
         {
             // The newest backup is not known yet while one is being made.
             let newest = (reason != DiskGap::InProgress)
@@ -71,6 +101,7 @@ impl Runtime {
             return Ok(Err(NotBackedUp {
                 reason,
                 captured_at: newest.as_ref().and_then(disk_time),
+                disk_state: found.state,
             }));
         }
         Ok(Ok(release(found.disk, found.parked_at_ms)))
@@ -80,7 +111,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         local: Option<&wire::Target>,
-        capture: bool,
+        accept: Option<Uuid>,
         deadline: Instant,
     ) -> Result<Found, RuntimeError> {
         let id = target.sandbox_id;
@@ -94,31 +125,56 @@ impl Runtime {
                 },
             )
         };
-        let power = match self.power(id) {
-            Ok(power) => Some(power),
-            Err(RuntimeError::SandboxDead) => None,
+        let local_state = match self.power(id) {
+            Ok(power) => power
+                .parked_at_ms
+                .map_or(LocalState::Awake, LocalState::Asleep),
+            Err(RuntimeError::SandboxDead) => {
+                let request = NodeRequest::HostedLeaseStatus { id };
+                match self.hosted_disk_node(request, deadline)? {
+                    NodeReply::LeaseStatus(status) => LocalState::Stopped(status),
+                    _ => {
+                        return Err(
+                            VmmError::Driver("unexpected hosted lease status".into()).into()
+                        );
+                    }
+                }
+            }
             Err(error) => return Err(error),
         };
-        let parked_at_ms = power.as_ref().and_then(|power| power.parked_at_ms);
+        let parked_at_ms = match local_state {
+            LocalState::Asleep(at) => Some(at),
+            _ => None,
+        };
+        let state = match local_state {
+            LocalState::Asleep(_)
+            | LocalState::Stopped(LeaseStatus::Retired { .. } | LeaseStatus::Missing) => {
+                Some(disk_state(target, parked_at_ms))
+            }
+            // Its VM may still be there.
+            LocalState::Stopped(LeaseStatus::Live | LeaseStatus::Quarantined { .. })
+            | LocalState::Awake => None,
+        };
+        let accepted = accept.is_some() && accept == state;
+        // The owner does not wait for a backup of what was given up.
+        let capture = !accepted;
         let found = |disk, here| Found {
             disk,
             parked_at_ms,
             here,
+            state,
+            accepted,
         };
         let nothing_known = LastDisk::Missing(DiskGap::Unknown);
         // Nobody could use this copy, so the snapshot that it started from has everything.
         if never_ready {
             return Ok(found(LastDisk::Saved(None), false));
         }
-        // It is awake, or changes between both. The node refuses that.
-        if power.is_some() && parked_at_ms.is_none() {
-            return Ok(found(nothing_known, false));
-        }
         let Some(local) = local.filter(|_| !given_up_before) else {
             let here = !given_up_before
                 && !matches!(
-                    self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)?,
-                    NodeReply::LeaseStatus(LeaseStatus::Missing)
+                    local_state,
+                    LocalState::Awake | LocalState::Stopped(LeaseStatus::Missing)
                 );
             return Ok(found(nothing_known, here));
         };
@@ -126,9 +182,15 @@ impl Runtime {
             .checked_sub(RELEASE_TIME)
             .unwrap_or_else(Instant::now)
             .min(Instant::now() + BACKUP_WAIT);
-        let result = match parked_at_ms {
-            Some(epoch) => self.back_up_sleeper(local, epoch, capture, until, deadline)?,
-            None => self.back_up_stopped(local, capture, until, deadline)?,
+        let result = match local_state {
+            // The node refuses that.
+            LocalState::Awake => return Ok(found(nothing_known, false)),
+            LocalState::Asleep(epoch) => {
+                self.back_up_sleeper(local, epoch, capture, until, deadline)?
+            }
+            LocalState::Stopped(lease) => {
+                self.back_up_stopped(local, lease, capture, until, deadline)?
+            }
         };
         Ok(found(
             match result {
@@ -172,15 +234,12 @@ impl Runtime {
     fn back_up_stopped(
         &self,
         target: &wire::Target,
+        status: LeaseStatus,
         capture: bool,
         until: Instant,
         deadline: Instant,
     ) -> Result<Result<StateSnapshot, DiskGap>, RuntimeError> {
         let id = target.sandbox_id;
-        let status = match self.hosted_disk_node(NodeRequest::HostedLeaseStatus { id }, deadline)? {
-            NodeReply::LeaseStatus(status) => status,
-            _ => return Err(VmmError::Driver("unexpected hosted lease status".into()).into()),
-        };
         if self.stored_sandbox(id)?.state != SandboxState::Dead {
             match status {
                 LeaseStatus::Live | LeaseStatus::Quarantined { .. } => {
@@ -335,4 +394,27 @@ fn capture_gap(id: Uuid, error: RuntimeError) -> Result<DiskGap, RuntimeError> {
         }
         error => return Err(error),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn every_sleep_and_the_stop_have_another_disk_state() {
+    let target = |id, generation| wire::Target {
+        account_id: "account".into(),
+        host_id: "host".into(),
+        sandbox_id: Uuid::from_u128(id),
+        generation,
+    };
+    let states = [
+        disk_state(&target(1, 2), Some(1_000)),
+        disk_state(&target(1, 2), Some(1_001)),
+        disk_state(&target(1, 2), None),
+        disk_state(&target(1, 3), Some(1_000)),
+        disk_state(&target(1, 3), None),
+        disk_state(&target(2, 2), Some(1_000)),
+    ];
+    let different: std::collections::BTreeSet<_> = states.iter().collect();
+    assert_eq!(different.len(), states.len());
+    // The server may restart between the question and the answer.
+    assert_eq!(states[0], disk_state(&target(1, 2), Some(1_000)));
 }

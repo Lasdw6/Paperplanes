@@ -390,17 +390,21 @@ impl Host {
     }
 
     /// Gives it up to another server.
-    fn release(&self, target: &Value) -> (u16, Value) {
+    fn release(&self, target: &Value, accept_disk_gap: Option<&Value>) -> (u16, Value) {
         let features = self.ok("GET", "features", Value::Null);
         let mut successor = target.clone();
         successor["host_id"] = json!("elsewhere");
         successor["generation"] = json!(target["generation"].as_u64().unwrap() + 1);
+        let mut order = json!({"successor": successor});
+        if let Some(state) = accept_disk_gap {
+            order["accept_disk_gap"] = state.clone();
+        }
         let seconds = now() / 1000;
         let order = self.signer.sign(
             &json!({"alg": "ES256", "typ": "pp-placement-supersede+jwt", "kid": "signer"}),
             &json!({"iss": "https://paperplanes.sh", "aud": "paperplanes-runtime-placement",
                 "iat": seconds, "exp": seconds + 120, "target": target,
-                "boot_id": features["boot_id"], "order": {"successor": successor}}),
+                "boot_id": features["boot_id"], "order": order}),
         );
         let body = json!({"signed_order": order, "budget": budget()});
         let (status, answer) = self.manage("POST", "placements/supersede", body);
@@ -411,7 +415,7 @@ impl Host {
     /// Its last backup has everything that was on the disk.
     fn goes_with_its_disk(&self, target: &Value, on_disk: &str) {
         let released = until("its release", Duration::from_secs(180), || {
-            let (status, answer) = self.release(target);
+            let (status, answer) = self.release(target, None);
             if status != 200 {
                 assert!(
                     status == 503 || answer["reason"] == "in_progress",
@@ -423,7 +427,7 @@ impl Host {
         });
         let last = &released["final_snapshot"];
         assert_eq!(last["disk"], json!({"covered": true}), "{released}");
-        assert_eq!(self.release(target), (200, released.clone()));
+        assert_eq!(self.release(target, None), (200, released.clone()));
         let source =
             json!({"sandbox_id": target["sandbox_id"], "snapshot_id": last["snapshot_id"]});
         let restored = self.create(Some(source));
@@ -789,22 +793,63 @@ fn a_release_takes_the_last_disk_along() {
     host.run(&crashed, FILL);
     let contents = host.run(&crashed, PRINT);
     let on_disk = contents.lines().nth(1).unwrap();
-    let (status, answer) = host.release(&crashed);
+    let (status, answer) = host.release(&crashed, None);
     assert_eq!((status, &answer["code"]), (409, &json!("sandbox_awake")));
     assert_eq!(host.run(&crashed, PRINT), contents);
     crash(id);
 
-    // Without the storage nothing can be saved, so it stays here.
-    kill(&mut host.storage);
-    let refused = until("the refusal", Duration::from_secs(120), || {
-        let (status, answer) = host.release(&crashed);
-        std::thread::sleep(Duration::from_secs(1));
-        assert_ne!(status, 200, "{answer}");
-        (status == 409 && answer["reason"] != "in_progress").then_some(answer)
+    // This one sleeps with changes that are in no backup.
+    let changed = host.create(None);
+    let id = changed["sandbox_id"].as_str().unwrap();
+    host.ok("POST", "snapshots/capture", json!({"sandbox_id": id}));
+    until("its backup", Duration::from_secs(120), || {
+        let (_, answer) = host.manage("POST", "snapshots/list", json!({"sandbox_id": id}));
+        (!answer["items"].as_array()?.is_empty()).then_some(())
     });
-    assert_eq!(refused["code"], "sandbox_not_backed_up", "{refused}");
-    assert_eq!(refused["reason"], "backup_failed", "{refused}");
+    // Without the storage nothing can be saved, so both stay here.
+    kill(&mut host.storage);
+    let writes_and_sleeps = || {
+        host.run(&changed, "date +%N >> /root/last-change");
+        until("its sleep", Duration::from_secs(60), || {
+            let asked = host.manage("POST", "sandboxes/sleep", json!({"target": changed}));
+            (asked.0 == 200).then_some(())
+        });
+    };
+
+    writes_and_sleeps();
+    let refused = |target: &Value, accept: Option<&Value>| {
+        let refused = until("the refusal", Duration::from_secs(120), || {
+            let (status, answer) = host.release(target, accept);
+            std::thread::sleep(Duration::from_secs(1));
+            assert_ne!(status, 200, "{answer}");
+            (status == 409 && answer["reason"] != "in_progress").then_some(answer)
+        });
+        assert_eq!(refused["code"], "sandbox_not_backed_up", "{refused}");
+        assert_eq!(refused["reason"], "backup_failed", "{refused}");
+        assert!(refused["disk_state"].is_string(), "{refused}");
+        refused["disk_state"].clone()
+    };
+    let stopped = refused(&crashed, None);
+    assert_ne!(stopped, refused(&changed, None));
+    let seen = refused(&changed, None);
+    // The owner gives up what was written until then, and the sandbox goes on.
+    writes_and_sleeps();
+    let last = refused(&changed, Some(&seen));
+    assert_ne!(last, seen);
+    assert_eq!(refused(&changed, Some(&seen)), last);
+    let (status, answer) = host.release(&changed, Some(&last));
+    assert_eq!(status, 200, "{answer}");
     host.storage = start_storage(host.work.path());
+    until("what is missing", Duration::from_secs(120), || {
+        let (status, answer) = host.release(&changed, None);
+        assert_eq!(status, 200, "{answer}");
+        std::thread::sleep(Duration::from_secs(1));
+        let last = &answer["final_snapshot"];
+        (last["state"] == "known").then(|| {
+            assert_eq!(last["disk"]["covered"], false, "{answer}");
+            assert!(last["disk"]["captured_at"].is_string(), "{answer}");
+        })
+    });
     host.goes_with_its_disk(&crashed, on_disk);
 
     // Only the storage has this one.

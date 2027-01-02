@@ -166,9 +166,11 @@ struct HostedFailure(
     Option<Detail>,
 );
 
+#[derive(Default)]
 struct Detail {
     reason: &'static str,
     captured_at: Option<String>,
+    disk_state: Option<uuid::Uuid>,
 }
 
 impl HostedFailure {
@@ -180,11 +182,8 @@ impl HostedFailure {
         Self(status, code, message.into(), None)
     }
 
-    fn because(mut self, reason: &'static str, captured_at: Option<String>) -> Self {
-        self.3 = Some(Detail {
-            reason,
-            captured_at,
-        });
+    fn because(mut self, detail: Detail) -> Self {
+        self.3 = Some(detail);
         self
     }
 
@@ -239,16 +238,16 @@ fn wake_failure(error: HttpError) -> HostedFailure {
 
 impl IntoResponse for HostedFailure {
     fn into_response(self) -> Response {
-        let (reason, captured_at) = self.3.map_or((None, None), |detail| {
-            (Some(detail.reason.into()), detail.captured_at)
-        });
+        let reason = self.3.as_ref().map(|detail| detail.reason.into());
+        let detail = self.3.unwrap_or_default();
         let mut response = (
             self.0,
             Json(wire::HostedError {
                 code: self.1.as_str().into(),
                 message: self.2.into(),
                 reason,
-                captured_at,
+                captured_at: detail.captured_at,
+                disk_state: detail.disk_state,
             }),
         )
             .into_response();
@@ -921,7 +920,10 @@ async fn sleep(
                     HostedFailureCode::SandboxInUse,
                     message,
                 )
-                .because(reason.as_str(), None)
+                .because(Detail {
+                    reason: reason.as_str(),
+                    ..Detail::default()
+                })
             })?,
     ))
 }
