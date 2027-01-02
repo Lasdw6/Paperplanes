@@ -517,7 +517,9 @@ impl Host {
             _ => panic!("{kind}"),
         };
         let body = json!({"signed_order": order, "budget": budget()});
-        self.manage("POST", path, body)
+        let (status, answer) = self.manage("POST", path, body);
+        eprintln!("{kind}: {status} {answer}");
+        (status, answer)
     }
 
     /// Gives it up to another server.
@@ -530,7 +532,6 @@ impl Host {
             order["accept_disk_gap"] = state.clone();
         }
         let (status, answer) = self.order("supersede", target, &order);
-        eprintln!("release: {status} {answer}");
         (status, answer)
     }
 
@@ -1059,7 +1060,7 @@ fn signal(child: &Child, name: &str) {
     assert!(sent.success());
 }
 
-/// A server loses its power while it loads a moved sandbox. After that the sandbox starts,
+/// A server loses its power while the order of a moved sandbox is open. After that it starts,
 /// but nobody gets the answer, and the order does not come again. It takes ten minutes
 /// until the server settles that by itself.
 #[test]
@@ -1134,28 +1135,32 @@ fn a_moved_sandbox_outlives_two_reboots_and_a_lost_answer() {
         Some(())
     });
 
-    // The power goes while the backup loads.
-    signal(&host.storage, "-STOP");
-    std::thread::scope(|scope| {
-        let first = scope.spawn(|| host.order("place", &moved, &order));
-        std::thread::sleep(Duration::from_secs(3));
-        assert!(!first.is_finished(), "{:?}", first.join());
-        signal(&host.server, "-KILL");
-        assert_eq!(first.join().unwrap().0, 0);
-    });
-    host.power_off();
-    signal(&host.storage, "-CONT");
-    assert_eq!(
-        saved(&host).and_then(|order| order["ready_at_ms"].as_u64()),
-        None
+    // The storage is down, so the order stays open. Then the power goes.
+    kill(&mut host.storage);
+    let (sent, answer) = host.order("place", &moved, &order);
+    assert!(
+        sent == 503 || (sent, &answer["state"]) == (200, &json!("pending")),
+        "{sent} {answer}"
     );
+    assert_eq!(status(&host)["state"], "pending");
+    host.power_off();
+    host.storage = start_storage(host.off[0].path());
     host.restart();
     assert_eq!(status(&host)["state"], "pending");
 
     // The same order starts it in this boot. The server is gone before it can answer.
     let sent = Instant::now();
     std::thread::scope(|scope| {
-        let second = scope.spawn(|| host.order("place", &moved, &order));
+        // It stays open until the image is checked, and comes again until then.
+        let second = scope.spawn(|| {
+            loop {
+                let (sent, answer) = host.order("place", &moved, &order);
+                if answer["state"] != "pending" {
+                    return sent;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
         until("the start", Duration::from_secs(60), || {
             assert!(!second.is_finished(), "the order was refused");
             let mut owners = host.vms().into_values();
@@ -1167,7 +1172,7 @@ fn a_moved_sandbox_outlives_two_reboots_and_a_lost_answer() {
             saved(&host)?["ready_at_ms"].as_u64()
         });
         signal(&host.server, "-KILL");
-        assert_eq!(second.join().unwrap().0, 0);
+        assert_eq!(second.join().unwrap(), 0);
     });
     host.server.wait().unwrap();
     host.server = start_server(host.work.path());
@@ -1211,7 +1216,7 @@ fn a_moved_sandbox_outlives_two_reboots_and_a_lost_answer() {
     assert_eq!(host.exec(&moved, "true").0, 503, "an old order started it");
     until("the confirmation", Duration::from_secs(60), || {
         let (confirmed, answer) = host.order("confirm", &moved, &json!({}));
-        eprintln!("confirm: {confirmed} {answer}");
+        assert!(matches!(confirmed, 200 | 503), "{answer}");
         (confirmed == 200).then_some(())
     });
     let found = "sha256sum /root/on-disk | cut -c1-64; cat /root/boot; ls /dev/shm";
