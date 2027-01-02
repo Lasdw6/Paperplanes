@@ -56,6 +56,10 @@ struct ProfileSlot {
 }
 const REFILL: &str = "warm refill";
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
+/// Without room a try for a template only looks for it, and starts nothing.
+const TEMPLATE_ROOM_INTERVAL: Duration = Duration::from_secs(1);
+/// A template that gave its room away may be missing this long before health says so.
+const TEMPLATE_GAVE_WAY: Duration = Duration::from_secs(15);
 const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
 const WAKE_BACKGROUND_WAIT: Duration = Duration::from_secs(2);
@@ -69,6 +73,8 @@ struct WarmRetry {
     failures: u32,
     /// Said once, until there is room again.
     no_room: bool,
+    /// From when on health counts a template without room, and how often it did.
+    missing: (Option<Instant>, u32),
 }
 
 impl WarmRetry {
@@ -77,6 +83,7 @@ impl WarmRetry {
             next: now,
             failures: 0,
             no_room: false,
+            missing: (None, 0),
         }
     }
 
@@ -85,12 +92,38 @@ impl WarmRetry {
         !std::mem::replace(&mut self.no_room, true)
     }
 
-    fn failed(&mut self, now: Instant, random: u64) {
-        let base_ms = (5_000_u64 << self.failures.min(4)).min(60_000);
+    /// Every time longer, up to a minute.
+    fn delay(failures: u32, random: u64) -> Duration {
+        let base_ms = (5_000_u64 << failures.min(4)).min(60_000);
         let spread_ms = base_ms / 4;
         let minimum_ms = base_ms.min(60_000 - spread_ms);
-        self.next = now + Duration::from_millis(minimum_ms + random % (spread_ms + 1));
+        Duration::from_millis(minimum_ms + random % (spread_ms + 1))
+    }
+
+    fn failed(&mut self, now: Instant, random: u64) {
+        self.next = now + Self::delay(self.failures, random);
         self.failures = self.failures.saturating_add(1);
+    }
+
+    /// A wake or a new sandbox took the room of the template. That is no failure of it.
+    fn gave_way(&mut self, now: Instant) {
+        self.next = now + TEMPLATE_ROOM_INTERVAL;
+        self.missing.0 = self.missing.0.max(Some(now + TEMPLATE_GAVE_WAY));
+    }
+
+    /// The template starts soon after there is room. Returns whether health counts that it
+    /// is still missing, which it does less and less often.
+    fn template_without_room(&mut self, now: Instant, random: u64) -> bool {
+        self.next = now + TEMPLATE_ROOM_INTERVAL;
+        let (from, times) = self.missing;
+        if from.is_some_and(|from| now < from) {
+            return false;
+        }
+        self.missing = (
+            Some(now + Self::delay(times, random)),
+            times.saturating_add(1),
+        );
+        true
     }
 }
 
@@ -1050,7 +1083,6 @@ impl WarmStarts {
                     target,
                 },
                 WarmRetry::new(Instant::now()),
-                false,
             ));
         }
         self.recover_pools(vmm, &pools)?;
@@ -1071,7 +1103,7 @@ impl WarmStarts {
                     }
                     // Build templates before filling the pools. Once a
                     // profile has a template, refill only uses free capacity.
-                    for (profile, pool, retry, gave_way) in &mut pools {
+                    for (profile, pool, retry) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) {
                             return;
                         }
@@ -1093,12 +1125,9 @@ impl WarmStarts {
                             };
                             let prefetch = matches!(&profile.start, StartMode::Warm { warmup, .. } if prefetch_node(warmup));
                             let prepared = vmm.warm.prepare_template(&vmm, id, profile, prefetch);
-                            if prepared.is_err() {
-                                retry.failed(Instant::now(), Uuid::new_v4().as_u128() as u64);
-                            }
+                            let (now, random) = (Instant::now(), Uuid::new_v4().as_u128() as u64);
                             match prepared {
                                 Ok(_) => {
-                                    *gave_way = false;
                                     *retry = WarmRetry::new(Instant::now());
                                     vmm.warm.record_health(&pool.id, Ok(()));
                                     pool.slot.preparing.store(false, Ordering::Release);
@@ -1109,16 +1138,15 @@ impl WarmStarts {
                                         && !vmm.warm.stopping.load(Ordering::Acquire) =>
                                 {
                                     tracing::info!(profile = %pool.id, %error, "a wake or a new sandbox took the room of a warm template");
-                                    *gave_way = true;
-                                    continue;
-                                }
-                                // That sandbox still uses the room. From the
-                                // next try on, pool health shows that it is missing.
-                                Err(VmmError::HostCapacity { .. }) if *gave_way => {
-                                    *gave_way = false;
+                                    retry.gave_way(now);
                                     continue;
                                 }
                                 Err(error) => {
+                                    if !matches!(error, VmmError::HostCapacity { .. }) {
+                                        retry.failed(now, random);
+                                    } else if !retry.template_without_room(now, random) {
+                                        continue;
+                                    }
                                     vmm.warm.record_health(&pool.id, Err(RecoveryErrorClass::WarmTemplate));
                                     vmm.warm.explain_failure(&pool.id, super::plain_snapshot_error(&error));
                                     tracing::warn!(profile = %pool.id, %error, "could not prepare warm template");
@@ -1129,7 +1157,7 @@ impl WarmStarts {
                         }
                     }
                     let mut filled = false;
-                    for (_, pool, retry, _) in &mut pools {
+                    for (_, pool, retry) in &mut pools {
                         if vmm.warm.stopping.load(Ordering::Acquire) || !vmm.refill_allowed() {
                             break;
                         }
@@ -1163,7 +1191,7 @@ impl WarmStarts {
     fn recover_pools(
         &self,
         vmm: &Firecracker,
-        profiles: &[(Profile, PoolProfile, WarmRetry, bool)],
+        profiles: &[(Profile, PoolProfile, WarmRetry)],
     ) -> Result<(), VmmError> {
         let machines = vmm.machines()?.clone();
         let mut retained = HashSet::new();
@@ -2183,6 +2211,35 @@ mod tests {
         retry = WarmRetry::new(now);
         retry.failed(now, 0);
         assert_eq!(retry.next - now, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_template_that_gave_way_waits_for_room_and_not_for_a_failure() {
+        let mut now = Instant::now();
+        let mut retry = WarmRetry::new(now);
+        // A burst of new sandboxes takes its room again and again.
+        for _ in 0..10 {
+            retry.gave_way(now);
+            assert_eq!(retry.next - now, TEMPLATE_ROOM_INTERVAL);
+            now = retry.next;
+        }
+        // Then the server is full for ten minutes. It looks for room all the time, but
+        // health counts that only now and then.
+        let mut counted = Vec::new();
+        for second in 0..600 {
+            if retry.template_without_room(now, 0) {
+                counted.push(second);
+            }
+            assert_eq!(retry.next - now, TEMPLATE_ROOM_INTERVAL);
+            now = retry.next;
+        }
+        assert_eq!(counted[..5], [14, 19, 29, 49, 89]);
+        assert!(counted.len() < 20, "{counted:?}");
+        // A build that fails after that is its first failure.
+        retry.failed(now, 0);
+        assert_eq!(retry.next - now, Duration::from_secs(5));
+        // Without a reason to wait, health shows a full server at once.
+        assert!(WarmRetry::new(now).template_without_room(now, 0));
     }
 
     #[test]

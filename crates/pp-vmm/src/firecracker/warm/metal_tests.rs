@@ -4069,11 +4069,10 @@ fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
     thread::sleep(Duration::from_secs(1));
     assert_eq!(failures(), before);
 
-    // The template is built once there is room again. This was the fourth try without a
-    // template, so the next one starts only after 40 to 50 seconds.
+    // The template is built as soon as there is room again, however often it gave way.
     vmm.delete(live).unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(25);
     while slot.preparing.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(20));
