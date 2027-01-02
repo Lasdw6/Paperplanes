@@ -1648,6 +1648,45 @@ async fn a_signer_revoked_during_the_last_backup_gives_nothing_up() {
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 1);
 }
 
+/// The server gave it up, and only the answer is missing. The old key cannot fetch it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_with_a_lost_answer_needs_a_valid_signer_to_end() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    let held = target(2);
+    let place_header = header(wire_placement::PLACE);
+    let placed = signed(app, &signer, PLACE, &place_header, &place(&held)).await;
+    assert_eq!(placed.1["state"], "ready", "{placed:?}");
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..held.clone()
+    };
+    let order = claims(&held, json!({"successor":successor}));
+    let old = header(wire_placement::SUPERSEDE);
+    node.lose_reply.store(true, Ordering::SeqCst);
+    let lost = signed(app, &signer, SUPERSEDE, &old, &order).await;
+    assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
+    assert_eq!(revoke(app, 1, "signer", "key").await, StatusCode::OK);
+    for _ in 0..2 {
+        let refused = signed(app, &signer, SUPERSEDE, &old, &order).await;
+        assert_eq!(refused.0, StatusCode::FORBIDDEN, "{refused:?}");
+    }
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 1);
+    // It does not come back either, whoever asks.
+    let confirm = signed_by("next", wire_placement::CONFIRM);
+    let confirmed = signed(app, &signer, CONFIRM, &confirm, &claims(&held, json!({}))).await;
+    assert_eq!(confirmed.0, StatusCode::CONFLICT, "{confirmed:?}");
+    let new = signed_by("next", wire_placement::SUPERSEDE);
+    let released = signed(app, &signer, SUPERSEDE, &new, &order).await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    assert_eq!(
+        signed(app, &signer, SUPERSEDE, &new, &order).await,
+        released
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_signer_finishes_neither_its_start_nor_its_release() {
     let (routers, signer, node, _dir) = placement_fixture().await;
