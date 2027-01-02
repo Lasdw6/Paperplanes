@@ -262,7 +262,8 @@ impl Host {
     fn becomes(&mut self, name: &'static str) {
         self.power_off();
         let first = self.directory.clone();
-        self.directory = first.join("2");
+        // Its sandbox disks need another file system than its database, as in an install.
+        self.directory = first.join("s/2");
         let (assets, images) = (
             self.directory.join("assets"),
             self.directory.join("s/base-images"),
@@ -278,7 +279,7 @@ impl Host {
         }
         let work = tempfile::Builder::new()
             .prefix("ss-")
-            .tempdir_in(&self.directory)
+            .tempdir_in(&first)
             .unwrap();
         prepare(work.path(), name, &self.root, &self.session);
         self.name = name;
