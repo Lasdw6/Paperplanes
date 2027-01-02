@@ -17,6 +17,7 @@ const ARRIVING_STATE: &str = "arriving-state";
 const LONGEST_LOCK: Duration = Duration::from_secs(30);
 
 struct Return {
+    id: Uuid,
     vm: Arc<Machine>,
     boot_id: Uuid,
     away: SleepAway,
@@ -84,7 +85,7 @@ impl Firecracker {
         let vm = self.machine(id)?;
         let _lifecycle = lifecycle(&vm)?;
         let _updates = vm.sleep_lease_updates.lock().map_err(lock_error)?;
-        let mut journal = current_sleep(&vm, parked_at_ms)?.ok_or(VmmError::SleepBusy)?;
+        let mut journal = current_sleep(&vm, id, parked_at_ms)?.ok_or(VmmError::SleepBusy)?;
         // The lease could have been renewed since the sandbox fell asleep.
         journal.refresh_lease(&vm.directory).map_err(driver_error)?;
         let leased = journal
@@ -234,6 +235,7 @@ impl Firecracker {
             Some(self.reserve_space(layout.bytes.div_ceil(MIB) + memory_mib)?)
         };
         Ok(Some(Box::new(Return {
+            id,
             boot_id: self.boot_id,
             away,
             parked_at_ms: journal.parked_at_ms.ok_or(VmmError::SleepBusy)?,
@@ -279,7 +281,7 @@ impl Return {
         if self.vm.lease_expired.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let Some(mut journal) = current_sleep(&self.vm, self.parked_at_ms)? else {
+        let Some(mut journal) = current_sleep(&self.vm, self.id, self.parked_at_ms)? else {
             return Ok(None);
         };
         // The download can take longer than the lease that the sandbox fell asleep with.
@@ -436,7 +438,7 @@ impl Drop for Return {
         if let Err(error) = remove_arriving(&self.vm.directory)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::warn!(sandbox = %self.vm.record.id, %error, "could not remove an unfinished download");
+            tracing::warn!(sandbox = %self.id, %error, "could not remove an unfinished download");
         }
     }
 }

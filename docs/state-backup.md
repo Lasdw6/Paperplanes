@@ -445,7 +445,9 @@ The server keeps its own files and wakes sandboxes from them, unless you also tu
 [waking from the bucket](#waking-from-the-bucket). A copy uses at most the restore
 rate, pauses while a backup or restore runs, and ends when the sandbox wakes. Failed
 copies are in the log and are tried again. Backup health shows <code>failed</code>
-until the copy succeeds, or the sandbox runs again or is gone. If you
+until the copy succeeds, or the sandbox runs again or is gone. If a sandbox could not be
+copied for 15 minutes for any reason, the log has one warning that says why, and backup
+health counts the sandbox in <code>sleepers_not_copied</code>. If you
 turn copies off later, the server makes no new ones. Each sandbox's last copy stays in
 the bucket until that sandbox runs again, is deleted or expires. Saved memory can contain passwords and
 keys, and anyone who can read the bucket can read it.

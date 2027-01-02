@@ -24,12 +24,14 @@ pub(in crate::firecracker::sleep) fn memory() -> Vec<u8> {
 
 pub(in crate::firecracker::sleep) struct Sleeper {
     pub(in crate::firecracker::sleep) node: Firecracker,
+    /// Of the sandbox. Its VM came from the warm pool and has another one.
+    pub(in crate::firecracker::sleep) id: Uuid,
     pub(in crate::firecracker::sleep) vm: Arc<Machine>,
     pub(in crate::firecracker::sleep) journal: Journal,
     _directory: tempfile::TempDir,
 }
 
-fn attach(directory: &Path, id: Option<Uuid>) -> (Firecracker, Arc<Machine>) {
+fn attach(directory: &Path, id: Uuid, owner: MachineOwner) -> (Firecracker, Arc<Machine>) {
     let node = fixture_driver(directory);
     fs::create_dir_all(&node.jails).unwrap();
     let jail = directory.join("vm");
@@ -37,13 +39,12 @@ fn attach(directory: &Path, id: Option<Uuid>) -> (Firecracker, Arc<Machine>) {
     let process = Process::new(Command::new("true").spawn().unwrap()).unwrap();
     let mut vm = crate::firecracker::tests::test_machine_with_process(&jail, process);
     *vm.process.lock().unwrap() = None;
-    vm.record.id = id.unwrap_or(vm.record.id);
+    assert_ne!(vm.record.id, id);
+    vm.record.owner = Some(owner);
     vm.record.config.resources.disk_mb = 16.try_into().unwrap();
     let vm = Arc::new(vm);
     vm.set_sleep_state(Some(SleepState::Asleep));
-    node.machines()
-        .unwrap()
-        .insert(vm.record.id, Arc::clone(&vm));
+    node.machines().unwrap().insert(id, Arc::clone(&vm));
     (node, vm)
 }
 
@@ -51,7 +52,9 @@ impl Sleeper {
     pub(in crate::firecracker::sleep) fn new(format: u32) -> Self {
         let directory = disk_dir();
         fs::write(directory.path().join("firecracker"), b"firecracker").unwrap();
-        let (node, vm) = attach(directory.path(), None);
+        let id = Uuid::new_v4();
+        // Only vm.json learns the owner when a sandbox takes a VM from the pool.
+        let (node, vm) = attach(directory.path(), id, MachineOwner::Internal);
         fs::write(vm.root().join(KERNEL), b"kernel").unwrap();
         fs::write(vm.root().join(SLEEP_VMSTATE), STATE).unwrap();
         let image = File::create(vm.root().join(SLEEP_MEMORY)).unwrap();
@@ -65,7 +68,7 @@ impl Sleeper {
         }
         image.sync_all().unwrap();
         let mut journal: Journal = serde_json::from_str(include_str!("../format-1.json")).unwrap();
-        journal.id = vm.record.id;
+        journal.id = id;
         journal.phase = Phase::Asleep;
         journal.memory_bytes = data.len() as u64;
         journal.state_bytes = STATE.len() as u64;
@@ -77,6 +80,7 @@ impl Sleeper {
         journal.save(&vm.directory).unwrap();
         Self {
             node,
+            id,
             vm,
             journal,
             _directory: directory,
@@ -90,9 +94,11 @@ impl Sleeper {
         let path = entry.unwrap().path();
         fs::remove_dir(path.join("retained")).unwrap();
         let journal = read_journal(&path.join("vm")).unwrap().unwrap();
-        let (node, vm) = attach(&path, Some(journal.id));
+        let id = journal.id;
+        let (node, vm) = attach(&path, id, MachineOwner::Sandbox(id));
         Self {
             node,
+            id,
             vm,
             journal,
             _directory: directory,
@@ -109,7 +115,7 @@ impl Sleeper {
 
     fn open(&self) -> Result<(Option<SleepMemory>, Source), VmmError> {
         self.node
-            .open_sleep(self.vm.record.id, PARKED)
+            .open_sleep(self.id, PARKED)
             .map(|OpenSleep { memory, source, .. }| (memory, source))
     }
 }
@@ -203,7 +209,7 @@ fn damaged_memory_or_state_is_never_passed_off_as_the_saved_one() {
 #[test]
 fn only_a_sleep_that_this_node_could_wake_is_opened() {
     let mut sleeper = Sleeper::new(DENSE_CHECKPOINT_FORMAT);
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     assert!(sleeper.open().is_ok());
     assert!(sleeper.node.open_sleep(id, PARKED + 1).is_err());
 
@@ -265,7 +271,7 @@ fn a_wake_or_a_delete_ends_the_copy_and_never_waits_for_it() {
 #[test]
 fn notes_are_over_only_once_the_sandbox_ran_again() {
     let mut sleeper = Sleeper::new(DENSE_CHECKPOINT_FORMAT);
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     let note = |parked_at_ms, recorded| SleepCopyNote {
         copy: Uuid::new_v4(),
         host_id: "host-1".into(),
@@ -330,7 +336,7 @@ fn a_clock_that_went_back_never_puts_a_new_sleep_before_a_copied_one() {
     // It was lost, and the note of the copy is settled.
     sleeper.journal.parked_at_ms = Some(PARKED - 1000);
     sleeper.save();
-    let id = sleeper.vm.record.id;
+    let id = sleeper.id;
     sleeper.node.forget_sleep_notes(id, &[note]).unwrap();
     assert!(sleeper.node.open_sleep(id, PARKED - 1000).is_err());
 }
@@ -354,7 +360,7 @@ fn the_image_includes_a_private_copy_of_the_disk() {
     let disk = File::create_new(&path).unwrap();
     disk.set_len(layout.bytes).unwrap();
     disk.write_all_at(b"before", 0).unwrap();
-    let image = sleeper.node.open_sleep_image(sleeper.vm.record.id, PARKED);
+    let image = sleeper.node.open_sleep_image(sleeper.id, PARKED);
     let image = image.unwrap();
     assert_eq!(image.layout, layout);
     assert!(image.memory.is_some() && image.sleep.goes_on());
