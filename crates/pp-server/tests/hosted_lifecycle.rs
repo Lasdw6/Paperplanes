@@ -1558,7 +1558,7 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
                                 "message":{"result":"backup","value":{"kind":"error","value":"busy"}}}));
                         }
                         let saved = json!({"id":uuid::Uuid::new_v4(),"status":"pending",
-                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                            "source":input["request"]["sandbox"],"captured_at_ms":budget().deadline_ms - 30_000});
                         *snapshot.lock().unwrap() = Some(saved.clone());
                         json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
                     }
@@ -1625,7 +1625,7 @@ async fn exercise_hosted_stop_capture(during_export: bool) {
         store.sandbox(ready.target.sandbox_id).unwrap().unwrap().0
     };
     *snapshot.lock().unwrap() = Some(json!({
-        "id":uuid::Uuid::new_v4(),"status":"failed","source":source,"captured_at_ms":1,
+        "id":uuid::Uuid::new_v4(),"status":"failed","source":source,"captured_at_ms":budget().deadline_ms - 30_000,
     }));
     let mut wrong = ready.target.clone();
     wrong.generation += 1;
@@ -1759,7 +1759,7 @@ async fn a_sleeping_disk_is_backed_up_once_and_the_final_backup_stays_owed() {
                     "backup" if input["request"]["operation"] == "capture" => {
                         reused.lock().unwrap().push(input["request"]["reuse_unchanged"] == true);
                         let saved = json!({"id":uuid::Uuid::new_v4(),"status":"complete",
-                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                            "source":input["request"]["sandbox"],"captured_at_ms":budget().deadline_ms - 30_000});
                         captures.lock().unwrap().push(saved.clone());
                         json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
                     }
@@ -1917,7 +1917,7 @@ async fn a_running_capture_leaves_the_final_backup_owed() {
                     }
                     "backup" if input["request"]["operation"] == "capture" => {
                         let saved = json!({"id":uuid::Uuid::new_v4(),"status":"complete",
-                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                            "source":input["request"]["sandbox"],"captured_at_ms":budget().deadline_ms - 30_000});
                         captures.lock().unwrap().push(saved.clone());
                         json!({"result":"backup","value":{"kind":"snapshot","value":saved}})
                     }
@@ -2282,7 +2282,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
                         attempts.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(input["request"]["sandbox"]["state"], "dead");
                         let saved = json!({"id":uuid::Uuid::new_v4(),"status":"pending",
-                            "source":input["request"]["sandbox"],"captured_at_ms":1});
+                            "source":input["request"]["sandbox"],"captured_at_ms":budget().deadline_ms - 30_000});
                         *old_snapshot.lock().unwrap() = saved;
                         snapshot()
                     }
@@ -2323,7 +2323,7 @@ async fn check_stop_disk_case(case: StopDiskCase) {
         _ => (HostedDisk::Retained, "failed"),
     };
     *old_snapshot.lock().unwrap() = json!({
-        "id":capture,"status":status,"source":source,"captured_at_ms":1,
+        "id":capture,"status":status,"source":source,"captured_at_ms":budget().deadline_ms - 30_000,
     });
     store.set_hosted_disk(&ready.target, disk).unwrap();
     let app = open_stop_capture_fixture(&path, uid, store, true)

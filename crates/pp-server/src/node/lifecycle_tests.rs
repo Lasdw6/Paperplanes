@@ -62,6 +62,7 @@ pub(crate) struct IdleSleepFixture {
     indexed_probe: Mutex<Option<pp_api::StateSnapshot>>,
     backup_lookup_unavailable: AtomicBool,
     before_kept_sleepers: AtomicBool,
+    pub(crate) can_release: AtomicBool,
     unconfirmed_backup: AtomicBool,
     capture_error: AtomicBool,
     probe_unknown: AtomicBool,
@@ -73,7 +74,7 @@ pub(crate) struct IdleSleepFixture {
     refuse: Mutex<Option<Uuid>>,
     hold: Mutex<Option<IdleSleepGate>>,
     pub(crate) explicit_sleep_gate: Mutex<Option<IdleSleepGate>>,
-    in_use: AtomicBool,
+    pub(crate) in_use: AtomicBool,
     pub(crate) wake_output: Mutex<HashMap<Uuid, pp_api::power::OnWakeRun>>,
     pub(crate) lost_memory: Mutex<std::collections::HashSet<Uuid>>,
     disk_starts: Mutex<HashMap<Uuid, DiskStarts>>,
@@ -217,6 +218,7 @@ struct TestVmm {
     image_unchecked: Arc<AtomicBool>,
     image_damaged: Arc<AtomicBool>,
     placement_steps: Option<Arc<Mutex<Vec<&'static str>>>>,
+    given_up: Option<pp_vmm::GivenUp>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
     reattached_paused: Arc<Mutex<Vec<Uuid>>>,
@@ -250,6 +252,7 @@ impl TestVmm {
             image_unchecked: Arc::default(),
             image_damaged: Arc::default(),
             placement_steps: None,
+            given_up: None,
             fail_delete: None,
             unused_pool_vm: None,
             delete_gate: None,
@@ -300,6 +303,22 @@ impl Vmm for TestVmm {
         } else {
             hosted::ImageCheck::Ready
         }
+    }
+
+    fn placement_given_up(&self, _: Uuid, _: u64) -> Result<Option<pp_vmm::GivenUp>, VmmError> {
+        Ok(self.given_up.clone())
+    }
+
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        _: Option<&pp_vmm::Release>,
+    ) -> Result<bool, VmmError> {
+        if self.placement_steps.is_some() {
+            return self.placement_step("retire").map(|()| true);
+        }
+        self.fence_placement(id, generation).map(|()| true)
     }
 
     fn prepare_placement(
@@ -547,8 +566,12 @@ impl Vmm for TestVmm {
     fn sleep(&self, id: Uuid, _: pp_profile::SleepPolicy) -> Result<(), VmmError> {
         let fixture = self.idle_sleep.as_ref().ok_or(VmmError::SleepUnavailable)?;
         let started = pp_vmm::create_clock_us();
-        if fixture.in_use.load(Ordering::Acquire) || fixture.preparing.lock().unwrap().contains(&id)
-        {
+        if fixture.in_use.load(Ordering::Acquire) {
+            return Err(VmmError::IdleSleepRefused(
+                pp_api::power::IdleSleepRefusal::Background,
+            ));
+        }
+        if fixture.preparing.lock().unwrap().contains(&id) {
             return Err(VmmError::SleepBusy);
         }
         if fixture.parked.lock().unwrap().contains_key(&id) {
@@ -1073,6 +1096,14 @@ async fn idle_fixture_node(
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
+        Ok(NodeRequest::SupersedePlacement { .. })
+            if control.can_release.load(Ordering::Acquire) =>
+        {
+            return reply(NodeReply::PlacementRetired {
+                stopped_current: true,
+                release: None,
+            });
+        }
         Ok(NodeRequest::BeginIdleSleep) if control.fail_begin.swap(false, Ordering::AcqRel) => {
             return reply(NodeReply::Error(
                 "idle support check was interrupted".into(),
@@ -1153,7 +1184,7 @@ async fn idle_fixture_node(
                     },
                     None => sandbox,
                 },
-                captured_at_ms: 1,
+                captured_at_ms: crate::runtime::now_ms().unwrap(),
                 checked_at_ms: None,
                 uploaded_bytes: None,
                 error: None,
@@ -4754,7 +4785,10 @@ async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
                 .unwrap();
             if asleep {
                 confirmed.unwrap();
-                assert_eq!(operations, ["keep_sleeping_placement"]);
+                assert_eq!(
+                    operations,
+                    ["placement_given_up", "keep_sleeping_placement"]
+                );
                 assert_eq!(record.sandbox.state, hosted::SandboxState::Running);
                 assert_eq!(record.boot_id, Some(boot));
                 runtime.confirm_placement(&target, boot).unwrap();
@@ -4764,7 +4798,11 @@ async fn a_confirmed_reboot_keeps_sleepers_and_retires_awake_sandboxes() {
                 confirmed.unwrap_err();
                 assert_eq!(
                     operations,
-                    ["keep_sleeping_placement", "supersede_placement"]
+                    [
+                        "placement_given_up",
+                        "keep_sleeping_placement",
+                        "supersede_placement"
+                    ]
                 );
                 assert_ne!(record.boot_id, Some(boot));
             }
@@ -4803,7 +4841,12 @@ async fn an_older_node_blocks_the_confirmation_instead_of_losing_a_sleeper() {
         // Nothing asked the node to stop it, and nothing was confirmed.
         assert_eq!(
             control.operations.lock().unwrap().take().unwrap(),
-            ["keep_sleeping_placement", "keep_sleeping_placement"]
+            [
+                "placement_given_up",
+                "keep_sleeping_placement",
+                "placement_given_up",
+                "keep_sleeping_placement"
+            ]
         );
         let record = |runtime: &Runtime| {
             let store = runtime.read_store().unwrap();
@@ -5972,6 +6015,72 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
     server.abort();
 }
 
+#[tokio::test]
+async fn a_release_is_refused_while_a_wake_or_a_command_holds_the_sandbox() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut vmm = TestVmm::new(artifacts.path().to_owned());
+    let id = Uuid::new_v4();
+    let lock_for_release = |vmm: &TestVmm, lock| super::lock_for_release(vmm, id, 1, lock);
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let wake = Arc::clone(&lock).try_read_owned().unwrap();
+    assert!(matches!(
+        lock_for_release(&vmm, Arc::clone(&lock)),
+        Err(VmmError::PlacementAwake)
+    ));
+    // An earlier release went through, but its answer got lost. The late wake or command
+    // does not mean that the sandbox runs.
+    vmm.given_up = Some(pp_vmm::GivenUp::default());
+    assert!(matches!(
+        lock_for_release(&vmm, Arc::clone(&lock)),
+        Err(VmmError::SleepBusy)
+    ));
+    vmm.given_up = None;
+    drop(wake);
+    // A release that goes on after its caller stopped waiting has no known result yet.
+    let release = lock_for_release(&vmm, Arc::clone(&lock)).unwrap();
+    assert!(matches!(
+        lock_for_release(&vmm, Arc::clone(&lock)),
+        Err(VmmError::SleepBusy)
+    ));
+    assert!(Arc::clone(&lock).try_read_owned().is_err());
+    drop(release);
+    lock_for_release(&vmm, lock).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_that_arrives_after_its_deadline_does_nothing() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let steps = Arc::<Mutex<Vec<&'static str>>>::default();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.placement_steps = Some(Arc::clone(&steps));
+    let (address, server) = serve_fixture(fixture).await;
+    spawn_blocking(move || {
+        let node = client(address);
+        let release = |deadline_us| {
+            node.call(NodeRequest::SupersedePlacement {
+                id: Uuid::new_v4(),
+                generation: 1,
+                deadline_us,
+                release: None,
+            })
+        };
+        let now = pp_vmm::create_clock_us();
+        assert!(matches!(release(now), Err(VmmError::SleepBusy)));
+        assert!(steps.lock().unwrap().is_empty());
+        assert!(matches!(
+            release(now + 30_000_000),
+            Ok(NodeReply::PlacementRetired {
+                stopped_current: true,
+                ..
+            })
+        ));
+        assert_eq!(*steps.lock().unwrap(), ["retire"]);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_sandboxes_free_type_slots_across_revisions() {
     use sha2::{Digest, Sha256};
@@ -6482,7 +6591,7 @@ async fn a_sweep_recovers_an_already_completed_final_upload() {
             id: saved,
             status: BackupStatus::Complete,
             source,
-            captured_at_ms: 1,
+            captured_at_ms: crate::runtime::now_ms().unwrap(),
             checked_at_ms: None,
             uploaded_bytes: None,
             error: None,
@@ -6841,6 +6950,8 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         "scheduled",
         "complete",
         "indexed",
+        "earlier_copy",
+        "earlier_indexed",
         "stale_index",
         "unknown_store",
     ] {
@@ -6855,6 +6966,8 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 | "scheduled"
                 | "complete"
                 | "indexed"
+                | "earlier_copy"
+                | "earlier_indexed"
                 | "stale_index"
                 | "unknown_store"
         ) {
@@ -6868,7 +6981,12 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 } else {
                     source
                 },
-                captured_at_ms: 1,
+                // Before this copy of the sandbox ran, or after it stopped.
+                captured_at_ms: if case.starts_with("earlier") {
+                    1
+                } else {
+                    crate::runtime::now_ms().unwrap()
+                },
                 checked_at_ms: None,
                 uploaded_bytes: None,
                 error: None,
@@ -6878,7 +6996,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                     BackupStatus::Complete
                 },
             };
-            if matches!(case, "pending" | "disappeared" | "complete") {
+            if matches!(
+                case,
+                "pending" | "disappeared" | "complete" | "earlier_copy"
+            ) {
                 fixture
                     .state
                     .runtime
@@ -6895,7 +7016,13 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             }
             if matches!(
                 case,
-                "pending" | "disappeared" | "scheduled" | "complete" | "indexed"
+                "pending"
+                    | "disappeared"
+                    | "scheduled"
+                    | "complete"
+                    | "indexed"
+                    | "earlier_copy"
+                    | "earlier_indexed"
             ) {
                 fixture
                     .control
@@ -6997,7 +7124,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             assert_eq!(events.last(), Some(&(id, "delete")));
         }
         // A backup that is stored or still being read is enough.
-        let again = matches!(case, "pending" | "stale_index" | "unknown_store");
+        let again = matches!(
+            case,
+            "pending" | "earlier_copy" | "earlier_indexed" | "stale_index" | "unknown_store"
+        );
         let tries = events.iter().filter(|event| event.1 == "upload_busy");
         assert_eq!(tries.count(), usize::from(again), "{case}");
         let operations = fixture.control.operations.lock().unwrap();

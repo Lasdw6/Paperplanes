@@ -1364,9 +1364,11 @@ fn sleep_when_ready(node: &Firecracker, id: Uuid, policy: pp_profile::SleepPolic
         loop {
             match node.sleep(id, policy) {
                 Ok(()) => return,
-                Err(VmmError::SleepBusy | VmmError::SleepStorageBusy)
-                    if Instant::now() < deadline =>
-                {
+                Err(
+                    VmmError::SleepBusy
+                    | VmmError::SleepStorageBusy
+                    | VmmError::IdleSleepRefused(_),
+                ) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(250));
                 }
                 Err(error) => panic!(
@@ -1825,8 +1827,9 @@ fn sleep_image_matches_source_memory_when_a_slot_ends_untouched() {
 
         HOLD_SAVED_SOURCE.with(|value| value.set(true));
         let deadline = Instant::now() + Duration::from_secs(60);
-        while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
-            vmm.sleep(id, sleep_policy())
+        while let Err(
+            VmmError::SleepBusy | VmmError::SleepStorageBusy | VmmError::IdleSleepRefused(_),
+        ) = vmm.sleep(id, sleep_policy())
         {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(250));
@@ -2034,8 +2037,9 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     // The live VM still maps the first image while the second one exists.
     HOLD_SAVED_SOURCE.with(|value| value.set(true));
     let deadline = Instant::now() + Duration::from_secs(60);
-    while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
-        node.sleep(cold, background_sleep_policy())
+    while let Err(
+        VmmError::SleepBusy | VmmError::SleepStorageBusy | VmmError::IdleSleepRefused(_),
+    ) = node.sleep(cold, background_sleep_policy())
     {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(250));
@@ -2194,7 +2198,10 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
             let result = vmm.sleep(id, background_sleep_policy());
             crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
             exec(&vmm, id, "echo ran >>/dev/shm/after-rollback");
-            if !matches!(result, Err(VmmError::SleepBusy)) {
+            if !matches!(
+                result,
+                Err(VmmError::SleepBusy | VmmError::IdleSleepRefused(_))
+            ) {
                 break result;
             }
         };
@@ -2210,7 +2217,9 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
     assert!(matches!(
         vmm.sleep(id, sleep_policy()),
-        Err(VmmError::SleepBusy)
+        Err(VmmError::IdleSleepRefused(
+            pp_api::power::IdleSleepRefusal::Background
+        ))
     ));
     thread::scope(|scope| {
         let capture = scope.spawn(|| vmm.sleep(id, background_sleep_policy()));
@@ -3648,7 +3657,9 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
             assert!(
                 matches!(
                     node.sleep(id, background_sleep_policy()),
-                    Err(VmmError::SleepBusy)
+                    Err(VmmError::IdleSleepRefused(
+                        pp_api::power::IdleSleepRefusal::CpuBusy
+                    ))
                 ),
                 "{vcpu} {quota:?} {work}"
             );
@@ -3748,7 +3759,10 @@ fn only_a_background_program_keeps_an_idle_guest_awake_by_default() {
                 Some(1)
             );
         }
-        assert!(matches!(node.sleep(id, policy), Err(VmmError::SleepBusy)));
+        assert!(matches!(
+            node.sleep(id, policy),
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Background))
+        ));
         assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
         // It may sleep again once the program ended.
         exec(&node, id, "kill $(cat /root/program)");

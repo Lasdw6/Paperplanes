@@ -126,6 +126,10 @@ pub struct Confirm {}
 #[serde(deny_unknown_fields)]
 pub struct Supersede {
     pub successor: Target,
+    /// The owner gives up the changes that this state of the disk has and no backup does.
+    /// It comes from the refusal, and counts only as long as the disk stays like that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_disk_gap: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -146,9 +150,64 @@ pub struct Superseded {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FinalSnapshot {
-    Known { snapshot_id: Uuid, generation: u64 },
+    Known {
+        snapshot_id: Uuid,
+        generation: u64,
+        /// Without this, nobody checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<FinalDisk>,
+    },
     None,
-    Unknown { reason: String },
+    Unknown {
+        reason: String,
+    },
+}
+
+/// Whether the final snapshot has the last state of the disk.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalDisk {
+    pub covered: bool,
+    /// The disk state that it has instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DiskGap>,
+}
+
+/// Why the last state of a disk is in no backup.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskGap {
+    /// The backup is being made. A release waits for it, so a receipt never has this.
+    InProgress,
+    /// The sandbox stopped by itself, and its disk is gone.
+    Crashed,
+    BackupFailed,
+    NotBackedUp,
+    Unknown,
+}
+
+impl DiskGap {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Crashed => "crashed",
+            Self::BackupFailed => "backup_failed",
+            Self::NotBackedUp => "not_backed_up",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a release found out about the last state of the disk. It is saved with the
+/// release, so that the same order always gets the same receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastDisk {
+    /// This snapshot has it. None if nobody could ever use this copy.
+    Saved(Option<Uuid>),
+    Missing(DiskGap),
 }
 
 impl Fence {

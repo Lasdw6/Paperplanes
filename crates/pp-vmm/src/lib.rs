@@ -315,11 +315,15 @@ pub enum VmmError {
     SleepTooSlow { mib: u64 },
     #[error("sandbox has active guest work")]
     SleepBusy,
+    #[error("the sandbox is awake, so it was not released")]
+    PlacementAwake,
     #[error("checkpoint storage did not respond in time; retry sleep")]
     SleepStorageBusy,
     #[error("the node did not confirm whether disk capture finished")]
     CaptureUnconfirmed,
-    #[error("automatic sleep refused: {0:?}")]
+    /// Nothing was saved or changed, and the sandbox runs on. An order to sleep gets this
+    /// only for a reason with an `in_use_message`.
+    #[error("sleep refused: {0:?}")]
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     #[error("snapshot is unavailable or incompatible; explicit memory loss is required")]
     WakeMemoryLossRequired,
@@ -404,6 +408,26 @@ pub struct KeptPlacement {
     /// Runs after its next start, unless its last sleep saved a command.
     #[serde(default)]
     pub on_wake: Option<pp_profile::OnWake>,
+}
+
+/// A copy that can never run on this machine again.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GivenUp {
+    /// A copy that was deleted, or stopped after a reboot, has none.
+    pub released: Option<Release>,
+}
+
+/// A signed order gave a copy to another server.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Release {
+    pub host_id: String,
+    pub disk: pp_api::placement::LastDisk,
+    /// The sleep that `disk` is about. A sandbox that woke since then is not released.
+    pub parked_at_ms: Option<u64>,
+    /// The server saw it running and did not check its disk. The node can then only say
+    /// no. If the sandbox stopped since, the same order comes again and checks the disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
 }
 
 pub enum PlacementPreparation {
@@ -869,10 +893,23 @@ pub trait Vmm: Send + Sync {
         Ok(())
     }
 
-    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+    /// Fences and stops every local copy at or below `generation`. A sandbox that is
+    /// awake, waking up or falling asleep runs on untouched: `PlacementAwake`.
+    /// The `release` is saved together with the fence.
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        _release: Option<&Release>,
+    ) -> Result<bool, VmmError> {
         self.fence_placement(id, generation)?;
         self.supersede_placement(id)?;
         Ok(true)
+    }
+
+    /// Whether `generation` was given up here, so that it can never run here again.
+    fn placement_given_up(&self, _id: Uuid, _generation: u64) -> Result<Option<GivenUp>, VmmError> {
+        Ok(None)
     }
 
     /// Keep a hosted sandbox that slept through a host reboot, or that was awake

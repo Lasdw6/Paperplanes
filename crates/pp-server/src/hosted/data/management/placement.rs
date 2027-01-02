@@ -1,5 +1,8 @@
 use super::*;
-use crate::hosted::published;
+use crate::{
+    hosted::{Detail, published},
+    runtime::Released,
+};
 use pp_api::placement;
 use serde::de::DeserializeOwned;
 
@@ -55,7 +58,9 @@ fn authorize<T: DeserializeOwned>(
         return Err(denied());
     }
     // From the first valid order on, this server waits for a confirmation after each
-    // reboot. That must be on disk before the control plane can rely on an answer.
+    // reboot. That must be on disk before the control plane can rely on an answer. An
+    // order that is refused later counts too: this control plane can also start the
+    // sandboxes elsewhere because the machine was stopped, without another order here.
     let known = store.boot_confirmation_required(&enrollment.account_id, &enrollment.host_id)?;
     drop(store);
     if !known {
@@ -145,7 +150,10 @@ async fn supersede(
             .mutate(move |runtime| {
                 let claims: placement::Claims<placement::Supersede> =
                     authorize(runtime, &state, &request.signed_order, placement::SUPERSEDE)?;
-                let successor = claims.order.successor;
+                let placement::Supersede {
+                    successor,
+                    accept_disk_gap,
+                } = claims.order;
                 if !valid_target(&successor)
                     || successor.account_id != claims.target.account_id
                     || successor.sandbox_id != claims.target.sandbox_id
@@ -156,15 +164,38 @@ async fn supersede(
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                let final_snapshot =
-                    runtime.supersede_placement(&claims.target, &successor, deadline)?;
-                Ok(placement::Superseded {
-                    final_snapshot,
-                    target: claims.target,
-                    boot_id: claims.boot_id,
-                })
+                match runtime.supersede_placement(
+                    &claims.target,
+                    &successor,
+                    accept_disk_gap,
+                    deadline,
+                ) {
+                    Ok(Released::To(final_snapshot)) => Ok(Ok(placement::Superseded {
+                        final_snapshot,
+                        target: claims.target,
+                        boot_id: claims.boot_id,
+                    })),
+                    Ok(Released::NotBackedUp(refusal)) => Ok(Err(HostedFailure::new(
+                        StatusCode::CONFLICT,
+                        HostedFailureCode::SandboxNotBackedUp,
+                        "the last changes are not backed up, so the sandbox was not released",
+                    )
+                    .because(Detail {
+                        reason: refusal.reason.as_str(),
+                        captured_at: refusal.captured_at,
+                        disk_state: refusal.disk_state,
+                    }))),
+                    Err(RuntimeError::Driver(VmmError::PlacementAwake)) => {
+                        Ok(Err(HostedFailure::new(
+                            StatusCode::CONFLICT,
+                            HostedFailureCode::SandboxAwake,
+                            "the sandbox is awake, so it was not released",
+                        )))
+                    }
+                    Err(error) => Err(error),
+                }
             })
             .await
-            .map_err(placement_failure)?,
+            .map_err(placement_failure)??,
     ))
 }

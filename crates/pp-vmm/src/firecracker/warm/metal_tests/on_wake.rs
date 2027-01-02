@@ -99,7 +99,9 @@ fn on_wake_limits_the_wait_and_reports_failures() {
             crate::create_clock_us(),
             None
         ),
-        Err(VmmError::SleepBusy)
+        Err(VmmError::IdleSleepRefused(
+            pp_api::power::IdleSleepRefusal::Busy
+        ))
     ));
     assert_eq!(finished(&vmm, id).stdout, "done\n");
 

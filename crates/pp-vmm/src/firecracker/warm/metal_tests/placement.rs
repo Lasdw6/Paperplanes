@@ -213,7 +213,7 @@ fn placement_deletes_a_sleeping_second_generation() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
-fn placement_retires_through_sleep_transitions() {
+fn a_release_during_a_sleep_or_wake_is_refused_and_the_sandbox_runs_on() {
     let fixture = Fixture::from_env();
     let vmm = sleep_enabled_fixture(&fixture);
     for state in [
@@ -235,9 +235,24 @@ fn placement_retires_through_sleep_transitions() {
                 }
             });
             wait_for(|| vmm.sandbox_power(id).unwrap().power == state);
-            vmm.retire_placement_through(id, 2).unwrap();
-            let _ = transition.join().unwrap();
+            assert!(matches!(
+                vmm.retire_placement_through(id, 2, None),
+                Err(VmmError::PlacementAwake)
+            ));
+            transition.join().unwrap().unwrap();
         });
+        // Nothing was written, and the sandbox still runs with its memory.
+        assert!(!vmm.placement_path(id).exists());
+        vmm.wake(id, false).unwrap();
+        assert_eq!(exec(&vmm, id, "cat /dev/shm/sleep-marker"), "present\n");
+        assert!(matches!(
+            vmm.retire_placement_through(id, 2, None),
+            Err(VmmError::PlacementAwake)
+        ));
+        sleep_when_ready(&vmm, id, background_sleep_policy());
+        assert!(vmm.retire_placement_through(id, 2, None).unwrap());
+        assert!(vmm.retire_placement_through(id, 2, None).unwrap());
+        assert!(vmm.placement_given_up(id, 2).unwrap().is_some());
         assert!(matches!(
             vmm.hosted_lease_status(id).unwrap(),
             LeaseStatus::Retired { .. }
@@ -254,6 +269,94 @@ fn placement_retires_through_sleep_transitions() {
     }
 }
 
+/// What it did since the sleep that was backed up must not get lost.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_release_counts_only_for_the_sleep_that_was_backed_up() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let sleep = || {
+        sleep_when_ready(&vmm, id, background_sleep_policy());
+        crate::Release {
+            host_id: "elsewhere".into(),
+            disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
+            parked_at_ms: vmm.sandbox_power(id).unwrap().parked_at_ms,
+            running: false,
+        }
+    };
+    let earlier = sleep();
+    assert!(earlier.parked_at_ms.is_some());
+    vmm.wake(id, false).unwrap();
+    let last = sleep();
+    assert_ne!(earlier.parked_at_ms, last.parked_at_ms);
+    let unknown = crate::Release {
+        parked_at_ms: None,
+        ..last.clone()
+    };
+    for release in [&earlier, &unknown] {
+        assert!(matches!(
+            vmm.retire_placement_through(id, 2, Some(release)),
+            Err(VmmError::SleepBusy)
+        ));
+        assert!(!vmm.placement_path(id).exists());
+    }
+    vmm.wake(id, false).unwrap();
+    assert_eq!(exec(&vmm, id, "cat /dev/shm/sleep-marker"), "present\n");
+    let last = sleep();
+    for release in [&last, &earlier] {
+        assert!(vmm.retire_placement_through(id, 2, Some(release)).unwrap());
+        let saved = vmm.placement_given_up(id, 2).unwrap().unwrap();
+        assert_eq!(saved.released.as_ref(), Some(&last));
+    }
+    vmm.delete(id).unwrap();
+}
+
+/// The server saw it running, and it stops before the node decides. Its disk is still there
+/// and nobody saved it.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_sandbox_that_crashes_during_its_release_keeps_its_disk() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let seen_running = crate::Release {
+        host_id: "elsewhere".into(),
+        disk: pp_api::placement::LastDisk::Missing(pp_api::placement::DiskGap::Unknown),
+        parked_at_ms: None,
+        running: true,
+    };
+    assert!(matches!(
+        vmm.retire_placement_through(id, 2, Some(&seen_running)),
+        Err(VmmError::PlacementAwake)
+    ));
+    resleep::kill_guest(id);
+    wait_for(|| matches!(vmm.machine(id), Err(VmmError::NotFound(_))));
+    assert!(matches!(
+        vmm.retire_placement_through(id, 2, Some(&seen_running)),
+        Err(VmmError::SleepBusy)
+    ));
+    assert!(vmm.placement_given_up(id, 2).unwrap().is_none());
+    // So the same order can still back it up first.
+    let (disk, ..) = vmm.capture_disk(id).unwrap();
+    assert!(disk.file.as_file().metadata().unwrap().len() > 0);
+    drop(disk);
+    let saved = crate::Release {
+        disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
+        running: false,
+        ..seen_running
+    };
+    assert!(vmm.retire_placement_through(id, 2, Some(&saved)).unwrap());
+    let given_up = vmm.placement_given_up(id, 2).unwrap().unwrap();
+    assert_eq!(given_up.released, Some(saved));
+    vmm.delete(id).unwrap();
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn placement_retires_a_lower_generation_after_a_diskless_failure() {
@@ -266,7 +369,7 @@ fn placement_retires_a_lower_generation_after_a_diskless_failure() {
         PlacementPreparation::New
     ));
     vmm.finish_placement(id, false).unwrap();
-    assert!(!vmm.retire_placement_through(id, 2).unwrap());
+    assert!(!vmm.retire_placement_through(id, 2, None).unwrap());
     assert!(vmm.confirm_hosted_disk_missing(id).unwrap());
     assert!(
         vmm.prepare_placement(id, order(&vmm, id, 2), false)
@@ -330,4 +433,109 @@ fn expired_placement_leaves_no_new_intent_after_restart() {
             PlacementPreparation::New
         ));
     }
+}
+
+/// Either the sandbox runs on with everything it wrote, or it was given up while it
+/// slept, with everything it wrote on its disk. Never both, and nothing is lost.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_release_and_a_wake_or_sleep_at_the_same_time_never_both_win() {
+    const ROUNDS: u64 = 40;
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 3_000, 3_600).unwrap();
+    let config = vmm.machine(id).unwrap().record.config.clone();
+    let (mut generation, mut ran_on, mut given_up) = (1, [0, 0], [0, 0]);
+    for round in 0..ROUNDS {
+        // Every other round races with a sandbox that falls asleep.
+        let waking = round % 2 == 0;
+        let (before, after) = (format!("before-{round}"), format!("after-{round}"));
+        exec(&vmm, id, &format!("printf {before} > /root/placement-file"));
+        if waking {
+            sleep_when_ready(&vmm, id, background_sleep_policy());
+        }
+        // The release starts a little earlier or later in every round.
+        let (early, late) = if round % 4 < 2 {
+            (0, round)
+        } else {
+            (round, 0)
+        };
+        let barrier = std::sync::Barrier::new(2);
+        let (used, released) = thread::scope(|scope| {
+            let used = scope.spawn(|| {
+                barrier.wait();
+                thread::sleep(Duration::from_micros(early * 400));
+                if waking {
+                    // What a customer gets to write counts as soon as it is answered.
+                    vmm.wake(id, false).map(|_| {
+                        drop(exec(
+                            &vmm,
+                            id,
+                            &format!("printf {after} > /root/placement-file"),
+                        ))
+                    })
+                } else {
+                    vmm.sleep(id, background_sleep_policy())
+                }
+            });
+            barrier.wait();
+            thread::sleep(Duration::from_micros(late * 400));
+            let released = loop {
+                // Keep asking while it falls asleep, to meet the moment it is done.
+                let last = waking || used.is_finished();
+                match vmm.retire_placement_through(id, generation, None) {
+                    Err(VmmError::PlacementAwake) if !last => thread::yield_now(),
+                    released => break released,
+                }
+            };
+            (used.join().unwrap(), released)
+        });
+        let written = if waking && used.is_ok() {
+            &after
+        } else {
+            &before
+        };
+        match released {
+            Err(VmmError::PlacementAwake) => {
+                ran_on[usize::from(waking)] += 1;
+                if waking {
+                    used.unwrap();
+                }
+                assert!(vmm.placement_given_up(id, generation).unwrap().is_none());
+                vmm.wake(id, false).unwrap();
+                assert_eq!(exec(&vmm, id, "cat /dev/shm/sleep-marker"), "present\n");
+            }
+            Ok(stopped) => {
+                given_up[usize::from(waking)] += 1;
+                assert!(stopped);
+                // It woke too late, or it slept before it was given up.
+                assert_eq!(used.is_err(), waking, "{used:?}");
+                assert!(vmm.wake(id, true).is_err());
+                assert!(vmm.check_placement_guest(id, generation).is_err());
+                assert!(matches!(
+                    vmm.hosted_lease_status(id).unwrap(),
+                    LeaseStatus::Retired { .. }
+                ));
+                // The next owner starts from the disk that was left.
+                generation += 1;
+                let lease = PlacementLease {
+                    maximum_expires_at_ms: crate::unix_millis().unwrap() + 3_600_000,
+                    ..order(&vmm, id, generation)
+                };
+                start_retained(&vmm, id, &config, lease);
+                exec(&vmm, id, "echo present > /dev/shm/sleep-marker");
+            }
+            Err(error) => panic!("round {round}: {error}"),
+        }
+        assert_eq!(
+            &exec(&vmm, id, "cat /root/placement-file"),
+            written,
+            "round {round}"
+        );
+    }
+    eprintln!("ran on {ran_on:?}, given up {given_up:?} (falling asleep, waking)");
+    assert!(ran_on[1] > 0 && given_up[0] > 0 && given_up[1] > 0);
+    vmm.delete(id).unwrap();
 }

@@ -61,6 +61,7 @@ async fn node_reply(node: Arc<Node>, request: Value) -> Json<Value> {
             ready_at_ms: now_ms().unwrap(),
         },
         "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
+        "placement_given_up" => NodeReply::PlacementGivenUp(None),
         "cancel_idle_sleep" | "delete" | "delete_placement" => NodeReply::Ok,
         "retirement_unlock" => {
             node.unlocks.fetch_add(1, Ordering::SeqCst);

@@ -3,6 +3,10 @@ pub(crate) mod elastic;
 pub(crate) mod hosted;
 mod idle_sleep;
 pub(crate) mod placement;
+mod release;
+pub(crate) use release::Released;
+#[cfg(test)]
+pub(crate) use release::disk_state;
 pub(crate) mod sandbox_types;
 mod sleep_copies;
 
@@ -1253,7 +1257,7 @@ impl Runtime {
         let mut awake_since = None;
         loop {
             match self.sleep(id, hosted) {
-                Err(RuntimeError::Driver(VmmError::SleepBusy)) => {}
+                Err(RuntimeError::Driver(VmmError::SleepBusy | VmmError::IdleSleepRefused(_))) => {}
                 result => return result.map(Some),
             }
             let sleeping = lock_requests(&self.requested_sleeps).contains(&id);

@@ -196,6 +196,29 @@ impl IdleSleepRefusal {
         }
     }
 
+    /// What to tell a caller whose sleep order found the sandbox in use. `None` if the
+    /// reason is not about what runs in it.
+    pub fn in_use_message(self) -> Option<&'static str> {
+        match self {
+            Self::Background => Some(
+                "This sandbox is still working in the background, so it can't sleep now. End the work or try again later.",
+            ),
+            Self::Connections => Some(
+                "This sandbox still has open connections, so it can't sleep now. Close them or try again later.",
+            ),
+            Self::Busy => Some(
+                "A command or file transfer is still running in this sandbox, so it can't sleep now. Try again when it is done.",
+            ),
+            Self::CpuBusy => {
+                Some("This sandbox is still busy, so it can't sleep now. Try again later.")
+            }
+            Self::ActivityUnknown => Some(
+                "The server could not tell whether this sandbox is still working, so it stays awake. Try again later.",
+            ),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ActivityUnknown => "activity_unknown",

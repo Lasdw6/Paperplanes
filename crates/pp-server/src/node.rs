@@ -121,7 +121,17 @@ pub(crate) enum NodeRequest {
         register_by_us: u64,
         expires_at_us: u64,
     },
+    /// Not after `deadline_us`, when the server has given up on the answer and may have
+    /// asked again.
     SupersedePlacement {
+        id: Uuid,
+        generation: u64,
+        deadline_us: u64,
+        /// The node saves it with its fence, so that the release can be settled after a
+        /// lost answer.
+        release: Option<pp_vmm::Release>,
+    },
+    PlacementGivenUp {
         id: Uuid,
         generation: u64,
     },
@@ -272,6 +282,7 @@ pub(crate) enum NodeReply {
         mib: u64,
     },
     SleepBusy,
+    PlacementAwake,
     SleepStorageBusy,
     RoomBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
@@ -335,10 +346,13 @@ pub(crate) enum NodeReply {
     },
     PlacementRetired {
         stopped_current: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<pp_vmm::Release>,
     },
     PlacementKept {
         asleep: bool,
     },
+    PlacementGivenUp(Option<pp_vmm::GivenUp>),
     PlacementFinalSnapshot(pp_api::placement::FinalSnapshot),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
@@ -678,6 +692,7 @@ impl NodeClient {
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
             NodeReply::SleepTooSlow { mib } => Err(VmmError::SleepTooSlow { mib }),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
+            NodeReply::PlacementAwake => Err(VmmError::PlacementAwake),
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::RoomBusy => Err(VmmError::RoomBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
@@ -1124,10 +1139,12 @@ async fn handle_node(
                 let changes = NodeState::placement_lock_in(&state.placement_changes, *id)?
                     .try_write_owned()
                     .map_err(|_| VmmError::SleepBusy)?;
-                let access = state
-                    .placement_lock(*id)?
-                    .try_write_owned()
-                    .map_err(|_| VmmError::SleepBusy)?;
+                let access = state.placement_lock(*id)?;
+                let access = if let NodeRequest::SupersedePlacement { generation, .. } = request {
+                    lock_for_release(state.vmm.as_ref(), *id, generation, access)?
+                } else {
+                    access.try_write_owned().map_err(|_| VmmError::SleepBusy)?
+                };
                 Ok((Some(access), Some(changes)))
             })();
             match guards {
@@ -1208,9 +1225,27 @@ async fn handle_node(
                 reply_for(state.retirement_census(Some(expires_at_us)))
             }
             NodeRequest::RetirementUnlock => state.retirement_unlock(),
-            NodeRequest::SupersedePlacement { id, generation } => reply_for(
-                vmm.retire_placement_through(id, generation)
-                    .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
+            NodeRequest::SupersedePlacement { deadline_us, .. }
+                if create_clock_us() >= deadline_us =>
+            {
+                NodeReply::SleepBusy
+            }
+            NodeRequest::SupersedePlacement {
+                id,
+                generation,
+                release,
+                ..
+            } => reply_for(
+                vmm.retire_placement_through(id, generation, release.as_ref())
+                    .and_then(|stopped_current| {
+                        Ok(NodeReply::PlacementRetired {
+                            stopped_current,
+                            // An earlier try of this release may have saved another one.
+                            release: vmm
+                                .placement_given_up(id, generation)?
+                                .and_then(|given_up| given_up.released),
+                        })
+                    }),
             ),
             NodeRequest::PlacementFinalSnapshot {
                 id,
@@ -1347,6 +1382,28 @@ fn inventory(vmm: &dyn Vmm, backup: Option<&Arc<BackupService>>) -> Result<NodeR
     })
 }
 
+/// Wakes and commands share the lock of a placement, and a sandbox that one of them uses
+/// is not released. Everything else holds it alone, and how that ends is not known yet.
+fn lock_for_release(
+    vmm: &dyn Vmm,
+    id: Uuid,
+    generation: u64,
+    access: Arc<RwLock<()>>,
+) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, VmmError> {
+    Arc::clone(&access)
+        .try_write_owned()
+        .map_err(|_| match access.try_read() {
+            // A server that missed the answer to an earlier release still sends wakes and
+            // commands. They fail here, and the release has to be settled, not refused.
+            Ok(_) => match vmm.placement_given_up(id, generation) {
+                Ok(None) => VmmError::PlacementAwake,
+                Ok(Some(_)) => VmmError::SleepBusy,
+                Err(error) => error,
+            },
+            Err(_) => VmmError::SleepBusy,
+        })
+}
+
 /// A sleep that is only in the backup storage has to come back before a wake.
 fn bring_back(
     vmm: &dyn Vmm,
@@ -1373,6 +1430,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
         Err(VmmError::SleepTooSlow { mib }) => NodeReply::SleepTooSlow { mib },
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
+        Err(VmmError::PlacementAwake) => NodeReply::PlacementAwake,
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::RoomBusy) => NodeReply::RoomBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
@@ -1716,6 +1774,11 @@ pub(crate) fn apply(
                 vmm.wake(id, allow_memory_loss)?
             };
             return Ok(NodeReply::Woke(restored));
+        }
+        NodeRequest::PlacementGivenUp { id, generation } => {
+            return Ok(NodeReply::PlacementGivenUp(
+                vmm.placement_given_up(id, generation)?,
+            ));
         }
         NodeRequest::Power { id } => return Ok(NodeReply::Power(vmm.sandbox_power(id)?)),
         NodeRequest::Activity { id } => return Ok(NodeReply::Activity(vmm.sandbox_activity(id)?)),

@@ -1392,6 +1392,7 @@ impl BackupService {
             |CommittedSnapshot { id, generation }: CommittedSnapshot| FinalSnapshot::Known {
                 snapshot_id: id,
                 generation: generation.get(),
+                disk: None,
             };
         if let Some(dir) = self.checks_dir.as_deref() {
             match Publication::latest(dir, &store.publication_prefix(id), through) {

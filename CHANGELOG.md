@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Changed
+
+- Giving up a sandbox (`runtime.hosted.supersede`) no longer stops one that is awake,
+  waking up or falling asleep. The server answers 409 with the new code
+  `sandbox_awake`, records nothing, and the sandbox runs on. Before this, a sandbox
+  that woke just before the order lost everything since its last backup. A sleeping,
+  stopped or absent sandbox is given up as before.
+- Giving up a sandbox first checks that its newest backup has the last state of the
+  disk, and makes that backup if it is missing. If that is not possible, the server
+  answers 409 with the new code `sandbox_not_backed_up`, a `reason`, the time of the
+  newest backup and a `disk_state`, and the sandbox stays. An order that accepts this
+  exact `disk_state` in `accept_disk_gap` goes on without these changes. The receipt
+  says in `final_snapshot.disk` whether the backup has everything. This backup also
+  works on a server that waits for a confirmation after a reboot. Before this, a
+  sandbox that crashed or slept since its last backup came back older on the other
+  server, and nobody was told.
+- An order to put a sandbox to sleep that finds it in use now says why. The hosted
+  management API answers 409 with the new code `sandbox_in_use` and a `reason`:
+  `background`, `connections`, `busy` (a command or file transfer), `cpu_busy` or
+  `activity_unknown`. The sandbox stays awake and nothing was changed. Before this, the
+  answer was the general `conflict`.
+
+### Fixed
+
+- Deleting a stopped sandbox no longer takes the last backup of an earlier copy, from before
+  the sandbox was started again, for its own last backup. Before, the delete could then skip
+  the last backup.
+
 ## v0.1.0-alpha.31
 
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping

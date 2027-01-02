@@ -22,10 +22,61 @@ struct NodeFixture {
     deletes: AtomicUsize,
     supersedes: AtomicUsize,
     stop_busy: AtomicBool,
+    awake: AtomicBool,
+    given_up: Mutex<Option<pp_vmm::GivenUp>>,
+    lose_reply: AtomicBool,
     stop_delay_ms: AtomicUsize,
     server: Mutex<Option<tokio::task::AbortHandle>>,
     power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
     restore_stopped: AtomicUsize,
+    backup_fails: AtomicBool,
+    backup: Mutex<Option<pp_api::StateSnapshot>>,
+}
+
+impl NodeFixture {
+    /// The copy here sleeps, unless the test says that it is awake.
+    fn power(&self, id: Uuid) -> NodeReply {
+        use pp_api::power::SleepState::{Asleep, Awake};
+        if self.starts.load(Ordering::SeqCst) == 0 {
+            return NodeReply::VmMissing(id);
+        }
+        let awake = self.awake.load(Ordering::SeqCst);
+        NodeReply::Power(pp_api::power::SandboxPower {
+            generation: 1,
+            boot: 1,
+            power: if awake { Awake } else { Asleep },
+            wake_reason: None,
+            snapshot_bytes: 0,
+            pause_ms: 0,
+            parked_at_ms: (!awake).then_some(1_000),
+            waiting_for_boot_confirmation: false,
+            on_wake: None,
+            cannot_sleep: None,
+        })
+    }
+
+    fn backup(&self, request: &Value) -> NodeReply {
+        use crate::backup::Reply;
+        let mut backup = self.backup.lock().unwrap();
+        if request["operation"] == "capture" {
+            if self.backup_fails.load(Ordering::SeqCst) {
+                return NodeReply::Backup(Reply::Error(pp_api::BackupError::Capture));
+            }
+            *backup = Some(pp_api::StateSnapshot {
+                id: Uuid::new_v4(),
+                status: pp_api::BackupStatus::Complete,
+                source: serde_json::from_value(request["sandbox"].clone()).unwrap(),
+                captured_at_ms: 2_000,
+                checked_at_ms: None,
+                uploaded_bytes: None,
+                error: None,
+            });
+        }
+        NodeReply::Backup(match backup.clone() {
+            Some(backup) => Reply::Snapshot(backup),
+            None => Reply::Error(pp_api::BackupError::Missing),
+        })
+    }
 }
 
 async fn placement_fixture() -> (
@@ -73,22 +124,55 @@ async fn placement_fixture() -> (
                                 }
                             }
                         }
-                        "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
+                        "hosted_lease_status" => NodeReply::LeaseStatus(
+                            match node.starts.load(Ordering::SeqCst) {
+                                0 => pp_vmm::LeaseStatus::Missing,
+                                _ => pp_vmm::LeaseStatus::Live,
+                            }
+                        ),
+                        "power" => node.power(
+                            serde_json::from_value(request["message"]["id"].clone()).unwrap(),
+                        ),
+                        "backup" => node.backup(&request["message"]["request"]),
                         "supersede_placement" => {
                             node.supersedes.fetch_add(1, Ordering::SeqCst);
                             let delay = node.stop_delay_ms.load(Ordering::SeqCst);
                             if delay != 0 { tokio::time::sleep(Duration::from_millis(delay as u64)).await; }
                             if node.stop_busy.load(Ordering::SeqCst) {
                                 NodeReply::SleepBusy
+                            } else if node.awake.load(Ordering::SeqCst) {
+                                NodeReply::PlacementAwake
                             } else {
-                                NodeReply::PlacementRetired { stopped_current: true }
+                                *node.given_up.lock().unwrap() = Some(pp_vmm::GivenUp {
+                                    released: serde_json::from_value(
+                                        request["message"]["release"].clone(),
+                                    )
+                                    .unwrap(),
+                                });
+                                if node.lose_reply.swap(false, Ordering::SeqCst) {
+                                    NodeReply::Error("the answer was lost".into())
+                                } else {
+                                NodeReply::PlacementRetired { stopped_current: true, release: None }
+                                }
                             }
                         }
+                        "placement_given_up" => {
+                            NodeReply::PlacementGivenUp(node.given_up.lock().unwrap().clone())
+                        }
                         "placement_final_snapshot" => NodeReply::PlacementFinalSnapshot(
-                            pp_api::placement::FinalSnapshot::None,
+                            match &*node.backup.lock().unwrap() {
+                                Some(backup) => pp_api::placement::FinalSnapshot::Known {
+                                    snapshot_id: backup.id,
+                                    generation: 2,
+                                    disk: None,
+                                },
+                                None => pp_api::placement::FinalSnapshot::None,
+                            },
                         ),
                         "delete_placement" | "delete" => {
                             node.deletes.fetch_add(1, Ordering::SeqCst);
+                            // The node forgets a deleted copy soon.
+                            *node.given_up.lock().unwrap() = None;
                             NodeReply::Ok
                         }
                         _ => NodeReply::Error("fixture has no reply for operation".into()),
@@ -738,7 +822,8 @@ async fn superseding_an_unseen_generation_requires_the_node_to_stop_the_older_co
         &claims(&running, json!({})),
     )
     .await;
-    assert_eq!(reply.0, StatusCode::CONFLICT, "{reply:?}");
+    // Nothing is given up before the node has answered.
+    assert_eq!(reply.0, StatusCode::OK, "{reply:?}");
     node.stop_busy.store(false, Ordering::SeqCst);
     let reply = signed(
         app,
@@ -1179,4 +1264,186 @@ async fn supersede_refuses_unconfirmed_retirement_before_a_successful_retry() {
             );
         }
     }
+}
+
+/// A placed sandbox, and the order that gives it up.
+async fn release_fixture() -> (
+    wire::Target,
+    HostedRouters,
+    Arc<NodeFixture>,
+    tempfile::TempDir,
+    impl AsyncFn(Option<Uuid>) -> (StatusCode, Value),
+    impl AsyncFn() -> (StatusCode, Value),
+) {
+    let (routers, signer, node, directory) = placement_fixture().await;
+    node.probes.store(true, Ordering::SeqCst);
+    let held = target(2);
+    let reply = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &place(&held),
+    )
+    .await;
+    assert_eq!(reply.1["state"], "ready", "{reply:?}");
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..held.clone()
+    };
+    let signer = Arc::new(signer);
+    let app = routers.management.clone();
+    let order = move |path: &'static str, kind: &'static str, claims: Value| {
+        let (app, signer) = (app.clone(), Arc::clone(&signer));
+        async move { signed(&app, &signer, path, &header(kind), &claims).await }
+    };
+    let (this, order) = (held.clone(), Arc::new(order));
+    let release = {
+        let order = Arc::clone(&order);
+        async move |accept_disk_gap: Option<Uuid>| {
+            let mut body = json!({"successor":successor});
+            if let Some(state) = accept_disk_gap {
+                body["accept_disk_gap"] = json!(state);
+            }
+            let claims = claims(&this, body);
+            order(SUPERSEDE, wire_placement::SUPERSEDE, claims).await
+        }
+    };
+    let this = held.clone();
+    let confirm = async move || {
+        let claims = claims(&this, json!({}));
+        order(CONFIRM, wire_placement::CONFIRM, claims).await
+    };
+    (held, routers, node, directory, release, confirm)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_with_a_lost_answer_outlives_the_delete_of_the_copy() {
+    for state in ["ready", "pending", "unseen"] {
+        let (routers, signer, node, _directory) = placement_fixture().await;
+        let app = &routers.management;
+        node.probes.store(true, Ordering::SeqCst);
+        let held = target(2);
+        if state != "unseen" {
+            let busy = state == "pending";
+            node.restore_busy.store(busy, Ordering::SeqCst);
+            let kind = header(wire_placement::PLACE);
+            let placed = signed(app, &signer, PLACE, &kind, &place(&held)).await;
+            assert_eq!(placed.1["state"], state, "{placed:?}");
+        }
+        let release = |host: &str| {
+            let successor = wire::Target {
+                generation: 3,
+                host_id: host.into(),
+                ..held.clone()
+            };
+            let order = claims(&held, json!({"successor":successor}));
+            let (signer, kind) = (&signer, header(wire_placement::SUPERSEDE));
+            async move { signed(app, signer, SUPERSEDE, &kind, &order).await }
+        };
+        node.lose_reply.store(true, Ordering::SeqCst);
+        let lost = release("elsewhere").await;
+        assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
+        let deleted = delete_target(app, &held, "remove").await;
+        assert_eq!(deleted.1["state"], "absent", "{state}: {deleted:?}");
+        // The same order is still answered, and no other one.
+        let settled = release("elsewhere").await;
+        assert_eq!(settled.0, StatusCode::OK, "{state}: {settled:?}");
+        assert_eq!(release("elsewhere").await, settled);
+        let other = release("third").await;
+        assert_eq!(other.0, StatusCode::CONFLICT, "{state}: {other:?}");
+    }
+    // A copy that was deleted first is not released.
+    let (held, routers, _node, _directory, release, _confirm) = release_fixture().await;
+    let deleted = delete_target(&routers.management, &held, "remove").await;
+    assert_eq!(deleted.1["state"], "absent", "{deleted:?}");
+    let late = release(None).await;
+    assert_eq!(late.0, StatusCode::CONFLICT, "{late:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
+    let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
+    node.awake.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let refused = release(None).await;
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+        assert_eq!(refused.1["code"], "sandbox_awake", "{refused:?}");
+        // It still belongs here.
+        let kept = confirm().await;
+        assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
+    }
+    node.awake.store(false, Ordering::SeqCst);
+    let released = release(None).await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
+    // Once accepted, the answer stays the same, and the node is not asked again.
+    node.awake.store(true, Ordering::SeqCst);
+    assert_eq!(release(None).await, released);
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
+    assert_eq!(confirm().await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_with_a_lost_answer_is_settled_by_the_same_order() {
+    let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
+    node.lose_reply.store(true, Ordering::SeqCst);
+    let lost = release(None).await;
+    assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
+    // Only the node knows that it is gone.
+    let confirmed = confirm().await;
+    assert_eq!(confirmed.0, StatusCode::CONFLICT, "{confirmed:?}");
+    let settled = release(None).await;
+    assert_eq!(settled.0, StatusCode::OK, "{settled:?}");
+    assert_eq!(release(None).await, settled);
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_that_would_lose_changes_is_refused_until_the_owner_accepts_it() {
+    let (held, _routers, node, _directory, release, confirm) = release_fixture().await;
+    let source = json!({
+        "id": held.sandbox_id, "profile_id": "agent", "template_id": "agent", "node_id": "node",
+        "state": "running", "labels": {}, "created_at_ms": 1,
+    });
+    *node.backup.lock().unwrap() = Some(pp_api::StateSnapshot {
+        id: Uuid::new_v4(),
+        status: pp_api::BackupStatus::Complete,
+        source: serde_json::from_value(source).unwrap(),
+        captured_at_ms: 1_000,
+        checked_at_ms: None,
+        uploaded_bytes: None,
+        error: None,
+    });
+    node.backup_fails.store(true, Ordering::SeqCst);
+    let mut seen = None;
+    // No answer, and one to another question.
+    for answer in [None, Some(Uuid::new_v4())] {
+        let refused = release(answer).await;
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+        assert_eq!(refused.1["code"], "sandbox_not_backed_up", "{refused:?}");
+        let state: Uuid = serde_json::from_value(refused.1["disk_state"].clone()).unwrap();
+        assert_eq!(*seen.get_or_insert(state), state);
+        assert_eq!(refused.1["reason"], "backup_failed", "{refused:?}");
+        assert_eq!(refused.1["captured_at"], "1970-01-01T00:00:01Z");
+        assert_eq!(confirm().await.0, StatusCode::OK);
+    }
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 0);
+    let accepted = release(seen).await;
+    assert_eq!(accepted.0, StatusCode::OK, "{accepted:?}");
+    assert_eq!(
+        accepted.1["final_snapshot"]["disk"],
+        json!({"covered":false,"captured_at":"1970-01-01T00:00:01Z","reason":"not_backed_up"})
+    );
+    assert_eq!(release(None).await, accepted);
+
+    let (_held, _routers, node, _directory, release, _confirm) = release_fixture().await;
+    let released = release(None).await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    let backup = node.backup.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        released.1["final_snapshot"],
+        json!({"state":"known","snapshot_id":backup.id,"generation":2,"disk":{"covered":true}})
+    );
 }

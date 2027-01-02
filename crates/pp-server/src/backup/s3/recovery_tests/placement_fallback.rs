@@ -1,5 +1,11 @@
 use super::*;
-use crate::{HostedEnrollment, HostedProfile, RuntimeToken, node::NodeClient, runtime::Runtime};
+
+mod release;
+use crate::{
+    HostedEnrollment, HostedProfile, RuntimeToken,
+    node::NodeClient,
+    runtime::{Released, Runtime, disk_state},
+};
 use pp_api::{hosted as wire, placement as order};
 use pp_store::Store;
 use pp_vmm::{FakeVmm, LeaseStatus, Vmm, VmmError};
@@ -21,6 +27,20 @@ struct RvVmm {
     fenced: AtomicU64,
     capture_time: AtomicU64,
     captures: AtomicUsize,
+    /// When it fell asleep. It sleeps after each start, unless a test says otherwise.
+    parked: AtomicU64,
+    /// The sleep that it is in once the next capture is done.
+    parks_again: AtomicU64,
+    crashed: AtomicBool,
+    given_up: std::sync::Mutex<Option<pp_vmm::GivenUp>>,
+    lose_answer: AtomicBool,
+    /// The VM ends by itself after the server looked at it.
+    crashes_before_fence: AtomicBool,
+    capture_fails: AtomicBool,
+    /// For a start from the kept disk.
+    has_room: AtomicBool,
+    /// The node set it aside, because a record was damaged.
+    quarantined: AtomicBool,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -57,7 +77,14 @@ impl Vmm for RvVmm {
         self.vm.inventory()
     }
     fn hosted_lease_status(&self, _: Uuid) -> Result<LeaseStatus, VmmError> {
-        Ok(if self.live.load(Ordering::SeqCst) {
+        Ok(if self.quarantined.load(Ordering::SeqCst) {
+            LeaseStatus::Quarantined { expired: false }
+        } else if self.crashed.load(Ordering::SeqCst) {
+            LeaseStatus::Retired {
+                lease: None,
+                expired: false,
+            }
+        } else if self.live.load(Ordering::SeqCst) {
             LeaseStatus::Live
         } else {
             LeaseStatus::Missing
@@ -67,8 +94,66 @@ impl Vmm for RvVmm {
         self.fenced.fetch_max(generation, Ordering::SeqCst);
         Ok(())
     }
+    fn sandbox_power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        use pp_api::power::SleepState;
+        if !self.live.load(Ordering::SeqCst) {
+            return Err(VmmError::NotFound(id));
+        }
+        let parked_at_ms = Some(self.parked.load(Ordering::SeqCst)).filter(|&at| at != 0);
+        Ok(pp_api::power::SandboxPower {
+            generation: 1,
+            boot: 1,
+            power: parked_at_ms.map_or(SleepState::Awake, |_| SleepState::Asleep),
+            wake_reason: None,
+            snapshot_bytes: 0,
+            pause_ms: 0,
+            parked_at_ms,
+            waiting_for_boot_confirmation: false,
+            on_wake: None,
+            cannot_sleep: None,
+        })
+    }
+    fn placement_given_up(&self, _: Uuid, _: u64) -> Result<Option<pp_vmm::GivenUp>, VmmError> {
+        Ok(self.given_up.lock().unwrap().clone())
+    }
+    /// The rules of the real node, without its disk.
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        release: Option<&pp_vmm::Release>,
+    ) -> Result<bool, VmmError> {
+        if self.crashes_before_fence.swap(false, Ordering::SeqCst) {
+            self.live.store(false, Ordering::SeqCst);
+            self.crashed.store(true, Ordering::SeqCst);
+        }
+        let mut given_up = self.given_up.lock().unwrap();
+        if given_up.is_none() {
+            let parked = self.parked.load(Ordering::SeqCst);
+            let live = self.live.load(Ordering::SeqCst);
+            if live && parked == 0 {
+                return Err(VmmError::PlacementAwake);
+            }
+            if release.is_some_and(|release| {
+                release.running || release.parked_at_ms != live.then_some(parked)
+            }) {
+                return Err(VmmError::SleepBusy);
+            }
+        }
+        let saved = given_up.get_or_insert_default();
+        saved.released = saved.released.take().or(release.cloned());
+        drop(given_up);
+        self.fence_placement(id, generation)?;
+        self.supersede_placement(id)?;
+        if self.lose_answer.swap(false, Ordering::SeqCst) {
+            return Err(VmmError::Driver("the answer was lost".into()));
+        }
+        Ok(true)
+    }
     fn check_placement_capture(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
-        if generation <= self.fenced.load(Ordering::SeqCst) {
+        let given_up = self.given_up.lock().unwrap();
+        let released = given_up.as_ref().is_some_and(|it| it.released.is_some());
+        if released && generation <= self.fenced.load(Ordering::SeqCst) {
             return Err(VmmError::NotFound(id));
         }
         Ok(())
@@ -77,20 +162,27 @@ impl Vmm for RvVmm {
         &self,
         _: Uuid,
     ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout, u64), VmmError> {
+        if self.capture_fails.load(Ordering::SeqCst) {
+            return Err(VmmError::Driver("the disk cannot be read".into()));
+        }
         self.captures.fetch_add(1, Ordering::SeqCst);
+        match self.parks_again.swap(0, Ordering::SeqCst) {
+            0 => {}
+            at => self.parked.store(at, Ordering::SeqCst),
+        }
         let layout = manifest().disk;
-        Ok((
-            self.stage_backup_disk(layout.bytes)?,
-            layout,
-            self.capture_time.load(Ordering::SeqCst),
-        ))
+        let at = self.capture_time.load(Ordering::SeqCst);
+        let mut disk = self.stage_backup_disk(layout.bytes)?;
+        // Each disk state is a different one.
+        std::io::Write::write_all(disk.file.as_file_mut(), &at.to_le_bytes()).unwrap();
+        Ok((disk, layout, at))
     }
     fn supersede_placement(&self, _: Uuid) -> Result<(), VmmError> {
         self.live.store(false, Ordering::SeqCst);
         Ok(())
     }
     fn confirm_hosted_disk_missing(&self, _: Uuid) -> Result<bool, VmmError> {
-        Ok(!self.live.load(Ordering::SeqCst))
+        Ok(!self.live.load(Ordering::SeqCst) && !self.crashed.load(Ordering::SeqCst))
     }
     fn placement_boot_id(&self) -> Option<Uuid> {
         crate::machine_boot_id()
@@ -109,6 +201,20 @@ impl Vmm for RvVmm {
     fn finish_placement(&self, _: Uuid, _: bool) -> Result<u64, VmmError> {
         Ok(crate::runtime::now_ms().unwrap())
     }
+    fn stage_retained_placement(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout), VmmError> {
+        if self.has_room.load(Ordering::SeqCst) {
+            let layout = manifest().disk;
+            return Ok((self.stage_backup_disk(layout.bytes)?, layout));
+        }
+        Err(VmmError::HostCapacity {
+            resource: "memory",
+            limit: 1,
+            current: 1,
+        })
+    }
     fn stage_backup_disk(&self, bytes: u64) -> Result<pp_vmm::BackupDisk, VmmError> {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(bytes).unwrap();
@@ -125,6 +231,7 @@ impl Vmm for RvVmm {
     ) -> Result<(), VmmError> {
         self.boots.fetch_add(1, Ordering::SeqCst);
         self.live.store(true, Ordering::SeqCst);
+        self.parked.store(1_000, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -462,6 +569,9 @@ async fn proxy(rules: Arc<Rules>) -> String {
                         n = c.read(&mut a) => { let Ok(n) = n else { return }; if n == 0 { return }
                             let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap_or_default().to_owned();
                             if line.starts_with("PUT ") && line.contains("/manifests/") {
+                                while rules.manifest_put.load(Ordering::SeqCst) == 3 {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
                                 match rules.manifest_put.load(Ordering::SeqCst) {
                                     1 => return,
                                     2 => lose_response = true,
@@ -637,24 +747,41 @@ async fn a_corrupt_manifest_blocks_only_when_it_could_be_newer() {
     }
 }
 
+/// A release whose owner gives up changes that are in no backup. `release` has the others.
 async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> order::FinalSnapshot {
     let runtime = h.runtime.clone();
-    tokio::task::spawn_blocking(move || {
+    let parked_at_ms = h.vmm.sandbox_power(id).ok().and_then(|it| it.parked_at_ms);
+    let released = tokio::task::spawn_blocking(move || {
+        let held = target(id, generation, "replacement");
+        // The state is the one of the copy that is here, also if the order names a later one.
+        let here = runtime.store().unwrap().hosted_target(id).unwrap();
+        let state = disk_state(here.as_ref().unwrap_or(&held), parked_at_ms);
         runtime.supersede_placement(
-            &target(id, generation, "replacement"),
+            &held,
             &target(id, generation + 1, "elsewhere"),
+            Some(state),
             Instant::now() + budget,
         )
     })
     .await
     .unwrap()
-    .unwrap()
+    .unwrap();
+    match released {
+        Released::To(order::FinalSnapshot::Known {
+            snapshot_id,
+            generation,
+            ..
+        }) => known(snapshot_id, generation),
+        Released::To(found) => found,
+        Released::NotBackedUp(refusal) => panic!("refused: {:?}", refusal.reason),
+    }
 }
 
 fn known(snapshot_id: Uuid, generation: u64) -> order::FinalSnapshot {
     order::FinalSnapshot::Known {
         snapshot_id,
         generation,
+        disk: None,
     }
 }
 

@@ -1102,6 +1102,8 @@ thread_local! {
     pub(super) static SLOW_REFLINK: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     pub(super) static FILL_REFLINK_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static ADD_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BEFORE_MARKER_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
+    pub(super) static AFTER_MARKER_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static BEFORE_PAUSE_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static PAUSE_REFLINK_TEST: std::cell::RefCell<Option<SaveTestGate>> = const { std::cell::RefCell::new(None) };
     pub(super) static CAPTURE_TIME_USED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
@@ -2439,7 +2441,7 @@ fn retry_busy_guest(
         match attempt(until) {
             Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy)) => {
                 if Instant::now() + pause + least > deadline {
-                    return Err(VmmError::SleepBusy);
+                    return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy));
                 }
                 thread::sleep(pause);
                 until = Some(deadline);
@@ -3263,7 +3265,7 @@ impl Firecracker {
         ) {
             tracing::debug!(name: "sleep_refused", sandbox = %id, reason = "guest_operation", guest_operations = active, "sleep refused");
             vm.sleep_demand.store(0, Ordering::Release);
-            return Err(VmmError::SleepBusy);
+            return Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Busy));
         }
         vm.set_sleep_state(Some(SleepState::Sleeping));
         let result = self.park_quiesced(id, &vm, policy, automatic, until);
@@ -3576,15 +3578,8 @@ impl Firecracker {
                         cpu_busy_percent = ?activity.cpu_busy_percent, ?usage,
                         "a requested sleep found the sandbox in use");
                 }
-                // An explicit sleep tries again after `CpuBusy` and reports
-                // `SleepBusy` in the end.
-                return Err(
-                    if automatic.is_some() || reason == IdleSleepRefusal::CpuBusy {
-                        VmmError::IdleSleepRefused(reason)
-                    } else {
-                        VmmError::SleepBusy
-                    },
-                );
+                // An explicit sleep tries again after `CpuBusy`.
+                return Err(VmmError::IdleSleepRefused(reason));
             }
             Ok(())
         };
@@ -3592,13 +3587,11 @@ impl Firecracker {
         // Flush before taking the host-wide writer so a slow probe can be bypassed.
         self.check_idle_capture(vm, automatic, true)?;
         check_activity(true, timeout())?;
-        let sampled = Instant::now();
+        let mut sampled = Instant::now();
         #[cfg(test)]
-        let sampled = if STALE_IDLE_REPORT.with(std::cell::Cell::get) {
-            sampled - 2 * IDLE_PROBE_FRESHNESS
-        } else {
-            sampled
-        };
+        if STALE_IDLE_REPORT.with(std::cell::Cell::get) {
+            sampled -= 2 * IDLE_PROBE_FRESHNESS;
+        }
         self.check_idle_capture(vm, automatic, true)?;
         // Without an image to write, there is nothing to wait for.
         let mut writer = if !keep_memory {
@@ -3648,6 +3641,17 @@ impl Firecracker {
         let mapped_mib = previous
             .as_ref()
             .map_or(0, |journal| journal.mapped_mib.max(journal.storage_mib()));
+        #[cfg(test)]
+        if let Some(gate) = BEFORE_MARKER_TEST.with(|slot| slot.borrow_mut().take()) {
+            gate.entered.send(()).unwrap();
+            gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        // Waiting for the writer can take long, so an order looks again. This is the last
+        // refusal that may say the sandbox is in use: nothing has been written yet.
+        if automatic.is_none() {
+            check_activity(true, Duration::from_secs(5))?;
+            sampled = Instant::now();
+        }
         let now = crate::unix_millis()?;
         let mut journal = Journal {
             id,
@@ -3696,16 +3700,24 @@ impl Firecracker {
         let mut paused_since = None;
         let mut committed_lease = None;
         let capture = (|| {
+            #[cfg(test)]
+            if let Some(gate) = AFTER_MARKER_TEST.with(|slot| slot.borrow_mut().take()) {
+                gate.entered.send(()).unwrap();
+                gate.release.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
             // Automatic capture keeps all guest calls outside the writer. If
             // journal I/O delayed us, discard the report rather than pausing.
-            if automatic.is_some() {
-                if !idle_report_is_fresh(sampled, Instant::now()) {
+            if !idle_report_is_fresh(sampled, Instant::now()) {
+                if automatic.is_some() {
                     return Err(VmmError::IdleSleepRefused(
                         IdleSleepRefusal::ActivityUnknown,
                     ));
                 }
-            } else {
-                check_activity(true, Duration::from_secs(5))?;
+                check_activity(true, Duration::from_secs(5)).map_err(|error| match error {
+                    // The save has begun, so this is no longer a plain refusal.
+                    VmmError::IdleSleepRefused(_) => VmmError::SleepBusy,
+                    error => error,
+                })?;
             }
             self.check_idle_capture(vm, automatic, true)?;
             self.check_sleep_upgrade(id)?;
@@ -5713,7 +5725,13 @@ mod tests {
             }
             busy()
         });
-        assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
+            ),
+            "{result:?}"
+        );
         assert!(calls > 1);
         assert!(started.elapsed() < wait);
 
@@ -5723,7 +5741,10 @@ mod tests {
             calls += 1;
             busy()
         });
-        assert!(matches!(result, Err(VmmError::SleepBusy)));
+        assert!(matches!(
+            result,
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::CpuBusy))
+        ));
         assert_eq!(calls, 1);
 
         // Every other result ends it at once.
