@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.30
+
+Install this release on a fresh server. Use it instead of alpha.29. The database
+schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.30.md).
+
 ### Fixed
 
 - Preparing a sandbox type, or saving a sandbox for sleep, no longer holds up
@@ -14,7 +19,7 @@
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
 or snapshots from 1.14.1. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.29.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.30.md).
 
 ### Sleep and wake
 
