@@ -44,7 +44,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::Semaphore, task::JoinSet};
+use tokio::{
+    runtime::Handle,
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 const MIB: u64 = 1024 * 1024;
@@ -66,6 +70,8 @@ fn restore_retry(previous_ms: u64, random: u64) -> (u64, Duration) {
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
+/// How long a placement waits for its turn. Most of its time has to stay for the download.
+const MAX_TURN_WAIT: Duration = Duration::from_secs(60);
 const COORDINATION_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_COORDINATION_STALE_SECONDS: NonZeroU32 = NonZeroU32::new(6 * 60 * 60).unwrap();
 const DEFAULT_FULL_VERIFY: Duration = Duration::from_secs(3600);
@@ -2190,10 +2196,16 @@ impl BackupService {
         placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
-        let _permit = self
-            .transfer
-            .try_acquire()
-            .map_err(|_| RestoreError::NotStarted)?;
+        let _permit = match self.transfer.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => placement
+                .is_some()
+                .then(|| self.wait_for_turn(check))
+                .flatten()
+                .ok_or(RestoreError::NotStarted(
+                    "another backup or restore is running",
+                ))?,
+        };
         let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check, placement);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
@@ -2208,6 +2220,29 @@ impl BackupService {
             _ => {}
         }
         result
+    }
+
+    /// It gets the next turn. An ordinary backup does not queue, so it comes after this.
+    fn wait_for_turn(&self, check: CreateCheck<'_>) -> Option<SemaphorePermit<'_>> {
+        let wait = check.limit(MAX_TURN_WAIT * 4).ok()? / 4;
+        let end = Instant::now() + wait;
+        Handle::current().block_on(async {
+            let turn = self.transfer.acquire();
+            tokio::pin!(turn);
+            loop {
+                if let Ok(permit) =
+                    tokio::time::timeout(Duration::from_millis(100), &mut turn).await
+                {
+                    return permit.ok();
+                }
+                if Instant::now() >= end
+                    || check.check().is_err()
+                    || self.stopping.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2227,7 +2262,9 @@ impl BackupService {
             .block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))
             .map_err(|error| match error {
                 // The store registered nothing, for example during a cleanup.
-                BackupError::Busy => RestoreError::NotStarted,
+                BackupError::Busy => {
+                    RestoreError::NotStarted("the backup storage is being cleaned up")
+                }
                 error => error.into(),
             })?;
         let source = hosted.map(|host| host.sandbox_id);
@@ -2529,8 +2566,8 @@ impl From<BackupError> for DownloadError {
 
 #[derive(Debug)]
 pub(crate) enum RestoreError {
-    /// Another transfer has the slot. No download, disk or reservation exists yet.
-    NotStarted,
+    /// Something else has to end first. No download, disk or reservation exists yet.
+    NotStarted(&'static str),
     /// The download used up the time of a placement order without any error. The same
     /// order would start it again and run out of time again. The unfinished disk is gone.
     TooSlow,

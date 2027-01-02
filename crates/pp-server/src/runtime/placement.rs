@@ -6,9 +6,36 @@ use pp_api::{hosted as wire, placement as wire_placement};
 use pp_store::{HostedRecord, PlacementAdmission};
 use pp_vmm::{PlacementLease, VmLease};
 use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 
 const MAX_WIRE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Why orders did not start yet. Each reason is logged once for an order, because the
+/// order comes again about every minute.
+#[derive(Default)]
+pub(crate) struct WaitingPlacements(HashMap<Uuid, (u64, BTreeSet<String>)>);
+
+impl WaitingPlacements {
+    /// Whether the reason is new for this order.
+    fn note(&mut self, target: &wire::Target, reason: &str) -> bool {
+        if self.0.len() >= 1_000 && !self.0.contains_key(&target.sandbox_id) {
+            self.0.clear();
+        }
+        let (generation, reasons) = self.0.entry(target.sandbox_id).or_default();
+        if *generation != target.generation {
+            *generation = target.generation;
+            reasons.clear();
+        }
+        reasons.len() < 20 && reasons.insert(reason.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reasons(&self, id: Uuid) -> Vec<String> {
+        let reasons = self.0.get(&id).map(|(_, reasons)| reasons);
+        reasons.into_iter().flatten().cloned().collect()
+    }
+}
 
 #[derive(Serialize)]
 pub(super) struct PlacementStart {
@@ -267,7 +294,20 @@ impl Runtime {
             metadata: order.metadata,
             binding: order.binding,
         };
-        self.hosted_create_inner(enrollment, request, snapshot, deadline, Some(&placement))
+        let outcome =
+            self.hosted_create_inner(enrollment, request, snapshot, deadline, Some(&placement))?;
+        if !matches!(outcome, wire::CreateOutcome::Pending { .. }) {
+            self.waiting_placements()
+                .0
+                .remove(&placement.target.sandbox_id);
+        }
+        Ok(outcome)
+    }
+
+    pub(crate) fn waiting_placements(&self) -> std::sync::MutexGuard<'_, WaitingPlacements> {
+        self.waiting_placements
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub(super) fn launch_placement(
@@ -284,11 +324,21 @@ impl Runtime {
         };
         let id = placement.target.sandbox_id;
         let register_by_us = node.create_deadline_us();
-        let pending = || wire::CreateOutcome::Pending {
-            attempt: request.attempt.clone(),
+        let pending = |reason: &str| {
+            if self.waiting_placements().note(&placement.target, reason) {
+                tracing::warn!(sandbox = %id, generation = placement.target.generation, reason,
+                    "a start order has no final answer yet");
+            }
+            wire::CreateOutcome::Pending {
+                attempt: request.attempt.clone(),
+            }
         };
-        if self.read_store()?.placement_fenced(&placement.target)? || Instant::now() >= deadline {
-            return Ok(pending());
+        const FENCED: &str = "the sandbox was given up here in the meantime";
+        if self.read_store()?.placement_fenced(&placement.target)? {
+            return Ok(pending(FENCED));
+        }
+        if Instant::now() >= deadline {
+            return Ok(pending("the time of the order was over before the start"));
         }
         let source = match placement.source {
             wire_placement::Source::Snapshot {
@@ -332,7 +382,7 @@ impl Runtime {
             Ok(NodeReply::PlacementUnreadableSnapshot { snapshot_id }) => {
                 let mut store = self.store()?;
                 if store.placement_fenced(&placement.target)? {
-                    return Ok(pending());
+                    return Ok(pending(FENCED));
                 }
                 return store
                     .fail_hosted(
@@ -345,7 +395,7 @@ impl Runtime {
             Ok(NodeReply::PlacementNewerSnapshot { snapshot_id }) => {
                 let mut store = self.store()?;
                 if store.placement_fenced(&placement.target)? {
-                    return Ok(pending());
+                    return Ok(pending(FENCED));
                 }
                 return store
                     .fail_hosted(
@@ -361,11 +411,19 @@ impl Runtime {
                 retained,
                 reason,
             ),
-            _ => return Ok(pending()),
+            Ok(NodeReply::PlacementWaits { reason }) => return Ok(pending(&reason)),
+            Ok(NodeReply::SleepBusy) | Err(VmmError::SleepBusy) => {
+                return Ok(pending("the node still works on this sandbox"));
+            }
+            Ok(NodeReply::RegistrationExpired) => {
+                return Ok(pending("the node got the order too late"));
+            }
+            Ok(_) => return Ok(pending("the node gave an unexpected answer")),
+            Err(error) => return Ok(pending(&error.to_string())),
         };
         let mut store = self.store()?;
         if store.placement_fenced(&placement.target)? {
-            return Ok(pending());
+            return Ok(pending(FENCED));
         }
         let reason = reason.as_deref().unwrap_or("placement_interrupted");
         if stopped && !retained {

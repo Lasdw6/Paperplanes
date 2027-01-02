@@ -134,6 +134,7 @@ pub(crate) struct Runtime {
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     // Sandboxes with a requested sleep in progress.
     requested_sleeps: Mutex<HashSet<Uuid>>,
+    waiting_placements: Mutex<placement::WaitingPlacements>,
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     recovery: Mutex<RecoveryHealth>,
@@ -376,6 +377,7 @@ impl Runtime {
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
             requested_sleeps: Mutex::default(),
+            waiting_placements: Mutex::default(),
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
             recovery: Mutex::new(RecoveryHealth::default()),

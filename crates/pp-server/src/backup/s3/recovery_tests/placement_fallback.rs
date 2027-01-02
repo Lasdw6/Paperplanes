@@ -608,6 +608,43 @@ async fn pins(store: &S3) -> Vec<String> {
         .collect()
 }
 
+/// A backup of another sandbox can run when the order comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_start_waits_a_moment_for_its_turn() {
+    const BUSY: &str = "another backup or restore is running";
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+    let h = host(&store).await;
+    let busy = h.service.transfer.clone().try_acquire_owned().unwrap();
+    // Not longer than a quarter of its time.
+    let began = std::time::Instant::now();
+    for _ in 0..2 {
+        let order = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 4_000);
+        let waits = order.await;
+        assert!(
+            matches!(waits, Ok(wire::CreateOutcome::Pending { .. })),
+            "{waits:?}"
+        );
+    }
+    assert!(began.elapsed() >= Duration::from_millis(1_500));
+    assert!(began.elapsed() < Duration::from_millis(3_900));
+    assert_eq!(h.runtime.waiting_placements().reasons(id), [BUSY]);
+
+    let ends = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(busy);
+    };
+    let order = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 30_000);
+    let (ready, ()) = tokio::join!(order, ends);
+    assert!(
+        matches!(ready, Ok(wire::CreateOutcome::Ready { .. })),
+        "{ready:?}"
+    );
+    assert!(h.runtime.waiting_placements().reasons(id).is_empty());
+}
+
 /// The same order works as soon as the storage does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local MinIO fixture"]

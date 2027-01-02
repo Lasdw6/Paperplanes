@@ -7,6 +7,9 @@
   same load again, and no final answer ever came.
 - A move that has no answer when the lease of its order ends now ends by itself. Before, the
   sandbox and its room stayed taken, because nobody sends the order again after that.
+- A start order now waits a moment if a backup or another load is running, at most a minute.
+  Before, it gave up at once and nothing happened until the order came again. The log of the
+  server now says why an order has no final answer yet.
 - A complete backup now says with `restore_bytes` how much data a restore has to load.
   `uploaded_bytes` only counts what that backup added to the storage.
 - A hosted backup now says with `generation` which generation of the sandbox made it. An

@@ -278,6 +278,10 @@ pub(crate) enum NodeReply {
     },
     SleepBusy,
     SleepStorageBusy,
+    /// The same order can come again.
+    PlacementWaits {
+        reason: String,
+    },
     RoomBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
@@ -1288,10 +1292,10 @@ async fn handle_node(
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
                         }
-                        Err(backup::RestoreError::NotStarted) if lease.is_some() => {
+                        Err(backup::RestoreError::NotStarted(_)) if lease.is_some() => {
                             NodeReply::RestoreNotStarted
                         }
-                        Err(backup::RestoreError::NotStarted) => {
+                        Err(backup::RestoreError::NotStarted(_)) => {
                             NodeReply::Backup(backup::Reply::Error(BackupError::Busy))
                         }
                         Err(backup::RestoreError::Backup(error)) => {
@@ -1798,7 +1802,9 @@ fn start_placement(
             // A failed placement uses up its generation. Nothing happened yet, so the
             // same order can come again.
             if !wait_for_image(vmm, &machine_config(vmm, &profile)?, true, check)? {
-                return Err(BackupError::Busy.into());
+                return Err(backup::RestoreError::NotStarted(
+                    "the sandbox image is still being checked",
+                ));
             }
             match source {
                 PlacementSource::Snapshot {
@@ -1831,17 +1837,12 @@ fn start_placement(
                 .finish_placement(id, true)
                 .map(|ready_at_ms| NodeReply::HostedReady { ready_at_ms });
         }
-        if matches!(
-            launch,
-            Err(backup::RestoreError::NotStarted
-                | backup::RestoreError::Backup(
-                    BackupError::Busy | BackupError::Unavailable | BackupError::Capture
-                )
-                | backup::RestoreError::Driver(VmmError::HostCapacity { .. } | VmmError::RoomBusy))
-        ) && !check.is_cancelled()
+        if let Err(error) = &launch
+            && let Some(reason) = may_start_later(error)
+            && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;
-            return Ok(NodeReply::SleepBusy);
+            return Ok(NodeReply::PlacementWaits { reason });
         }
         if let Err(error) = &launch {
             tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");
@@ -1850,7 +1851,7 @@ fn start_placement(
         use pp_vmm::PlacementFailure;
         let failure = match launch {
             Ok(()) | Err(RestoreError::TooSlow) => PlacementFailure::DeadlineExceeded,
-            Err(RestoreError::NotStarted) => PlacementFailure::Backup(BackupError::Busy),
+            Err(RestoreError::NotStarted(_)) => PlacementFailure::Backup(BackupError::Busy),
             Err(RestoreError::Backup(error)) => PlacementFailure::Backup(error),
             Err(RestoreError::DiskSizeMismatch) => PlacementFailure::DiskSizeMismatch,
             Err(RestoreError::Driver(VmmError::ImageNotInstalled(_) | VmmError::ImageUnusable)) => {
@@ -1866,6 +1867,23 @@ fn start_placement(
         placement_stopped(vmm, id, Some(failure))
     })();
     reply_for(result)
+}
+
+/// Why a start did not work this time, if the same order can work later.
+fn may_start_later(error: &backup::RestoreError) -> Option<String> {
+    use backup::RestoreError;
+    Some(match error {
+        RestoreError::NotStarted(reason) => (*reason).into(),
+        RestoreError::Backup(BackupError::Busy) => "the backup storage is busy".into(),
+        RestoreError::Backup(BackupError::Unavailable) => {
+            "the backup storage failed or gave no answer in time".into()
+        }
+        RestoreError::Backup(BackupError::Capture) => "the disk could not be written".into(),
+        RestoreError::Driver(error @ (VmmError::HostCapacity { .. } | VmmError::RoomBusy)) => {
+            error.to_string()
+        }
+        _ => return None,
+    })
 }
 
 /// Whether the check of the image ended in time. A short check is worth waiting for, but the

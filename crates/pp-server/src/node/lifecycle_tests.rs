@@ -5946,7 +5946,7 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
         };
         assert!(matches!(restore(1), Ok(NodeReply::ImageUnchecked)));
         // The generation is given back, and the API reports the order as pending.
-        assert!(matches!(place(1), Err(VmmError::SleepBusy)));
+        assert!(matches!(place(1), Ok(NodeReply::PlacementWaits { reason }) if reason.contains("image")));
         assert_eq!(*steps.lock().unwrap(), ["prepare", "retry"]);
 
         unchecked.store(false, Ordering::Release);
