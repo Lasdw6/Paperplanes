@@ -345,7 +345,9 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     generation: 6,
                     ..target.clone()
                 },
-                Some(crate::runtime::disk_state(&superseded, parked_at_ms)),
+                // The order names a generation that never came here. The disk is the one
+                // of the copy that did.
+                Some(crate::runtime::disk_state(&target, parked_at_ms)),
                 Instant::now() + Duration::from_secs(30),
                 None,
             )
