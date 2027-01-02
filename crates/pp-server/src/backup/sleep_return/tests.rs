@@ -689,6 +689,7 @@ async fn a_release_says_that_the_copy_is_broken_but_not_that_it_waits() {
             answer
         };
         // An outage is no proof.
+        server.bucket.lock().unwrap().failing_lookups = true;
         server.bucket.lock().unwrap().failing_reads = usize::MAX;
         for _ in 0..2 {
             assert_eq!(answer().await, SleepCopied::Leaving);
@@ -710,10 +711,11 @@ async fn a_release_says_that_the_copy_is_broken_but_not_that_it_waits() {
         for _ in 0..2 {
             assert!(matches!(answer().await, SleepCopied::NotNow(_)));
         }
-        let mut bucket = server.bucket.lock().unwrap();
-        bucket.failing_reads = 0;
-        bucket.objects.insert(key, lost);
-        drop(bucket);
+        {
+            let mut bucket = server.bucket.lock().unwrap();
+            bucket.failing_reads = 0;
+            bucket.objects.insert(key, lost);
+        }
         answer().await;
         assert_eq!(server.vmm.sleep.stage(), Some(Removed));
         assert_eq!(answer().await, SleepCopied::Done);
