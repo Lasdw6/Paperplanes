@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A new sandbox no longer waits for a template that the server prepares in the
+  background, for example right after a reboot. If that template has the last free room,
+  the server stops preparing it, starts the sandbox and prepares the template later.
+  Before, the create could use up its whole time and then fail as if the server were full.
+  If room comes too late anyway, the answer is 503 `lifecycle_busy` with `Retry-After`,
+  and the same request can be sent again.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database

@@ -633,6 +633,16 @@ impl Runtime {
                     }
                 });
             }
+            Err(error @ RuntimeError::Driver(VmmError::RoomBusy)) => {
+                // Nothing was created, so the same attempt may come again.
+                self.backend.delete(id)?;
+                if !self.store()?.withdraw_pending_hosted(id)? {
+                    return Err(RuntimeError::Conflict(
+                        "hosted attempt is no longer pending",
+                    ));
+                }
+                return Err(error);
+            }
             Err(RuntimeError::Capacity(_)) => {
                 self.backend.delete(id)?;
                 return self
