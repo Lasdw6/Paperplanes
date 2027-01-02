@@ -127,10 +127,16 @@ async fn die_in_a_save(directory: &Path) -> ! {
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let device = fs::metadata(directory.join("s")).unwrap().dev();
+    let group = Path::new("/sys/fs/cgroup/paperplanes-vms").join(id.to_string());
+    // Firecracker then has to wait for the disk while it saves.
+    let used: u64 = fs::read_to_string(group.join("memory.current"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    fs::write(group.join("memory.high"), (used + (32 << 20)).to_string()).unwrap();
     fs::write(
-        Path::new("/sys/fs/cgroup/paperplanes-vms")
-            .join(id.to_string())
-            .join("io.max"),
+        group.join("io.max"),
         format!(
             "{}:{} wbps={}",
             libc::major(device),

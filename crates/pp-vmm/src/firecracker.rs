@@ -69,6 +69,7 @@ mod socket;
 mod storage_command;
 mod upgrade_handoff;
 mod warm;
+mod write_out;
 
 #[cfg(test)]
 mod reattach_integration;
@@ -3490,7 +3491,7 @@ impl Machine {
     ) -> io::Result<()> {
         self.require_unparked()?;
         let root = self.root();
-        for name in ["snapshot-memory", "snapshot-state"] {
+        let create = |name| {
             let target = root.join(name);
             unlink(&target)?;
             let file = OpenOptions::new()
@@ -3499,15 +3500,35 @@ impl Machine {
                 .mode(0o600)
                 .open(&target)?;
             fchown(&file, Some(self.uid()), Some(self.uid()))?;
-        }
-        let result = (|| -> io::Result<()> {
+            Ok::<_, io::Error>(file)
+        };
+        let files = [create("snapshot-memory")?, create("snapshot-state")?];
+        let started = Instant::now();
+        let save = || {
             self.raw_api_with_timeout("PUT", "/snapshot/create", json!({
                 "snapshot_type": "Full", "snapshot_path": "/snapshot-state", "mem_file_path": "/snapshot-memory",
-            }), check, timeout)
-            .map_err(|error| match error.kind() {
+                // Firecracker would hand all memory to the disk in one piece.
+                "sync_snapshot_files": false,
+            }), check, timeout)?;
+            for file in &files {
+                write_out::write_out(file, || {
+                    check.check().map_err(io::Error::other)?;
+                    if started.elapsed() > timeout {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        };
+        let result = (|| -> io::Result<()> {
+            save().map_err(|error: io::Error| match error.kind() {
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
                     let mib = self.record.config.resources.memory_mb;
-                    io::Error::other(format!("{SLOW_SNAPSHOT} {mib} MiB of memory took longer than {} seconds", timeout.as_secs()))
+                    io::Error::other(format!(
+                        "{SLOW_SNAPSHOT} {mib} MiB of memory took longer than {} seconds",
+                        timeout.as_secs()
+                    ))
                 }
                 _ => error,
             })?;
