@@ -16,6 +16,8 @@
 - If the key that signed a release, a confirmation or a start is revoked while it runs, the
   order now stops. Before, it went on to the end. Orders that another key signed go on.
   Revoking a customer's key still stops no order. Revoking the trust root now also refuses orders from its signers.
+- When a moved sandbox was deleted before anyone asked how its start ended, the answer now
+  says `deleted`. Before, it still said `running`.
 - A complete backup now says with `restore_bytes` how much data a restore has to load.
   `uploaded_bytes` only counts what that backup added to the storage.
 - A hosted backup now says with `generation` which generation of the sandbox made it. An

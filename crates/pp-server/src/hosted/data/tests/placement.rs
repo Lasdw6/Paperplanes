@@ -27,6 +27,7 @@ struct NodeFixture {
     power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
     restore_stopped: AtomicUsize,
     start_runs: AtomicBool,
+    lease_ended: AtomicBool,
     withdrawals: AtomicUsize,
     withdrawn: tokio::sync::Notify,
 }
@@ -87,7 +88,13 @@ async fn placement_fixture() -> (
                             node.withdrawn.notify_one();
                             NodeReply::Ok
                         }
-                        "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
+                        "hosted_lease_status" => NodeReply::LeaseStatus(
+                            if node.lease_ended.load(Ordering::SeqCst) {
+                                pp_vmm::LeaseStatus::Retired { lease: None, expired: true }
+                            } else {
+                                pp_vmm::LeaseStatus::Live
+                            },
+                        ),
                         "supersede_placement" => {
                             node.supersedes.fetch_add(1, Ordering::SeqCst);
                             let delay = node.stop_delay_ms.load(Ordering::SeqCst);
@@ -706,6 +713,74 @@ async fn placement_http_delete_cancels_a_pending_restore_and_replays_absence() {
     );
     assert_eq!(node.starts.load(Ordering::SeqCst), 1);
     assert_eq!(node.deletes.load(Ordering::SeqCst), 1);
+}
+
+/// The answer of a start can get lost, and the sandbox can end before anyone asks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_keeps_its_answer_after_the_sandbox_ended() {
+    for deleted in [false, true] {
+        let (routers, signer, node, _directory) = placement_fixture().await;
+        let app = &routers.management;
+        node.probes.store(true, Ordering::SeqCst);
+        let target = target(2);
+        let mut order = place(&target);
+        order["order"]["lease_expires_at"] = json!(from_ms(now_ms().unwrap() + 3_000).unwrap());
+        let (_, started) =
+            signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order).await;
+        assert_eq!(started["state"], "ready", "{started}");
+        assert_eq!(started["sandbox"]["state"], "running");
+
+        node.lease_ended.store(true, Ordering::SeqCst);
+        let get = || async {
+            post_json(
+                app,
+                "/hosted/v1/sandboxes/get",
+                "lifecycle",
+                json!({"target": target}),
+            )
+            .await
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (status, current) = get().await;
+                assert_eq!(status, StatusCode::OK, "{current}");
+                if current["state"] == "expired" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ended["revision"].as_u64() > started["sandbox"]["revision"].as_u64());
+
+        if deleted {
+            let (_, receipt) = delete_target(app, &target, "delete-after-the-end").await;
+            assert_eq!(receipt["state"], "absent", "{receipt}");
+            assert_eq!(get().await.0, StatusCode::NOT_FOUND);
+        }
+        for fence in [false, true] {
+            let (status, answer) = post_json(
+                app,
+                "/hosted/v1/create-status",
+                "lifecycle",
+                json!({"attempt": started["attempt"], "fence_if_missing": fence}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["state"], "ready", "{answer}");
+            assert_eq!(answer["attempt"], started["attempt"]);
+            assert_eq!(answer["sandbox"]["target"], started["sandbox"]["target"]);
+            if deleted {
+                assert_eq!(answer["sandbox"]["state"], "deleted", "{answer}");
+                assert!(answer["sandbox"]["revision"].as_u64() > ended["revision"].as_u64());
+            } else {
+                // `get` gives the current state of a copy that is still there.
+                assert_eq!(answer, started);
+            }
+        }
+        assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

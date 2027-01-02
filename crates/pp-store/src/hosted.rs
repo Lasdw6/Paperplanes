@@ -124,20 +124,35 @@ impl Store {
         let existing = attempt_row(&self.db, attempt)?;
         match existing {
             Some((operation, _, outcome)) if operation == attempt.operation_id => {
-                let outcome = serde_json::from_str(&outcome)?;
-                if let CreateOutcome::Ready { sandbox, .. } = &outcome
-                    && self.hosted_record(&sandbox.target)?.is_none()
-                {
-                    return Ok(CreateOutcome::Unknown {
-                        attempt: attempt.clone(),
-                    });
-                }
-                Ok(outcome)
+                self.replayed_outcome(attempt, serde_json::from_str(&outcome)?)
             }
             _ => Ok(CreateOutcome::Unknown {
                 attempt: attempt.clone(),
             }),
         }
+    }
+
+    /// A start that was ready stays ready. Once a newer generation took its place,
+    /// nothing is known about it any more. A moved sandbox that was deleted since is
+    /// shown as deleted, so a caller that missed the answer learns that nothing is left.
+    fn replayed_outcome(
+        &self,
+        attempt: &Attempt,
+        mut outcome: CreateOutcome,
+    ) -> Result<CreateOutcome, StoreError> {
+        if let CreateOutcome::Ready { sandbox, .. } = &mut outcome {
+            let Some(record) = self.hosted_record(&sandbox.target)? else {
+                return Ok(CreateOutcome::Unknown {
+                    attempt: attempt.clone(),
+                });
+            };
+            if sandbox.target.generation > 1
+                && record.sandbox.state == pp_api::hosted::SandboxState::Deleted
+            {
+                **sandbox = record.sandbox;
+            }
+        }
+        Ok(outcome)
     }
 
     /// Atomically reserve the attempt key against any late admission. An existing
@@ -247,14 +262,9 @@ impl Store {
             }
             let outcome = serde_json::from_str(&outcome)?;
             drop(tx);
-            if let CreateOutcome::Ready { sandbox, .. } = &outcome
-                && self.hosted_record(&sandbox.target)?.is_none()
-            {
-                return Ok(HostedAdmission::Outcome(CreateOutcome::Unknown {
-                    attempt: attempt.clone(),
-                }));
-            }
-            return Ok(HostedAdmission::Outcome(outcome));
+            return Ok(HostedAdmission::Outcome(
+                self.replayed_outcome(attempt, outcome)?,
+            ));
         }
         if let Some(placement) = &placement {
             tx.execute_batch("SAVEPOINT placement_predecessor")?;
