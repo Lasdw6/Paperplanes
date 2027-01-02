@@ -5,8 +5,8 @@
 - Moving a sandbox to another server now ends with `deadline_exceeded` if its data could
   not be loaded in the time that the order gives. Before, every repeated order started the
   same load again, and no final answer ever came.
-- A move that has no answer when the lease of its order ends now ends by itself. Before, the
-  sandbox and its room stayed taken, because nobody sends the order again after that.
+- A move without an answer now ends by itself if its order does not come again for 10
+  minutes, or when its lease ends. Before, the sandbox and its room stayed taken for good.
 - A start order now waits a moment if a backup or another load is running, at most a minute.
   Before, it gave up at once and nothing happened until the order came again. The log of the
   server now says why an order has no final answer yet.

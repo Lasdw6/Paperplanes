@@ -530,6 +530,11 @@ impl Runtime {
             };
             Ok(reason)
         };
+        let order_ends_at_ms = now.saturating_add(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        );
         let if_stopped = placement
             .map(|placement| placement.stopped(enrollment, &request))
             .transpose()?;
@@ -541,7 +546,7 @@ impl Runtime {
                     &local,
                     limits,
                     sandbox_type,
-                    placement.admission(if_stopped.as_ref()),
+                    placement.admission(if_stopped.as_ref(), order_ends_at_ms),
                     reject,
                 )
                 .map_err(super::placement::placement_conflict)?,

@@ -406,6 +406,7 @@ pub struct KeptPlacement {
     pub on_wake: Option<pp_profile::OnWake>,
 }
 
+#[derive(Debug)]
 pub enum PlacementPreparation {
     New,
     Ready(u64),
@@ -861,15 +862,15 @@ pub trait Vmm: Send + Sync {
         self.finish_placement(id, false).map(drop)
     }
 
-    /// Ends a start whose lease has expired, so that it can never run later. Says why it
-    /// had failed before, if it had.
+    /// Ends a start that nobody asks for any more, so that it can never run later. Says if
+    /// its sandbox runs after all, or why the start had failed before.
     fn settle_placement(
         &self,
         id: Uuid,
         _generation: u64,
-        _expires_at_ms: u64,
-    ) -> Result<Option<PlacementFailure>, VmmError> {
-        self.finish_placement(id, false).map(|_| None)
+    ) -> Result<PlacementPreparation, VmmError> {
+        self.finish_placement(id, false)
+            .map(|_| PlacementPreparation::Stopped)
     }
 
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {

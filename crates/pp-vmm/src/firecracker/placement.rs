@@ -176,14 +176,7 @@ impl Firecracker {
                 return Err(VmmError::NotFound(id));
             }
             Ok(saved) if saved.generation == order.generation && !saved.retryable => {
-                if saved.boot_id == order.boot_id
-                    && let Some(ready) = saved.ready_at_ms
-                    && let Ok(machine) = self.machine(id)
-                    && machine.alive().map_err(driver_error)?
-                    && self.leases.current(id).map_err(driver_error)?.is_some()
-                {
-                    let _disks = self.retained.lock().map_err(lock_error)?;
-                    self.reconcile_placement_source(id, true)?;
+                if let Some(ready) = self.placement_running(id, &saved)? {
                     return Ok(PlacementPreparation::Ready(ready));
                 }
                 // An interrupted launch never starts twice. Fence any remaining
@@ -275,21 +268,13 @@ impl Firecracker {
     }
 
     /// The node calls this while it holds the locks of the sandbox, so no start runs.
-    pub(super) fn settle_expired_launch(
+    pub(super) fn settle_launch(
         &self,
         id: Uuid,
         generation: u64,
-        expires_at_ms: u64,
-    ) -> Result<Option<PlacementFailure>, VmmError> {
+    ) -> Result<PlacementPreparation, VmmError> {
         if crate::retained_cutover_held() {
             return Err(VmmError::SleepBusy);
-        }
-        let refused = VmmError::InvalidState {
-            id,
-            operation: "settle a placement that is not over",
-        };
-        if crate::unix_millis()? < expires_at_ms {
-            return Err(refused);
         }
         let path = self.placement_path(id);
         let spent = match read_json::<Launch>(&path) {
@@ -297,16 +282,25 @@ impl Firecracker {
                 if saved.generation > generation
                     || saved.generation == generation && saved.fenced =>
             {
-                return Err(refused);
+                return Err(VmmError::InvalidState {
+                    id,
+                    operation: "settle a placement that another one follows",
+                });
             }
-            Ok(saved) if saved.generation == generation && !saved.retryable => Some(saved.failure),
+            Ok(saved) if saved.generation == generation && !saved.retryable => Some(saved),
             Ok(_) => None,
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(driver_error(error)),
         };
+        // Only its answer got lost.
+        if let Some(saved) = &spent
+            && let Some(ready) = self.placement_running(id, saved)?
+        {
+            return Ok(PlacementPreparation::Ready(ready));
+        }
+        let failure = spent.as_ref().and_then(|saved| saved.failure);
         if spent.is_none() {
-            // An order that is still on its way must not start it, also if the clock is set
-            // back.
+            // An order that is still on its way must not start it.
             write_json(
                 &path,
                 &Launch {
@@ -322,7 +316,25 @@ impl Firecracker {
             .map_err(driver_error)?;
         }
         self.complete_placement(id, false)?;
-        Ok(spent.flatten())
+        Ok(failure.map_or(PlacementPreparation::Stopped, PlacementPreparation::Failed))
+    }
+
+    /// When the launch became ready, if its sandbox still runs.
+    fn placement_running(&self, id: Uuid, saved: &Launch) -> Result<Option<u64>, VmmError> {
+        let Some(ready) = saved.ready_at_ms.filter(|_| saved.boot_id == self.boot_id) else {
+            return Ok(None);
+        };
+        let Ok(machine) = self.machine(id) else {
+            return Ok(None);
+        };
+        if !machine.alive().map_err(driver_error)?
+            || self.leases.current(id).map_err(driver_error)?.is_none()
+        {
+            return Ok(None);
+        }
+        let _disks = self.retained.lock().map_err(lock_error)?;
+        self.reconcile_placement_source(id, true)?;
+        Ok(Some(ready))
     }
 
     // The node uses this only for an explicit pre-launch refusal while its

@@ -12,8 +12,10 @@ pub struct PlacementAdmission<'a> {
     pub started_from: Origin,
     pub profile_id: &'a str,
     pub profile_revision: &'a str,
-    /// Published if the lease ends before the start has an answer, and its disk is here.
+    /// What to publish if the start never gets an answer, but its disk is here.
     pub if_stopped: Option<&'a HostedRecord>,
+    /// When the time of this order is over.
+    pub order_ends_at_ms: u64,
 }
 
 /// Replays must use the same attempt key. A successor or a durable fence always wins,
@@ -150,8 +152,9 @@ pub(super) fn save_order(
     db.execute(
         "INSERT INTO hosted_placement_orders
          (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, started_from,
-          disposition, lease_expires_at_ms, boot_id, stopped_sandbox)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed',?8,?9,?10)",
+          disposition, lease_expires_at_ms, boot_id, stopped_sandbox, start_grant,
+          order_ends_at_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed',?8,?9,?10,?11,?12)",
         params![
             runtime_account,
             target.account_id,
@@ -168,6 +171,11 @@ pub(super) fn save_order(
             stopped
                 .map(|record| serde_json::to_string(&record.sandbox))
                 .transpose()?,
+            stopped
+                .and_then(|record| record.grant.as_ref())
+                .map(serde_json::to_string)
+                .transpose()?,
+            i64::try_from(placement.order_ends_at_ms).map_err(|_| StoreError::Timestamp)?,
         ],
     )?;
     Ok(())
@@ -261,28 +269,51 @@ impl Store {
             .optional()?)
     }
 
-    /// A start without an answer whose lease is over, and what to publish if its disk is
-    /// still here.
-    pub fn expired_placement(
+    /// The same order came again, with its own time.
+    pub fn repeat_placement_order(
+        &self,
+        target: &Target,
+        ends_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.db.execute(
+            "UPDATE hosted_placement_orders SET order_ends_at_ms=?4
+             WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3",
+            params![
+                self.account_id,
+                target.sandbox_id,
+                i64::try_from(target.generation).map_err(|_| StoreError::PlacementConflict)?,
+                i64::try_from(ends_at_ms).map_err(|_| StoreError::Timestamp)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A start without an answer whose lease is over, or whose last order ended before
+    /// `ended_by_ms`. And what to publish if its disk is still here.
+    pub fn unanswered_placement(
         &self,
         id: Uuid,
         now_ms: u64,
+        ended_by_ms: u64,
     ) -> Result<Option<(Attempt, HostedRecord)>, StoreError> {
         let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        let ended_by_ms = i64::try_from(ended_by_ms).map_err(|_| StoreError::Timestamp)?;
         Ok(self
             .db
             .query_row(
                 "SELECT a.account_id,a.host_id,a.operation_id,a.attempt_key,
-                        p.stopped_sandbox,p.lease_expires_at_ms,p.boot_id
+                        p.stopped_sandbox,p.lease_expires_at_ms,p.boot_id,p.start_grant
                  FROM hosted_placement_orders p
                  JOIN hosted_attempts a ON a.account_id=p.account_id AND a.host_id=p.host_id
                     AND a.attempt_key=p.attempt_key
                  WHERE p.runtime_account_id=?1 AND p.sandbox_id=?2
                    AND json_extract(a.outcome,'$.state')='pending'
-                   AND p.stopped_sandbox IS NOT NULL AND p.lease_expires_at_ms<=?3
+                   AND p.stopped_sandbox IS NOT NULL
+                   AND (p.lease_expires_at_ms<=?3 OR p.order_ends_at_ms<=?4)
                  ORDER BY p.generation DESC LIMIT 1",
-                params![self.account_id, id, now_ms],
+                params![self.account_id, id, now_ms, ended_by_ms],
                 |row| {
+                    let grant: Option<String> = row.get(7)?;
                     Ok((
                         Attempt {
                             account_id: row.get(0)?,
@@ -292,7 +323,9 @@ impl Store {
                         },
                         HostedRecord {
                             sandbox: super::hosted::deserialize_column(row, 4)?,
-                            grant: None,
+                            grant: grant
+                                .map(|_| super::hosted::deserialize_column(row, 7))
+                                .transpose()?,
                             expires_at_ms: row.get::<_, i64>(5)? as u64,
                             boot_id: row.get(6)?,
                         },
@@ -678,13 +711,18 @@ mod tests {
                     profile_id: "agent",
                     profile_revision: "rev-1",
                     if_stopped: Some(&stopped),
+                    order_ends_at_ms: 0,
                 },
                 || Ok(None),
             );
             assert!(matches!(admitted, Ok(HostedAdmission::Launch)));
             let end = stopped.expires_at_ms;
-            assert!(store.expired_placement(id, end - 1).unwrap().is_none());
-            let (attempt, found) = store.expired_placement(id, end).unwrap().unwrap();
+            store.repeat_placement_order(&target, 5_000).unwrap();
+            let due = |now, ended_by| store.unanswered_placement(id, now, ended_by).unwrap();
+            assert!(due(end - 1, 4_999).is_none());
+            assert!(due(end - 1, 5_000).is_some());
+            let (attempt, found) = due(end, 0).unwrap();
+            assert_eq!(found.grant, stopped.grant);
             assert_eq!(attempt, placement_attempt(&target, "restore"));
             assert_eq!(found.sandbox, stopped.sandbox);
             assert_eq!(found.boot_id, stopped.boot_id);
@@ -692,7 +730,12 @@ mod tests {
             let failed =
                 store.fail_hosted(id, "placement_interrupted", "2027-01-02T00:00:00Z".into());
             assert!(failed.unwrap().is_some());
-            assert!(store.expired_placement(id, end).unwrap().is_none());
+            assert!(
+                store
+                    .unanswered_placement(id, end, u64::MAX >> 1)
+                    .unwrap()
+                    .is_none()
+            );
             let due = store.due_backup_retirements(i64::MAX as u64).unwrap();
             assert_eq!(due.len(), marks);
             for mark in due {
@@ -747,6 +790,7 @@ mod tests {
                         profile_id: "agent",
                         profile_revision: "rev-1",
                         if_stopped: None,
+                        order_ends_at_ms: 0,
                     },
                     || Ok(None),
                 )
@@ -856,6 +900,7 @@ mod tests {
             profile_id: "agent",
             profile_revision: "rev-1",
             if_stopped: None,
+            order_ends_at_ms: 0,
         };
         let admit = |store: &mut Store, fingerprint: &[u8]| {
             store.admit_hosted_placement(
@@ -966,6 +1011,7 @@ mod tests {
                     profile_id: "agent",
                     profile_revision: "rev-1",
                     if_stopped: None,
+                    order_ends_at_ms: 0,
                 },
                 || Ok(None),
             ),
@@ -1077,6 +1123,7 @@ mod tests {
                     profile_id: "agent",
                     profile_revision: "rev-1",
                     if_stopped: None,
+                    order_ends_at_ms: 0,
                 },
                 || Ok(None),
             );
@@ -1231,6 +1278,7 @@ mod tests {
                     profile_id: "agent",
                     profile_revision: "rev-1",
                     if_stopped: None,
+                    order_ends_at_ms: 0,
                 },
                 || {
                     Ok(invalid_profile

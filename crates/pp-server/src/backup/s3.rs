@@ -2471,7 +2471,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_restore_without_a_fault_was_too_slow() {
+    async fn only_a_restore_without_an_open_fault_was_too_slow() {
         let slow = async |answers, ms| {
             let file = tempfile::tempfile().unwrap();
             let window = Duration::from_millis(ms);
@@ -2495,6 +2495,11 @@ pub(super) mod tests {
                 "{ms}"
             );
         }
+        // It was away, but the time was also too short without that.
+        let file = tempfile::tempfile().unwrap();
+        let window = Duration::from_millis(19_400);
+        let (result, ..) = download_at(file, MIB / 2, vec![away, Answer::Data], window).await;
+        assert_eq!(result, Err(DownloadError::TooSlow));
         assert_eq!(
             slow(vec![Answer::WrongData], 10_000).await,
             Err(BackupError::Corrupt.into())

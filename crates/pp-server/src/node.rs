@@ -124,7 +124,6 @@ pub(crate) enum NodeRequest {
     SettlePlacement {
         id: Uuid,
         generation: u64,
-        expires_at_ms: u64,
     },
     SupersedePlacement {
         id: Uuid,
@@ -1305,13 +1304,18 @@ async fn handle_node(
                 }
                 None => NodeReply::Backup(backup::Reply::Error(BackupError::Disabled)),
             },
-            NodeRequest::SettlePlacement {
-                id,
-                generation,
-                expires_at_ms,
-            } => reply_for(
-                vmm.settle_placement(id, generation, expires_at_ms)
-                    .and_then(|failure| placement_stopped(vmm, id, failure)),
+            NodeRequest::SettlePlacement { id, generation } => reply_for(
+                vmm.settle_placement(id, generation)
+                    .and_then(|settled| match settled {
+                        pp_vmm::PlacementPreparation::Ready(ready_at_ms) => {
+                            Ok(NodeReply::HostedReady { ready_at_ms })
+                        }
+                        pp_vmm::PlacementPreparation::Failed(failure) => {
+                            placement_stopped(vmm, id, Some(failure))
+                        }
+                        pp_vmm::PlacementPreparation::Stopped
+                        | pp_vmm::PlacementPreparation::New => placement_stopped(vmm, id, None),
+                    }),
             ),
             NodeRequest::StartPlacement {
                 id,

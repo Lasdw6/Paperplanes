@@ -73,6 +73,11 @@ fn same_id_survives_retained_and_portable_placement() {
     assert!(
         matches!(vmm.prepare_placement(id, lease, true).unwrap(), PlacementPreparation::Ready(saved) if saved == ready)
     );
+    // Nobody got the answer. It goes on running.
+    assert!(
+        matches!(vmm.settle_placement(id, 2).unwrap(), PlacementPreparation::Ready(saved) if saved == ready)
+    );
+    assert_eq!(exec(&vmm, id, "cat /root/placement-file"), "original");
     assert!(vmm.check_placement_guest(id, 1).is_err());
     assert!(vmm.check_placement_guest(id, 2).is_ok());
     Arc::get_mut(&mut vmm).unwrap().limits.disk_reserve_mib = 0;
@@ -332,16 +337,15 @@ fn expired_placement_leaves_no_new_intent_after_restart() {
     }
 }
 
-/// Nobody sends the order again after its lease. Its start must not run later either.
+/// Nobody asks for it any more. So its start must not run later either.
 #[test]
 #[ignore = "requires an isolated root-owned XFS fixture"]
-fn a_start_that_was_settled_after_its_lease_never_runs() {
+fn a_start_that_was_settled_never_runs() {
     let fixture = Fixture::from_env();
     let vmm = fixture.open();
     let fresh = Uuid::new_v4();
     let kept = Uuid::new_v4();
     original(&vmm, kept);
-    let now = crate::unix_millis().unwrap();
     for (id, retained) in [(fresh, false), (kept, true)] {
         let start = order(&vmm, id, 2);
         assert!(matches!(
@@ -349,11 +353,14 @@ fn a_start_that_was_settled_after_its_lease_never_runs() {
             PlacementPreparation::New
         ));
         vmm.retry_placement(id, 2).unwrap();
-        // The lease is not over yet.
-        assert!(vmm.settle_placement(id, 2, now + 60_000).is_err());
         for _ in 0..2 {
-            assert_eq!(vmm.settle_placement(id, 2, now).unwrap(), None);
+            assert!(matches!(
+                vmm.settle_placement(id, 2).unwrap(),
+                PlacementPreparation::Stopped
+            ));
         }
+        // Never one that follows it.
+        assert!(vmm.settle_placement(id, 1).is_err());
         assert!(matches!(
             vmm.prepare_placement(id, start, retained).unwrap(),
             PlacementPreparation::Stopped

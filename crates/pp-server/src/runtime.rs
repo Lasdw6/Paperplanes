@@ -804,7 +804,7 @@ impl Runtime {
             if self.read_store()?.pending_placement(sandbox.id)?.is_some() {
                 // A repeated signed order can recover the node's result. Generic
                 // create cleanup would discard the kept placement disk.
-                return self.settle_expired_placement(sandbox.id);
+                return self.settle_unanswered_placement(sandbox.id);
             }
             self.backend.delete(sandbox.id)?;
             self.cancel_pending_after_cleanup(sandbox.id)

@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub(crate) use sleep_upload::{CopySleep, SleepCopied};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -2402,6 +2402,7 @@ impl BackupService {
         let started = Instant::now();
         let mut bytes = 0;
         let mut retries = 0_u32;
+        let mut failing = HashSet::new();
         let read = |offset: u64, len: usize, digest: String, base_ms: u64, pause: Duration| {
             let download = transfer.download_chunk(digest.clone(), len);
             async move {
@@ -2451,6 +2452,7 @@ impl BackupService {
                         let (base_ms, pause) =
                             restore_retry(base_ms, Uuid::new_v4().as_u128() as u64);
                         retries += 1;
+                        failing.insert(offset);
                         tracing::warn!(
                             snapshot = %manifest.id,
                             offset,
@@ -2463,6 +2465,7 @@ impl BackupService {
                     }
                 };
                 verify_chunk(&data, len, &digest)?;
+                failing.remove(&offset);
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|_| BackupError::Capture)?;
                 for block in data.chunks(IO_BLOCK) {
@@ -2476,10 +2479,10 @@ impl BackupService {
             file.sync_all().map_err(|_| BackupError::Capture)?;
             io.check().map_err(timed)
         })();
-        // A fault of the storage can be over when the same order comes again, so the time
-        // was not the reason. That also counts for a fault that came during the last write.
+        // A fault that is not over yet can be over when the same order comes again. So the
+        // time was not the reason. That also counts for one that came during the last write.
         let fault = match &result {
-            Err(DownloadError::TooSlow) if retries > 0 => Some(BackupError::Unavailable),
+            Err(DownloadError::TooSlow) if !failing.is_empty() => Some(BackupError::Unavailable),
             Err(DownloadError::TooSlow) => failed_read(&mut downloads),
             _ => None,
         };
@@ -2552,7 +2555,7 @@ fn failed_read(downloads: &mut JoinSet<ChunkRead>) -> Option<BackupError> {
 
 #[derive(Debug, Eq, PartialEq)]
 enum DownloadError {
-    /// The time was up, and until then the storage and the disk gave no error. A storage
+    /// The time was up, and no fault of the storage or the disk was left then. A storage
     /// that gives no answer looks the same as a slow one.
     TooSlow,
     Backup(BackupError),

@@ -37,6 +37,10 @@ impl WaitingPlacements {
     }
 }
 
+/// How long a start without an answer waits for its order to come again. The Console repeats
+/// it after the time of the order is over, and then only asks for the result.
+const REPEAT_WAIT_MS: u64 = 10 * 60 * 1000;
+
 #[derive(Serialize)]
 pub(super) struct PlacementStart {
     pub target: wire::Target,
@@ -64,7 +68,8 @@ pub(super) fn placement_conflict(error: StoreError) -> RuntimeError {
 }
 
 impl PlacementStart {
-    /// What is left of it if it does not start, but its disk is here.
+    /// What is left of it if it does not start, but its disk is here. The grant is for the
+    /// case that it did start and only the answer got lost.
     pub(super) fn stopped(
         &self,
         enrollment: &HostedEnrollment,
@@ -87,7 +92,18 @@ impl PlacementStart {
                     maximum_expires_at: from_ms(self.maximum_at_ms)?,
                 },
             },
-            grant: None,
+            grant: request
+                .binding
+                .clone()
+                .map(|binding| {
+                    Ok::<_, RuntimeError>(continuation(
+                        enrollment,
+                        self.target.clone(),
+                        binding,
+                        from_ms(self.expires_at_ms)?,
+                    ))
+                })
+                .transpose()?,
             expires_at_ms: self.expires_at_ms,
             boot_id: Some(self.boot_id),
         })
@@ -96,6 +112,7 @@ impl PlacementStart {
     pub(super) fn admission<'a>(
         &'a self,
         if_stopped: Option<&'a HostedRecord>,
+        order_ends_at_ms: u64,
     ) -> PlacementAdmission<'a> {
         PlacementAdmission {
             target: &self.target,
@@ -106,6 +123,7 @@ impl PlacementStart {
             profile_id: &self.profile_id,
             profile_revision: &self.profile_revision,
             if_stopped,
+            order_ends_at_ms,
         }
     }
 
@@ -333,6 +351,11 @@ impl Runtime {
                 attempt: request.attempt.clone(),
             }
         };
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.store()?.repeat_placement_order(
+            &placement.target,
+            now_ms()?.saturating_add(left.as_millis() as u64),
+        )?;
         const FENCED: &str = "the sandbox was given up here in the meantime";
         if self.read_store()?.placement_fenced(&placement.target)? {
             return Ok(pending(FENCED));
@@ -478,29 +501,32 @@ impl Runtime {
         }
     }
 
-    /// Nobody sends an order again after its lease, so a start without an answer would
-    /// keep its room forever. The caller holds the sandbox lock, so no order runs.
-    pub(super) fn settle_expired_placement(&self, id: Uuid) -> Result<(), RuntimeError> {
+    /// Nobody sends the order of such a start again, so it would keep its room forever. The
+    /// caller holds the sandbox lock, so no order runs.
+    pub(super) fn settle_unanswered_placement(&self, id: Uuid) -> Result<(), RuntimeError> {
         let now = now_ms()?;
         let (attempt, mut record) = {
             let store = self.read_store()?;
-            let Some(expired) = store.expired_placement(id, now)? else {
+            let ended_by = now.saturating_sub(REPEAT_WAIT_MS);
+            let Some(found) = store.unanswered_placement(id, now, ended_by)? else {
                 return Ok(());
             };
-            if store.placement_fenced(&expired.1.sandbox.target)? {
+            if store.placement_fenced(&found.1.sandbox.target)? {
                 return Ok(());
             }
-            expired
+            found
         };
         let target = record.sandbox.target.clone();
         let reply = self.backend.call(NodeRequest::SettlePlacement {
             id,
             generation: target.generation,
-            expires_at_ms: record.expires_at_ms,
         });
         // Without one of these answers the node does not know what is there. So its room
         // stays taken, and the next pass asks again.
         let (retained, reason) = match reply {
+            Ok(NodeReply::HostedReady { ready_at_ms }) => {
+                return self.publish_started_placement(&attempt, record, ready_at_ms);
+            }
             Ok(NodeReply::PlacementStopped { retained, reason }) => (
                 retained,
                 reason.unwrap_or_else(|| "placement_interrupted".into()),
@@ -523,14 +549,45 @@ impl Runtime {
             return Ok(());
         }
         if retained {
+            record.grant = None;
             record.sandbox.observed_at = from_ms(now)?;
-            record.sandbox.lease.ready_at = record.sandbox.lease.expires_at.clone();
+            record.sandbox.lease.ready_at = from_ms(now.min(record.expires_at_ms))?;
             store.publish_stopped_placement(&attempt, &record, &reason)?;
         } else {
             store.fail_hosted(id, &reason, from_ms(now)?)?;
         }
+        drop(store);
+        self.waiting_placements().0.remove(&id);
         tracing::warn!(sandbox = %id, generation = target.generation, retained, reason,
-            "ended a start that had no answer when its lease ended");
+            "ended a start because its order did not come again");
+        Ok(())
+    }
+
+    /// It did start, but nobody got the answer.
+    fn publish_started_placement(
+        &self,
+        attempt: &wire::Attempt,
+        mut record: HostedRecord,
+        ready_at_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let id = record.sandbox.target.sandbox_id;
+        let mut store = self.store()?;
+        if store.placement_fenced(&record.sandbox.target)? {
+            return Ok(());
+        }
+        // As for every start, a grant that was revoked in the meantime is left out.
+        record.grant = match record.grant.take() {
+            Some(grant) if !store.hosted_grant_revoked(&grant, None)? => Some(grant),
+            _ => None,
+        };
+        record.sandbox.state = wire::SandboxState::Running;
+        record.sandbox.observed_at = from_ms(now_ms()?)?;
+        record.sandbox.lease.ready_at = from_ms(ready_at_ms)?;
+        self.idle_sleep.track(&store, id, true);
+        store.publish_hosted(attempt, &record)?;
+        drop(store);
+        self.waiting_placements().0.remove(&id);
+        tracing::warn!(sandbox = %id, "recorded a start whose answer got lost");
         Ok(())
     }
 

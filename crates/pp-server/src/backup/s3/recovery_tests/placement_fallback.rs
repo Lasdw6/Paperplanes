@@ -22,6 +22,7 @@ struct RvVmm {
     capture_time: AtomicU64,
     captures: AtomicUsize,
     crashed: AtomicBool,
+    started: AtomicBool,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -111,6 +112,13 @@ impl Vmm for RvVmm {
     }
     fn retry_placement(&self, _: Uuid, _: u64) -> Result<(), VmmError> {
         Ok(())
+    }
+    fn settle_placement(&self, _: Uuid, _: u64) -> Result<pp_vmm::PlacementPreparation, VmmError> {
+        Ok(if self.started.load(Ordering::SeqCst) {
+            pp_vmm::PlacementPreparation::Ready(crate::runtime::now_ms().unwrap())
+        } else {
+            pp_vmm::PlacementPreparation::Stopped
+        })
     }
     fn finish_placement(&self, _: Uuid, _: bool) -> Result<u64, VmmError> {
         Ok(crate::runtime::now_ms().unwrap())
@@ -739,6 +747,88 @@ async fn a_start_without_an_answer_ends_after_its_lease() {
             record.map(|record| record.sandbox.state),
             kept.then_some(wire::SandboxState::Stopped)
         );
+        assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A lease can last a day. The Console repeats the order once and then only asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_start_ends_when_its_order_does_not_come_again() {
+    const WAIT_MS: u64 = 10 * 60 * 1000;
+    let store = create_bucket().await;
+    for started in [false, true] {
+        let id = Uuid::new_v4();
+        let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+        let h = host(&store).await;
+        let order = |ms| place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, ms);
+        let attempt = wire::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: h.enrollment.host_id.clone(),
+            operation_id: "op-2".into(),
+            attempt_key: "op-2".into(),
+        };
+        // As if the time of the last order had ended `ago`.
+        let after = async |ago: Option<u64>| {
+            let runtime = h.runtime.clone();
+            let target = target(id, 2, "replacement");
+            tokio::task::spawn_blocking(move || {
+                if let Some(ago) = ago {
+                    let end = crate::runtime::now_ms().unwrap() - ago;
+                    let store = runtime.store().unwrap();
+                    store.repeat_placement_order(&target, end).unwrap();
+                }
+                runtime.reconcile_node().unwrap();
+            })
+            .await
+            .unwrap();
+            let store = h.runtime.read_store().unwrap();
+            store.hosted_attempt(&attempt).unwrap()
+        };
+        let pending = |outcome: &wire::CreateOutcome| {
+            assert!(
+                matches!(outcome, wire::CreateOutcome::Pending { .. }),
+                "{outcome:?}"
+            );
+        };
+        let busy = h.service.transfer.try_acquire().unwrap();
+        pending(&order(2_000).await.unwrap());
+        pending(&after(None).await);
+        pending(&after(Some(WAIT_MS - 30_000)).await);
+        // The same order comes again, so the wait begins again.
+        {
+            let end = crate::runtime::now_ms().unwrap() - WAIT_MS;
+            let store = h.runtime.store().unwrap();
+            let target = target(id, 2, "replacement");
+            store.repeat_placement_order(&target, end).unwrap();
+        }
+        pending(&order(2_000).await.unwrap());
+        pending(&after(None).await);
+        drop(busy);
+
+        h.vmm.started.store(started, Ordering::SeqCst);
+        let ended = after(Some(WAIT_MS)).await;
+        let state = {
+            let store = h.runtime.read_store().unwrap();
+            let record = store.hosted_record(&target(id, 2, "replacement")).unwrap();
+            record.map(|record| record.sandbox.state)
+        };
+        if started {
+            assert!(
+                matches!(ended, wire::CreateOutcome::Ready { .. }),
+                "{ended:?}"
+            );
+            assert_eq!(state, Some(wire::SandboxState::Running));
+        } else {
+            assert!(
+                matches!(&ended, wire::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                    if reason == "placement_interrupted"),
+                "{ended:?}"
+            );
+            assert_eq!(state, None);
+            // A late repeat gets the same answer and starts nothing.
+            assert_eq!(order(30_000).await.unwrap(), ended);
+        }
         assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
     }
 }

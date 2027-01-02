@@ -2127,9 +2127,8 @@ impl Vmm for Firecracker {
         &self,
         id: Uuid,
         generation: u64,
-        expires_at_ms: u64,
-    ) -> Result<Option<crate::PlacementFailure>, VmmError> {
-        self.settle_expired_launch(id, generation, expires_at_ms)
+    ) -> Result<crate::PlacementPreparation, VmmError> {
+        self.settle_launch(id, generation)
     }
 
     fn finish_placement(&self, id: Uuid, ready: bool) -> Result<u64, VmmError> {
