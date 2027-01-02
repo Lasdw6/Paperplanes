@@ -417,8 +417,10 @@ impl Host {
         let released = until("its release", Duration::from_secs(180), || {
             let (status, answer) = self.release(target, None);
             if status != 200 {
+                // After a failed backup, that stays the answer while a new one is being made.
+                let reason = answer["reason"].as_str();
                 assert!(
-                    status == 503 || answer["reason"] == "in_progress",
+                    status == 503 || matches!(reason, Some("in_progress" | "backup_failed")),
                     "{answer}"
                 );
                 std::thread::sleep(Duration::from_secs(1));
