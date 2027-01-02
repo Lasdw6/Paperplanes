@@ -392,7 +392,7 @@ fn a_reboot_does_not_revive_what_was_already_ended() {
         setup_sleep_guest(&vmm, id);
         vmm.install_hosted_lease(id, 600, 900).unwrap();
     }
-    vmm.fence_placement_launch(fenced, 1).unwrap();
+    vmm.fence_placement_launch(fenced, 1, None).unwrap();
     shut_down(vmm, reaper, &[fenced]);
 
     let vmm = sleep_enabled_fixture(&fixture);

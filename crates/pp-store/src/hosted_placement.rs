@@ -314,6 +314,8 @@ impl Store {
         )?)
     }
 
+    /// After the node gave the copy up. Everything is saved at once, so that the same
+    /// order gets the same answer from here on, also after the copy is deleted.
     pub fn supersede_placement(
         &mut self,
         target: &Target,
@@ -325,13 +327,14 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
             "INSERT INTO hosted_placement_orders
-             (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id)
-             VALUES (?1,?2,?3,?4,?5,'superseded',?6)
-             ON CONFLICT DO UPDATE SET disposition='superseded',successor_host_id=excluded.successor_host_id
-             WHERE hosted_placement_orders.disposition='placed'
-                OR (hosted_placement_orders.disposition='superseded'
-                    AND (hosted_placement_orders.successor_host_id IS NULL
-                      OR hosted_placement_orders.successor_host_id=excluded.successor_host_id))",
+             (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id,
+              retirement_confirmed)
+             VALUES (?1,?2,?3,?4,?5,'superseded',?6,1)
+             ON CONFLICT DO UPDATE SET successor_host_id=excluded.successor_host_id,retirement_confirmed=1,
+                disposition=CASE hosted_placement_orders.disposition
+                  WHEN 'deleted' THEN 'deleted' ELSE 'superseded' END
+             WHERE hosted_placement_orders.successor_host_id IS NULL
+                OR hosted_placement_orders.successor_host_id=excluded.successor_host_id",
             params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64,
                     successor.host_id],
         )?;
@@ -356,6 +359,15 @@ impl Store {
                 ],
             )?;
         }
+        // A restore that never answered cannot run here any more, so it must not
+        // take a place on the server. Its disk stays, and counts, until the delete.
+        tx.execute(
+            "UPDATE sandboxes SET dead=1
+              WHERE account_id=?1 AND id=?2 AND ready=0 AND deleted=0
+                AND NOT EXISTS (SELECT 1 FROM hosted_placement_orders
+                  WHERE runtime_account_id=?1 AND sandbox_id=?2 AND disposition='placed')",
+            params![self.account_id, target.sandbox_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -380,36 +392,6 @@ impl Store {
             ],
             |row| row.get(0),
         )?)
-    }
-
-    pub fn confirm_placement_retirement(
-        &self,
-        target: &Target,
-        successor: &Target,
-    ) -> Result<(), StoreError> {
-        let tx = self.db.unchecked_transaction()?;
-        if tx.execute(
-            "UPDATE hosted_placement_orders SET retirement_confirmed=1
-              WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
-                AND account_id=?4 AND host_id=?5 AND successor_host_id=?6 AND disposition='superseded'",
-            params![
-                self.account_id, target.sandbox_id, target.generation as i64,
-                target.account_id, target.host_id, successor.host_id,
-            ],
-        )? != 1 {
-            return Err(StoreError::PlacementConflict);
-        }
-        // A restore that never answered cannot run here any more, so it must not
-        // take a place on the server. Its disk stays, and counts, until the delete.
-        tx.execute(
-            "UPDATE sandboxes SET dead=1
-              WHERE account_id=?1 AND id=?2 AND ready=0 AND deleted=0
-                AND NOT EXISTS (SELECT 1 FROM hosted_placement_orders
-                  WHERE runtime_account_id=?1 AND sandbox_id=?2 AND disposition='placed')",
-            params![self.account_id, target.sandbox_id],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     /// Running sandboxes that were last confirmed in another boot, or never.
@@ -686,15 +668,10 @@ mod tests {
                 ..pending.clone()
             };
             let earlier = (named != pending).then_some(&pending);
-            store
-                .supersede_placement(&named, &successor, earlier)
-                .unwrap();
-            // Until the node confirms the stop, it may still run.
             assert_eq!(usage(&store), (1, 1, 1));
-            assert!(refused(admit(&mut store, &new_target(), 2)));
             for _ in 0..2 {
                 store
-                    .confirm_placement_retirement(&named, &successor)
+                    .supersede_placement(&named, &successor, earlier)
                     .unwrap();
                 assert_eq!(usage(&store), (0, 0, 1));
             }
@@ -824,15 +801,21 @@ mod tests {
             generation: 3,
             ..target.clone()
         };
-        store
-            .supersede_placement(&target, &successor, None)
-            .unwrap();
-        store
-            .supersede_placement(&target, &successor, None)
-            .unwrap();
+        let confirmed = |store: &Store, successor| {
+            store
+                .placement_retirement_confirmed(&target, successor)
+                .unwrap()
+        };
+        assert!(!confirmed(&store, &successor));
+        for _ in 0..2 {
+            store
+                .supersede_placement(&target, &successor, None)
+                .unwrap();
+            assert!(confirmed(&store, &successor));
+        }
         let different = Target {
             host_id: "other".into(),
-            ..successor
+            ..successor.clone()
         };
         assert!(matches!(
             store.supersede_placement(&target, &different, None),
@@ -842,6 +825,12 @@ mod tests {
         drop(store);
 
         let mut store = Store::open(&path, "local").unwrap();
+        // The release keeps its answer after the delete.
+        assert!(
+            store
+                .placement_retirement_confirmed(&target, &successor)
+                .unwrap()
+        );
         assert!(matches!(
             admit(&mut store, b"restore"),
             Err(StoreError::PlacementConflict)

@@ -236,7 +236,7 @@ fn a_release_during_a_sleep_or_wake_is_refused_and_the_sandbox_runs_on() {
             });
             wait_for(|| vmm.sandbox_power(id).unwrap().power == state);
             assert!(matches!(
-                vmm.retire_placement_through(id, 2),
+                vmm.retire_placement_through(id, 2, None),
                 Err(VmmError::PlacementAwake)
             ));
             transition.join().unwrap().unwrap();
@@ -246,13 +246,13 @@ fn a_release_during_a_sleep_or_wake_is_refused_and_the_sandbox_runs_on() {
         vmm.wake(id, false).unwrap();
         assert_eq!(exec(&vmm, id, "cat /dev/shm/sleep-marker"), "present\n");
         assert!(matches!(
-            vmm.retire_placement_through(id, 2),
+            vmm.retire_placement_through(id, 2, None),
             Err(VmmError::PlacementAwake)
         ));
         sleep_when_ready(&vmm, id, background_sleep_policy());
-        assert!(vmm.retire_placement_through(id, 2).unwrap());
-        assert!(vmm.retire_placement_through(id, 2).unwrap());
-        assert!(vmm.placement_given_up(id, 2).unwrap());
+        assert!(vmm.retire_placement_through(id, 2, None).unwrap());
+        assert!(vmm.retire_placement_through(id, 2, None).unwrap());
+        assert!(vmm.placement_given_up(id, 2).unwrap().is_some());
         assert!(matches!(
             vmm.hosted_lease_status(id).unwrap(),
             LeaseStatus::Retired { .. }
@@ -281,7 +281,7 @@ fn placement_retires_a_lower_generation_after_a_diskless_failure() {
         PlacementPreparation::New
     ));
     vmm.finish_placement(id, false).unwrap();
-    assert!(!vmm.retire_placement_through(id, 2).unwrap());
+    assert!(!vmm.retire_placement_through(id, 2, None).unwrap());
     assert!(vmm.confirm_hosted_disk_missing(id).unwrap());
     assert!(
         vmm.prepare_placement(id, order(&vmm, id, 2), false)
@@ -397,7 +397,7 @@ fn a_release_and_a_wake_or_sleep_at_the_same_time_never_both_win() {
             let released = loop {
                 // Keep asking while it falls asleep, to meet the moment it is done.
                 let last = waking || used.is_finished();
-                match vmm.retire_placement_through(id, generation) {
+                match vmm.retire_placement_through(id, generation, None) {
                     Err(VmmError::PlacementAwake) if !last => thread::yield_now(),
                     released => break released,
                 }
@@ -415,7 +415,7 @@ fn a_release_and_a_wake_or_sleep_at_the_same_time_never_both_win() {
                 if waking {
                     used.unwrap();
                 }
-                assert!(!vmm.placement_given_up(id, generation).unwrap());
+                assert!(vmm.placement_given_up(id, generation).unwrap().is_none());
                 vmm.wake(id, false).unwrap();
                 assert_eq!(exec(&vmm, id, "cat /dev/shm/sleep-marker"), "present\n");
             }

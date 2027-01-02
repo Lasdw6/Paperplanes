@@ -2050,7 +2050,7 @@ impl Vmm for Firecracker {
     }
 
     fn fence_placement(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
-        self.fence_placement_launch(id, generation)
+        self.fence_placement_launch(id, generation, None)
     }
 
     fn prepare_placement(
@@ -2120,11 +2120,20 @@ impl Vmm for Firecracker {
         self.check_placement_capture_source(id, generation)
     }
 
-    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
-        self.retire_placement_at_or_below(id, generation)
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        successor: Option<&str>,
+    ) -> Result<bool, VmmError> {
+        self.retire_placement_at_or_below(id, generation, successor)
     }
 
-    fn placement_given_up(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+    fn placement_given_up(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<Option<crate::GivenUp>, VmmError> {
         self.placement_fenced_at(id, generation)
     }
 
@@ -2138,14 +2147,8 @@ impl Vmm for Firecracker {
 
     fn supersede_placement(&self, id: Uuid) -> Result<(), VmmError> {
         self.retire_retained(id)?;
-        self.verify_no_placement_jail(id)?;
-        match self.retained_status_with_untracked_jails(id, true)? {
-            LeaseStatus::Retired { .. } | LeaseStatus::Missing => self.discard_retired_memory(id),
-            _ => Err(VmmError::InvalidState {
-                id,
-                operation: "verify placement retirement",
-            }),
-        }
+        self.confirm_placement_retired(id)?;
+        self.discard_retired_memory(id)
     }
 
     fn stage_backup_disk(&self, bytes: u64) -> Result<BackupDisk, VmmError> {

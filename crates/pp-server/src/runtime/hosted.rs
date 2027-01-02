@@ -1553,8 +1553,10 @@ impl Runtime {
         // Bind the operation ID first so a conflicting retry cannot fence a
         // different target as a side effect.
         let cancel_pending = if target.generation > 1 && Instant::now() < deadline {
-            let store = self.store()?;
-            if store.pending_placement(id)?.as_ref() == Some(target) {
+            let pending = self.store()?.pending_placement(id)?.as_ref() == Some(target);
+            if pending {
+                self.settle_release(target)?;
+                let store = self.store()?;
                 let admitted = match store.hosted_receipt::<wire::DeleteOutcome>(receipt)? {
                     HostedReceipt::Complete(outcome) => return Ok(outcome),
                     HostedReceipt::Conflict => false,
@@ -1617,6 +1619,9 @@ impl Runtime {
             {
                 return Ok(reject("not_found"));
             }
+            drop(store);
+            self.settle_release(target)?;
+            store = self.store()?;
             if needs_receipt && !store.begin_hosted_delete(receipt)? {
                 return Ok(reject("operation_conflict"));
             }
@@ -1640,6 +1645,7 @@ impl Runtime {
         }
         drop(store);
         self.resolve_hosted_lease(id)?;
+        self.settle_release(target)?;
         let store = self.store()?;
         let record = store
             .hosted_record(target)?

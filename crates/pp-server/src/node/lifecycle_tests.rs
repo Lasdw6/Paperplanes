@@ -214,6 +214,7 @@ struct TestVmm {
     image_unchecked: Arc<AtomicBool>,
     image_damaged: Arc<AtomicBool>,
     placement_steps: Option<Arc<Mutex<Vec<&'static str>>>>,
+    given_up: Option<pp_vmm::GivenUp>,
     template: Mutex<Option<Uuid>>,
     warm_pools: Arc<Mutex<BTreeMap<String, RecoveryCheck<WarmPoolStatus>>>>,
     reattached_paused: Arc<Mutex<Vec<Uuid>>>,
@@ -243,6 +244,7 @@ impl TestVmm {
             image_unchecked: Arc::default(),
             image_damaged: Arc::default(),
             placement_steps: None,
+            given_up: None,
             fail_delete: None,
             unused_pool_vm: None,
             delete_gate: None,
@@ -292,7 +294,16 @@ impl Vmm for TestVmm {
         }
     }
 
-    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+    fn placement_given_up(&self, _: Uuid, _: u64) -> Result<Option<pp_vmm::GivenUp>, VmmError> {
+        Ok(self.given_up.clone())
+    }
+
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        _: Option<&str>,
+    ) -> Result<bool, VmmError> {
         if self.placement_steps.is_some() {
             return self.placement_step("retire").map(|()| true);
         }
@@ -5723,22 +5734,34 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
 
 #[tokio::test]
 async fn a_release_is_refused_while_a_wake_or_a_command_holds_the_sandbox() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut vmm = TestVmm::new(artifacts.path().to_owned());
+    let id = Uuid::new_v4();
+    let lock_for_release = |vmm: &TestVmm, lock| super::lock_for_release(vmm, id, 1, lock);
     let lock = Arc::new(tokio::sync::RwLock::new(()));
     let wake = Arc::clone(&lock).try_read_owned().unwrap();
     assert!(matches!(
-        lock_for_release(Arc::clone(&lock)),
+        lock_for_release(&vmm, Arc::clone(&lock)),
         Err(VmmError::PlacementAwake)
     ));
+    // An earlier release went through, but its answer got lost. The late wake or command
+    // does not mean that the sandbox runs.
+    vmm.given_up = Some(pp_vmm::GivenUp::default());
+    assert!(matches!(
+        lock_for_release(&vmm, Arc::clone(&lock)),
+        Err(VmmError::SleepBusy)
+    ));
+    vmm.given_up = None;
     drop(wake);
     // A release that goes on after its caller stopped waiting has no known result yet.
-    let release = lock_for_release(Arc::clone(&lock)).unwrap();
+    let release = lock_for_release(&vmm, Arc::clone(&lock)).unwrap();
     assert!(matches!(
-        lock_for_release(Arc::clone(&lock)),
+        lock_for_release(&vmm, Arc::clone(&lock)),
         Err(VmmError::SleepBusy)
     ));
     assert!(Arc::clone(&lock).try_read_owned().is_err());
     drop(release);
-    lock_for_release(lock).unwrap();
+    lock_for_release(&vmm, lock).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5755,6 +5778,7 @@ async fn a_release_that_arrives_after_its_deadline_does_nothing() {
                 id: Uuid::new_v4(),
                 generation: 1,
                 deadline_us,
+                successor: None,
             })
         };
         let now = pp_vmm::create_clock_us();
