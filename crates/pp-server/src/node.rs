@@ -1273,7 +1273,8 @@ async fn handle_node(
                         },
                         Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
                         Err(
-                            backup::RestoreError::NewerPlacementSnapshot(_)
+                            backup::RestoreError::TooSlow
+                            | backup::RestoreError::NewerPlacementSnapshot(_)
                             | backup::RestoreError::UnreadablePlacementSnapshot(_),
                         ) => {
                             unreachable!("restore-as-copy has no placement source check")
@@ -1833,7 +1834,7 @@ fn start_placement(
         use backup::RestoreError;
         use pp_vmm::PlacementFailure;
         let failure = match launch {
-            Ok(()) => PlacementFailure::DeadlineExceeded,
+            Ok(()) | Err(RestoreError::TooSlow) => PlacementFailure::DeadlineExceeded,
             Err(RestoreError::NotStarted) => PlacementFailure::Backup(BackupError::Busy),
             Err(RestoreError::Backup(error)) => PlacementFailure::Backup(error),
             Err(RestoreError::DiskSizeMismatch) => PlacementFailure::DiskSizeMismatch,

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Moving a sandbox to another server now ends with `deadline_exceeded` if its data could
+  not be loaded in the time that the order gives. Before, every repeated order started the
+  same load again, and no final answer ever came.
+
 ## v0.1.0-alpha.31
 
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping

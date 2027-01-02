@@ -2144,6 +2144,9 @@ impl BackupService {
             )) => {
                 self.record(Err(*error), RecoveryErrorClass::Backup);
             }
+            Err(RestoreError::TooSlow) => {
+                self.record(Err(BackupError::Unavailable), RecoveryErrorClass::Backup);
+            }
             _ => {}
         }
         result
@@ -2170,6 +2173,14 @@ impl BackupService {
                 error => error.into(),
             })?;
         let source = hosted.map(|host| host.sandbox_id);
+        let late = |error| match error {
+            BackupError::Unavailable | BackupError::Capture
+                if placement.is_some() && check.check().is_err() && !check.is_cancelled() =>
+            {
+                RestoreError::TooSlow
+            }
+            error => error.into(),
+        };
         let staged = (|| -> Result<_, RestoreError> {
             let manifest = match placement {
                 Some(order) => {
@@ -2244,7 +2255,8 @@ impl BackupService {
             let config = crate::node::machine_config(vmm, &profile)?;
             check.check().map_err(|_| BackupError::Unavailable)?;
             let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
-            self.download(&guard, disk.file.as_file_mut(), &manifest, check)?;
+            self.download(&guard, disk.file.as_file_mut(), &manifest, check)
+                .map_err(late)?;
             if let Some(source) = source {
                 handle.block_on(guard.pin_source(
                     &Placement {
@@ -2263,7 +2275,7 @@ impl BackupService {
         let release = handle.block_on(guard.release());
         let (config, disk, layout) = staged?;
         release?;
-        check.check().map_err(|_| BackupError::Unavailable)?;
+        check.check().map_err(|_| late(BackupError::Unavailable))?;
         match placement {
             Some(order) => vmm.boot_placement_disk(id, &config, disk, &layout, order.lease, check),
             None => vmm.create_from_disk(id, &config, disk, &layout, check),
@@ -2413,6 +2425,9 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
 pub(crate) enum RestoreError {
     /// Another transfer has the slot. No download, disk or reservation exists yet.
     NotStarted,
+    /// The download used up the time of a placement order. The same order would start it
+    /// again and run out of time again. The unfinished disk is gone.
+    TooSlow,
     DiskSizeMismatch,
     NewerPlacementSnapshot(Uuid),
     UnreadablePlacementSnapshot(Uuid),

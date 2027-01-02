@@ -432,6 +432,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Rules {
     head_delay_ms: AtomicU64,
     get_delay_ms: AtomicU64,
+    chunk_delay_ms: AtomicU64,
     deny_list: AtomicBool,
     manifest_put: AtomicUsize,
     missing_manifest: std::sync::Mutex<Option<Uuid>>,
@@ -488,6 +489,9 @@ async fn proxy(rules: Arc<Rules>) -> String {
                                 let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap().to_owned();
                                 let list = line.contains("list-type=2") && line.contains("manifests");
                                 let head = line.starts_with("HEAD ") && line.contains("manifests");
+                                if line.contains("/chunks/") {
+                                    tokio::time::sleep(Duration::from_millis(rules.chunk_delay_ms.load(Ordering::SeqCst))).await;
+                                }
                                 if head {
                                     rules.heads.fetch_add(1, Ordering::SeqCst);
                             let active = rules.concurrent_heads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -536,6 +540,47 @@ async fn via(store: &S3, account: &str, endpoint: Option<String>) -> S3 {
         config.endpoint = endpoint;
     }
     S3::new(config).await
+}
+
+/// The next order would load everything again and run out of time again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_download_that_needs_more_time_than_the_order_has_fails_for_good() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let slow = via(&store, ACCOUNT, Some(proxy(rules.clone()).await)).await;
+    let h = host(&slow).await;
+    let order = |generation, ms| {
+        place_with_budget(&h, id, generation, "snapshot-host", (&saved, 1), None, ms)
+    };
+
+    // Another load runs. Nothing was tried, so the same order can come again.
+    let busy = h.service.transfer.try_acquire().unwrap();
+    let waits = order(2, 3_000).await.unwrap();
+    assert!(
+        matches!(waits, wire::CreateOutcome::Pending { .. }),
+        "{waits:?}"
+    );
+    drop(busy);
+
+    rules.chunk_delay_ms.store(60_000, Ordering::SeqCst);
+    let late = order(2, 3_000).await.unwrap();
+    assert!(
+        matches!(&late, wire::CreateOutcome::Failed { reason, .. } if reason == "deadline_exceeded"),
+        "{late:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+
+    // The answer stays, also now that the storage is fast.
+    rules.chunk_delay_ms.store(0, Ordering::SeqCst);
+    let again = order(2, 30_000).await.unwrap();
+    assert!(
+        matches!(&again, wire::CreateOutcome::Failed { reason, .. } if reason == "deadline_exceeded"),
+        "{again:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
