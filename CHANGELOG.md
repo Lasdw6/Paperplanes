@@ -56,6 +56,11 @@
 - `sleepers_not_copied` no longer counts a sandbox with a finished copy that only waits to
   leave the server. It still counts one whose copy is missing a part or is damaged. If the
   last sleep or wake of a sandbox failed, the log says so.
+- If the kernel or image file behind a warm template changes, or is only moved away and
+  back, the server now builds the template again in the background. New sandboxes start
+  without it until then, and `warm_pools` says `preparing`. Before, the next create had to
+  build it in its own time. If that took too long, every later create of this profile
+  could fail until the node restarted.
 
 ## v0.1.0-alpha.31
 
