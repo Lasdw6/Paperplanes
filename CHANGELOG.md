@@ -9,6 +9,11 @@
   If room comes too late anyway, the answer is 503 `lifecycle_busy` with `Retry-After`,
   and the same request can be sent again.
 
+- When the setup of an AWS server fails, its log now says why. The last line names the
+  step and the script line, and above it are the free disk space and memory and the state
+  of the services. Checks that stopped the setup without a word now have a message. The
+  report never has text from the service logs, as that could hold a secret.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database
