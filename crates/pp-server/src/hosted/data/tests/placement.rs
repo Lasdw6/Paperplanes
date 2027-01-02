@@ -30,6 +30,8 @@ struct NodeFixture {
     lease_ended: AtomicBool,
     withdrawals: AtomicUsize,
     withdrawn: tokio::sync::Notify,
+    creates: AtomicUsize,
+    created: tokio::sync::Notify,
 }
 
 async fn placement_fixture() -> (
@@ -82,6 +84,11 @@ async fn placement_fixture() -> (
                                     _ => NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() },
                                 }
                             }
+                        }
+                        "hosted_create" => {
+                            node.creates.fetch_add(1, Ordering::SeqCst);
+                            node.created.notified().await;
+                            NodeReply::HostedReady { ready_at_ms: now_ms().unwrap() }
                         }
                         "withdraw_start" => {
                             node.withdrawals.fetch_add(1, Ordering::SeqCst);
@@ -1300,6 +1307,56 @@ fn signed_by(kid: &str, kind: &str) -> Value {
     let mut header = header(kind);
     header["kid"] = json!(kid);
     header
+}
+
+/// Pilot sends a revocation while a create still runs, so the create has to look again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_ends_if_its_access_is_revoked_before_the_sandbox_is_ready() {
+    let (routers, _signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    let device = |index: u8| URL_SAFE_NO_PAD.encode([index; 32]);
+    for (index, (kind, subject, ends)) in [
+        ("account_key", "another-customer".into(), false),
+        ("binding", device(9), false),
+        ("grant", "grant-2".into(), true),
+        ("binding", device(3), true),
+        ("account_key", "customer".into(), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (name, deletes) = (
+            format!("create-{index}"),
+            node.deletes.load(Ordering::SeqCst),
+        );
+        let body = json!({
+            "attempt":{"account_id":"fixture","host_id":"destination","attempt_key":name,
+                "operation_id":name},
+            "profile_id":"agent","profile_revision":"rev-1","metadata":{},
+            "budget":{"deadline_ms":now_ms().unwrap() + 30_000,"remaining_ms":30_000},
+            "binding":{"grant_id":format!("grant-{index}"),"originating_key_id":"customer",
+                "client_key_thumbprint":device(index as u8),
+                "operations":["exec"]},
+        });
+        let create = post_json(app, "/hosted/v1/sandboxes", "lifecycle", body);
+        let revocation = async {
+            until(&node.creates, index + 1).await;
+            let sequence = index as u64 + 1;
+            assert_eq!(revoke(app, sequence, kind, &subject).await, StatusCode::OK);
+            node.created.notify_one();
+        };
+        let ((status, created), ()) = tokio::join!(create, revocation);
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let ended = node.deletes.load(Ordering::SeqCst) - deletes;
+        if ends {
+            assert_eq!(created["reason"], "policy_denied", "{kind}: {created}");
+            assert_eq!(created["state"], "failed");
+            assert_eq!(ended, 1);
+        } else {
+            assert_eq!(created["state"], "ready", "{kind}: {created}");
+            assert_eq!(ended, 0);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
