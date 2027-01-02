@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A sandbox from the warm template that left the server for the backup storage still kept a
+  link to the memory of its template. After the template was made anew, the old memory
+  stayed on the disk until the sandbox was deleted. The link is removed now.
+
+- `sleepers_not_copied` no longer counts a sandbox with a finished copy that only waits to
+  leave the server. If the last sleep or wake of a sandbox failed, the log says so.
+
 ## v0.1.0-alpha.31
 
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping

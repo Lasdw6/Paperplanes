@@ -8,6 +8,7 @@ use super::{
     image::{current_sleep, lifecycle, note_claim},
     *,
 };
+use crate::firecracker::{MEMORY, VM_STATE};
 use crate::{ArrivingFiles, AwayStage, DiskLayout, SleepAway, SleepReturn};
 
 const ARRIVING_DISK: &str = "arriving-disk";
@@ -58,7 +59,9 @@ pub(in crate::firecracker) fn disk_removed(directory: &Path) -> bool {
 fn remove_files(vm: &Machine) -> io::Result<()> {
     let drive =
         crate::firecracker::rootfs::writable_drive(vm.record.config.image.rootfs_sha256.is_some());
-    for name in [drive, SLEEP_MEMORY, SLEEP_VMSTATE] {
+    // Only its first start read the last two. They would keep the memory of an old template
+    // on the disk.
+    for name in [drive, SLEEP_MEMORY, SLEEP_VMSTATE, MEMORY, VM_STATE] {
         unlink(&vm.root().join(name))?;
     }
     File::open(vm.root())?.sync_all()

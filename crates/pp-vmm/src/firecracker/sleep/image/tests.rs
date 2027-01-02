@@ -214,6 +214,10 @@ fn only_a_sleep_that_this_node_could_wake_is_opened() {
     assert!(sleeper.node.open_sleep(id, PARKED + 1).is_err());
 
     let saved = sleeper.journal.clone();
+    sleeper.journal.phase = Phase::Failed;
+    sleeper.save();
+    let error = sleeper.open().err().unwrap().to_string();
+    assert!(error.contains("sleep or wake failed"), "{error}");
     let changes: [fn(&mut Journal); 6] = [
         |journal| journal.phase = Phase::Failed,
         |journal| journal.phase = Phase::Loading,

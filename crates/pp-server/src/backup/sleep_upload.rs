@@ -38,6 +38,9 @@ pub(crate) enum SleepCopied {
     Done,
     /// The copy is being made or checked. Ask again later.
     Started,
+    /// S3 has a complete copy, and the sandbox is about to leave this server. Ask again
+    /// later.
+    Leaving,
     /// The sandbox does not sleep this sleep now, or this server could not wake it. Says
     /// why, for the log.
     NotNow(String),
@@ -170,7 +173,7 @@ impl BackupService {
                 }
             }
         });
-        SleepCopied::Started
+        SleepCopied::Leaving
     }
 
     fn upload_sleep(

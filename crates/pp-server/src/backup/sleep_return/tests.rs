@@ -562,7 +562,7 @@ async fn a_wake_does_not_wait_for_the_proof() {
     let store = server.service.store().unwrap();
     let cleanup = store.acquire(true, None).await.unwrap();
     let started = server.ask_for_copy().await;
-    assert!(matches!(started, Reply::SleepCopy(SleepCopied::Started)));
+    assert!(matches!(started, Reply::SleepCopy(SleepCopied::Leaving)));
     assert_eq!(server.vmm.sleep.stage(), None);
     let (service, vmm) = (Arc::clone(&server.service), Arc::clone(&server.vmm));
     let id = server.source.id;

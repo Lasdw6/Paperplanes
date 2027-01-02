@@ -452,7 +452,11 @@ impl Host {
                     Ok(file) if file.is_dir() => folders.push(entry.path()),
                     // The program of its VM stays.
                     Ok(_) if entry.file_name() == "firecracker" => {}
-                    Ok(file) if file.blocks() * 512 >= MIB && file.nlink() == 1 => {
+                    // The other links are the image, which stays, and the template's memory.
+                    Ok(file)
+                        if file.blocks() * 512 >= MIB
+                            && (file.nlink() == 1 || entry.file_name() == "memory") =>
+                    {
                         found.push(entry.path());
                     }
                     _ => {}

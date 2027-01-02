@@ -442,6 +442,23 @@ fn warned(look: impl FnOnce()) -> Vec<String> {
     std::mem::take(&mut *warnings.0.lock().unwrap())
 }
 
+/// A cleanup can hold up the release for long, but nothing would be lost with this server.
+#[test]
+fn a_finished_copy_is_no_trouble_while_its_sandbox_waits_to_leave() {
+    let id = Uuid::from_u128(7);
+    let start = Instant::now();
+    let mut sleeper = Sleeper::new(start);
+    sleeper.sleeps_since(1);
+    sleeper.answered(id, SleepCopied::NotNow("busy".into()), start);
+    let warnings = warned(|| {
+        for minutes in 0..40 {
+            sleeper.answered(id, SleepCopied::Leaving, start + minutes * MINUTE);
+        }
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(sleeper.trouble.is_none() && sleeper.tries > 1);
+}
+
 #[test]
 fn the_log_says_once_why_a_sleeping_sandbox_is_not_copied() {
     let id = Uuid::from_u128(7);

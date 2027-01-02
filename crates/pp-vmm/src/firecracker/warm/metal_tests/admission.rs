@@ -511,7 +511,8 @@ fn a_refill_without_room_leaves_no_line_in_the_log() {
     }
 
     let fixture = Fixture::from_env();
-    let vmm = fixture.open_with_density(3);
+    let mut vmm = fixture.open_with_density(8);
+    Arc::get_mut(&mut vmm).unwrap().logical_cpus = 2;
     let (mut profile, _) = profile_and_config(&vmm);
     profile.admission.max_per_node = 8_u32.try_into().unwrap();
     let pool = pool_for(&vmm, &profile, 8);

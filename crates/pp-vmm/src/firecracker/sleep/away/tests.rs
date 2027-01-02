@@ -111,6 +111,28 @@ fn removed(format: u32) -> Sleeper {
     sleeper
 }
 
+#[test]
+fn a_sandbox_that_left_keeps_no_memory_of_its_template() {
+    use std::os::unix::fs::MetadataExt;
+    let sleeper = sent_away(SLEEP_CHECKPOINT_FORMAT);
+    let template = tempfile::tempdir_in(&sleeper.vm.directory).unwrap();
+    let names = [MEMORY, VM_STATE];
+    for name in names {
+        let original = template.path().join(name);
+        fs::write(&original, b"template").unwrap();
+        fs::hard_link(original, sleeper.vm.root().join(name)).unwrap();
+    }
+    let copy = journal(&sleeper).away.unwrap().copy;
+    sleeper.node.remove_left(sleeper.id, copy).unwrap();
+    assert_removed(&sleeper);
+    for name in names {
+        assert!(!sleeper.vm.root().join(name).exists());
+        // Other sandboxes still start from it.
+        let original = template.path().join(name);
+        assert_eq!(fs::metadata(original).unwrap().nlink(), 1);
+    }
+}
+
 fn assert_removed(sleeper: &Sleeper) {
     assert_eq!(journal(sleeper).away.unwrap().stage, AwayStage::Removed);
     assert_eq!(local_files(sleeper), 0);
@@ -567,8 +589,10 @@ fn a_restarted_server_counts_no_room_for_files_that_are_gone() {
         } else {
             sent_away(SLEEP_CHECKPOINT_FORMAT)
         };
-        let id = sleeper.id;
-        let directory = sleeper.node.instances().join(id.to_string());
+        let directory = sleeper
+            .node
+            .instances()
+            .join(sleeper.vm.record.id.to_string());
         fs::create_dir_all(&directory).unwrap();
         let sleepers = vec![(sleeper.vm.record.clone(), journal(&sleeper))];
         sleeper.node.load_sleepers(sleepers).unwrap();
