@@ -62,21 +62,21 @@ A node interruption can leave the attempt pending and the disk retained. An exac
 
 `supersede` uses `order: {"successor": …}` with the full successor target. It gives up a sandbox that is asleep, stopped or not on this server. A sandbox that is awake, waking up or falling asleep runs on, and the endpoint returns 409 with code `sandbox_awake`. That refusal is final for this request: nothing was stopped, fenced or recorded, and the sandbox still belongs to this server. The same order can be sent again once the sandbox sleeps. The node decides this under the lock that every wake needs, so a wake and a release never both succeed. A wake after an accepted release is refused.
 
-Before the release, the runtime checks that the newest backup has the last state of the disk. If it does not, the runtime makes that backup now and waits up to five seconds for it. This also works for a sleeping sandbox that is only in the backup storage, and for a stopped one whose disk is still there. If the backup is not complete by then, the endpoint returns 409 with code `sandbox_not_backed_up`, a `reason`, and `captured_at` if there is a backup. That is the time of the disk state it holds. Nothing was stopped, fenced or recorded, and the sandbox still belongs to this server.
+Before the release, the runtime checks that the newest backup has the last state of the disk. If it does not, the runtime makes that backup now and waits up to five seconds for it. This also works for a sleeping sandbox that is only in the backup storage, for a stopped one whose disk is still there, and on a server that waits for a confirmation after a reboot. The sandbox does not start for it. If the backup is not complete by then, the endpoint returns 409 with code `sandbox_not_backed_up`, a `reason`, and `captured_at` if there is a backup. That is the time of the disk state it holds. Nothing was stopped, fenced or recorded, and the sandbox still belongs to this server.
 
 | `reason` | Meaning | What to do |
 | --- | --- | --- |
 | `in_progress` | The backup is being made now, or waits for another one | Send the order again after a few seconds |
 | `crashed` | The sandbox stopped by itself, and its last disk is gone | Ask the owner |
 | `backup_failed` | The backup failed | Try again, or ask the owner |
-| `not_backed_up` | This server has no backup storage, or it restarted and waits for a confirmation | Confirm the placement first, or ask the owner |
+| `not_backed_up` | This server has no backup storage | Ask the owner |
 | `unknown` | There is a disk, but the server does not know whose | Ask the owner |
 
 The refusal also has a `disk_state`, a UUID that names the disk as it is now. It changes whenever the sandbox could have written again: with every sleep, and once more when it stops. It stays the same while nothing can write, also across a restart of the server. Treat it as opaque.
 
 If the owner goes on without these changes, sign that value into the order: `"accept_disk_gap": "…"`. The runtime compares it under the same lock as the release. If the disk is still in that state, the sandbox is released without them. Otherwise the order counts as one without an approval: the runtime tries the backup, and a new refusal has the new `disk_state`. So ask the owner again. An approval skips only this refusal. A sandbox that is awake is still refused.
 
-Only a refusal with the reason `unknown` can come without a `disk_state`. Then the runtime cannot tell if the disk may still change, and nobody can accept the gap. Send the order again later.
+Only a refusal with the reason `unknown` can come without a `disk_state`. Then the runtime cannot tell if the disk may still change, and nobody can accept the gap. Usually this ends by itself within seconds, when the server has cleaned up after the VM. It lasts if the server found a damaged record at its start and set the files aside. Such a sandbox needs an operator, and the runtime would not release it with an approval either.
 
 To clean up an old copy that already runs elsewhere, send the order first without an approval. If it is refused, sign the `disk_state` of that refusal.
 

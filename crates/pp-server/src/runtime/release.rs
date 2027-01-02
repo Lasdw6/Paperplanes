@@ -2,6 +2,7 @@
 //! its disk. Otherwise it would come back older there, and nobody would know.
 use super::*;
 use crate::backup::Reply;
+use backup::Purpose;
 use hosted::from_ms;
 use pp_api::{
     BackupError, BackupStatus, StateSnapshot, hosted as wire,
@@ -216,7 +217,13 @@ impl Runtime {
         let id = target.sandbox_id;
         let attempt = if capture {
             let sandbox = self.stored_sandbox(id)?;
-            match self.capture_parked(sandbox, Some(target.account_id.clone()), epoch, true) {
+            match self.capture_parked(
+                sandbox,
+                Some(target.account_id.clone()),
+                epoch,
+                true,
+                Purpose::Release,
+            ) {
                 Ok(snapshot) => snapshot.id,
                 Err(error) => return capture_gap(id, error).map(Err),
             }
@@ -279,7 +286,14 @@ impl Runtime {
         } else if capture {
             let account = target.account_id.clone();
             return match self.track_hosted_capture(id, true, || {
-                self.submit_capture(sandbox, Some(account), true, true, Some(deadline))
+                self.submit_capture_request(
+                    sandbox,
+                    Some(account),
+                    true,
+                    true,
+                    Some(deadline),
+                    Purpose::Release,
+                )
             }) {
                 Ok(snapshot) => Ok(self
                     .wait_for_backup(target, snapshot.id, until, deadline)
@@ -384,10 +398,8 @@ fn capture_gap(id: Uuid, error: RuntimeError) -> Result<DiskGap, RuntimeError> {
         | RuntimeError::Driver(VmmError::SleepBusy | VmmError::CaptureUnconfirmed) => {
             DiskGap::InProgress
         }
-        // A server without a storage, or one that restarted and may not write backups of
-        // this sandbox before it is confirmed.
-        RuntimeError::Backup(BackupError::Disabled)
-        | RuntimeError::Driver(VmmError::BootConfirmationRequired) => DiskGap::NotBackedUp,
+        // A server without a storage.
+        RuntimeError::Backup(BackupError::Disabled) => DiskGap::NotBackedUp,
         RuntimeError::Backup(_) | RuntimeError::Driver(_) => {
             tracing::warn!(sandbox = %id, %error, "could not back up a sandbox before its release");
             DiskGap::BackupFailed

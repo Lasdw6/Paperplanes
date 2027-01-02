@@ -76,6 +76,15 @@ impl StopRetry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Purpose {
+    Regular,
+    /// The last one before a delete.
+    Final,
+    /// The last one before the sandbox goes to another server.
+    Release,
+}
+
 impl Runtime {
     pub(super) fn update_backup_policy(&self, policy: Option<Policy>) {
         let mut schedule = self
@@ -290,7 +299,7 @@ impl Runtime {
         }
         let reuse_unchanged = trigger != Trigger::Request;
         if let Some(epoch) = self.parked_backup_epoch(id)? {
-            return self.capture_parked(sandbox, account, epoch, reuse_unchanged);
+            return self.capture_parked(sandbox, account, epoch, reuse_unchanged, Purpose::Regular);
         }
         if trigger == Trigger::Parked {
             // It woke since it was selected, so nothing is due.
@@ -365,7 +374,7 @@ impl Runtime {
         if account.is_some() == hosted
             && let Some(epoch) = self.parked_backup_epoch(id)?
         {
-            self.capture_parked(sandbox, account, epoch, true)?;
+            self.capture_parked(sandbox, account, epoch, true, Purpose::Regular)?;
         }
         Ok(())
     }
@@ -376,10 +385,11 @@ impl Runtime {
         account: Option<String>,
         epoch: u64,
         reuse_unchanged: bool,
+        purpose: Purpose,
     ) -> Result<StateSnapshot, RuntimeError> {
         let id = sandbox.id;
         self.track_hosted_capture(id, account.is_some(), || {
-            self.capture_parked_once(sandbox, account, epoch, reuse_unchanged)
+            self.capture_parked_once(sandbox, account, epoch, reuse_unchanged, purpose)
         })
     }
 
@@ -389,6 +399,7 @@ impl Runtime {
         account: Option<String>,
         epoch: u64,
         reuse_unchanged: bool,
+        purpose: Purpose,
     ) -> Result<StateSnapshot, RuntimeError> {
         let id = sandbox.id;
         // An explicit request always gets a new backup. Otherwise one backup
@@ -427,7 +438,8 @@ impl Runtime {
         }
         // Only hosted lookups follow a finished check to the backup it confirmed.
         let reuse_unchanged = reuse_unchanged && account.is_some();
-        let snapshot = self.submit_capture(sandbox, account, true, reuse_unchanged, None)?;
+        let snapshot =
+            self.submit_capture_request(sandbox, account, true, reuse_unchanged, None, purpose)?;
         self.store()?.record_parked_backup(id, epoch, snapshot.id)?;
         Ok(snapshot)
     }
@@ -498,7 +510,7 @@ impl Runtime {
                 true,
                 true,
                 None,
-                true,
+                Purpose::Final,
             ) {
                 Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -530,23 +542,26 @@ impl Runtime {
             report_busy,
             reuse_unchanged,
             deadline,
-            false,
+            Purpose::Regular,
         )
     }
 
-    fn submit_capture_request(
+    pub(super) fn submit_capture_request(
         &self,
         sandbox: Sandbox,
         account: Option<String>,
         report_busy: bool,
         reuse_unchanged: bool,
         deadline: Option<Instant>,
-        distinguish_capture_busy: bool,
+        purpose: Purpose,
     ) -> Result<StateSnapshot, RuntimeError> {
+        // Only a delete asks for this distinction.
+        let distinguish_capture_busy = purpose == Purpose::Final;
         let guest = self.backup_guest(&sandbox)?;
         let (placement, sandbox_type) = match &account {
             Some(account) => {
-                let (placement, sandbox_type) = self.capture_placement(sandbox.id, account)?;
+                let (placement, sandbox_type) =
+                    self.capture_placement(sandbox.id, account, purpose)?;
                 (Some(placement), sandbox_type)
             }
             None => (None, None),
@@ -564,7 +579,6 @@ impl Runtime {
                 placement,
                 reuse_unchanged,
                 remember,
-                // Only a delete asks for this distinction.
                 last: distinguish_capture_busy,
             },
             deadline,
@@ -590,6 +604,7 @@ impl Runtime {
         &self,
         id: Uuid,
         account: &str,
+        purpose: Purpose,
     ) -> Result<(CapturePlacement, Option<crate::backup::SnapshotType>), RuntimeError> {
         let store = self.read_store()?;
         let target = store
@@ -604,7 +619,8 @@ impl Runtime {
         if store.placement_superseded(&target)? {
             return Err(RuntimeError::Conflict("placement is superseded"));
         }
-        if !super::placement::placement_confirmed(&store, &record)? {
+        // A release is signed for this boot, and only the disk is read for it.
+        if purpose != Purpose::Release && !super::placement::placement_confirmed(&store, &record)? {
             return Err(VmmError::BootConfirmationRequired.into());
         }
         let sandbox_type = store

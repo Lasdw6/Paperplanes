@@ -303,3 +303,67 @@ async fn a_copy_that_never_started_loses_nothing() {
     assert!(matches!(refused, wire::CreateOutcome::Failed { .. }));
     assert_eq!(receipt(release(&h, id, None).await), (newer.id, covered()));
 }
+
+/// The sandbox may run elsewhere by now, so this copy must not start. Its disk can still be
+/// read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_release_after_a_reboot_backs_up_without_a_confirmation() {
+    for crashed in [false, true] {
+        let (_, h, id, initial) = sleeper(None).await;
+        let (earlier, held) = (Uuid::new_v4(), target(id, 2, "replacement"));
+        {
+            let store = h.runtime.store().unwrap();
+            store
+                .require_boot_confirmation(ACCOUNT, "replacement")
+                .unwrap();
+            assert!(store.confirm_placement(&held, earlier).unwrap());
+        }
+        if crashed {
+            crash(&h);
+        } else {
+            let runtime = h.runtime.clone();
+            let other = move || runtime.capture_scoped(id, Some(ACCOUNT.into()));
+            assert!(matches!(
+                tokio::task::spawn_blocking(other).await.unwrap(),
+                Err(RuntimeError::Driver(VmmError::BootConfirmationRequired))
+            ));
+        }
+        let (saved, disk) = receipt(release(&h, id, None).await);
+        assert_ne!(saved, initial.id);
+        assert_eq!(disk, covered());
+        let store = h.runtime.read_store().unwrap();
+        let record = store.hosted_record(&held).unwrap().unwrap();
+        assert_eq!(record.boot_id, Some(earlier));
+    }
+}
+
+/// The old copy is saved late, when the sandbox already runs elsewhere and was backed up there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn the_late_backup_of_an_old_copy_never_replaces_one_of_the_new_server() {
+    let (store, h, id, initial) = sleeper(None).await;
+    let current = snapshot(&store, &placement(id, 3), 15_000, true).await;
+    let (late, disk) = receipt(release(&h, id, None).await);
+    assert_eq!(disk, covered());
+    let late = store.manifest(late, Some(id)).await.unwrap();
+    assert!(late.captured_at_ms > current.captured_at_ms);
+
+    let next = host(&store).await;
+    let origin = order::Origin::Snapshot {
+        snapshot_id: initial.id,
+    };
+    let chain = Some(vec![(3, "b", origin)]);
+    let refused = place(&next, id, 4, "b", (&late, 2), chain).await.unwrap();
+    assert!(
+        matches!(&refused, wire::CreateOutcome::Failed { reason, .. }
+            if *reason == format!("newer_snapshot:{}", current.id)),
+        "{refused:?}"
+    );
+    let next = host(&store).await;
+    let ready = place(&next, id, 4, "b", (&current, 3), None).await.unwrap();
+    assert!(
+        matches!(ready, wire::CreateOutcome::Ready { .. }),
+        "{ready:?}"
+    );
+}
