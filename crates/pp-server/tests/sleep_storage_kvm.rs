@@ -788,7 +788,15 @@ fn a_release_takes_the_last_disk_along() {
     let crashed = host.create(None);
     let id = crashed["sandbox_id"].as_str().unwrap();
     host.run(&crashed, FILL);
-    let saved = host.ok("POST", "snapshots/capture", json!({"sandbox_id": id}));
+    // The sleeper's own backup can hold the only upload slot for a moment.
+    let back_up = |id: &str| {
+        until("a backup", Duration::from_secs(60), || {
+            let capture = json!({"sandbox_id": id});
+            let (status, answer) = host.manage("POST", "snapshots/capture", capture);
+            (status == 200).then_some(answer)
+        })
+    };
+    let saved = back_up(id);
     eprintln!("backup before the crash: {saved}");
     host.run(&crashed, FILL);
     let contents = host.run(&crashed, PRINT);
@@ -801,7 +809,7 @@ fn a_release_takes_the_last_disk_along() {
     // This one sleeps with changes that are in no backup.
     let changed = host.create(None);
     let id = changed["sandbox_id"].as_str().unwrap();
-    host.ok("POST", "snapshots/capture", json!({"sandbox_id": id}));
+    back_up(id);
     until("its backup", Duration::from_secs(120), || {
         let (_, answer) = host.manage("POST", "snapshots/list", json!({"sandbox_id": id}));
         (!answer["items"].as_array()?.is_empty()).then_some(())
