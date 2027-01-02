@@ -29,6 +29,10 @@
   of the services. Checks that stopped the setup without a word now have a message. The
   report never has text from the service logs, as that could hold a secret.
 
+- A server with a missing or unusable sandbox launch file reports the problem
+  and zero free slots to Pilot. It reports available capacity again when the
+  files are restored and the image passes verification.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database

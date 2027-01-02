@@ -188,16 +188,26 @@ impl Runtime {
         &self,
         enrollment: &HostedEnrollment,
         profile_id: &str,
-    ) -> Result<Option<pp_api::hosted::AdmissionCapacity>, RuntimeError> {
+        include_image: bool,
+    ) -> Result<Option<pp_api::power::HostedCapacity>, RuntimeError> {
         let Some(profile) = self.profile(profile_id)? else {
             return Ok(None);
         };
-        let NodeReply::AdmissionCapacity(Some(mut report)) =
-            self.backend.call(NodeRequest::AdmissionCapacity {
-                profile: Box::new((*profile).clone()),
-            })?
-        else {
-            return Ok(None);
+        let (mut report, image) = match self.backend.call(NodeRequest::AdmissionCapacity {
+            profile: Box::new((*profile).clone()),
+            include_image,
+        })? {
+            NodeReply::AdmissionCapacityWithImage { report, image } => (report, Some(image)),
+            NodeReply::AdmissionCapacity(Some(report)) => {
+                // A node from before the combined reply still answers the separate check.
+                let image = if include_image {
+                    self.hosted_image_check(profile_id)?
+                } else {
+                    None
+                };
+                (report, image)
+            }
+            _ => return Ok(None),
         };
         let mut usage = self.read_store()?.hosted_capacity_usage(
             &enrollment.account_id,
@@ -235,14 +245,18 @@ impl Runtime {
             .min(server_limit.saturating_sub(u64::from(usage.active) + u64::from(reserve)))
             .min(profile_limit.saturating_sub(u64::from(usage.profile_active)))
             .min(disk_remaining / disk_per_vm);
-        if !usage.admitting {
+        if !usage.admitting || image.is_some_and(|image| image != wire::ImageCheck::Ready) {
             report.headroom.slots = 0;
         }
         report.headroom.disk_bytes = report
             .headroom
             .disk_bytes
             .min(bytes_with_overhead(disk_remaining));
-        Ok(Some(report))
+        Ok(Some(pp_api::power::HostedCapacity {
+            capacity: report,
+            power: None,
+            image,
+        }))
     }
 
     /// `None` when the node does not say.
