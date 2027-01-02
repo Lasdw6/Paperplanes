@@ -325,7 +325,11 @@ ssh_options=(-i ~/.ssh/paperplanes-runtime -o IdentitiesOnly=yes \
 ssh "${ssh_options[@]}" "ubuntu@$instance" 'install -d -m 0700 ~/paperplanes-enrollment'
 ~~~
 
-If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session.
+If cloud-init fails, inspect `/var/log/cloud-init-output.log` in the session. The last
+line names the step and the script line that failed. Above it are the free disk space
+and memory, the failed services, and the last log lines of the node and the API.
+Text that looks like a token, key or signed link is replaced with `[hidden]` in the
+service logs.
 
 ## 4. Enroll in the console
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- When the setup of an AWS server fails, its log now says why. The last line names the
+  step and the script line, and above it are the free disk space and memory, the failed
+  services, and the last log lines of the node and the API. Checks that stopped the
+  setup without a word now have a message. Anything in the service logs that looks like
+  a token, key or signed link is hidden.
+
 ## v0.1.0-alpha.29
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
