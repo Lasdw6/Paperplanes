@@ -242,8 +242,8 @@ that accepts the checksum pin, so omit `runtime.installer_commit`.
 (
 set -euo pipefail
 umask 077
-runtime_tag='v0.1.0-alpha.30'
-read -r -p 'Expected alpha.30 SHA256SUMS SHA-256: ' runtime_checksums_sha256
+runtime_tag='v0.1.0-alpha.31'
+read -r -p 'Expected alpha.31 SHA256SUMS SHA-256: ' runtime_checksums_sha256
 pilot_tag='v0.1.0-alpha.18'
 pilot_archive=pilot-linux-x86_64.tar.gz
 pilot_archive_sha256='51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39'
@@ -269,8 +269,8 @@ After both checks pass, set these fields under `deployment` in
 
 | Field | Value |
 | --- | --- |
-| `runtime.tag` | `v0.1.0-alpha.30` |
-| `runtime.commit` | Full source commit of the verified `v0.1.0-alpha.30` tag |
+| `runtime.tag` | `v0.1.0-alpha.31` |
+| `runtime.commit` | Full source commit of the verified `v0.1.0-alpha.31` tag |
 | `runtime.checksums_sha256` | Verified SHA-256 of the runtime's `SHA256SUMS` file |
 | `pilot.tag` | `v0.1.0-alpha.18` |
 | `pilot.archive_sha256` | `51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39` |
