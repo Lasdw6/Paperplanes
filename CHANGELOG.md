@@ -49,6 +49,13 @@
   `uploaded_bytes` only counts what that backup added to the storage.
 - A hosted backup now says with `generation` which generation of the sandbox made it. An
   order to place the backup has to name that number.
+- A sandbox from the warm template that left the server for the backup storage still kept a
+  link to the memory of its template. After the template was made anew, the old memory
+  stayed on the disk until the sandbox was deleted. The link is removed now.
+
+- `sleepers_not_copied` no longer counts a sandbox with a finished copy that only waits to
+  leave the server. It still counts one whose copy is missing a part or is damaged. If the
+  last sleep or wake of a sandbox failed, the log says so.
 
 ## v0.1.0-alpha.31
 

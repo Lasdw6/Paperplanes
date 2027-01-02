@@ -38,6 +38,9 @@ pub(crate) enum SleepCopied {
     Done,
     /// The copy is being made or checked. Ask again later.
     Started,
+    /// S3 has a complete copy, and the sandbox is about to leave this server. Ask again
+    /// later.
+    Leaving,
     /// The sandbox does not sleep this sleep now, or this server could not wake it. Says
     /// why, for the log.
     NotNow(String),
@@ -70,11 +73,10 @@ impl BackupService {
             // Whatever the switches say now, what began is finished. Otherwise the sandbox
             // has its room here and a copy that no cleanup removes for as long as it sleeps.
             Ok(Some(away)) => {
-                return Ok(
-                    self.release_in_background(vmm, id, permit, move |service, vmm| {
-                        service.finish_leaving(vmm, id, &away)
-                    }),
-                );
+                let copy = away.copy;
+                let release =
+                    move |service: &Self, vmm: &dyn Vmm| service.finish_leaving(vmm, id, &away);
+                return Ok(self.release_in_background(vmm, id, copy, permit, release));
             }
             Err(error) => return Ok(SleepCopied::not_now(&error)),
         }
@@ -103,12 +105,9 @@ impl BackupService {
             if !self.policy.sleep_release || note.claim.is_some() {
                 return Ok(SleepCopied::Done);
             }
-            let note = note.clone();
-            return Ok(
-                self.release_in_background(vmm, id, permit, move |service, vmm| {
-                    service.leave(vmm, id, &note)
-                }),
-            );
+            let (copy, note) = (note.copy, note.clone());
+            let release = move |service: &Self, vmm: &dyn Vmm| service.leave(vmm, id, &note);
+            return Ok(self.release_in_background(vmm, id, copy, permit, release));
         }
         if image.layout.bytes > MAX_DISK_BYTES {
             return Err(BackupError::Limit);
@@ -146,14 +145,27 @@ impl BackupService {
         self: &Arc<Self>,
         vmm: &Arc<dyn Vmm>,
         id: Uuid,
+        copy: Uuid,
         permit: tokio::sync::OwnedSemaphorePermit,
         release: impl FnOnce(&Self, &dyn Vmm) -> Result<(), BackupError> + Send + 'static,
     ) -> SleepCopied {
+        // What the last try found. This one says so next time.
+        let broken = self.broken_copies().get(&id) == Some(&copy);
         let (service, vmm) = (Arc::clone(self), Arc::clone(vmm));
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let started = Instant::now();
             let released = release(&service, &*vmm);
+            match released {
+                Ok(()) => {
+                    service.broken_copies().remove(&id);
+                }
+                Err(BackupError::Missing | BackupError::Corrupt) => {
+                    service.broken_copies().insert(id, copy);
+                }
+                // It says nothing about the copy.
+                Err(_) => {}
+            }
             service.record_sleep_storage(id, released);
             match released {
                 Ok(()) => tracing::info!(
@@ -170,7 +182,16 @@ impl BackupService {
                 }
             }
         });
-        SleepCopied::Started
+        if broken {
+            return SleepCopied::NotNow("a part of its copy is missing or damaged".into());
+        }
+        SleepCopied::Leaving
+    }
+
+    fn broken_copies(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Uuid>> {
+        self.broken_copies
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn upload_sleep(

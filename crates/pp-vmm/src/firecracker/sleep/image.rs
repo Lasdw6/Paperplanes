@@ -78,9 +78,16 @@ impl Firecracker {
         let vm = self.machine(id)?;
         let (journal, files) = {
             let _lifecycle = lifecycle(&vm)?;
-            let journal = current_sleep(&vm, id, parked_at_ms)?.ok_or_else(|| {
-                VmmError::Driver("the sandbox is not in this sleep any more".into())
-            })?;
+            let Some(journal) = current_sleep(&vm, id, parked_at_ms)? else {
+                let journal = read_journal(&vm.directory).map_err(driver_error)?;
+                let failed = journal.is_some_and(|journal| journal.phase == Phase::Failed);
+                let reason = if failed {
+                    "its last sleep or wake failed"
+                } else {
+                    "the sandbox is not in this sleep any more"
+                };
+                return Err(VmmError::Driver(reason.into()));
+            };
             if vm.alive().map_err(driver_error)? {
                 return Err(VmmError::Driver(
                     "the VM of the sleeping sandbox still runs".into(),

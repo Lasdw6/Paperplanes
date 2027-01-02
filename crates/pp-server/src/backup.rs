@@ -615,6 +615,8 @@ pub struct BackupService {
     dead_transfers: Mutex<HashMap<Uuid, Instant>>,
     /// The name of this server at the control plane, once the runtime has said it.
     enrolled_host: Mutex<Option<String>>,
+    /// By sandbox, a copy that its release found to be incomplete.
+    broken_copies: Mutex<HashMap<Uuid, Uuid>>,
     /// Sandboxes on their way back from the backup storage.
     sleep_returns: Mutex<HashMap<Uuid, sleep_return::Progress>>,
     sleep_return_slots: Arc<Semaphore>,
@@ -811,6 +813,7 @@ impl BackupService {
             sleep_copy: Arc::new(Semaphore::new(1)),
             dead_transfers: Mutex::default(),
             enrolled_host: Mutex::default(),
+            broken_copies: Mutex::default(),
             sleep_returns: Mutex::default(),
             sleep_return_slots: Arc::new(Semaphore::new(sleep_return::AT_ONCE)),
             disk_access: Mutex::default(),

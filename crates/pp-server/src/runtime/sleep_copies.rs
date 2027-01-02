@@ -147,6 +147,11 @@ impl Sleeper {
                 }
                 self.retry(now);
             }
+            // The copy is finished. Only its disk stays here for longer.
+            SleepCopied::Leaving => {
+                self.trouble = None;
+                self.retry(now);
+            }
             SleepCopied::NotNow(reason) => {
                 self.not_copied(id, &reason, now);
                 self.parked_at_ms = None;
