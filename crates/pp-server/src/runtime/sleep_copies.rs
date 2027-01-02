@@ -22,6 +22,8 @@ const SETTLE_EVERY: Duration = Duration::from_secs(60);
 const CHECK_AGAIN: Duration = Duration::from_secs(10 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Most troubles end sooner, for example with the next start of the node.
+const WARN_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Bounds the work of one tick with thousands of sleepers.
 const PER_TICK: usize = 32;
 
@@ -66,15 +68,63 @@ impl Drop for Waking<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Sleeper {
     /// When it fell asleep, once that is known.
     parked_at_ms: Option<u64>,
+    /// The sleep that the rest is about.
+    sleep: Option<u64>,
     next: Instant,
     tries: u32,
+    /// A copy of this sleep was begun before.
+    started: bool,
+    trouble: Option<Trouble>,
+}
+
+/// Why this sleep is still not copied.
+struct Trouble {
+    since: Instant,
+    warned: bool,
 }
 
 impl Sleeper {
+    fn new(now: Instant) -> Self {
+        Self {
+            parked_at_ms: None,
+            sleep: None,
+            next: now,
+            tries: 0,
+            started: false,
+            trouble: None,
+        }
+    }
+
+    /// It can have woken and fallen asleep again between two looks.
+    fn sleeps_since(&mut self, parked_at_ms: u64) {
+        if self.sleep.replace(parked_at_ms) != Some(parked_at_ms) {
+            self.started = false;
+            self.trouble = None;
+        }
+        self.parked_at_ms = Some(parked_at_ms);
+    }
+
+    /// Nothing else tells that this sandbox keeps its room here and would be lost with
+    /// this server.
+    fn not_copied(&mut self, id: Uuid, reason: &str, now: Instant) {
+        let trouble = self.trouble.get_or_insert(Trouble {
+            since: now,
+            warned: false,
+        });
+        if trouble.warned || now.duration_since(trouble.since) < WARN_AFTER {
+            return;
+        }
+        trouble.warned = true;
+        tracing::warn!(
+            sandbox = %id,
+            reason,
+            "a sleeping sandbox could not be copied to the backup storage for 15 minutes, and the server goes on trying"
+        );
+    }
+
     /// Longer after every try that did not show a finished copy.
     fn retry(&mut self, now: Instant) {
         let pause = FIRST_RETRY * (1 << self.tries.min(7));
@@ -82,14 +132,23 @@ impl Sleeper {
         self.tries += 1;
     }
 
-    fn answered(&mut self, copied: SleepCopied, now: Instant) {
+    fn answered(&mut self, id: Uuid, copied: SleepCopied, now: Instant) {
         match copied {
             SleepCopied::Done => {
+                self.trouble = None;
                 self.tries = 0;
                 self.next = now + CHECK_AGAIN;
             }
-            SleepCopied::Started => self.retry(now),
-            SleepCopied::NotNow => {
+            SleepCopied::Started => {
+                if std::mem::replace(&mut self.started, true) {
+                    self.not_copied(id, "its copies were begun but never finished", now);
+                } else {
+                    self.trouble = None;
+                }
+                self.retry(now);
+            }
+            SleepCopied::NotNow(reason) => {
+                self.not_copied(id, &reason, now);
                 self.parked_at_ms = None;
                 self.retry(now);
             }
@@ -114,6 +173,16 @@ impl Runtime {
         self.sleep_copies
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Those that the log has a warning about.
+    pub(super) fn sleepers_not_copied(&self) -> u32 {
+        let copies = self.sleep_copies();
+        let warned = |sleeper: &&Sleeper| {
+            let trouble = sleeper.trouble.as_ref();
+            trouble.is_some_and(|trouble| trouble.warned)
+        };
+        copies.sleepers.values().filter(warned).count() as u32
     }
 
     fn storage_room(&self) -> std::sync::MutexGuard<'_, StorageRoom> {
@@ -184,6 +253,7 @@ impl Runtime {
         let Sleepers { parked, leaving } = self.sleepers()?;
         let policy = self.backup_policy();
         if !policy.hosted {
+            self.sleep_copies().sleepers.clear();
             return Ok(());
         }
         if self.restores_go_first() {
@@ -200,11 +270,8 @@ impl Runtime {
             let mut copies = self.sleep_copies();
             copies.sleepers.retain(|id, _| candidates.contains_key(id));
             for id in candidates.keys() {
-                copies.sleepers.entry(*id).or_insert(Sleeper {
-                    parked_at_ms: None,
-                    next: now,
-                    tries: 0,
-                });
+                let sleepers = &mut copies.sleepers;
+                sleepers.entry(*id).or_insert_with(|| Sleeper::new(now));
             }
             copies
                 .sleepers
@@ -216,16 +283,24 @@ impl Runtime {
         };
         for id in unknown {
             // It can have woken or gone since the list was made.
-            let parked_at_ms = self.power(id).ok().and_then(|power| power.parked_at_ms);
+            let power = self.power(id);
+            let parked_at_ms = power.as_ref().ok().and_then(|power| power.parked_at_ms);
             let asleep_ms = now_ms()?.saturating_sub(parked_at_ms.unwrap_or(u64::MAX));
             if let Some(sleeper) = self.sleep_copies().sleepers.get_mut(&id) {
-                sleeper.parked_at_ms = parked_at_ms;
                 match parked_at_ms {
-                    Some(_) => {
+                    Some(parked_at_ms) => {
+                        sleeper.sleeps_since(parked_at_ms);
                         sleeper.next =
                             now + ASLEEP_FIRST.saturating_sub(Duration::from_millis(asleep_ms));
                     }
-                    None => sleeper.retry(now),
+                    None => {
+                        let reason = match power {
+                            Err(error) => error.to_string(),
+                            Ok(_) => "the server does not know when it fell asleep".into(),
+                        };
+                        sleeper.not_copied(id, &reason, now);
+                        sleeper.retry(now);
+                    }
                 }
             }
         }
@@ -242,14 +317,15 @@ impl Runtime {
                 Err(RuntimeError::Backup(BackupError::Busy)) => break,
                 Err(error) => {
                     tracing::debug!(sandbox = %id, %error, "sleeping sandbox not copied");
-                    SleepCopied::NotNow
+                    SleepCopied::NotNow(error.to_string())
                 }
                 Ok(copied) => copied,
             };
+            let started = copied == SleepCopied::Started;
             if let Some(sleeper) = self.sleep_copies().sleepers.get_mut(&id) {
-                sleeper.answered(copied, now);
+                sleeper.answered(id, copied, now);
             }
-            if copied == SleepCopied::Started {
+            if started {
                 break;
             }
         }
@@ -278,7 +354,7 @@ impl Runtime {
     ) -> Result<SleepCopied, RuntimeError> {
         let lock = self.sandbox_lock(id, "copy_sleep")?;
         let Ok(_guard) = lock.try_lock() else {
-            return Ok(SleepCopied::NotNow);
+            return Ok(SleepCopied::not_now(&VmmError::SleepBusy));
         };
         let sandbox = self
             .read_store()?

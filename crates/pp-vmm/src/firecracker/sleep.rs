@@ -44,6 +44,10 @@ const INITIAL_SAVE_MIB_PER_SEC: u64 = 125;
 const SAVE_RATE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 // Short checkpoints often finish while the disk is still using burst credits.
 const MIN_SAVE_SAMPLE_MIB: u64 = 512;
+// The most of the disk's limit that a copy by the node uses.
+const COPY_SHARE: f64 = 0.75;
+// Saving the state and the last sync come on top of the pace of a copy.
+const COPY_PACE_TOLERANCE: f64 = 1.1;
 const SMALL_SAVE_FIXED_COST: Duration = Duration::from_secs(1);
 const SAVE_RATE_SAMPLES: usize = 8;
 const DISK_SPEED_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -129,11 +133,38 @@ impl SaveRates {
             return;
         }
         self.record(mib, elapsed, sequential, at);
-        // A large save at a normal speed ends a slow time. Saves by copy only look
-        // at the failure, so it keeps the speed that the volume has shown.
-        let normal = u64::from(volume_limit).min(INITIAL_SAVE_MIB_PER_SEC);
+        self.end_slow_time(mib, speed, volume_limit);
+    }
+
+    // A copy that kept close to its pace held itself back, so count the share it left
+    // to others, as its plan does. Otherwise the disk or others slowed it down, and
+    // only what it reached counts. With a lower limit of its own it cannot show a
+    // normal speed.
+    fn copied(
+        &mut self,
+        own: DiskLimit,
+        volume_limit: u32,
+        work: copy::CopyWork,
+        elapsed: Duration,
+    ) {
+        let kept_pace = elapsed <= own.copy_time(work, (0, 0)).mul_f64(COPY_PACE_TOLERANCE);
+        let share = if kept_pace { COPY_SHARE } else { 1.0 };
+        let mib = work.bytes / MIB;
+        let speed = Self::speed(mib, elapsed, share).min(own.mib_per_sec.into());
+        if u64::from(own.mib_per_sec) >= Self::normal(volume_limit) {
+            self.end_slow_time(mib, speed, volume_limit);
+        }
+    }
+
+    fn normal(volume_limit: u32) -> u64 {
+        u64::from(volume_limit).min(INITIAL_SAVE_MIB_PER_SEC)
+    }
+
+    // A large save at a normal speed ends a slow time. Saves by copy only look at
+    // the failure, so it keeps the speed that the volume has shown.
+    fn end_slow_time(&mut self, mib: u64, speed: u64, volume_limit: u32) {
         if mib >= MIN_SAVE_SAMPLE_MIB
-            && speed >= normal * 3 / 4
+            && speed >= Self::normal(volume_limit) * 3 / 4
             && let Some(failure) = &mut self.failure
         {
             failure.mib_per_sec = failure.mib_per_sec.max(speed);
@@ -587,7 +618,7 @@ impl DiskLimit {
         let operations = own.runs as f64 + 4.0 * own.bytes as f64 / MIB as f64;
         let alone = time(own.bytes, operations);
         let shared = time(own.bytes + others.0, operations + others.1 as f64);
-        Duration::from_secs_f64(shared.clamp(alone / 0.75, alone * 4.0))
+        Duration::from_secs_f64(shared.clamp(alone / COPY_SHARE, alone * 4.0))
     }
 
     fn operations(self, mib: u64, small: u64) -> Duration {
@@ -3812,6 +3843,7 @@ impl Firecracker {
                                 writer.failed(save_mib, Some(reached as u64), Instant::now());
                             }
                         })?;
+                    writer.copied(copy_limit, write_limit, written, started.elapsed());
                     #[cfg(test)]
                     checkpoint_test_fault("copied");
                 }
@@ -3870,7 +3902,7 @@ impl Firecracker {
                         Some((memory.metadata().map_err(storage_error)?.blocks() * 512, 0))
                     }
                     Capture::OnBase => extents::unshared_bytes(&memory).map_err(storage_error)?,
-                    // It kept to a limit of its own.
+                    // It kept to a limit of its own, and was counted above.
                     Capture::Copy => None,
                 };
                 // A save that a request interrupts still measured the disk.
@@ -4619,10 +4651,10 @@ impl Firecracker {
             match probe.observe() {
                 Ok(true) => {}
                 Ok(false) => {
-                    tracing::warn!(name: "wake_network_no_reply", sandbox = %vm.record.id, "wake network probe did not receive a reply");
+                    tracing::warn!(name: "wake_network_no_reply", instance = %vm.record.id, "wake network probe did not receive a reply");
                 }
                 Err(error) => {
-                    tracing::warn!(sandbox = %vm.record.id, %error, "wake network probe could not observe a reply");
+                    tracing::warn!(instance = %vm.record.id, %error, "wake network probe could not observe a reply");
                 }
             }
         }
@@ -5875,6 +5907,46 @@ mod tests {
         assert_eq!((rates.slowed(500, now), rates.rate(3088, now)), (100, 100));
         rates.saved(500, 500, 1040, took(400), 1.0, now);
         assert_eq!(rates.slowed(500, now), 400);
+    }
+
+    #[test]
+    fn a_large_copy_at_its_own_pace_ends_a_slow_time() {
+        let now = Instant::now();
+        // The least time that a copy may take.
+        let work = |mib| copy::CopyWork {
+            bytes: mib * MIB,
+            runs: 1,
+        };
+        let pace = |limit, mib| DiskLimit::new(limit, None).copy_time(work(mib), (0, 0));
+        let slowed = |own, volume, mib, elapsed| {
+            let (own, work) = (DiskLimit::new(own, None), work(mib));
+            let mut rates = SaveRates::default();
+            rates.copied(own, volume, work, elapsed);
+            assert!(rates.failure.is_none() && rates.recent.is_empty());
+            rates.failed(3088, Some(20), now);
+            rates.copied(own, volume, work, elapsed);
+            rates.slowed(volume, now)
+        };
+        // Saving the state and the last sync take a moment too.
+        let moment = Duration::from_millis(500);
+        assert!(slowed(100, 100, 900, pace(100, 900) + moment) >= 95);
+        assert_eq!(slowed(100, 100, 900, pace(100, 900)), 100);
+        // A small copy, or one that the disk or other sandboxes held up, does not.
+        assert_eq!(slowed(100, 100, 500, pace(100, 500)), 20);
+        assert_eq!(slowed(100, 100, 900, pace(100, 900) * 3 / 2), 20);
+        assert_eq!(slowed(100, 100, 900, pace(100, 900) * 9 / 8), 20);
+        // The disk did 60 MiB/s. With the share of others that looked like 80.
+        assert_eq!(
+            slowed(100, 100, 1024, Duration::from_secs_f64(1024.0 / 60.0)),
+            20
+        );
+        // A disk that is fast enough without that share still does.
+        assert_eq!(slowed(500, 500, 900, pace(500, 900) * 2), 187);
+        // Nor does one at the lower limit of its own sandbox.
+        assert_eq!(slowed(40, 500, 900, pace(40, 900)), 20);
+        // It shows no more than what it was allowed to use.
+        assert_eq!(slowed(125, 500, 900, pace(125, 900)), 125);
+        assert_eq!(slowed(500, 500, 900, pace(500, 900)), 500);
     }
 
     #[test]

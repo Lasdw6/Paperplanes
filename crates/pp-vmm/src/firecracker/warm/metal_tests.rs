@@ -452,11 +452,9 @@ fn a_charged_template_yields_the_last_memory_slot() {
     let cancelled = AtomicBool::new(false);
     let early = Uuid::new_v4();
     let check = CreateCheck::new(&cancelled, crate::create_clock_us() + 250_000);
-    assert!(matches!(
-        vmm.start_warm(early, &profile.id, warmup, &config, check),
-        Err(VmmError::HostCapacity { resource: "memory", limit, current })
-            if u64::from(limit) == charge * 3 - 1 && u64::from(current) == charge * 2
-    ));
+    // The template stops, but its room comes too late. That is not a full server.
+    let busy = vmm.start_warm(early, &profile.id, warmup, &config, check);
+    assert!(matches!(busy, Err(VmmError::RoomBusy)), "{busy:?}");
     assert!(matches!(vmm.machine(early), Err(VmmError::NotFound(_))));
     thread::scope(|scope| {
         let cancelled_create = scope.spawn(|| {

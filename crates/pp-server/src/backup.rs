@@ -947,6 +947,8 @@ impl BackupService {
                 hosted: self.policy.hosted,
                 final_backups_waiting,
                 final_backups_lost,
+                // Only the server process knows.
+                sleepers_not_copied: 0,
             },
         )
     }

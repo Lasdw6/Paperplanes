@@ -62,6 +62,7 @@ fn hosted_contract_fixtures_roundtrip() {
             "SignerSetClaims" => roundtrip::<SignerSetClaims>(value),
             "TokenClaims" => roundtrip::<TokenClaims>(value),
             "AdmissionCapacity" => roundtrip::<AdmissionCapacity>(value),
+            "HostedCapacity" => roundtrip::<pp_api::power::HostedCapacity>(value),
             "UsageEvent" => roundtrip::<UsageEvent>(value),
             name => panic!("unknown fixture schema {name}"),
         };

@@ -175,7 +175,7 @@ impl Machine {
                 vm.run_on_wake();
             });
         if let Err(error) = started {
-            tracing::warn!(sandbox = %self.record.id, %error, "on_wake command will retry");
+            tracing::warn!(instance = %self.record.id, %error, "on_wake command will retry");
             self.on_wake.due.store(true, Ordering::Release);
             drop(Finish(&self.on_wake));
             drop(GuestActivity(&self.guest_operations));

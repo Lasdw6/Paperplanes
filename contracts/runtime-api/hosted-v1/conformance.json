@@ -1153,6 +1153,15 @@
       }
     },
     {
+      "schema": "HostedCapacity",
+      "value": {
+        "capacity": { "slots": 0, "cpu_millis": 8000, "memory_bytes": 16000000000, "disk_bytes": 120000000000 },
+        "headroom": { "slots": 0, "cpu_millis": 0, "memory_bytes": 0, "disk_bytes": 0 },
+        "image": "failed",
+        "power": { "active": 1, "asleep": 0, "wake_reserve": 0, "in_storage": 0 }
+      }
+    },
+    {
       "schema": "RevokeAccess",
       "value": {
         "account_id": "acme",

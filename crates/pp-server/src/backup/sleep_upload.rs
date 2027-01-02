@@ -31,15 +31,26 @@ pub(crate) struct CopySleep {
     pub parked_at_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SleepCopied {
     /// S3 has a complete copy of this sleep.
     Done,
     /// The copy is being made or checked. Ask again later.
     Started,
-    /// The sandbox does not sleep this sleep now, or this server could not wake it.
-    NotNow,
+    /// The sandbox does not sleep this sleep now, or this server could not wake it. Says
+    /// why, for the log.
+    NotNow(String),
+}
+
+impl SleepCopied {
+    pub(crate) fn not_now(error: &VmmError) -> Self {
+        Self::NotNow(match error {
+            // Its own text is about sandboxes that run.
+            VmmError::SleepBusy => "another operation on the sandbox is running".into(),
+            error => error.to_string(),
+        })
+    }
 }
 
 impl BackupService {
@@ -65,16 +76,13 @@ impl BackupService {
                     }),
                 );
             }
-            Err(_) => return Ok(SleepCopied::NotNow),
+            Err(error) => return Ok(SleepCopied::not_now(&error)),
         }
         if !self.policy.sleep_copies {
             return Err(BackupError::Disabled);
         }
-        if vmm
-            .check_placement_capture(id, request.placement.generation.get())
-            .is_err()
-        {
-            return Ok(SleepCopied::NotNow);
+        if let Err(error) = vmm.check_placement_capture(id, request.placement.generation.get()) {
+            return Ok(SleepCopied::not_now(&error));
         }
         let opened = vmm
             .sleep_image(id, request.parked_at_ms)
@@ -83,7 +91,7 @@ impl BackupService {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::debug!(sandbox = %id, %error, "sleeping sandbox cannot be copied now");
-                return Ok(SleepCopied::NotNow);
+                return Ok(SleepCopied::not_now(&error));
             }
         };
         let copied = notes
