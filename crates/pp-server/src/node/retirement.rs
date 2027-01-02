@@ -84,6 +84,7 @@ fn kind(request: &NodeRequest) -> Kind {
         | AdmissionCapacity { .. }
         | ImageCheck { .. }
         | PlacementFinalSnapshot { .. }
+        | WithdrawStart { .. }
         | Backup { .. }
         | SleepSupported
         | BeginIdleSleep

@@ -37,6 +37,30 @@ impl WaitingPlacements {
     }
 }
 
+/// Signed orders that run now. A revoked key must not finish one.
+#[derive(Default)]
+pub(crate) struct RunningOrders(HashMap<Uuid, RunningOrder>);
+
+struct RunningOrder {
+    sandbox: Uuid,
+    generation: u64,
+    signer: String,
+    starts: bool,
+    withdrawn: bool,
+}
+
+/// The order ends when this is dropped.
+pub(crate) struct OrderGuard<'a> {
+    runtime: &'a Runtime,
+    id: Uuid,
+}
+
+impl Drop for OrderGuard<'_> {
+    fn drop(&mut self) {
+        self.runtime.running_orders().0.remove(&self.id);
+    }
+}
+
 /// How long a start without an answer waits for its order to come again. The Console repeats
 /// it after the time of the order is over, and then only asks for the result.
 const REPEAT_WAIT_MS: u64 = 10 * 60 * 1000;
@@ -328,6 +352,95 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn running_orders(&self) -> std::sync::MutexGuard<'_, RunningOrders> {
+        self.running_orders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Check the signer again after this. A revocation that came before it did not see the
+    /// order.
+    pub(crate) fn begin_order(
+        &self,
+        target: &wire::Target,
+        signer: String,
+        starts: bool,
+    ) -> OrderGuard<'_> {
+        let id = Uuid::new_v4();
+        let order = RunningOrder {
+            sandbox: target.sandbox_id,
+            generation: target.generation,
+            signer,
+            starts,
+            withdrawn: false,
+        };
+        self.running_orders().0.insert(id, order);
+        OrderGuard { runtime: self, id }
+    }
+
+    fn order_withdrawn(&self, target: &wire::Target, starts: bool) -> bool {
+        self.running_orders().0.values().any(|order| {
+            order.withdrawn
+                && order.starts == starts
+                && order.sandbox == target.sandbox_id
+                && order.generation == target.generation
+        })
+    }
+
+    fn require_order(&self, target: &wire::Target) -> Result<(), RuntimeError> {
+        if self.order_withdrawn(target, false) {
+            return Err(RuntimeError::Forbidden("placement order denied"));
+        }
+        Ok(())
+    }
+
+    /// Call this after a signer may have lost its rights. Its releases and confirmations
+    /// are refused if they have not taken effect, and its starts are stopped.
+    pub(crate) fn withdraw_orders(
+        &self,
+        enrollment: &HostedEnrollment,
+    ) -> Result<(), RuntimeError> {
+        let signers: BTreeSet<String> = self
+            .running_orders()
+            .0
+            .values()
+            .map(|order| order.signer.clone())
+            .collect();
+        let mut ended = BTreeSet::new();
+        for signer in signers {
+            let active = self.read_store()?.active_hosted_signer(
+                &enrollment.account_id,
+                &enrollment.host_id,
+                &enrollment.trust_root_id,
+                &signer,
+            )?;
+            if active.is_none() {
+                ended.insert(signer);
+            }
+        }
+        let mut starts = BTreeSet::new();
+        for order in self.running_orders().0.values_mut() {
+            if ended.contains(&order.signer) {
+                order.withdrawn = true;
+                if order.starts {
+                    starts.insert(order.sandbox);
+                }
+            }
+        }
+        let Backend::Node(node) = &self.backend else {
+            return Ok(());
+        };
+        for id in starts {
+            tracing::warn!(sandbox = %id, "stopping a start because its signer was revoked");
+            let request = NodeRequest::WithdrawStart { id };
+            // If it starts anyway, it gets no grant.
+            if let Err(error) = node.call_with_timeout(request, Some(Duration::from_secs(3))) {
+                tracing::warn!(sandbox = %id, %error, "could not stop the start of a revoked signer");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn launch_placement(
         &self,
         enrollment: &HostedEnrollment,
@@ -362,6 +475,9 @@ impl Runtime {
         }
         if Instant::now() >= deadline {
             return Ok(pending("the time of the order was over before the start"));
+        }
+        if self.order_withdrawn(&placement.target, true) {
+            return Ok(pending("the key that signed the order was revoked"));
         }
         let source = match placement.source {
             wire_placement::Source::Snapshot {
@@ -465,8 +581,9 @@ impl Runtime {
         };
         // A revocation can arrive during the restore. Publish the disk without
         // access if it did, just as a customer without a binding has no grant.
+        let withdrawn = self.order_withdrawn(&placement.target, true);
         let grant = match grant {
-            Some(grant) if !store.hosted_grant_revoked(&grant, None)? => Some(grant),
+            Some(grant) if !withdrawn && !store.hosted_grant_revoked(&grant, None)? => Some(grant),
             _ => None,
         };
         let record = HostedRecord {
@@ -619,6 +736,7 @@ impl Runtime {
                 self.stop_placement(target, deadline)?;
             }
         }
+        self.require_order(target)?;
         if !self.store()?.confirm_placement(target, boot_id)? {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
@@ -707,6 +825,8 @@ impl Runtime {
             let earlier = local
                 .as_ref()
                 .filter(|current| current.generation < target.generation);
+            // The last moment at which nothing has happened yet.
+            self.require_order(target)?;
             store
                 .supersede_placement(target, successor, earlier)
                 .map_err(placement_conflict)?;

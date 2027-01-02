@@ -1,5 +1,5 @@
 use super::*;
-use crate::hosted::published;
+use crate::{hosted::published, runtime::placement::OrderGuard};
 use pp_api::placement;
 use serde::de::DeserializeOwned;
 
@@ -10,12 +10,14 @@ pub(super) fn router() -> Router<DataState> {
         .route("/hosted/v1/placements/supersede", post(supersede))
 }
 
-fn authorize<T: DeserializeOwned>(
-    runtime: &Runtime,
+/// The order counts until the guard is dropped. Meanwhile a revocation of its signer
+/// stops it.
+fn authorize<'a, T: DeserializeOwned>(
+    runtime: &'a Runtime,
     state: &DataState,
     raw: &str,
     kind: &str,
-) -> Result<placement::Claims<T>, RuntimeError> {
+) -> Result<(placement::Claims<T>, OrderGuard<'a>), RuntimeError> {
     let denied = || RuntimeError::Forbidden("placement order denied");
     if !state.host.placements {
         return Err(denied());
@@ -28,17 +30,15 @@ fn authorize<T: DeserializeOwned>(
     }
     let enrollment = &state.host.enrollment;
     let store = runtime.read_store()?;
-    if store.hosted_subject_revoked(
-        &enrollment.account_id,
-        &enrollment.host_id,
-        "signer",
-        &header.kid,
-    )? {
-        return Err(denied());
-    }
-    let jwk = store
-        .hosted_signer(&enrollment.account_id, &enrollment.host_id, &header.kid)?
-        .ok_or_else(denied)?;
+    let signer = |store: &pp_store::Store| {
+        store.active_hosted_signer(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            &enrollment.trust_root_id,
+            &header.kid,
+        )
+    };
+    let jwk = signer(&store)?.ok_or_else(denied)?;
     let key = jws::point(&jwk).ok_or_else(denied)?;
     let claims: placement::Claims<T> = signed.verify(&key).ok_or_else(denied)?;
     let now = now_ms()? / 1000;
@@ -69,7 +69,13 @@ fn authorize<T: DeserializeOwned>(
     if boot_id != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
     }
-    Ok(claims)
+    let order = runtime.begin_order(&claims.target, header.kid.clone(), kind == placement::PLACE);
+    let store = runtime.read_store()?;
+    if signer(&store)?.is_none() {
+        return Err(denied());
+    }
+    drop(store);
+    Ok((claims, order))
 }
 
 fn placement_failure(error: HttpError) -> HostedFailure {
@@ -93,7 +99,8 @@ async fn place(
             .app
             .clone()
             .backup(move |runtime| {
-                let claims = authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
+                let (claims, _order) =
+                    authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
                 runtime.place(&state.host.enrollment, claims, request.budget, deadline)
             })
             .await
@@ -114,7 +121,7 @@ async fn confirm(
             .app
             .clone()
             .mutate(move |runtime| {
-                let claims: placement::Claims<placement::Confirm> =
+                let (claims, _order): (placement::Claims<placement::Confirm>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::CONFIRM)?;
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
@@ -143,7 +150,7 @@ async fn supersede(
             .app
             .clone()
             .mutate(move |runtime| {
-                let claims: placement::Claims<placement::Supersede> =
+                let (claims, _order): (placement::Claims<placement::Supersede>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::SUPERSEDE)?;
                 let successor = claims.order.successor;
                 if !valid_target(&successor)

@@ -13,6 +13,9 @@
 - If a server crashes or is restarted during a backup or a restore, it now removes what that
   left in the backup storage after 15 minutes. Before, no cleanup of old backups could run
   until someone removed it by hand.
+- If the key that signed a release, a confirmation or a start is revoked while it runs, the
+  order now stops. Before, it went on to the end. Revoking a customer's key still stops no
+  order. Revoking the trust root now also refuses orders from its signers.
 - A complete backup now says with `restore_bytes` how much data a restore has to load.
   `uploaded_bytes` only counts what that backup added to the storage.
 - A hosted backup now says with `generation` which generation of the sandbox made it. An

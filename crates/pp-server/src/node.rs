@@ -125,6 +125,10 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         generation: u64,
     },
+    /// Stops a start that has not ended yet.
+    WithdrawStart {
+        id: Uuid,
+    },
     SupersedePlacement {
         id: Uuid,
         generation: u64,
@@ -717,6 +721,8 @@ fn node_config() -> ureq::config::Config {
 }
 
 const REQUEST_WINDOW_US: u64 = NODE_REQUEST_TIMEOUT.as_secs() * 1_000_000;
+/// Longer than a start needs from the API to this process.
+const WITHDRAW_WINDOW_US: u64 = 5_000_000;
 
 #[derive(Default)]
 struct CreateClaims {
@@ -1011,6 +1017,23 @@ async fn handle_node(
             return Ok(Json(Envelope::new(retirement::refused(&request))));
         }
     };
+    if let NodeRequest::WithdrawStart { id } = request {
+        let now = create_clock_us();
+        let mut creates = state
+            .creates
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let creates = &mut *creates;
+        creates.prune(now);
+        if let Some(claim) = creates.active.get(&id) {
+            claim.cancelled.store(true, Ordering::Release);
+        } else {
+            // It may have been sent, but has not arrived yet.
+            let until = creates.cancelled.entry(id).or_default();
+            *until = (*until).max(now + WITHDRAW_WINDOW_US);
+        }
+        return Ok(Json(Envelope::new(NodeReply::Ok)));
+    }
     if let NodeRequest::Delete { id } | NodeRequest::DeletePlacement { id, .. } = request {
         let generation = match request {
             NodeRequest::DeletePlacement { generation, .. } => Some(generation),
@@ -1761,6 +1784,9 @@ pub(crate) fn apply(
         NodeRequest::DeletePlacement { .. } => {
             unreachable!("placement delete joins the create worker")
         }
+        NodeRequest::WithdrawStart { .. } => {
+            unreachable!("a withdrawal only marks the create worker")
+        }
         NodeRequest::ReleaseHostedDisk { id, probe_only, .. } => {
             return Ok(NodeReply::LeaseUpdated(
                 !probe_only && vmm.release_hosted_disk(id)?,
@@ -1854,6 +1880,7 @@ fn start_placement(
         use backup::RestoreError;
         use pp_vmm::PlacementFailure;
         let failure = match launch {
+            _ if check.is_cancelled() => PlacementFailure::Withdrawn,
             Ok(()) | Err(RestoreError::TooSlow) => PlacementFailure::DeadlineExceeded,
             Err(RestoreError::NotStarted(_)) => PlacementFailure::Backup(BackupError::Busy),
             Err(RestoreError::Backup(error)) => PlacementFailure::Backup(error),
@@ -1961,6 +1988,7 @@ fn placement_stopped(
         Some(ImageUnusable) => Some("image_unusable".into()),
         Some(ReadinessFailed) => Some("readiness_failed".into()),
         Some(DeadlineExceeded) => Some("deadline_exceeded".into()),
+        Some(Withdrawn) => Some("order_withdrawn".into()),
     };
     Ok(NodeReply::PlacementStopped { retained, reason })
 }

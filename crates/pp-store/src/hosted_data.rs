@@ -52,6 +52,22 @@ impl Store {
         Ok(jwk.as_deref().map(serde_json::from_str).transpose()?)
     }
 
+    /// The key of a signer that may sign orders now.
+    pub fn active_hosted_signer(
+        &self,
+        account: &str,
+        host: &str,
+        trust_root: &str,
+        kid: &str,
+    ) -> Result<Option<PublicJwk>, StoreError> {
+        for (kind, subject) in [("signer", kid), ("trust_root", trust_root)] {
+            if revoked(&self.db, account, host, kind, subject)? {
+                return Ok(None);
+            }
+        }
+        self.hosted_signer(account, host, kid)
+    }
+
     pub fn install_hosted_signers(
         &mut self,
         host: &str,

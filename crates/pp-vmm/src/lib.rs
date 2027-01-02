@@ -422,6 +422,8 @@ pub enum PlacementFailure {
     ImageUnusable,
     ReadinessFailed,
     DeadlineExceeded,
+    /// The key that signed the order was revoked, or the sandbox was deleted.
+    Withdrawn,
     NewerSnapshot(Uuid),
     UnreadableSnapshot(Uuid),
 }

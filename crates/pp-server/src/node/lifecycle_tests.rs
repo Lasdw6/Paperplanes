@@ -5975,6 +5975,69 @@ async fn a_restore_or_a_move_before_the_image_is_checked_can_be_sent_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_order_ends_its_start_for_good() {
+    let artifacts = tempfile::tempdir().unwrap();
+    let steps = Arc::<Mutex<Vec<&'static str>>>::default();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.placement_steps = Some(Arc::clone(&steps));
+    // The start waits for it.
+    fixture.image_unchecked.store(true, Ordering::Release);
+    let (address, server) = serve_fixture(fixture).await;
+    let profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    spawn_blocking(move || {
+        let node = client(address);
+        let place = |id| {
+            node.call(NodeRequest::StartPlacement {
+                id,
+                source: PlacementSource::RetainedDisk,
+                lease: pp_vmm::PlacementLease {
+                    generation: 2,
+                    boot_id: Uuid::nil(),
+                    lease: pp_vmm::VmLease {
+                        revision: 1,
+                        expires_at_ms: u64::MAX,
+                    },
+                    maximum_expires_at_ms: u64::MAX,
+                },
+                profile: Box::new(profile.clone()),
+                register_by_us: node.create_deadline_us(),
+                expires_at_us: node.bounded_restore_deadline_us(Duration::from_secs(60)),
+            })
+        };
+        let withdraw = |id| {
+            let reply = node.call(NodeRequest::WithdrawStart { id });
+            assert!(matches!(reply, Ok(NodeReply::Ok)));
+        };
+        let id = Uuid::new_v4();
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| place(id));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while steps.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            withdraw(id);
+            let reply = start.join().unwrap();
+            assert!(
+                matches!(reply, Ok(NodeReply::PlacementStopped { reason: Some(reason), .. })
+                if reason == "order_withdrawn")
+            );
+        });
+        assert_eq!(*steps.lock().unwrap(), ["prepare", "failed"]);
+
+        // It overtook the start.
+        steps.lock().unwrap().clear();
+        let id = Uuid::new_v4();
+        withdraw(id);
+        assert!(place(id).is_err());
+        assert!(steps.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_sandboxes_free_type_slots_across_revisions() {
     use sha2::{Digest, Sha256};
 
