@@ -651,6 +651,29 @@ async fn a_slow_storage_is_not_a_failed_backup() {
     }
 }
 
+/// The time of an order is only enough for one answer. Each new order would end the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_saved_backup_is_looked_up_only_once() {
+    let rules = Arc::new(Rules::default());
+    let (_, h, id, _) = sleeper(Some(proxy(rules.clone()).await)).await;
+    // Longer than an order waits, so the first one only leaves its backup in the storage.
+    rules.get_delay_ms.store(5_500, Ordering::SeqCst);
+    refusal(release(&h, id, None).await);
+    let pending = |job: &pp_api::StateSnapshot| job.status == pp_api::BackupStatus::Pending;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while h.service.jobs().iter().any(pending) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the backup ends");
+    // The lookups of the first order still run until they get their answer.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    rules.get_delay_ms.store(3_500, Ordering::SeqCst);
+    assert_eq!(receipt(release(&h, id, None).await).1, covered());
+}
+
 /// Its new start here has no answer yet, and the disk was not backed up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a local MinIO fixture"]

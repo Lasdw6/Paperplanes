@@ -6950,6 +6950,8 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
         "scheduled",
         "complete",
         "indexed",
+        "earlier_copy",
+        "earlier_indexed",
         "stale_index",
         "unknown_store",
     ] {
@@ -6964,6 +6966,8 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 | "scheduled"
                 | "complete"
                 | "indexed"
+                | "earlier_copy"
+                | "earlier_indexed"
                 | "stale_index"
                 | "unknown_store"
         ) {
@@ -6977,7 +6981,12 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                 } else {
                     source
                 },
-                captured_at_ms: 1,
+                // Before this copy of the sandbox ran, or after it stopped.
+                captured_at_ms: if case.starts_with("earlier") {
+                    1
+                } else {
+                    crate::runtime::now_ms().unwrap()
+                },
                 checked_at_ms: None,
                 uploaded_bytes: None,
                 error: None,
@@ -6987,7 +6996,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
                     BackupStatus::Complete
                 },
             };
-            if matches!(case, "pending" | "disappeared" | "complete") {
+            if matches!(
+                case,
+                "pending" | "disappeared" | "complete" | "earlier_copy"
+            ) {
                 fixture
                     .state
                     .runtime
@@ -7004,7 +7016,13 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             }
             if matches!(
                 case,
-                "pending" | "disappeared" | "scheduled" | "complete" | "indexed"
+                "pending"
+                    | "disappeared"
+                    | "scheduled"
+                    | "complete"
+                    | "indexed"
+                    | "earlier_copy"
+                    | "earlier_indexed"
             ) {
                 fixture
                     .control
@@ -7106,7 +7124,10 @@ async fn expired_delete_joins_an_owned_capture_or_uses_the_nodes_guard() {
             assert_eq!(events.last(), Some(&(id, "delete")));
         }
         // A backup that is stored or still being read is enough.
-        let again = matches!(case, "pending" | "stale_index" | "unknown_store");
+        let again = matches!(
+            case,
+            "pending" | "earlier_copy" | "earlier_indexed" | "stale_index" | "unknown_store"
+        );
         let tries = events.iter().filter(|event| event.1 == "upload_busy");
         assert_eq!(tries.count(), usize::from(again), "{case}");
         let operations = fixture.control.operations.lock().unwrap();

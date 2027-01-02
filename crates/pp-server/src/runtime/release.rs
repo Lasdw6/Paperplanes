@@ -266,7 +266,10 @@ impl Runtime {
                 self.capture_parked(sandbox, account, epoch, true, Purpose::Release)
             })?;
             match attempt {
-                Ok(attempt) => attempt,
+                // Found in the storage just now. With a slow storage there may be no time
+                // left to ask it again, and the next order would end the same way.
+                Ok(saved) if saved.status == BackupStatus::Complete => return Ok(Ok(saved)),
+                Ok(attempt) => attempt.id,
                 Err(gap) => return Ok(Err(gap)),
             }
         } else {
@@ -372,7 +375,7 @@ impl Runtime {
             })?;
             // Just made, so its time does not matter. The clock may have been set back.
             return Ok(attempt
-                .and_then(|attempt| self.wait_for_backup(target, attempt, until, deadline))
+                .and_then(|attempt| self.wait_for_backup(target, attempt.id, until, deadline))
                 .and_then(|snapshot| {
                     after_stop(&snapshot)
                         .then_some(snapshot)
@@ -389,10 +392,10 @@ impl Runtime {
         id: Uuid,
         until: Instant,
         capture: impl Fn() -> Result<StateSnapshot, RuntimeError>,
-    ) -> Result<Result<Uuid, DiskGap>, RuntimeError> {
+    ) -> Result<Result<StateSnapshot, DiskGap>, RuntimeError> {
         loop {
             let gap = match capture() {
-                Ok(snapshot) => return Ok(Ok(snapshot.id)),
+                Ok(snapshot) => return Ok(Ok(snapshot)),
                 Err(error) => capture_gap(id, error)?,
             };
             if gap != DiskGap::InProgress {

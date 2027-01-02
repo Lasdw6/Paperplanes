@@ -24,6 +24,12 @@
   `activity_unknown`. The sandbox stays awake and nothing was changed. Before this, the
   answer was the general `conflict`.
 
+### Fixed
+
+- Deleting a stopped sandbox no longer takes the last backup of an earlier copy, from before
+  the sandbox was started again, for its own last backup. Before, the delete could then skip
+  the last backup.
+
 ## v0.1.0-alpha.31
 
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping

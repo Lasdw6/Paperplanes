@@ -1482,6 +1482,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         capture: Uuid,
+        ready_at: &str,
         deadline: Instant,
     ) -> DeleteCapture {
         use crate::backup::Reply;
@@ -1489,7 +1490,11 @@ impl Runtime {
         match self.get_hosted_capture(target, capture, deadline) {
             Ok(Reply::Snapshot(snapshot)) if snapshot.source.id == target.sandbox_id => {
                 match snapshot.status {
-                    BackupStatus::Complete if snapshot.source.state == SandboxState::Dead => {
+                    // One from before this copy ran can say that the sandbox was stopped, too.
+                    BackupStatus::Complete
+                        if snapshot.source.state == SandboxState::Dead
+                            && release::made_since(&snapshot, ready_at) =>
+                    {
                         DeleteCapture::Complete
                     }
                     BackupStatus::Complete => DeleteCapture::NonFinal,
@@ -1502,7 +1507,12 @@ impl Runtime {
         }
     }
 
-    fn probe_delete_capture(&self, target: &wire::Target, deadline: Instant) -> DeleteCapture {
+    fn probe_delete_capture(
+        &self,
+        target: &wire::Target,
+        ready_at: &str,
+        deadline: Instant,
+    ) -> DeleteCapture {
         use crate::backup::Reply;
         use pp_api::BackupStatus;
         let id = target.sandbox_id;
@@ -1520,7 +1530,7 @@ impl Runtime {
                     BackupStatus::Complete => {
                         // The probe can return a local index entry. Read the manifest
                         // separately before trusting that the backup still exists.
-                        match self.lookup_delete_capture(target, snapshot.id, deadline) {
+                        match self.lookup_delete_capture(target, snapshot.id, ready_at, deadline) {
                             DeleteCapture::Missing => DeleteCapture::MissingManifest,
                             status => status,
                         }
@@ -1538,6 +1548,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         sandbox: &pp_api::Sandbox,
+        ready_at: &str,
         disk: HostedDisk,
         deadline: Instant,
         owed: bool,
@@ -1546,9 +1557,9 @@ impl Runtime {
         if sandbox.state == SandboxState::Dead {
             let mut status = match disk {
                 HostedDisk::Capture(Some(capture)) => {
-                    self.lookup_delete_capture(target, capture, deadline)
+                    self.lookup_delete_capture(target, capture, ready_at, deadline)
                 }
-                _ => self.probe_delete_capture(target, deadline),
+                _ => self.probe_delete_capture(target, ready_at, deadline),
             };
             while let DeleteCapture::Pending(capture) = status {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1560,7 +1571,7 @@ impl Runtime {
                 if Instant::now() >= deadline {
                     break;
                 }
-                status = self.lookup_delete_capture(target, capture, deadline);
+                status = self.lookup_delete_capture(target, capture, ready_at, deadline);
                 if status == DeleteCapture::Missing {
                     status = DeleteCapture::Unknown;
                 }
@@ -1577,7 +1588,7 @@ impl Runtime {
             Err(RuntimeError::Driver(VmmError::CaptureUnconfirmed)) => {
                 // Get one answer even when the capture used the request budget.
                 // Delete itself decides whether a reader still holds this disk.
-                self.probe_delete_capture(target, Instant::now() + DISK_NODE_TIMEOUT)
+                self.probe_delete_capture(target, ready_at, Instant::now() + DISK_NODE_TIMEOUT)
                     .warn_unverified(id);
             }
             Err(RuntimeError::Backup(pp_api::BackupError::Busy)) | Ok(()) => {}
@@ -1749,6 +1760,7 @@ impl Runtime {
                 self.capture_before_hosted_delete(
                     &request.target,
                     &sandbox,
+                    &record.sandbox.lease.ready_at,
                     disk,
                     wait_deadline,
                     owed,
