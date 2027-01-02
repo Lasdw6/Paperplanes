@@ -2,12 +2,81 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.32
+
+Install this release on a fresh server. The database schema is now at version 16. See the
+[open AWS checks](docs/validation/v0.1.0-alpha.32.md).
+
+### Changed
+
+- Giving up a sandbox (`runtime.hosted.supersede`) no longer stops one that is awake,
+  waking up or falling asleep. The server answers 409 with the new code
+  `sandbox_awake`, records nothing, and the sandbox runs on. Before this, a sandbox
+  that woke just before the order lost everything since its last backup. A sleeping,
+  stopped or absent sandbox is given up as before.
+- Giving up a sandbox first checks that its newest backup has the last state of the
+  disk, and makes that backup if it is missing. If that is not possible, the server
+  answers 409 with the new code `sandbox_not_backed_up`, a `reason`, the time of the
+  newest backup and a `disk_state`, and the sandbox stays. An order that accepts this
+  exact `disk_state` in `accept_disk_gap` goes on without these changes. The receipt
+  says in `final_snapshot.disk` whether the backup has everything. This backup also
+  works on a server that waits for a confirmation after a reboot. Before this, a
+  sandbox that crashed or slept since its last backup came back older on the other
+  server, and nobody was told.
+- An order to put a sandbox to sleep that finds it in use now says why. The hosted
+  management API answers 409 with the new code `sandbox_in_use` and a `reason`:
+  `background`, `connections`, `busy` (a command or file transfer), `cpu_busy` or
+  `activity_unknown`. The sandbox stays awake and nothing was changed. Before this, the
+  answer was the general `conflict`.
+
+### Fixed
+
+- Deleting a stopped sandbox no longer takes the last backup of an earlier copy, from before
+  the sandbox was started again, for its own last backup. Before, the delete could then skip
+  the last backup.
+- Moving a sandbox to another server now ends with `deadline_exceeded` if its data could
+  not be loaded in the time that the order gives. Before, every repeated order started the
+  same load again, and no final answer ever came.
+- A move without an answer now ends by itself if its order does not come again for 10
+  minutes, or when its lease ends. Before, the sandbox and its room stayed taken for good.
+- A start order now waits a moment if a backup or another load is running, at most a minute.
+  Before, it gave up at once and nothing happened until the order came again. The log of the
+  server now says why an order has no final answer yet.
+- If a server crashes or is restarted during a backup or a restore, it now removes what that
+  left in the backup storage after 15 minutes. Before, no cleanup of old backups could run
+  until someone removed it by hand.
+- If the key that signed a release, a confirmation or a start is revoked while it runs, the
+  order now stops. Before, it went on to the end. Orders that another key signed go on.
+  Revoking a customer's key still stops no order. Revoking the trust root now also refuses
+  orders from its signers.
+- When a moved sandbox was deleted before anyone asked how its start ended, the answer now
+  says `deleted`. Before, it still said `running`.
+- A complete backup now says with `restore_bytes` how much data a restore has to load.
+  `uploaded_bytes` only counts what that backup added to the storage.
+- A hosted backup now says with `generation` which generation of the sandbox made it. An
+  order to place the backup has to name that number.
+- A sandbox from the warm template that left the server for the backup storage still kept a
+  link to the memory of its template. After the template was made anew, the old memory
+  stayed on the disk until the sandbox was deleted. The link is removed now.
+- `sleepers_not_copied` no longer counts a sandbox with a finished copy that only waits to
+  leave the server. It still counts one whose copy is missing a part or is damaged. If the
+  last sleep or wake of a sandbox failed, the log says so.
+- If the kernel or image file behind a warm template changes, or is only moved away and
+  back, the server now builds the template again in the background. New sandboxes start
+  without it until then, and `warm_pools` says `preparing`. Before, the next create had to
+  build it in its own time. If that took too long, every later create of this profile
+  could fail until the node restarted.
+- A warm template that gives its room to a new sandbox or a wake is built again about a
+  second after there is room. Before, this counted as a failed build, so the next try came
+  after 5 seconds and then later and later, up to a minute. On a server that filled up
+  right after its start, more sandboxes than needed started without the template.
+
 ## v0.1.0-alpha.31
 
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping
 sandbox to S3 if it had started from the warm template, and that is how most sandboxes
 start. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.32.md).
 
 ### Fixed
 
@@ -45,7 +114,7 @@ start. The database schema stays at version 15. See the
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database
-schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.32.md).
 
 ### Fixed
 
@@ -59,7 +128,7 @@ schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alp
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
 or snapshots from 1.14.1. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.32.md).
 
 ### Sleep and wake
 

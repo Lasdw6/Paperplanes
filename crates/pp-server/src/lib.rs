@@ -590,6 +590,7 @@ fn start_runtime_maintenance(state: &AppState, gate: Option<Arc<PathBuf>>) {
                     && runtime.backup_policy().hosted
                 {
                     let _ = tokio::task::spawn_blocking(move || {
+                        runtime.tell_enrolled_host();
                         runtime
                             .flush_backup_retirements()
                             .map_err(|error| runtime.observe_store_error(error))

@@ -195,6 +195,13 @@ impl From<RuntimeError> for HttpError {
                 ErrorCode::Conflict,
                 "sandbox is active or changing power state",
             ),
+            RuntimeError::Driver(VmmError::IdleSleepRefused(reason)) => Self::new(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                reason
+                    .in_use_message()
+                    .unwrap_or("sandbox is active or changing power state"),
+            ),
             RuntimeError::Driver(VmmError::SleepStorageBusy) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::LifecycleBusy,

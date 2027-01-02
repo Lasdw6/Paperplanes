@@ -177,6 +177,77 @@ fn warm_create_cold_boots_while_template_preparation_is_blocked() {
 
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_template_whose_files_changed_is_rebuilt_in_the_background() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open_with_density(4);
+    let (mut profile, _) = profile_and_config(&vmm);
+    profile.admission.max_per_node = 4_u32.try_into().unwrap();
+    let StartMode::Warm { pool_size, warmup } = &mut profile.start else {
+        unreachable!()
+    };
+    *pool_size = Some(1);
+    let warmup = warmup.clone();
+    let config = profile_machine_config(&profile, vmm.prepare_image(&profile.guest).unwrap());
+    hash_image_first(&vmm, &config);
+    let create = || {
+        let id = Uuid::new_v4();
+        let cancelled = AtomicBool::new(false);
+        let deadline = crate::create_clock_us() + 15_000_000;
+        let check = CreateCheck::new(&cancelled, deadline);
+        vmm.start_warm(id, &profile.id, &warmup, &config, check)
+            .unwrap();
+        assert_eq!(exec(&vmm, id, "printf works"), "works");
+        // A clone keeps the ID that it was prepared under.
+        let warm = vmm.machine(id).unwrap().record.id != id;
+        vmm.delete(id).unwrap();
+        warm
+    };
+    let status = || vmm.warm_pool_health()[&profile.id].status;
+    let slot = vmm.warm.slot(&profile.id).unwrap();
+    let filled =
+        || !slot.preparing.load(Ordering::Acquire) && slot.cache.lock().unwrap().pool.len() == 1;
+    vmm.prepare_warm_profiles(std::slice::from_ref(&profile))
+        .unwrap();
+    wait_for(filled);
+    assert_eq!(status(), WarmPoolStatus::Ready);
+
+    // The file is the same again, but nobody can know that.
+    let kernel = PathBuf::from(&config.image.kernel_ref);
+    let away = kernel.with_extension("away");
+    fs::rename(&kernel, &away).unwrap();
+    fs::rename(&away, &kernel).unwrap();
+    let (building, started) = std::sync::mpsc::channel();
+    let (resume, blocked) = std::sync::mpsc::channel::<()>();
+    *vmm.warm.before_template_capture.lock().unwrap() = Some(Box::new(move || {
+        building.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(60));
+    }));
+    assert!(!create());
+    assert_eq!(status(), WarmPoolStatus::Preparing);
+    // A build that hangs holds up nobody.
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    thread::scope(|scope| {
+        let creates = [scope.spawn(create), scope.spawn(create)];
+        for create in creates {
+            assert!(!create.join().unwrap());
+        }
+    });
+    assert_eq!(status(), WarmPoolStatus::Preparing);
+
+    // It fails, and the next try works.
+    let template = vmm.warm.background.lock().unwrap().machine.unwrap();
+    vmm.stop_template(template).unwrap();
+    resume.send(()).unwrap();
+    wait_for(|| status() == WarmPoolStatus::Failing);
+    assert!(!create());
+    wait_for(filled);
+    assert_eq!(status(), WarmPoolStatus::Ready);
+    assert!(create());
+    vmm.shutdown_warm_pool().unwrap();
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn retained_hold_allows_real_warm_template_cleanup_and_node_restart() {
     let fixture = Fixture::from_env();
     let hold = "PP_ADDITIONAL_RETAINED_CUTOVER_HOLD";
@@ -1364,9 +1435,11 @@ fn sleep_when_ready(node: &Firecracker, id: Uuid, policy: pp_profile::SleepPolic
         loop {
             match node.sleep(id, policy) {
                 Ok(()) => return,
-                Err(VmmError::SleepBusy | VmmError::SleepStorageBusy)
-                    if Instant::now() < deadline =>
-                {
+                Err(
+                    VmmError::SleepBusy
+                    | VmmError::SleepStorageBusy
+                    | VmmError::IdleSleepRefused(_),
+                ) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(250));
                 }
                 Err(error) => panic!(
@@ -1825,8 +1898,9 @@ fn sleep_image_matches_source_memory_when_a_slot_ends_untouched() {
 
         HOLD_SAVED_SOURCE.with(|value| value.set(true));
         let deadline = Instant::now() + Duration::from_secs(60);
-        while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
-            vmm.sleep(id, sleep_policy())
+        while let Err(
+            VmmError::SleepBusy | VmmError::SleepStorageBusy | VmmError::IdleSleepRefused(_),
+        ) = vmm.sleep(id, sleep_policy())
         {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(250));
@@ -2034,8 +2108,9 @@ fn sleep_image_capture_guards_hold_across_restart_and_swap() {
     // The live VM still maps the first image while the second one exists.
     HOLD_SAVED_SOURCE.with(|value| value.set(true));
     let deadline = Instant::now() + Duration::from_secs(60);
-    while let Err(VmmError::SleepBusy | VmmError::SleepStorageBusy) =
-        node.sleep(cold, background_sleep_policy())
+    while let Err(
+        VmmError::SleepBusy | VmmError::SleepStorageBusy | VmmError::IdleSleepRefused(_),
+    ) = node.sleep(cold, background_sleep_policy())
     {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(250));
@@ -2194,7 +2269,10 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
             let result = vmm.sleep(id, background_sleep_policy());
             crate::firecracker::sleep::FAIL_SLEEP_SAVE.with(|inject| inject.set(false));
             exec(&vmm, id, "echo ran >>/dev/shm/after-rollback");
-            if !matches!(result, Err(VmmError::SleepBusy)) {
+            if !matches!(
+                result,
+                Err(VmmError::SleepBusy | VmmError::IdleSleepRefused(_))
+            ) {
                 break result;
             }
         };
@@ -2210,7 +2288,9 @@ fn sleep_wake_preserves_memory_identity_and_disk() {
     exec(&vmm, id, "grep -qx present /dev/shm/sleep-marker");
     assert!(matches!(
         vmm.sleep(id, sleep_policy()),
-        Err(VmmError::SleepBusy)
+        Err(VmmError::IdleSleepRefused(
+            pp_api::power::IdleSleepRefusal::Background
+        ))
     ));
     thread::scope(|scope| {
         let capture = scope.spawn(|| vmm.sleep(id, background_sleep_policy()));
@@ -3645,13 +3725,16 @@ fn sleep_wake_activity_counts_throttled_cpu_and_disk_io() {
             fs::write(group.join("cpu.max"), quota).unwrap();
         }
         for _ in 0..4 {
-            assert!(
-                matches!(
-                    node.sleep(id, background_sleep_policy()),
-                    Err(VmmError::SleepBusy)
-                ),
-                "{vcpu} {quota:?} {work}"
-            );
+            let result = node.sleep(id, background_sleep_policy());
+            let refused = match &result {
+                Err(VmmError::IdleSleepRefused(pp_api::power::IdleSleepRefusal::CpuBusy)) => true,
+                // The check also writes to the disk. Behind so much other work it may not
+                // answer in time, and then nobody knows a reason.
+                Err(VmmError::SleepBusy) => work.contains("oflag=direct"),
+                _ => false,
+            };
+            assert!(refused, "{result:?} {vcpu} {quota:?} {work}");
+            eprintln!("{result:?} {vcpu} {quota:?} {work}");
         }
         node.delete(id).unwrap();
     }
@@ -3748,7 +3831,10 @@ fn only_a_background_program_keeps_an_idle_guest_awake_by_default() {
                 Some(1)
             );
         }
-        assert!(matches!(node.sleep(id, policy), Err(VmmError::SleepBusy)));
+        assert!(matches!(
+            node.sleep(id, policy),
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Background))
+        ));
         assert_eq!(node.power(id).unwrap().power, SleepState::Awake);
         // It may sleep again once the program ended.
         exec(&node, id, "kill $(cat /root/program)");
@@ -3984,10 +4070,10 @@ fn a_wake_takes_the_room_of_a_template_that_is_being_built() {
     thread::sleep(Duration::from_secs(1));
     assert_eq!(failures(), before);
 
-    // The template is built once there is room again.
+    // The template is built as soon as there is room again, however often it gave way.
     vmm.delete(live).unwrap();
     let slot = vmm.warm.slot(&profile.id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(40);
+    let deadline = Instant::now() + Duration::from_secs(25);
     while slot.preparing.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(20));

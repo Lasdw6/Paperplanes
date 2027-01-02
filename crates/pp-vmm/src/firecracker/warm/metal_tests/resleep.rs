@@ -7,7 +7,10 @@ use crate::firecracker::sleep::{
     image_bytes_for_test, image_pieces_for_test, keep_sleep_base_for_test,
     write_format_one_for_test,
 };
-use crate::firecracker::sleep::{BEFORE_ENDING_SAVES, BEFORE_PAUSE_TEST, FIRECRACKER_SYNCS};
+use crate::firecracker::sleep::{
+    AFTER_MARKER_TEST, BEFORE_ENDING_SAVES, BEFORE_MARKER_TEST, BEFORE_PAUSE_TEST,
+    FIRECRACKER_SYNCS,
+};
 use pp_api::power::{IdleSleepRefusal, SleepState};
 use std::{cell::RefCell, os::fd::AsRawFd, os::unix::fs::FileExt, thread::LocalKey};
 
@@ -74,6 +77,16 @@ fn sleep_with(
     gate: Gate,
     during: impl FnOnce(),
 ) -> (Result<(), VmmError>, Option<Capture>) {
+    order_sleep_with(node, id, background_sleep_policy(), gate, during)
+}
+
+fn order_sleep_with(
+    node: &Firecracker,
+    id: Uuid,
+    policy: pp_profile::SleepPolicy,
+    gate: Gate,
+    during: impl FnOnce(),
+) -> (Result<(), VmmError>, Option<Capture>) {
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut during = Some(during);
     loop {
@@ -87,7 +100,7 @@ fn sleep_with(
                         release: proceed,
                     });
                 });
-                let result = node.sleep(id, background_sleep_policy());
+                let result = node.sleep(id, policy);
                 gate.with(|slot| slot.borrow_mut().take());
                 (result, LAST_CAPTURE.with(|value| value.take()))
             });
@@ -381,6 +394,7 @@ fn resleep_after_a_cancelled_or_full_disk_capture_loses_nothing() {
             matches!(
                 result,
                 Err(VmmError::SleepBusy
+                    | VmmError::IdleSleepRefused(_)
                     | VmmError::HostCapacity {
                         resource: "disk",
                         ..
@@ -1283,7 +1297,10 @@ fn die_in_a_save(fixture: &Fixture, ids: &str, in_firecracker: bool) -> ! {
             std::process::exit(72);
         });
         while let Err(error) = node.sleep(ids[1], background_sleep_policy()) {
-            assert!(matches!(error, VmmError::SleepBusy), "{error}");
+            assert!(
+                matches!(error, VmmError::SleepBusy | VmmError::IdleSleepRefused(_)),
+                "{error}"
+            );
             thread::sleep(Duration::from_millis(250));
         }
     });
@@ -1529,7 +1546,7 @@ fn die_after_freeing(case: &str, fixture: &Fixture, id: Uuid) {
     assert_eq!(journal["phase"], "capturing");
 }
 
-fn kill_guest(id: Uuid) {
+pub(super) fn kill_guest(id: Uuid) {
     let cgroup = cgroup_root().join(id.to_string());
     fs::write(cgroup.join("cgroup.kill"), "1").unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1812,8 +1829,15 @@ fn automatic_sleep_counts_with_the_limit_of_the_sandbox() {
         let (id, vm) = boot(&node, 1024);
         start_work(&node, id, 640);
         assert_eq!(sleep_and_wake(&node, id), Some(Capture::Fresh));
-        // Its own limit says nothing about the volume.
-        assert_eq!(node.sleep_writer.lock().unwrap().largest_save_mib(), 0);
+        // Its own limit says nothing about the volume. A save only counts if the disk of this
+        // machine was even slower, and then the next one must not be judged by it.
+        let mut writer = node.sleep_writer.lock().unwrap();
+        if let Some(speed) = writer.slowest_save_mib_per_sec() {
+            eprintln!("LIMIT {peak}: the disk wrote {speed} MiB/s");
+            assert!(speed < u64::from(peak));
+            *writer = SaveRates::default();
+        }
+        drop(writer);
         vm.forget_sleep_base();
         let result = automatic(&node, id);
         if sleeps {
@@ -1898,6 +1922,69 @@ fn a_guest_that_grows_before_its_pause_is_not_saved_too_late() {
         drop(vm);
         node.delete(id).unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn work_found_during_a_sleep_order_is_named_only_if_nothing_was_written() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::from_env();
+    let node = sleep_enabled_fixture(&fixture);
+    let (id, vm) = boot(&node, 512);
+    sleep_and_wake(&node, id);
+    let journal = vm.directory.join("sleep.json");
+    let seen = || {
+        let file = fs::metadata(&journal).unwrap();
+        (file.ino(), file.mtime_nsec(), fs::read(&journal).unwrap())
+    };
+    // The order is being carried out, so ordinary requests are refused by now.
+    let guest = |command: &str| {
+        let request = Request::exec(pp_api::ExecRequest {
+            argv: vec!["/bin/sh".into(), "-ec".into(), command.into()],
+            timeout_ms: Some(5_000),
+        });
+        let reply = vm.guest(request, Duration::from_secs(8), None).unwrap();
+        assert!(
+            matches!(&reply, Reply::Exec(reply) if reply.result.exit_code == 0),
+            "{reply:?}"
+        );
+    };
+    let work = || {
+        guest("(setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $! >/root/program)");
+    };
+    let end = || {
+        exec(&node, id, "kill $(cat /root/program)");
+    };
+
+    let before = seen();
+    let (result, _) = order_sleep_with(&node, id, sleep_policy(), &BEFORE_MARKER_TEST, work);
+    assert!(
+        matches!(
+            result,
+            Err(VmmError::IdleSleepRefused(IdleSleepRefusal::Background))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(seen(), before);
+    assert_clean_after_refusal(&node, id, &vm);
+    end();
+
+    // A disk that is slow to write the marker leaves time for new work.
+    let (result, _) = order_sleep_with(&node, id, sleep_policy(), &AFTER_MARKER_TEST, || {
+        work();
+        thread::sleep(Duration::from_millis(1200));
+    });
+    assert!(matches!(result, Err(VmmError::SleepBusy)), "{result:?}");
+    assert_ne!(seen(), before);
+    assert_clean_after_refusal(&node, id, &vm);
+    end();
+
+    exec(&node, id, MARKER);
+    sleep_when_ready(&node, id, sleep_policy());
+    assert!(node.wake(id, false).unwrap());
+    exec(&node, id, MARKER);
+    drop(vm);
+    node.delete(id).unwrap();
 }
 
 // Leaves no room for even one small file.

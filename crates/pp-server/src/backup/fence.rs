@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 const MAX_EVIDENCE: usize = 4096;
 const MAX_VALIDITY_MS: u64 = 5 * 60 * 1_000;
-const FENCE_WAIT: Duration = Duration::from_secs(15 * 60);
+pub(super) const FENCE_WAIT: Duration = Duration::from_secs(15 * 60);
 const AUTHORITY_KEY: &str = "/etc/paperplanes/backup-fence.pub";
 
 #[derive(Debug, thiserror::Error)]
@@ -214,16 +214,67 @@ pub(super) fn local_process() -> Option<LocalProcess> {
     None
 }
 
+/// Names this server, also after a reboot. A copy of its disk on other hardware gets
+/// another name.
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn local_machine() -> Option<String> {
+    let hardware = std::fs::read_to_string("/sys/class/dmi/id/product_uuid").ok()?;
+    let system = std::fs::read_to_string("/etc/machine-id").ok()?;
+    name_machine(&hardware, &system)
+}
+
+#[cfg(all(not(target_os = "linux"), not(test)))]
+pub(super) fn local_machine() -> Option<String> {
+    None
+}
+
+// Only root can read the name of the hardware.
+#[cfg(test)]
+pub(super) fn local_machine() -> Option<String> {
+    name_machine(
+        "8f2a7c1e-52f4-4c1b-9a51-0d0c6d1f4b7e",
+        "4d8c0e6ab1f94f0c8a3b5e7d9c2f1a60",
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn name_machine(hardware: &str, system: &str) -> Option<String> {
+    // Some boards are sold with this one, or with only zeros or ones.
+    const PLACEHOLDER: Uuid = Uuid::from_u128(0x03000200_0400_0500_0006_000700080009);
+    let hardware: Uuid = hardware.trim().parse().ok()?;
+    let system: Uuid = system.trim().parse().ok()?;
+    if [Uuid::nil(), Uuid::from_u128(u128::MAX), PLACEHOLDER].contains(&hardware) || system.is_nil()
+    {
+        return None;
+    }
+    Some(super::checksum(format!("{hardware}/{system}").as_bytes()))
+}
+
+/// Whether the owner ran on this server and is gone, because its process exited or the
+/// server was started again since. The latter also takes the `enrolled` name of this server.
 #[cfg(target_os = "linux")]
-pub(super) fn require_local_exit(owner: &Owner) -> Result<(), FenceError> {
+pub(super) fn require_local_exit(owner: &Owner, enrolled: Option<&str>) -> Result<(), FenceError> {
+    let (Some(boot), Some(current)) = (owner.boot_id, crate::machine_boot_id()) else {
+        return Err(FenceError::Mismatch);
+    };
+    if boot != current {
+        // Another server has another boot, too, and its process may be alive. Two virtual
+        // machines can even have the same hardware and system IDs.
+        let machine = owner.extra.get("machine").and_then(|name| name.as_str());
+        return if enrolled == Some(owner.host_id.as_str())
+            && machine.is_some()
+            && machine == local_machine().as_deref()
+        {
+            Ok(())
+        } else {
+            Err(FenceError::Mismatch)
+        };
+    }
     let process: LocalProcess = owner
         .extra
         .get("process")
         .and_then(|value| serde_json::from_value(value.clone()).ok())
         .ok_or(FenceError::Mismatch)?;
-    if owner.boot_id.is_none() || owner.boot_id != crate::machine_boot_id() {
-        return Err(FenceError::Mismatch);
-    }
     require_process_exit(&process)
 }
 
@@ -274,7 +325,10 @@ pub(super) fn publication_writer_quiesced(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn require_local_exit(_owner: &Owner) -> Result<(), FenceError> {
+pub(super) fn require_local_exit(
+    _owner: &Owner,
+    _enrolled: Option<&str>,
+) -> Result<(), FenceError> {
     Err(FenceError::Unfenced)
 }
 
@@ -310,7 +364,7 @@ pub async fn clear_local_backup_registration(
     let config = Config::from_env()?.ok_or(BackupError::Disabled)?;
     S3::new(config)
         .await
-        .clear_local_holder(holder, cleanup, async {
+        .clear_local_holder(holder, cleanup, None, async {
             tokio::time::sleep(FENCE_WAIT).await
         })
         .await
@@ -342,7 +396,7 @@ mod tests {
                 )]),
             };
             assert!(matches!(
-                require_local_exit(&owner),
+                require_local_exit(&owner, None),
                 Err(FenceError::Mismatch)
             ));
         }
@@ -415,23 +469,82 @@ mod tests {
         };
         if current.time_namespace.is_none() {
             assert!(matches!(
-                require_local_exit(&owner),
+                require_local_exit(&owner, None),
                 Err(FenceError::Mismatch)
             ));
             return;
         }
         assert!(matches!(
-            require_local_exit(&owner),
+            require_local_exit(&owner, None),
             Err(FenceError::Unfenced)
         ));
         owner.extra.get_mut("process").unwrap()["start_ticks"] =
             json!(current.identity.start_ticks + 1);
-        assert!(require_local_exit(&owner).is_ok());
+        assert!(require_local_exit(&owner, None).is_ok());
         owner.boot_id = Some(Uuid::new_v4());
         assert!(matches!(
-            require_local_exit(&owner),
+            require_local_exit(&owner, None),
             Err(FenceError::Mismatch)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_from_before_a_reboot_of_this_server_is_alive() {
+        let owner = |boot_id, machine: Option<String>| Owner {
+            host_id: "test-host".into(),
+            boot_id,
+            extra: machine
+                .map(|name| ("machine".into(), json!(name)))
+                .into_iter()
+                .collect(),
+        };
+        let former = Some(Uuid::new_v4());
+        let enrolled = Some("test-host");
+        let clone = owner(former, local_machine());
+        assert!(require_local_exit(&clone, enrolled).is_ok());
+        for name in [None, Some("another server")] {
+            assert!(matches!(
+                require_local_exit(&clone, name),
+                Err(FenceError::Mismatch)
+            ));
+        }
+        for other in [
+            owner(former, Some("another server".into())),
+            owner(former, None),
+            owner(None, local_machine()),
+            // Its process is not known, and it may be this one.
+            owner(crate::machine_boot_id(), local_machine()),
+        ] {
+            assert!(matches!(
+                require_local_exit(&other, enrolled),
+                Err(FenceError::Mismatch)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_server_has_a_name_only_if_its_hardware_has_one() {
+        const HARDWARE: &str = "ec2a7c1e-52f4-4c1b-9a51-0d0c6d1f4b7e";
+        const SYSTEM: &str = "4d8c0e6ab1f94f0c8a3b5e7d9c2f1a60";
+        let name = name_machine(HARDWARE, SYSTEM).unwrap();
+        let printed = format!("{}\n", HARDWARE.to_uppercase());
+        assert_eq!(
+            name_machine(&printed, &format!("{SYSTEM}\n")),
+            Some(name.clone())
+        );
+        let copied = name_machine("ec2b7c1e-52f4-4c1b-9a51-0d0c6d1f4b7e", SYSTEM);
+        assert!(copied.is_some_and(|copied| copied != name));
+        for hardware in [
+            "",
+            "Not Specified",
+            "00000000-0000-0000-0000-000000000000",
+            "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+            "03000200-0400-0500-0006-000700080009",
+        ] {
+            assert_eq!(name_machine(hardware, SYSTEM), None, "{hardware}");
+        }
+        assert_eq!(name_machine(HARDWARE, "uninitialized"), None);
     }
 
     #[cfg(target_os = "linux")]

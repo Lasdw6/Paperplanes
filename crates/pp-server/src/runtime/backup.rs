@@ -47,10 +47,16 @@ pub(super) struct Schedule {
     policy: Option<Policy>,
     next_due: HashMap<Uuid, Instant>,
     stop_retries: HashMap<Uuid, StopRetry>,
-    /// A refused restore comes again soon. No scheduled backup starts before this.
+    /// A refused restore comes again soon, and so does a release whose backup found no
+    /// place. No scheduled backup starts before this.
     restore_first_until: Option<Instant>,
     /// Since when scheduled backups wait for restores, until one had its turn.
     restore_first_since: Option<Instant>,
+    /// Sandboxes with a failed backup of the disk state that is to be released.
+    failed_releases: HashMap<Uuid, Uuid>,
+    /// The account and the name of this server at the control plane.
+    enrolled: Option<(String, String)>,
+    tell_enrolled_at: Option<Instant>,
 }
 
 struct StopRetry {
@@ -76,7 +82,46 @@ impl StopRetry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Purpose {
+    Regular,
+    /// The last one before a delete.
+    Final,
+    /// The last one before the sandbox goes to another server.
+    Release,
+}
+
 impl Runtime {
+    pub(super) fn set_enrolled(&self, account: &str, host: &str) {
+        self.backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enrolled = Some((account.to_owned(), host.to_owned()));
+    }
+
+    /// The node needs it to know its own transfers after a reboot, and forgets it when it
+    /// restarts.
+    pub(crate) fn tell_enrolled_host(&self) {
+        let (account, host_id) = {
+            let mut schedule = self
+                .backup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            if schedule.tell_enrolled_at.is_some_and(|at| now < at) {
+                return;
+            }
+            let Some(enrolled) = schedule.enrolled.clone() else {
+                return;
+            };
+            schedule.tell_enrolled_at = Some(now + Duration::from_secs(60));
+            enrolled
+        };
+        if let Err(error) = self.backup_call(Request::Enrolled { account, host_id }) {
+            tracing::debug!(%error, "the node does not know its server yet");
+        }
+    }
+
     pub(super) fn update_backup_policy(&self, policy: Option<Policy>) {
         let mut schedule = self
             .backup
@@ -111,7 +156,25 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn restores_go_first(&self) -> bool {
+    /// Keeps or forgets that a backup of this disk state failed. Returns whether one did.
+    pub(super) fn release_backup_failed(&self, id: Uuid, state: Uuid, ended: Option<bool>) -> bool {
+        let mut schedule = self
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match ended {
+            Some(true) => {
+                schedule.failed_releases.insert(id, state);
+            }
+            Some(false) => {
+                schedule.failed_releases.remove(&id);
+            }
+            None => {}
+        }
+        schedule.failed_releases.get(&id) == Some(&state)
+    }
+
+    pub(crate) fn restores_go_first(&self) -> bool {
         self.backup
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -290,7 +353,7 @@ impl Runtime {
         }
         let reuse_unchanged = trigger != Trigger::Request;
         if let Some(epoch) = self.parked_backup_epoch(id)? {
-            return self.capture_parked(sandbox, account, epoch, reuse_unchanged);
+            return self.capture_parked(sandbox, account, epoch, reuse_unchanged, Purpose::Regular);
         }
         if trigger == Trigger::Parked {
             // It woke since it was selected, so nothing is due.
@@ -303,7 +366,7 @@ impl Runtime {
 
     // A capture of a live sandbox makes its final backup owed, because the
     // sandbox can write again after it. A failed capture leaves it owed too.
-    fn track_hosted_capture(
+    pub(super) fn track_hosted_capture(
         &self,
         id: Uuid,
         hosted: bool,
@@ -365,21 +428,22 @@ impl Runtime {
         if account.is_some() == hosted
             && let Some(epoch) = self.parked_backup_epoch(id)?
         {
-            self.capture_parked(sandbox, account, epoch, true)?;
+            self.capture_parked(sandbox, account, epoch, true, Purpose::Regular)?;
         }
         Ok(())
     }
 
-    fn capture_parked(
+    pub(super) fn capture_parked(
         &self,
         sandbox: Sandbox,
         account: Option<String>,
         epoch: u64,
         reuse_unchanged: bool,
+        purpose: Purpose,
     ) -> Result<StateSnapshot, RuntimeError> {
         let id = sandbox.id;
         self.track_hosted_capture(id, account.is_some(), || {
-            self.capture_parked_once(sandbox, account, epoch, reuse_unchanged)
+            self.capture_parked_once(sandbox, account, epoch, reuse_unchanged, purpose)
         })
     }
 
@@ -389,6 +453,7 @@ impl Runtime {
         account: Option<String>,
         epoch: u64,
         reuse_unchanged: bool,
+        purpose: Purpose,
     ) -> Result<StateSnapshot, RuntimeError> {
         let id = sandbox.id;
         // An explicit request always gets a new backup. Otherwise one backup
@@ -427,7 +492,8 @@ impl Runtime {
         }
         // Only hosted lookups follow a finished check to the backup it confirmed.
         let reuse_unchanged = reuse_unchanged && account.is_some();
-        let snapshot = self.submit_capture(sandbox, account, true, reuse_unchanged, None)?;
+        let snapshot =
+            self.submit_capture_request(sandbox, account, true, reuse_unchanged, None, purpose)?;
         self.store()?.record_parked_backup(id, epoch, snapshot.id)?;
         Ok(snapshot)
     }
@@ -498,7 +564,7 @@ impl Runtime {
                 true,
                 true,
                 None,
-                true,
+                Purpose::Final,
             ) {
                 Err(RuntimeError::Driver(VmmError::SleepBusy)) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -530,23 +596,26 @@ impl Runtime {
             report_busy,
             reuse_unchanged,
             deadline,
-            false,
+            Purpose::Regular,
         )
     }
 
-    fn submit_capture_request(
+    pub(super) fn submit_capture_request(
         &self,
         sandbox: Sandbox,
         account: Option<String>,
         report_busy: bool,
         reuse_unchanged: bool,
         deadline: Option<Instant>,
-        distinguish_capture_busy: bool,
+        purpose: Purpose,
     ) -> Result<StateSnapshot, RuntimeError> {
+        // Only a delete asks for this distinction.
+        let distinguish_capture_busy = purpose == Purpose::Final;
         let guest = self.backup_guest(&sandbox)?;
         let (placement, sandbox_type) = match &account {
             Some(account) => {
-                let (placement, sandbox_type) = self.capture_placement(sandbox.id, account)?;
+                let (placement, sandbox_type) =
+                    self.capture_placement(sandbox.id, account, purpose)?;
                 (Some(placement), sandbox_type)
             }
             None => (None, None),
@@ -564,7 +633,6 @@ impl Runtime {
                 placement,
                 reuse_unchanged,
                 remember,
-                // Only a delete asks for this distinction.
                 last: distinguish_capture_busy,
             },
             deadline,
@@ -590,22 +658,31 @@ impl Runtime {
         &self,
         id: Uuid,
         account: &str,
+        purpose: Purpose,
     ) -> Result<(CapturePlacement, Option<crate::backup::SnapshotType>), RuntimeError> {
         let store = self.read_store()?;
-        let target = store
-            .hosted_target(id)?
+        // A release is signed for this boot, and only the disk is read for it.
+        let release = purpose == Purpose::Release;
+        let mut target = store.hosted_target(id)?;
+        if release && target.is_none() {
+            // Its start from the kept disk is not finished.
+            target = store.pending_placement(id)?;
+        }
+        let target = target
             .filter(|target| target.account_id == account)
-            .ok_or(RuntimeError::NotFound("sandbox not found"))?;
-        let record = store
-            .hosted_record(&target)?
             .ok_or(RuntimeError::NotFound("sandbox not found"))?;
         // A customer delete can retry its final backup after the node
         // refuses deletion. Superseded placements must never export.
         if store.placement_superseded(&target)? {
             return Err(RuntimeError::Conflict("placement is superseded"));
         }
-        if !super::placement::placement_confirmed(&store, &record)? {
-            return Err(VmmError::BootConfirmationRequired.into());
+        if !release {
+            let record = store
+                .hosted_record(&target)?
+                .ok_or(RuntimeError::NotFound("sandbox not found"))?;
+            if !super::placement::placement_confirmed(&store, &record)? {
+                return Err(VmmError::BootConfirmationRequired.into());
+            }
         }
         let sandbox_type = store
             .hosted_sandbox_type(id)?
@@ -629,9 +706,21 @@ impl Runtime {
         request: Request,
         deadline: Option<Instant>,
     ) -> Result<Reply, RuntimeError> {
+        let limit = deadline.map(|deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left.min(super::hosted::DISK_NODE_TIMEOUT)
+        });
+        self.backup_call_within(request, limit)
+    }
+
+    pub(super) fn backup_call_within(
+        &self,
+        request: Request,
+        limit: Option<Duration>,
+    ) -> Result<Reply, RuntimeError> {
         let request = NodeRequest::Backup { request };
-        let reply = match deadline {
-            Some(deadline) => self.hosted_disk_node(request, deadline)?,
+        let reply = match limit {
+            Some(limit) => self.hosted_disk_node_within(request, limit)?,
             None => self.backend.call(request)?,
         };
         match reply {

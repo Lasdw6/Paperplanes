@@ -127,6 +127,9 @@ enum HostedFailureCode {
     ImageNotInstalled,
     Conflict,
     SleepUnavailable,
+    SandboxAwake,
+    SandboxInUse,
+    SandboxNotBackedUp,
     LifecycleBusy,
     BackupUnavailable,
     CreateQueueFull,
@@ -144,6 +147,9 @@ impl HostedFailureCode {
             Self::ImageNotInstalled => "image_not_installed",
             Self::Conflict => "conflict",
             Self::SleepUnavailable => "sleep_unavailable",
+            Self::SandboxAwake => "sandbox_awake",
+            Self::SandboxInUse => "sandbox_in_use",
+            Self::SandboxNotBackedUp => "sandbox_not_backed_up",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::BackupUnavailable => "backup_unavailable",
             Self::CreateQueueFull => "create_queue_full",
@@ -153,7 +159,19 @@ impl HostedFailureCode {
     }
 }
 
-struct HostedFailure(StatusCode, HostedFailureCode, Cow<'static, str>);
+struct HostedFailure(
+    StatusCode,
+    HostedFailureCode,
+    Cow<'static, str>,
+    Option<Detail>,
+);
+
+#[derive(Default)]
+struct Detail {
+    reason: &'static str,
+    captured_at: Option<String>,
+    disk_state: Option<uuid::Uuid>,
+}
 
 impl HostedFailure {
     fn new(
@@ -161,7 +179,12 @@ impl HostedFailure {
         code: HostedFailureCode,
         message: impl Into<Cow<'static, str>>,
     ) -> Self {
-        Self(status, code, message.into())
+        Self(status, code, message.into(), None)
+    }
+
+    fn because(mut self, detail: Detail) -> Self {
+        self.3 = Some(detail);
+        self
     }
 
     fn invalid() -> Self {
@@ -215,11 +238,16 @@ fn wake_failure(error: HttpError) -> HostedFailure {
 
 impl IntoResponse for HostedFailure {
     fn into_response(self) -> Response {
+        let reason = self.3.as_ref().map(|detail| detail.reason.into());
+        let detail = self.3.unwrap_or_default();
         let mut response = (
             self.0,
             Json(wire::HostedError {
                 code: self.1.as_str().into(),
                 message: self.2.into(),
+                reason,
+                captured_at: detail.captured_at,
+                disk_state: detail.disk_state,
             }),
         )
             .into_response();
@@ -307,6 +335,9 @@ fn hosted_error_codes_are_listed_in_the_schema() {
         HostedFailureCode::Capacity,
         HostedFailureCode::ImageNotInstalled,
         HostedFailureCode::Conflict,
+        HostedFailureCode::SandboxAwake,
+        HostedFailureCode::SandboxInUse,
+        HostedFailureCode::SandboxNotBackedUp,
         HostedFailureCode::LifecycleBusy,
         HostedFailureCode::BackupUnavailable,
         HostedFailureCode::CreateQueueFull,
@@ -342,6 +373,7 @@ fn failure_details(saved: &str) -> (&str, &'static str) {
         "interrupted_create" | "placement_interrupted" | "deleted_during_placement" => {
             return ("interrupted_create", "The sandbox start was interrupted.");
         }
+        "order_withdrawn" => "The order was withdrawn.",
         "image_unusable" => "The server cannot use this sandbox image.",
         "backups_disabled" => "State backups are disabled on this server.",
         "backup_busy" => "The backup service is busy.",
@@ -397,6 +429,7 @@ fn create_answers_only_have_reasons_that_the_schema_lists() {
         "interrupted_create",
         "deleted_during_placement",
         "placement_interrupted",
+        "order_withdrawn",
         "a_later_reason",
         "image_unusable",
         "backups_disabled",
@@ -867,13 +900,33 @@ async fn sleep(
             .app
             .mutate(move |runtime| {
                 runtime.hosted_get(&request.target)?;
-                let mut power = runtime.sleep(request.target.sandbox_id, true)?;
-                // Only the list reports it, to clients that ask.
-                power.on_wake = None;
-                Ok(power)
+                match runtime.sleep(request.target.sandbox_id, true) {
+                    Ok(mut power) => {
+                        // Only the list reports it, to clients that ask.
+                        power.on_wake = None;
+                        Ok(Ok(power))
+                    }
+                    Err(RuntimeError::Driver(pp_vmm::VmmError::IdleSleepRefused(reason)))
+                        if let Some(message) = reason.in_use_message() =>
+                    {
+                        Ok(Err((reason, message)))
+                    }
+                    Err(error) => Err(error),
+                }
             })
             .await
-            .map_err(sleep_failure)?,
+            .map_err(sleep_failure)?
+            .map_err(|(reason, message)| {
+                HostedFailure::new(
+                    StatusCode::CONFLICT,
+                    HostedFailureCode::SandboxInUse,
+                    message,
+                )
+                .because(Detail {
+                    reason: reason.as_str(),
+                    ..Detail::default()
+                })
+            })?,
     ))
 }
 

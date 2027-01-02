@@ -623,6 +623,66 @@ fn signed_evidence(
 
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn a_reboot_ends_the_transfers_of_this_server_only() {
+    let store = create_bucket().await;
+    let owned = |machine: Option<String>| {
+        let mut owner = json!({"host_id": DEAD_HOST, "boot_id": Uuid::new_v4()});
+        if let Some(machine) = machine {
+            owner["machine"] = json!(machine);
+        }
+        let entry = json!({"holder": Uuid::new_v4(), "started_at_ms": 1, "owner": owner});
+        serde_json::from_value::<Registration>(entry).unwrap()
+    };
+    let former = owned(super::super::fence::local_machine());
+    // A copy of this virtual machine, with the same IDs.
+    let clone = json!({"holder": Uuid::new_v4(), "started_at_ms": 1, "owner": {
+        "host_id": "a-clone", "boot_id": Uuid::new_v4(),
+        "machine": super::super::fence::local_machine(),
+    }});
+    let others = [
+        owned(Some("another server".into())),
+        owned(None),
+        serde_json::from_value(clone).unwrap(),
+    ];
+    store
+        .update_coordination::<BackupError>(|state| {
+            state.transfers.push(former.clone());
+            state.transfers.extend(others.iter().cloned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let running = store.transfer().await.unwrap();
+    let service = BackupService::new(
+        Some(store.clone()),
+        Policy::default(),
+        super::super::MIB,
+        super::super::MIB,
+        DEFAULT_FULL_VERIFY,
+        DEFAULT_COORDINATION_STALE_SECONDS,
+    );
+    // The runtime has not said yet which server this is.
+    service.end_dead_transfers(&store, Duration::ZERO).await;
+    assert_eq!(store.registrations().await.unwrap().transfers.len(), 5);
+    *service.enrolled_host() = Some(DEAD_HOST.into());
+    // A request from before the reboot may still arrive.
+    service
+        .end_dead_transfers(&store, Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        store.dead_local_transfers(Some(DEAD_HOST)).await.unwrap(),
+        [former.holder()]
+    );
+    service.end_dead_transfers(&store, Duration::ZERO).await;
+    let left = store.registrations().await.unwrap().transfers;
+    let left: HashSet<_> = left.into_iter().map(|entry| entry.holder).collect();
+    let expected = others.iter().map(Registration::holder);
+    assert_eq!(left, expected.chain([running.id]).collect());
+    running.release().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_recovers_killed_workers() {
     let store = create_bucket().await;
     let sandbox = placement(Uuid::new_v4(), 1);
@@ -668,7 +728,7 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
         assert_eq!(entry.owner.as_ref().unwrap().host_id, DEAD_HOST);
         assert!(matches!(
             store
-                .clear_local_holder(holder, cleanup, std::future::ready(()))
+                .clear_local_holder(holder, cleanup, None, std::future::ready(()))
                 .await,
             Err(FenceError::Unfenced)
         ));
@@ -682,15 +742,48 @@ async fn minio_state_backup_round_trip_recovers_killed_workers() {
             store.transfer().await.unwrap().release().await.unwrap();
         }
 
+        assert!(
+            store
+                .dead_local_transfers(Some(DEAD_HOST))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         worker.0.kill().unwrap();
         assert!(!worker.0.wait().unwrap().success());
-        store
-            .clear_local_holder(holder, cleanup, std::future::ready(()))
-            .await
-            .unwrap();
+        if cleanup {
+            store
+                .clear_local_holder(holder, cleanup, None, std::future::ready(()))
+                .await
+                .unwrap();
+        } else {
+            let service = BackupService::new(
+                Some(store.clone()),
+                Policy::default(),
+                super::super::MIB,
+                super::super::MIB,
+                DEFAULT_FULL_VERIFY,
+                DEFAULT_COORDINATION_STALE_SECONDS,
+            );
+            service
+                .end_dead_transfers(&store, Duration::from_secs(60))
+                .await;
+            assert_eq!(
+                store.dead_local_transfers(Some(DEAD_HOST)).await.unwrap(),
+                [holder]
+            );
+            service.end_dead_transfers(&store, Duration::ZERO).await;
+            assert!(
+                store
+                    .dead_local_transfers(Some(DEAD_HOST))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         assert!(matches!(
             store
-                .clear_local_holder(holder, cleanup, std::future::ready(()))
+                .clear_local_holder(holder, cleanup, None, std::future::ready(()))
                 .await,
             Err(FenceError::Mismatch)
         ));
@@ -1220,7 +1313,7 @@ async fn minio_state_backup_round_trip_exact_key_cleaner_recovers_after_crash() 
             .is_ok()
     );
     cleaner
-        .clear_local_holder(holder, true, std::future::ready(()))
+        .clear_local_holder(holder, true, None, std::future::ready(()))
         .await
         .unwrap();
 
@@ -1512,7 +1605,13 @@ async fn minio_state_backup_round_trip_due_verification_repairs_missing_unchange
         // A due verification advances the stored verification time even
         // when the snapshot itself can be reused.
         service
-            .save_check(repair.id, &repair, repair.captured_at_ms, 1)
+            .save_check(
+                repair.id,
+                &repair,
+                INITIAL_GENERATION,
+                repair.captured_at_ms,
+                1,
+            )
             .unwrap();
         let mut unchanged = repair.clone();
         unchanged.id = Uuid::new_v4();
@@ -1536,6 +1635,7 @@ async fn minio_state_backup_round_trip_due_verification_repairs_missing_unchange
             .save_check(
                 stale.id,
                 &stale,
+                INITIAL_GENERATION,
                 stale.captured_at_ms,
                 pp_vmm::unix_millis().unwrap(),
             )
@@ -2416,7 +2516,7 @@ async fn minio_state_backup_round_trip_fresh_previews_resume_after_cleanup_is_ki
             // Fencing is required after a killed lock owner. The next daily
             // run needs neither the old preview nor a threshold override.
             store
-                .clear_local_holder(holder, true, std::future::ready(()))
+                .clear_local_holder(holder, true, None, std::future::ready(()))
                 .await
                 .unwrap();
         }

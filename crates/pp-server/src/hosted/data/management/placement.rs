@@ -1,6 +1,10 @@
 use super::*;
-use crate::hosted::published;
+use crate::{
+    hosted::{Detail, published},
+    runtime::Released,
+};
 use pp_api::placement;
+use pp_store::OrderSigner;
 use serde::de::DeserializeOwned;
 
 pub(super) fn router() -> Router<DataState> {
@@ -10,12 +14,14 @@ pub(super) fn router() -> Router<DataState> {
         .route("/hosted/v1/placements/supersede", post(supersede))
 }
 
+/// The signer can lose its rights after this, so the order is checked again where it takes
+/// effect.
 fn authorize<T: DeserializeOwned>(
     runtime: &Runtime,
     state: &DataState,
     raw: &str,
     kind: &str,
-) -> Result<placement::Claims<T>, RuntimeError> {
+) -> Result<(placement::Claims<T>, OrderSigner), RuntimeError> {
     let denied = || RuntimeError::Forbidden("placement order denied");
     if !state.host.placements {
         return Err(denied());
@@ -28,16 +34,13 @@ fn authorize<T: DeserializeOwned>(
     }
     let enrollment = &state.host.enrollment;
     let store = runtime.read_store()?;
-    if store.hosted_subject_revoked(
-        &enrollment.account_id,
-        &enrollment.host_id,
-        "signer",
-        &header.kid,
-    )? {
-        return Err(denied());
-    }
     let jwk = store
-        .hosted_signer(&enrollment.account_id, &enrollment.host_id, &header.kid)?
+        .active_hosted_signer(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            &enrollment.trust_root_id,
+            &header.kid,
+        )?
         .ok_or_else(denied)?;
     let key = jws::point(&jwk).ok_or_else(denied)?;
     let claims: placement::Claims<T> = signed.verify(&key).ok_or_else(denied)?;
@@ -55,7 +58,9 @@ fn authorize<T: DeserializeOwned>(
         return Err(denied());
     }
     // From the first valid order on, this server waits for a confirmation after each
-    // reboot. That must be on disk before the control plane can rely on an answer.
+    // reboot. That must be on disk before the control plane can rely on an answer. An
+    // order that is refused later counts too: this control plane can also start the
+    // sandboxes elsewhere because the machine was stopped, without another order here.
     let known = store.boot_confirmation_required(&enrollment.account_id, &enrollment.host_id)?;
     drop(store);
     if !known {
@@ -69,7 +74,11 @@ fn authorize<T: DeserializeOwned>(
     if boot_id != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
     }
-    Ok(claims)
+    let signer = OrderSigner {
+        trust_root: enrollment.trust_root_id.clone(),
+        kid: header.kid,
+    };
+    Ok((claims, signer))
 }
 
 fn placement_failure(error: HttpError) -> HostedFailure {
@@ -93,8 +102,15 @@ async fn place(
             .app
             .clone()
             .backup(move |runtime| {
-                let claims = authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
-                runtime.place(&state.host.enrollment, claims, request.budget, deadline)
+                let (claims, signer) =
+                    authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
+                runtime.place(
+                    &state.host.enrollment,
+                    claims,
+                    request.budget,
+                    deadline,
+                    Some(signer),
+                )
             })
             .await
             .map_err(placement_failure)?,
@@ -114,12 +130,12 @@ async fn confirm(
             .app
             .clone()
             .mutate(move |runtime| {
-                let claims: placement::Claims<placement::Confirm> =
+                let (claims, signer): (placement::Claims<placement::Confirm>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::CONFIRM)?;
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                runtime.confirm_placement(&claims.target, claims.boot_id)?;
+                runtime.confirm_placement(&claims.target, claims.boot_id, Some(&signer))?;
                 Ok(placement::Acknowledged {
                     target: claims.target,
                     boot_id: claims.boot_id,
@@ -143,9 +159,12 @@ async fn supersede(
             .app
             .clone()
             .mutate(move |runtime| {
-                let claims: placement::Claims<placement::Supersede> =
+                let (claims, signer): (placement::Claims<placement::Supersede>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::SUPERSEDE)?;
-                let successor = claims.order.successor;
+                let placement::Supersede {
+                    successor,
+                    accept_disk_gap,
+                } = claims.order;
                 if !valid_target(&successor)
                     || successor.account_id != claims.target.account_id
                     || successor.sandbox_id != claims.target.sandbox_id
@@ -156,15 +175,39 @@ async fn supersede(
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                let final_snapshot =
-                    runtime.supersede_placement(&claims.target, &successor, deadline)?;
-                Ok(placement::Superseded {
-                    final_snapshot,
-                    target: claims.target,
-                    boot_id: claims.boot_id,
-                })
+                match runtime.supersede_placement(
+                    &claims.target,
+                    &successor,
+                    accept_disk_gap,
+                    deadline,
+                    Some(&signer),
+                ) {
+                    Ok(Released::To(final_snapshot)) => Ok(Ok(placement::Superseded {
+                        final_snapshot,
+                        target: claims.target,
+                        boot_id: claims.boot_id,
+                    })),
+                    Ok(Released::NotBackedUp(refusal)) => Ok(Err(HostedFailure::new(
+                        StatusCode::CONFLICT,
+                        HostedFailureCode::SandboxNotBackedUp,
+                        "the last changes are not backed up, so the sandbox was not released",
+                    )
+                    .because(Detail {
+                        reason: refusal.reason.as_str(),
+                        captured_at: refusal.captured_at,
+                        disk_state: refusal.disk_state,
+                    }))),
+                    Err(RuntimeError::Driver(VmmError::PlacementAwake)) => {
+                        Ok(Err(HostedFailure::new(
+                            StatusCode::CONFLICT,
+                            HostedFailureCode::SandboxAwake,
+                            "the sandbox is awake, so it was not released",
+                        )))
+                    }
+                    Err(error) => Err(error),
+                }
             })
             .await
-            .map_err(placement_failure)?,
+            .map_err(placement_failure)??,
     ))
 }

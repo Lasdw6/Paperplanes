@@ -12,13 +12,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub(crate) const INITIAL_GENERATION: u64 = 1;
 // Longer than the Retry-After of a refused restore.
-const RESTORE_TURN: Duration = Duration::from_secs(5);
+pub(super) const RESTORE_TURN: Duration = Duration::from_secs(5);
 const DISK_SWEEP_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
-const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
+pub(super) const DISK_NODE_TIMEOUT: Duration = Duration::from_millis(400);
 // The local fake node still crosses the scheduler and socket under parallel test load.
 #[cfg(test)]
-const DISK_NODE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const DISK_NODE_TIMEOUT: Duration = Duration::from_secs(3);
 const DISK_SWEEP_BATCH: u32 = 32;
 const DISK_SWEEP_WORKERS: usize = 4;
 
@@ -290,6 +290,7 @@ impl Runtime {
         self.hosted_disk_limit_mib
             .store(enrollment.retained_disk_limit_mib.get(), Ordering::Release);
         self.hosted_enabled.store(true, Ordering::Release);
+        self.set_enrolled(&enrollment.account_id, &enrollment.host_id);
         Ok(())
     }
 
@@ -530,6 +531,14 @@ impl Runtime {
             };
             Ok(reason)
         };
+        let order_ends_at_ms = now.saturating_add(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        );
+        let if_stopped = placement
+            .map(|placement| placement.stopped(enrollment, &request))
+            .transpose()?;
         let admission = match placement {
             Some(placement) => store
                 .admit_hosted_placement(
@@ -538,7 +547,7 @@ impl Runtime {
                     &local,
                     limits,
                     sandbox_type,
-                    placement.admission(),
+                    placement.admission(if_stopped.as_ref(), order_ends_at_ms),
                     reject,
                 )
                 .map_err(super::placement::placement_conflict)?,
@@ -943,9 +952,15 @@ impl Runtime {
         request: NodeRequest,
         deadline: Instant,
     ) -> Result<NodeReply, RuntimeError> {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .min(DISK_NODE_TIMEOUT);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.hosted_disk_node_within(request, remaining.min(DISK_NODE_TIMEOUT))
+    }
+
+    pub(super) fn hosted_disk_node_within(
+        &self,
+        request: NodeRequest,
+        remaining: Duration,
+    ) -> Result<NodeReply, RuntimeError> {
         if remaining.is_zero() {
             return Err(VmmError::Driver("hosted disk sweep budget exceeded".into()).into());
         }
@@ -1048,6 +1063,11 @@ impl Runtime {
         let stopped_capture = |snapshot: &pp_api::StateSnapshot| {
             snapshot.source.id == id && snapshot.source.state == SandboxState::Dead
         };
+        // The backup of an earlier copy, or one from before this copy ran, says that too.
+        let of_this_run = |snapshot: &pp_api::StateSnapshot| {
+            stopped_capture(snapshot)
+                && release::made_since(snapshot, &record.sandbox.lease.ready_at)
+        };
         // With backups off, a backup that someone asked for does not lead to another one.
         let owed = on_stop
             || final_capture
@@ -1055,7 +1075,10 @@ impl Runtime {
         let captured = if let HostedDisk::Capture(Some(capture)) = disk {
             match self.get_hosted_capture(target, capture, deadline) {
                 Ok(Reply::Snapshot(snapshot))
-                    if snapshot.status == BackupStatus::Complete && stopped_capture(&snapshot) =>
+                    if snapshot.status == BackupStatus::Complete
+                        && stopped_capture(&snapshot)
+                        // Without backups nothing newer would ever come.
+                        && (!owed || of_this_run(&snapshot)) =>
                 {
                     self.reset_stop_retry(id);
                     if !release {
@@ -1117,7 +1140,7 @@ impl Runtime {
                     deadline,
                 )?
             {
-                let stopped = stopped_capture(&snapshot);
+                let stopped = of_this_run(&snapshot);
                 if stopped {
                     self.store()?
                         .set_hosted_final_capture(target, Some(snapshot.id))?;
@@ -1431,14 +1454,25 @@ impl Runtime {
         Ok(outcome)
     }
 
-    fn get_hosted_capture(
+    pub(super) fn get_hosted_capture(
         &self,
         target: &wire::Target,
         capture: Uuid,
         deadline: Instant,
     ) -> Result<crate::backup::Reply, RuntimeError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.get_hosted_capture_within(target, capture, left.min(DISK_NODE_TIMEOUT))
+    }
+
+    /// Reads from the storage if the backup has ended.
+    pub(super) fn get_hosted_capture_within(
+        &self,
+        target: &wire::Target,
+        capture: Uuid,
+        limit: Duration,
+    ) -> Result<crate::backup::Reply, RuntimeError> {
         use crate::backup::{HostedSource, Request};
-        self.backup_call_until(
+        self.backup_call_within(
             Request::Get {
                 id: capture,
                 hosted: Some(HostedSource {
@@ -1449,7 +1483,7 @@ impl Runtime {
                     host_id: None,
                 }),
             },
-            Some(deadline),
+            Some(limit),
         )
     }
 
@@ -1457,6 +1491,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         capture: Uuid,
+        ready_at: &str,
         deadline: Instant,
     ) -> DeleteCapture {
         use crate::backup::Reply;
@@ -1464,7 +1499,11 @@ impl Runtime {
         match self.get_hosted_capture(target, capture, deadline) {
             Ok(Reply::Snapshot(snapshot)) if snapshot.source.id == target.sandbox_id => {
                 match snapshot.status {
-                    BackupStatus::Complete if snapshot.source.state == SandboxState::Dead => {
+                    // One from before this copy ran can say that the sandbox was stopped, too.
+                    BackupStatus::Complete
+                        if snapshot.source.state == SandboxState::Dead
+                            && release::made_since(&snapshot, ready_at) =>
+                    {
                         DeleteCapture::Complete
                     }
                     BackupStatus::Complete => DeleteCapture::NonFinal,
@@ -1477,7 +1516,12 @@ impl Runtime {
         }
     }
 
-    fn probe_delete_capture(&self, target: &wire::Target, deadline: Instant) -> DeleteCapture {
+    fn probe_delete_capture(
+        &self,
+        target: &wire::Target,
+        ready_at: &str,
+        deadline: Instant,
+    ) -> DeleteCapture {
         use crate::backup::Reply;
         use pp_api::BackupStatus;
         let id = target.sandbox_id;
@@ -1495,7 +1539,7 @@ impl Runtime {
                     BackupStatus::Complete => {
                         // The probe can return a local index entry. Read the manifest
                         // separately before trusting that the backup still exists.
-                        match self.lookup_delete_capture(target, snapshot.id, deadline) {
+                        match self.lookup_delete_capture(target, snapshot.id, ready_at, deadline) {
                             DeleteCapture::Missing => DeleteCapture::MissingManifest,
                             status => status,
                         }
@@ -1513,6 +1557,7 @@ impl Runtime {
         &self,
         target: &wire::Target,
         sandbox: &pp_api::Sandbox,
+        ready_at: &str,
         disk: HostedDisk,
         deadline: Instant,
         owed: bool,
@@ -1521,9 +1566,9 @@ impl Runtime {
         if sandbox.state == SandboxState::Dead {
             let mut status = match disk {
                 HostedDisk::Capture(Some(capture)) => {
-                    self.lookup_delete_capture(target, capture, deadline)
+                    self.lookup_delete_capture(target, capture, ready_at, deadline)
                 }
-                _ => self.probe_delete_capture(target, deadline),
+                _ => self.probe_delete_capture(target, ready_at, deadline),
             };
             while let DeleteCapture::Pending(capture) = status {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1535,7 +1580,7 @@ impl Runtime {
                 if Instant::now() >= deadline {
                     break;
                 }
-                status = self.lookup_delete_capture(target, capture, deadline);
+                status = self.lookup_delete_capture(target, capture, ready_at, deadline);
                 if status == DeleteCapture::Missing {
                     status = DeleteCapture::Unknown;
                 }
@@ -1552,7 +1597,7 @@ impl Runtime {
             Err(RuntimeError::Driver(VmmError::CaptureUnconfirmed)) => {
                 // Get one answer even when the capture used the request budget.
                 // Delete itself decides whether a reader still holds this disk.
-                self.probe_delete_capture(target, Instant::now() + DISK_NODE_TIMEOUT)
+                self.probe_delete_capture(target, ready_at, Instant::now() + DISK_NODE_TIMEOUT)
                     .warn_unverified(id);
             }
             Err(RuntimeError::Backup(pp_api::BackupError::Busy)) | Ok(()) => {}
@@ -1577,8 +1622,10 @@ impl Runtime {
         // Bind the operation ID first so a conflicting retry cannot fence a
         // different target as a side effect.
         let cancel_pending = if target.generation > 1 && Instant::now() < deadline {
-            let store = self.store()?;
-            if store.pending_placement(id)?.as_ref() == Some(target) {
+            let pending = self.store()?.pending_placement(id)?.as_ref() == Some(target);
+            if pending {
+                self.settle_release(target)?;
+                let store = self.store()?;
                 let admitted = match store.hosted_receipt::<wire::DeleteOutcome>(receipt)? {
                     HostedReceipt::Complete(outcome) => return Ok(outcome),
                     HostedReceipt::Conflict => false,
@@ -1641,6 +1688,9 @@ impl Runtime {
             {
                 return Ok(reject("not_found"));
             }
+            drop(store);
+            self.settle_release(target)?;
+            store = self.store()?;
             if needs_receipt && !store.begin_hosted_delete(receipt)? {
                 return Ok(reject("operation_conflict"));
             }
@@ -1664,6 +1714,7 @@ impl Runtime {
         }
         drop(store);
         self.resolve_hosted_lease(id)?;
+        self.settle_release(target)?;
         let store = self.store()?;
         let record = store
             .hosted_record(target)?
@@ -1718,6 +1769,7 @@ impl Runtime {
                 self.capture_before_hosted_delete(
                     &request.target,
                     &sandbox,
+                    &record.sandbox.lease.ready_at,
                     disk,
                     wait_deadline,
                     owed,

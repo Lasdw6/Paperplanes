@@ -637,6 +637,7 @@
                 "interrupted_create",
                 "policy_denied",
                 "deadline_exceeded",
+                "order_withdrawn",
                 "image_unusable",
                 "backups_disabled",
                 "backup_busy",
@@ -1894,6 +1895,9 @@
             "unavailable",
             "capacity",
             "sleep_unavailable",
+            "sandbox_awake",
+            "sandbox_in_use",
+            "sandbox_not_backed_up",
             "lifecycle_busy",
             "backup_unavailable",
             "create_queue_full",
@@ -1905,8 +1909,91 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 512
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "background",
+            "connections",
+            "busy",
+            "cpu_busy",
+            "activity_unknown",
+            "in_progress",
+            "crashed",
+            "backup_failed",
+            "not_backed_up",
+            "unknown"
+          ]
+        },
+        "captured_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$",
+          "description": "Only with sandbox_not_backed_up: the time of the disk state in the newest backup."
+        },
+        "disk_state": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Only with sandbox_not_backed_up: names the disk as it is now, for accept_disk_gap. Absent if the server cannot tell it."
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "sandbox_not_backed_up"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "in_progress",
+                  "crashed",
+                  "backup_failed",
+                  "not_backed_up",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "if": {
+              "properties": {
+                "reason": {
+                  "const": "unknown"
+                }
+              }
+            },
+            "else": {
+              "required": [
+                "disk_state"
+              ]
+            }
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "background",
+                  "connections",
+                  "busy",
+                  "cpu_busy",
+                  "activity_unknown"
+                ]
+              },
+              "captured_at": false,
+              "disk_state": false
+            }
+          }
+        }
+      ],
       "additionalProperties": false
     }
   }

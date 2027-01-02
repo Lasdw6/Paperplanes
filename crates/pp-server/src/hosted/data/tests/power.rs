@@ -810,7 +810,7 @@ async fn a_hosted_sandbox_starts_from_disk_after_a_confirmed_reboot() {
     assert!(parked.lock().unwrap().contains_key(&target.sandbox_id));
     tokio::task::spawn_blocking(move || {
         let boot = crate::machine_boot_id().unwrap();
-        runtime.confirm_placement(&target, boot).unwrap();
+        runtime.confirm_placement(&target, boot, None).unwrap();
     })
     .await
     .unwrap();
@@ -998,15 +998,58 @@ async fn an_order_during_the_first_confirmation_after_a_reboot_decides() {
             assert_eq!(recorded_boot(), Some(boot));
             check_wake(&client.send("wake").await.unwrap(), 1, false, false);
         } else {
-            // The same sandbox runs elsewhere from here on. This node cannot stop its
-            // copy yet, and that copy still never starts.
+            // The sandbox is given up, but the node does not answer for its copy yet.
+            // That copy still waits for its confirmation, so it never starts.
             let mut successor = target.clone();
             successor.generation += 1;
             successor.host_id = "another-host".into();
-            let body = json!({"successor":successor});
-            let (status, body) = send(SUPERSEDE, order::SUPERSEDE, boot, body).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            let parked_at_ms = control.parked.lock().unwrap().get(&id).copied();
+            let state = runtime::disk_state(&target, parked_at_ms);
+            let body = json!({"successor":successor, "accept_disk_gap":state});
+            let (status, answer) = send(SUPERSEDE, order::SUPERSEDE, boot, body.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            refused_everywhere(
+                &[StatusCode::SERVICE_UNAVAILABLE],
+                Some("waiting_for_boot_confirmation"),
+            )
+            .await;
+            control.can_release.store(true, Ordering::Release);
+            let (status, answer) = send(SUPERSEDE, order::SUPERSEDE, boot, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
             refused_everywhere(&[StatusCode::GONE, StatusCode::NOT_FOUND], None).await;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleep_order_for_a_sandbox_in_use_says_what_keeps_it_awake() {
+    use super::placement::post_json;
+    use std::sync::atomic::Ordering;
+
+    let client = Client::new().await;
+    let id = client.target.sandbox_id;
+    let management = management_router(client.host.clone());
+    let sleep = async || {
+        let order = json!({"target": client.target});
+        post_json(
+            &management,
+            "/hosted/v1/sandboxes/sleep",
+            "lifecycle",
+            order,
+        )
+        .await
+    };
+    let control = &client.fixture.control;
+    control.in_use.store(true, Ordering::Release);
+    for _ in 0..2 {
+        let (status, body) = sleep().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "sandbox_in_use", "{body}");
+        assert_eq!(body["reason"], "background", "{body}");
+        assert!(!control.parked.lock().unwrap().contains_key(&id));
+    }
+    control.in_use.store(false, Ordering::Release);
+    let (status, body) = sleep().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["power"], "asleep", "{body}");
 }

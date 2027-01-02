@@ -97,6 +97,8 @@ pub(in crate::backup) struct MemoryBucket {
     gone: bool,
     /// Reads of data, but not of marks, that fail as if S3 had a problem.
     pub(in crate::backup) failing_reads: usize,
+    /// Also those that only ask whether the data is there.
+    pub(in crate::backup) failing_lookups: bool,
 }
 
 pub(super) struct HeldDelete {
@@ -394,7 +396,7 @@ async fn respond(State(state): State<Arc<Mutex<MemoryBucket>>>, request: Request
             return error(status, code);
         }
     }
-    if request.method == Method::GET
+    if (request.method == Method::GET || request.method == Method::HEAD && bucket.failing_lookups)
         && bucket.failing_reads != 0
         && (key.contains("/memory/") || key.contains("/chunks/"))
     {
@@ -559,6 +561,7 @@ pub(in crate::backup) async fn bucket(
         gone_after: None,
         gone: false,
         failing_reads: 0,
+        failing_lookups: false,
     }));
     {
         let mut bucket = state.lock().unwrap();
@@ -1882,7 +1885,7 @@ async fn a_type_snapshot_restores_on_either_host_and_checks_the_saved_public_rev
             sandbox_type: Some(sandbox_type.clone()),
         };
         let id = Uuid::new_v4();
-        let summary = snapshot.clone().summary();
+        let summary = snapshot.clone().summary(INITIAL_GENERATION);
         assert_eq!(summary.source.profile_id, "browser");
         assert_eq!(summary.source.template_id, "browser");
         let perform = |source: &HostedSource| {

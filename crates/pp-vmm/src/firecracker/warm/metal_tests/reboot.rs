@@ -139,6 +139,47 @@ fn a_confirmed_sleeper_starts_from_disk_after_a_reboot() {
     vmm.delete(id).unwrap();
 }
 
+/// Nobody confirmed it here, so it may run elsewhere. Its disk can be read, and it can be
+/// given up, but it never starts.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn an_unconfirmed_sandbox_can_be_backed_up_and_released_after_a_reboot() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let reaper = vmm.start_exit_reaper().unwrap();
+    let [asleep, awake] = [Uuid::new_v4(), Uuid::new_v4()];
+    sleep_hosted(&vmm, asleep);
+    setup_sleep_guest(&vmm, awake);
+    exec(&vmm, awake, "echo kept >/root/on-disk; sync");
+    vmm.install_hosted_lease(awake, 600, 900).unwrap();
+    pretend_reboot(&vmm, asleep);
+    shut_down(vmm, reaper, &[awake]);
+
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    for id in [asleep, awake] {
+        let (mut disk, ..) = vmm.capture_disk(id).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(disk.file.as_file_mut(), &mut bytes).unwrap();
+        assert!(bytes.windows(8).any(|bytes| bytes == b"on-disk\0"));
+        let power = vmm.sandbox_power(id).unwrap();
+        assert_eq!(power.power, SleepState::Asleep);
+        assert!(power.waiting_for_boot_confirmation);
+        assert!(!vmm.machine(id).unwrap().alive().unwrap());
+        let release = crate::Release {
+            host_id: "elsewhere".into(),
+            disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
+            parked_at_ms: power.parked_at_ms,
+            running: false,
+        };
+        assert!(power.parked_at_ms.is_some());
+        assert!(vmm.retire_placement_through(id, 1, Some(&release)).unwrap());
+        assert!(!vmm.keep_sleeping_placement(id, first()).unwrap_or(false));
+        assert!(vmm.wake(id, true).is_err());
+        vmm.delete(id).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn on_wake_runs_for_the_disk_start_after_a_reboot() {
@@ -392,7 +433,7 @@ fn a_reboot_does_not_revive_what_was_already_ended() {
         setup_sleep_guest(&vmm, id);
         vmm.install_hosted_lease(id, 600, 900).unwrap();
     }
-    vmm.fence_placement_launch(fenced, 1).unwrap();
+    vmm.fence_placement_launch(fenced, 1, None).unwrap();
     shut_down(vmm, reaper, &[fenced]);
 
     let vmm = sleep_enabled_fixture(&fixture);

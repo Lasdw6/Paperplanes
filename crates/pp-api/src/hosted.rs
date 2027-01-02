@@ -563,4 +563,15 @@ pub struct UsageEvent {
 pub struct HostedError {
     pub code: String,
     pub message: String,
+    /// Only with the codes `sandbox_in_use` and `sandbox_not_backed_up`: what keeps the
+    /// sandbox in use, or why its last changes are in no backup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The disk state that the newest backup has. Only with `sandbox_not_backed_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    /// Names the disk as it is now, for `accept_disk_gap`. Only with
+    /// `sandbox_not_backed_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_state: Option<Uuid>,
 }

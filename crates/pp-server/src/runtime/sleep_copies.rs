@@ -147,6 +147,11 @@ impl Sleeper {
                 }
                 self.retry(now);
             }
+            // The copy is finished. Only its disk stays here for longer.
+            SleepCopied::Leaving => {
+                self.trouble = None;
+                self.retry(now);
+            }
             SleepCopied::NotNow(reason) => {
                 self.not_copied(id, &reason, now);
                 self.parked_at_ms = None;
@@ -365,7 +370,8 @@ impl Runtime {
         ensure_unprotected(&sandbox)?;
         self.ensure_current_node(&sandbox)?;
         let guest = self.backup_guest(&sandbox)?;
-        let (placement, sandbox_type) = self.capture_placement(id, &account)?;
+        let (placement, sandbox_type) =
+            self.capture_placement(id, &account, super::backup::Purpose::Regular)?;
         match self.backup_call(Request::CopySleep(Box::new(CopySleep {
             sandbox,
             sandbox_type,

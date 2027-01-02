@@ -115,13 +115,36 @@ pub(crate) enum NodeRequest {
     },
     StartPlacement {
         id: Uuid,
+        /// Another one each time that the order is sent.
+        order: Uuid,
         source: PlacementSource,
         lease: pp_vmm::PlacementLease,
         profile: Box<Profile>,
         register_by_us: u64,
         expires_at_us: u64,
     },
+    SettlePlacement {
+        id: Uuid,
+        generation: u64,
+    },
+    /// Stops this start, but no other one of the sandbox. If it is not here yet, it is
+    /// refused when it arrives, which it can until `register_by_us`.
+    WithdrawStart {
+        id: Uuid,
+        order: Uuid,
+        register_by_us: u64,
+    },
+    /// Not after `deadline_us`, when the server has given up on the answer and may have
+    /// asked again.
     SupersedePlacement {
+        id: Uuid,
+        generation: u64,
+        deadline_us: u64,
+        /// The node saves it with its fence, so that the release can be settled after a
+        /// lost answer.
+        release: Option<pp_vmm::Release>,
+    },
+    PlacementGivenUp {
         id: Uuid,
         generation: u64,
     },
@@ -258,6 +281,11 @@ pub(crate) enum NodeReply {
     HostedReady {
         ready_at_ms: u64,
     },
+    /// The sandbox of a start without an answer runs, and this boot started it.
+    PlacementRuns {
+        ready_at_ms: u64,
+        boot_id: Uuid,
+    },
     LeaseUpdated(bool),
     LeaseStatus(LeaseStatus),
     HostedDiskMissing(bool),
@@ -272,7 +300,12 @@ pub(crate) enum NodeReply {
         mib: u64,
     },
     SleepBusy,
+    PlacementAwake,
     SleepStorageBusy,
+    /// The same order can come again.
+    PlacementWaits {
+        reason: String,
+    },
     RoomBusy,
     IdleSleepRefused(pp_api::power::IdleSleepRefusal),
     WakeMemoryLossRequired,
@@ -335,10 +368,13 @@ pub(crate) enum NodeReply {
     },
     PlacementRetired {
         stopped_current: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<pp_vmm::Release>,
     },
     PlacementKept {
         asleep: bool,
     },
+    PlacementGivenUp(Option<pp_vmm::GivenUp>),
     PlacementFinalSnapshot(pp_api::placement::FinalSnapshot),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
@@ -678,6 +714,7 @@ impl NodeClient {
             NodeReply::SleepUnavailable => Err(VmmError::SleepUnavailable),
             NodeReply::SleepTooSlow { mib } => Err(VmmError::SleepTooSlow { mib }),
             NodeReply::SleepBusy => Err(VmmError::SleepBusy),
+            NodeReply::PlacementAwake => Err(VmmError::PlacementAwake),
             NodeReply::SleepStorageBusy => Err(VmmError::SleepStorageBusy),
             NodeReply::RoomBusy => Err(VmmError::RoomBusy),
             NodeReply::IdleSleepRefused(reason) => Err(VmmError::IdleSleepRefused(reason)),
@@ -714,6 +751,8 @@ const REQUEST_WINDOW_US: u64 = NODE_REQUEST_TIMEOUT.as_secs() * 1_000_000;
 struct CreateClaims {
     active: HashMap<Uuid, Arc<CreateClaim>>,
     cancelled: HashMap<Uuid, u64>,
+    /// Starts that were withdrawn before they came here, and until when they can come.
+    withdrawn: HashMap<Uuid, u64>,
     prune_after_us: u64,
 }
 
@@ -721,6 +760,7 @@ impl CreateClaims {
     fn prune(&mut self, now: u64) {
         if now >= self.prune_after_us {
             self.cancelled.retain(|_, expires| *expires > now);
+            self.withdrawn.retain(|_, expires| *expires > now);
             self.prune_after_us = now + REQUEST_WINDOW_US;
         }
     }
@@ -728,6 +768,7 @@ impl CreateClaims {
 
 #[derive(Default)]
 struct CreateClaim {
+    order: Option<Uuid>,
     cancelled: AtomicBool,
     finished: watch::Sender<bool>,
 }
@@ -742,12 +783,14 @@ impl ClaimGuard {
     fn register(
         state: &Arc<Mutex<CreateClaims>>,
         id: Uuid,
+        order: Option<(Uuid, u64)>,
         expires_at_us: u64,
         window_us: u64,
     ) -> Result<Self, VmmError> {
-        let now = create_clock_us();
         let started = Instant::now();
         let mut claims = state.lock().map_err(driver_error)?;
+        // Not before the lock: a withdrawal is forgotten once its start comes too late.
+        let now = create_clock_us();
         CreatePhase::record_debug(id, "node_create_claim_lock_wait", started.elapsed());
         claims.prune(now);
         if expires_at_us <= now
@@ -756,6 +799,9 @@ impl ClaimGuard {
                 .cancelled
                 .get(&id)
                 .is_some_and(|expires| *expires > now)
+            || order.is_some_and(|(order, register_by_us)| {
+                register_by_us <= now || claims.withdrawn.contains_key(&order)
+            })
         {
             return Err(VmmError::Driver(
                 "sandbox create was cancelled or expired".into(),
@@ -764,7 +810,10 @@ impl ClaimGuard {
         if claims.active.contains_key(&id) {
             return Err(VmmError::AlreadyExists(id));
         }
-        let claim = Arc::new(CreateClaim::default());
+        let claim = Arc::new(CreateClaim {
+            order: order.map(|(order, _)| order),
+            ..CreateClaim::default()
+        });
         claims.active.insert(id, Arc::clone(&claim));
         Ok(Self {
             state: Arc::clone(state),
@@ -1003,6 +1052,29 @@ async fn handle_node(
             return Ok(Json(Envelope::new(retirement::refused(&request))));
         }
     };
+    if let NodeRequest::WithdrawStart {
+        id,
+        order,
+        register_by_us,
+    } = request
+    {
+        let mut creates = state
+            .creates
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let creates = &mut *creates;
+        creates.prune(create_clock_us());
+        match creates.active.get(&id) {
+            Some(claim) if claim.order == Some(order) => {
+                claim.cancelled.store(true, Ordering::Release);
+            }
+            // It ended, or it is still on its way.
+            _ => {
+                creates.withdrawn.insert(order, register_by_us);
+            }
+        }
+        return Ok(Json(Envelope::new(NodeReply::Ok)));
+    }
     if let NodeRequest::Delete { id } | NodeRequest::DeletePlacement { id, .. } = request {
         let generation = match request {
             NodeRequest::DeletePlacement { generation, .. } => Some(generation),
@@ -1086,7 +1158,15 @@ async fn handle_node(
                 return Ok(Json(Envelope::new(NodeReply::RegistrationExpired)));
             }
         }
-        match ClaimGuard::register(&state.creates, *id, *expires_at_us, window) {
+        let order = match &request {
+            NodeRequest::StartPlacement {
+                order,
+                register_by_us,
+                ..
+            } => Some((*order, *register_by_us)),
+            _ => None,
+        };
+        match ClaimGuard::register(&state.creates, *id, order, *expires_at_us, window) {
             Ok(claim) => Some((claim, *expires_at_us)),
             Err(error) => return Ok(Json(Envelope::new(reply_for(Err(error))))),
         }
@@ -1114,6 +1194,7 @@ async fn handle_node(
     };
     let (placement, changes) = match &request {
         NodeRequest::StartPlacement { id, .. }
+        | NodeRequest::SettlePlacement { id, .. }
         | NodeRequest::SupersedePlacement { id, .. }
         | NodeRequest::KeepSleepingPlacement { id, .. }
         | NodeRequest::HostedCreate { id, .. }
@@ -1124,10 +1205,12 @@ async fn handle_node(
                 let changes = NodeState::placement_lock_in(&state.placement_changes, *id)?
                     .try_write_owned()
                     .map_err(|_| VmmError::SleepBusy)?;
-                let access = state
-                    .placement_lock(*id)?
-                    .try_write_owned()
-                    .map_err(|_| VmmError::SleepBusy)?;
+                let access = state.placement_lock(*id)?;
+                let access = if let NodeRequest::SupersedePlacement { generation, .. } = request {
+                    lock_for_release(state.vmm.as_ref(), *id, generation, access)?
+                } else {
+                    access.try_write_owned().map_err(|_| VmmError::SleepBusy)?
+                };
                 Ok((Some(access), Some(changes)))
             })();
             match guards {
@@ -1208,9 +1291,27 @@ async fn handle_node(
                 reply_for(state.retirement_census(Some(expires_at_us)))
             }
             NodeRequest::RetirementUnlock => state.retirement_unlock(),
-            NodeRequest::SupersedePlacement { id, generation } => reply_for(
-                vmm.retire_placement_through(id, generation)
-                    .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
+            NodeRequest::SupersedePlacement { deadline_us, .. }
+                if create_clock_us() >= deadline_us =>
+            {
+                NodeReply::SleepBusy
+            }
+            NodeRequest::SupersedePlacement {
+                id,
+                generation,
+                release,
+                ..
+            } => reply_for(
+                vmm.retire_placement_through(id, generation, release.as_ref())
+                    .and_then(|stopped_current| {
+                        Ok(NodeReply::PlacementRetired {
+                            stopped_current,
+                            // An earlier try of this release may have saved another one.
+                            release: vmm
+                                .placement_given_up(id, generation)?
+                                .and_then(|given_up| given_up.released),
+                        })
+                    }),
             ),
             NodeRequest::PlacementFinalSnapshot {
                 id,
@@ -1273,7 +1374,8 @@ async fn handle_node(
                         },
                         Err(backup::RestoreError::Driver(error)) => reply_for(Err(error)),
                         Err(
-                            backup::RestoreError::NewerPlacementSnapshot(_)
+                            backup::RestoreError::TooSlow
+                            | backup::RestoreError::NewerPlacementSnapshot(_)
                             | backup::RestoreError::UnreadablePlacementSnapshot(_),
                         ) => {
                             unreachable!("restore-as-copy has no placement source check")
@@ -1281,10 +1383,10 @@ async fn handle_node(
                         Err(backup::RestoreError::DiskSizeMismatch) => {
                             NodeReply::RestoreDiskSizeMismatch
                         }
-                        Err(backup::RestoreError::NotStarted) if lease.is_some() => {
+                        Err(backup::RestoreError::NotStarted(_)) if lease.is_some() => {
                             NodeReply::RestoreNotStarted
                         }
-                        Err(backup::RestoreError::NotStarted) => {
+                        Err(backup::RestoreError::NotStarted(_)) => {
                             NodeReply::Backup(backup::Reply::Error(BackupError::Busy))
                         }
                         Err(backup::RestoreError::Backup(error)) => {
@@ -1294,6 +1396,25 @@ async fn handle_node(
                 }
                 None => NodeReply::Backup(backup::Reply::Error(BackupError::Disabled)),
             },
+            NodeRequest::SettlePlacement { id, generation } => reply_for(
+                vmm.settle_placement(id, generation)
+                    .and_then(|settled| match settled {
+                        pp_vmm::PlacementPreparation::Ready(ready_at_ms) => {
+                            let boot_id = vmm
+                                .placement_boot_id()
+                                .ok_or(VmmError::BootConfirmationRequired)?;
+                            Ok(NodeReply::PlacementRuns {
+                                ready_at_ms,
+                                boot_id,
+                            })
+                        }
+                        pp_vmm::PlacementPreparation::Failed(failure) => {
+                            placement_stopped(vmm, id, Some(failure))
+                        }
+                        pp_vmm::PlacementPreparation::Stopped
+                        | pp_vmm::PlacementPreparation::New => placement_stopped(vmm, id, None),
+                    }),
+            ),
             NodeRequest::StartPlacement {
                 id,
                 source,
@@ -1347,6 +1468,28 @@ fn inventory(vmm: &dyn Vmm, backup: Option<&Arc<BackupService>>) -> Result<NodeR
     })
 }
 
+/// Wakes and commands share the lock of a placement, and a sandbox that one of them uses
+/// is not released. Everything else holds it alone, and how that ends is not known yet.
+fn lock_for_release(
+    vmm: &dyn Vmm,
+    id: Uuid,
+    generation: u64,
+    access: Arc<RwLock<()>>,
+) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, VmmError> {
+    Arc::clone(&access)
+        .try_write_owned()
+        .map_err(|_| match access.try_read() {
+            // A server that missed the answer to an earlier release still sends wakes and
+            // commands. They fail here, and the release has to be settled, not refused.
+            Ok(_) => match vmm.placement_given_up(id, generation) {
+                Ok(None) => VmmError::PlacementAwake,
+                Ok(Some(_)) => VmmError::SleepBusy,
+                Err(error) => error,
+            },
+            Err(_) => VmmError::SleepBusy,
+        })
+}
+
 /// A sleep that is only in the backup storage has to come back before a wake.
 fn bring_back(
     vmm: &dyn Vmm,
@@ -1373,6 +1516,7 @@ fn reply_for(result: Result<NodeReply, VmmError>) -> NodeReply {
         Err(VmmError::SleepUnavailable) => NodeReply::SleepUnavailable,
         Err(VmmError::SleepTooSlow { mib }) => NodeReply::SleepTooSlow { mib },
         Err(VmmError::SleepBusy) => NodeReply::SleepBusy,
+        Err(VmmError::PlacementAwake) => NodeReply::PlacementAwake,
         Err(VmmError::SleepStorageBusy) => NodeReply::SleepStorageBusy,
         Err(VmmError::RoomBusy) => NodeReply::RoomBusy,
         Err(VmmError::IdleSleepRefused(reason)) => NodeReply::IdleSleepRefused(reason),
@@ -1717,6 +1861,11 @@ pub(crate) fn apply(
             };
             return Ok(NodeReply::Woke(restored));
         }
+        NodeRequest::PlacementGivenUp { id, generation } => {
+            return Ok(NodeReply::PlacementGivenUp(
+                vmm.placement_given_up(id, generation)?,
+            ));
+        }
         NodeRequest::Power { id } => return Ok(NodeReply::Power(vmm.sandbox_power(id)?)),
         NodeRequest::Activity { id } => return Ok(NodeReply::Activity(vmm.sandbox_activity(id)?)),
         NodeRequest::Delete { id } => vmm.delete(id)?,
@@ -1738,6 +1887,9 @@ pub(crate) fn apply(
         NodeRequest::DeletePlacement { .. } => {
             unreachable!("placement delete joins the create worker")
         }
+        NodeRequest::WithdrawStart { .. } => {
+            unreachable!("a withdrawal only marks the create worker")
+        }
         NodeRequest::ReleaseHostedDisk { id, probe_only, .. } => {
             return Ok(NodeReply::LeaseUpdated(
                 !probe_only && vmm.release_hosted_disk(id)?,
@@ -1747,7 +1899,8 @@ pub(crate) fn apply(
         NodeRequest::Restore { id, snapshot } => vmm.restore(id, &snapshot)?,
         NodeRequest::Backup { .. }
         | NodeRequest::RestoreDisk { .. }
-        | NodeRequest::StartPlacement { .. } => {
+        | NodeRequest::StartPlacement { .. }
+        | NodeRequest::SettlePlacement { .. } => {
             return Ok(NodeReply::Backup(backup::Reply::Error(
                 BackupError::Disabled,
             )));
@@ -1782,7 +1935,9 @@ fn start_placement(
             // A failed placement uses up its generation. Nothing happened yet, so the
             // same order can come again.
             if !wait_for_image(vmm, &machine_config(vmm, &profile)?, true, check)? {
-                return Err(BackupError::Busy.into());
+                return Err(backup::RestoreError::NotStarted(
+                    "the sandbox image is still being checked",
+                ));
             }
             match source {
                 PlacementSource::Snapshot {
@@ -1815,17 +1970,12 @@ fn start_placement(
                 .finish_placement(id, true)
                 .map(|ready_at_ms| NodeReply::HostedReady { ready_at_ms });
         }
-        if matches!(
-            launch,
-            Err(backup::RestoreError::NotStarted
-                | backup::RestoreError::Backup(
-                    BackupError::Busy | BackupError::Unavailable | BackupError::Capture
-                )
-                | backup::RestoreError::Driver(VmmError::HostCapacity { .. } | VmmError::RoomBusy))
-        ) && !check.is_cancelled()
+        if let Err(error) = &launch
+            && let Some(reason) = may_start_later(error)
+            && !check.is_cancelled()
         {
             vmm.retry_placement(id, lease.generation)?;
-            return Ok(NodeReply::SleepBusy);
+            return Ok(NodeReply::PlacementWaits { reason });
         }
         if let Err(error) = &launch {
             tracing::warn!(sandbox=%id, ?error, "placement launch did not complete");
@@ -1833,8 +1983,9 @@ fn start_placement(
         use backup::RestoreError;
         use pp_vmm::PlacementFailure;
         let failure = match launch {
-            Ok(()) => PlacementFailure::DeadlineExceeded,
-            Err(RestoreError::NotStarted) => PlacementFailure::Backup(BackupError::Busy),
+            _ if check.is_cancelled() => PlacementFailure::Withdrawn,
+            Ok(()) | Err(RestoreError::TooSlow) => PlacementFailure::DeadlineExceeded,
+            Err(RestoreError::NotStarted(_)) => PlacementFailure::Backup(BackupError::Busy),
             Err(RestoreError::Backup(error)) => PlacementFailure::Backup(error),
             Err(RestoreError::DiskSizeMismatch) => PlacementFailure::DiskSizeMismatch,
             Err(RestoreError::Driver(VmmError::ImageNotInstalled(_) | VmmError::ImageUnusable)) => {
@@ -1850,6 +2001,23 @@ fn start_placement(
         placement_stopped(vmm, id, Some(failure))
     })();
     reply_for(result)
+}
+
+/// Why a start did not work this time, if the same order can work later.
+fn may_start_later(error: &backup::RestoreError) -> Option<String> {
+    use backup::RestoreError;
+    Some(match error {
+        RestoreError::NotStarted(reason) => (*reason).into(),
+        RestoreError::Backup(BackupError::Busy) => "the backup storage is busy".into(),
+        RestoreError::Backup(BackupError::Unavailable) => {
+            "the backup storage failed or gave no answer in time".into()
+        }
+        RestoreError::Backup(BackupError::Capture) => "the disk could not be written".into(),
+        RestoreError::Driver(error @ (VmmError::HostCapacity { .. } | VmmError::RoomBusy)) => {
+            error.to_string()
+        }
+        _ => return None,
+    })
 }
 
 /// Whether the check of the image ended in time. A short check is worth waiting for, but the
@@ -1923,6 +2091,7 @@ fn placement_stopped(
         Some(ImageUnusable) => Some("image_unusable".into()),
         Some(ReadinessFailed) => Some("readiness_failed".into()),
         Some(DeadlineExceeded) => Some("deadline_exceeded".into()),
+        Some(Withdrawn) => Some("order_withdrawn".into()),
     };
     Ok(NodeReply::PlacementStopped { retained, reason })
 }

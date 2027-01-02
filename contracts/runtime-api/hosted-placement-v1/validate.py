@@ -58,6 +58,10 @@ claims = {
 validate("PlaceClaims", claims)
 validate("ConfirmClaims", {**claims, "order": {}})
 validate("SupersedeClaims", {**claims, "target": predecessor, "order": {"successor": target}})
+for accept, expected in ((boot, True), (True, False), (False, False), ("yes", False)):
+    validate("SupersedeClaims", {
+        **claims, "target": predecessor, "order": {"successor": target, "accept_disk_gap": accept},
+    }, expected)
 validate("Acknowledged", {"target": target, "boot_id": boot})
 retired = {"target": predecessor, "boot_id": boot}
 for final in (
@@ -69,6 +73,20 @@ for final in (
 ):
     validate("Superseded", {**retired, "final_snapshot": final})
 validate("Superseded", retired, expected=False)
+known = {"state": "known", "snapshot_id": snapshot, "generation": 1}
+captured = "2027-01-02T07:00:00Z"
+for disk, expected in (
+    ({"covered": True}, True),
+    *(({"covered": False, "reason": reason}, True) for reason in (
+        "crashed", "backup_failed", "not_backed_up", "unknown",
+    )),
+    ({"covered": False, "reason": "crashed", "captured_at": captured}, True),
+    ({"covered": False}, False),
+    ({"covered": False, "reason": "in_progress"}, False),
+    ({"covered": True, "reason": "crashed"}, False),
+    ({"covered": False, "reason": "crashed", "captured_at": "yesterday"}, False),
+):
+    validate("Superseded", {**retired, "final_snapshot": {**known, "disk": disk}}, expected)
 for invalid in (
     None,
     {"state": "known"},
@@ -103,6 +121,7 @@ failure = {
     "released_at": "2026-12-28T16:00:00Z",
 }
 for reason, message in (
+    ("order_withdrawn", "The order was withdrawn."),
     ("image_unusable", "The server cannot use this sandbox image."),
     (f"newer_snapshot:{snapshot}", "A newer backup is available."),
     (f"unreadable_snapshot:{snapshot}", "The selected backup could not be read."),
@@ -111,4 +130,26 @@ for reason, message in (
     create_outcome.validate({**failure, "reason": reason, "message": message})
 for malformed in ("newer_snapshot:", "unreadable_snapshot:not-a-uuid"):
     assert not create_outcome.is_valid({**failure, "reason": malformed, "message": "Backup error."})
+hosted_error = Draft202012Validator(
+    {**hosted, "$ref": "#/$defs/HostedError"},
+    format_checker=FormatChecker(),
+)
+bare = {"code": "sandbox_not_backed_up", "message": "The last changes are not backed up."}
+gap = {**bare, "disk_state": boot}
+for error, expected in (
+    *(({**gap, "reason": reason}, True) for reason in (
+        "in_progress", "crashed", "backup_failed", "not_backed_up", "unknown",
+    )),
+    ({**gap, "reason": "crashed", "captured_at": captured}, True),
+    (gap, False),
+    ({**bare, "reason": "unknown"}, True),
+    ({**bare, "reason": "crashed"}, False),
+    ({**bare, "reason": "crashed", "disk_state": "stopped"}, False),
+    ({"code": "sandbox_awake", "message": "Awake.", "disk_state": boot}, False),
+    ({**gap, "reason": "busy"}, False),
+    ({"code": "sandbox_in_use", "message": "In use.", "reason": "busy"}, True),
+    ({"code": "sandbox_in_use", "message": "In use.", "reason": "crashed"}, False),
+    ({"code": "sandbox_awake", "message": "Awake.", "captured_at": captured}, False),
+):
+    assert hosted_error.is_valid(error) == expected, error
 print("Hosted placement contract validated.")

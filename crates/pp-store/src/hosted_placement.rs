@@ -1,7 +1,7 @@
 use super::*;
 use pp_api::{
     hosted::{Attempt, Target},
-    placement::{Origin, SnapshotFallback},
+    placement::{LastDisk, Origin, SnapshotFallback},
 };
 
 pub struct PlacementAdmission<'a> {
@@ -12,6 +12,10 @@ pub struct PlacementAdmission<'a> {
     pub started_from: Origin,
     pub profile_id: &'a str,
     pub profile_revision: &'a str,
+    /// What to publish if the start never gets an answer, but its disk is here.
+    pub if_stopped: Option<&'a HostedRecord>,
+    /// When the time of this order is over.
+    pub order_ends_at_ms: u64,
 }
 
 /// Replays must use the same attempt key. A successor or a durable fence always wins,
@@ -144,10 +148,13 @@ pub(super) fn save_order(
     attempt: &Attempt,
 ) -> Result<(), StoreError> {
     let target = placement.target;
+    let stopped = placement.if_stopped;
     db.execute(
         "INSERT INTO hosted_placement_orders
-         (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, started_from, disposition)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed')",
+         (runtime_account_id, account_id, host_id, sandbox_id, generation, attempt_key, started_from,
+          disposition, lease_expires_at_ms, boot_id, stopped_sandbox, start_grant,
+          order_ends_at_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'placed',?8,?9,?10,?11,?12)",
         params![
             runtime_account,
             target.account_id,
@@ -155,7 +162,20 @@ pub(super) fn save_order(
             target.sandbox_id,
             target.generation as i64,
             attempt.attempt_key,
-            serde_json::to_string(&placement.started_from)?
+            serde_json::to_string(&placement.started_from)?,
+            stopped
+                .map(|record| i64::try_from(record.expires_at_ms))
+                .transpose()
+                .map_err(|_| StoreError::Timestamp)?,
+            stopped.and_then(|record| record.boot_id),
+            stopped
+                .map(|record| serde_json::to_string(&record.sandbox))
+                .transpose()?,
+            stopped
+                .and_then(|record| record.grant.as_ref())
+                .map(serde_json::to_string)
+                .transpose()?,
+            i64::try_from(placement.order_ends_at_ms).map_err(|_| StoreError::Timestamp)?,
         ],
     )?;
     Ok(())
@@ -249,6 +269,79 @@ impl Store {
             .optional()?)
     }
 
+    /// The same order came again, with its own time and signer.
+    pub fn repeat_placement_order(
+        &self,
+        target: &Target,
+        ends_at_ms: u64,
+        signer: Option<&OrderSigner>,
+    ) -> Result<(), StoreError> {
+        self.db.execute(
+            "UPDATE hosted_placement_orders SET order_ends_at_ms=?4, order_signer=?5
+             WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3",
+            params![
+                self.account_id,
+                target.sandbox_id,
+                i64::try_from(target.generation).map_err(|_| StoreError::PlacementConflict)?,
+                i64::try_from(ends_at_ms).map_err(|_| StoreError::Timestamp)?,
+                signer.map(serde_json::to_string).transpose()?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A start without an answer whose lease is over, or whose last order ended before
+    /// `ended_by_ms`. And what to publish if its disk is still here, and who signed it.
+    pub fn unanswered_placement(
+        &self,
+        id: Uuid,
+        now_ms: u64,
+        ended_by_ms: u64,
+    ) -> Result<Option<(Attempt, HostedRecord, Option<OrderSigner>)>, StoreError> {
+        let now_ms = i64::try_from(now_ms).map_err(|_| StoreError::Timestamp)?;
+        let ended_by_ms = i64::try_from(ended_by_ms).map_err(|_| StoreError::Timestamp)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT a.account_id,a.host_id,a.operation_id,a.attempt_key,
+                        p.stopped_sandbox,p.lease_expires_at_ms,p.boot_id,p.start_grant,
+                        p.order_signer
+                 FROM hosted_placement_orders p
+                 JOIN hosted_attempts a ON a.account_id=p.account_id AND a.host_id=p.host_id
+                    AND a.attempt_key=p.attempt_key
+                 WHERE p.runtime_account_id=?1 AND p.sandbox_id=?2
+                   AND json_extract(a.outcome,'$.state')='pending'
+                   AND p.stopped_sandbox IS NOT NULL
+                   AND (p.lease_expires_at_ms<=?3 OR p.order_ends_at_ms<=?4)
+                 ORDER BY p.generation DESC LIMIT 1",
+                params![self.account_id, id, now_ms, ended_by_ms],
+                |row| {
+                    let grant: Option<String> = row.get(7)?;
+                    let signer: Option<String> = row.get(8)?;
+                    Ok((
+                        Attempt {
+                            account_id: row.get(0)?,
+                            host_id: row.get(1)?,
+                            operation_id: row.get(2)?,
+                            attempt_key: row.get(3)?,
+                        },
+                        HostedRecord {
+                            sandbox: super::hosted::deserialize_column(row, 4)?,
+                            grant: grant
+                                .map(|_| super::hosted::deserialize_column(row, 7))
+                                .transpose()?,
+                            expires_at_ms: row.get::<_, i64>(5)? as u64,
+                            boot_id: row.get(6)?,
+                        },
+                        signer
+                            .map(|_| super::hosted::deserialize_column(row, 8))
+                            .transpose()?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
     pub fn placement_fenced(&self, target: &Target) -> Result<bool, StoreError> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders WHERE runtime_account_id=?1
@@ -290,6 +383,89 @@ impl Store {
         Ok(())
     }
 
+    /// The check of `supersede_placement` on its own, before the node is asked.
+    pub fn placement_can_be_superseded(
+        &self,
+        target: &Target,
+        successor: &Target,
+    ) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM hosted_placement_orders
+               WHERE runtime_account_id=?1 AND account_id=?2 AND host_id=?3
+                 AND sandbox_id=?4 AND generation=?5
+                 AND NOT (disposition='placed' OR (disposition='superseded'
+                   AND (successor_host_id IS NULL OR successor_host_id=?6))))",
+            params![
+                self.account_id,
+                target.account_id,
+                target.host_id,
+                target.sandbox_id,
+                target.generation as i64,
+                successor.host_id,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Saved before the release itself. Without one, nothing is known about the disk.
+    pub fn save_released_disk(&self, target: &Target, disk: LastDisk) -> Result<(), StoreError> {
+        super::hosted::save_receipt(
+            &self.db,
+            super::hosted::disk_backup_receipt(
+                target,
+                "disk-released",
+                &target.sandbox_id.to_string(),
+                &target.generation.to_string(),
+            ),
+            Some(serde_json::to_string(&disk)?),
+        )
+    }
+
+    pub fn released_disk(&self, target: &Target) -> Result<Option<LastDisk>, StoreError> {
+        Ok(
+            match self.hosted_receipt(super::hosted::disk_backup_receipt(
+                target,
+                "disk-released",
+                &target.sandbox_id.to_string(),
+                &target.generation.to_string(),
+            ))? {
+                crate::HostedReceipt::Complete(disk) => Some(disk),
+                _ => None,
+            },
+        )
+    }
+
+    /// Whether an order started this generation here from a snapshot, and never got it
+    /// ready. Nobody could use that copy.
+    pub fn placement_never_ready(&self, target: &Target) -> Result<bool, StoreError> {
+        let origin: Option<String> = self
+            .db
+            .query_row(
+                "SELECT p.started_from FROM hosted_placement_orders p
+                 JOIN hosted_attempts a ON a.account_id=p.account_id AND a.host_id=p.host_id
+                    AND a.attempt_key=p.attempt_key
+                 WHERE p.runtime_account_id=?1 AND p.account_id=?2 AND p.host_id=?3
+                   AND p.sandbox_id=?4 AND p.generation=?5
+                   AND json_extract(a.outcome,'$.state') IN ('pending','failed')",
+                params![
+                    self.account_id,
+                    target.account_id,
+                    target.host_id,
+                    target.sandbox_id,
+                    target.generation as i64
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(origin
+            .map(|origin| serde_json::from_str(&origin))
+            .transpose()?
+            .is_some_and(|origin: Origin| matches!(origin, Origin::Snapshot { .. })))
+    }
+
+    /// After the node gave the copy up. Everything is saved at once, so that the same
+    /// order gets the same answer from here on, also after the copy is deleted.
     pub fn supersede_placement(
         &mut self,
         target: &Target,
@@ -301,13 +477,14 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
             "INSERT INTO hosted_placement_orders
-             (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id)
-             VALUES (?1,?2,?3,?4,?5,'superseded',?6)
-             ON CONFLICT DO UPDATE SET disposition='superseded',successor_host_id=excluded.successor_host_id
-             WHERE hosted_placement_orders.disposition='placed'
-                OR (hosted_placement_orders.disposition='superseded'
-                    AND (hosted_placement_orders.successor_host_id IS NULL
-                      OR hosted_placement_orders.successor_host_id=excluded.successor_host_id))",
+             (runtime_account_id,account_id,host_id,sandbox_id,generation,disposition,successor_host_id,
+              retirement_confirmed)
+             VALUES (?1,?2,?3,?4,?5,'superseded',?6,1)
+             ON CONFLICT DO UPDATE SET successor_host_id=excluded.successor_host_id,retirement_confirmed=1,
+                disposition=CASE hosted_placement_orders.disposition
+                  WHEN 'deleted' THEN 'deleted' ELSE 'superseded' END
+             WHERE hosted_placement_orders.successor_host_id IS NULL
+                OR hosted_placement_orders.successor_host_id=excluded.successor_host_id",
             params![self.account_id,target.account_id,target.host_id,target.sandbox_id,target.generation as i64,
                     successor.host_id],
         )?;
@@ -332,8 +509,40 @@ impl Store {
                 ],
             )?;
         }
+        // A restore that never answered cannot run here any more, so it must not
+        // take a place on the server. Its disk stays, and counts, until the delete.
+        tx.execute(
+            "UPDATE sandboxes SET dead=1
+              WHERE account_id=?1 AND id=?2 AND ready=0 AND deleted=0
+                AND NOT EXISTS (SELECT 1 FROM hosted_placement_orders
+                  WHERE runtime_account_id=?1 AND sandbox_id=?2 AND disposition='placed')",
+            params![self.account_id, target.sandbox_id],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Whether the release to this successor has taken effect. It may still have to end.
+    pub fn placement_release_recorded(
+        &self,
+        target: &Target,
+        successor: &Target,
+    ) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosted_placement_orders
+               WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
+                 AND account_id=?4 AND host_id=?5 AND successor_host_id=?6
+                 AND disposition='superseded')",
+            params![
+                self.account_id,
+                target.sandbox_id,
+                target.generation as i64,
+                target.account_id,
+                target.host_id,
+                successor.host_id,
+            ],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn placement_retirement_confirmed(
@@ -356,36 +565,6 @@ impl Store {
             ],
             |row| row.get(0),
         )?)
-    }
-
-    pub fn confirm_placement_retirement(
-        &self,
-        target: &Target,
-        successor: &Target,
-    ) -> Result<(), StoreError> {
-        let tx = self.db.unchecked_transaction()?;
-        if tx.execute(
-            "UPDATE hosted_placement_orders SET retirement_confirmed=1
-              WHERE runtime_account_id=?1 AND sandbox_id=?2 AND generation=?3
-                AND account_id=?4 AND host_id=?5 AND successor_host_id=?6 AND disposition='superseded'",
-            params![
-                self.account_id, target.sandbox_id, target.generation as i64,
-                target.account_id, target.host_id, successor.host_id,
-            ],
-        )? != 1 {
-            return Err(StoreError::PlacementConflict);
-        }
-        // A restore that never answered cannot run here any more, so it must not
-        // take a place on the server. Its disk stays, and counts, until the delete.
-        tx.execute(
-            "UPDATE sandboxes SET dead=1
-              WHERE account_id=?1 AND id=?2 AND ready=0 AND deleted=0
-                AND NOT EXISTS (SELECT 1 FROM hosted_placement_orders
-                  WHERE runtime_account_id=?1 AND sandbox_id=?2 AND disposition='placed')",
-            params![self.account_id, target.sandbox_id],
-        )?;
-        tx.commit()?;
-        Ok(())
     }
 
     /// Running sandboxes that were last confirmed in another boot, or never.
@@ -581,6 +760,91 @@ mod tests {
         }
     }
 
+    /// The start may have protected its backup from the cleanup of the storage.
+    #[test]
+    fn a_failed_start_from_a_backup_is_marked_as_over_in_the_storage() {
+        let snapshot_id = Uuid::new_v4();
+        for (started_from, marks) in [
+            (Origin::Snapshot { snapshot_id }, 1),
+            (Origin::RetainedDisk, 0),
+        ] {
+            let mut store = Store::in_memory("local").unwrap();
+            store
+                .pin_hosted_enrollment("account", "host", "https://host.example")
+                .unwrap();
+            store
+                .register_catalog(
+                    &pp_profile::built_in_profiles().unwrap(),
+                    &pp_api::Node {
+                        id: "node".into(),
+                        state: pp_api::NodeState::Ready,
+                        protocol_version: pp_api::NODE_PROTOCOL_VERSION.into(),
+                    },
+                )
+                .unwrap();
+            let target = Target {
+                account_id: "account".into(),
+                host_id: "host".into(),
+                sandbox_id: Uuid::new_v4(),
+                generation: 2,
+            };
+            let id = target.sandbox_id;
+            let stopped = record(&target, Uuid::new_v4());
+            let admitted = store.admit_hosted_placement(
+                &placement_attempt(&target, "restore"),
+                b"restore",
+                &reservation(id),
+                limits(),
+                None,
+                PlacementAdmission {
+                    target: &target,
+                    retained_predecessor: None,
+                    revision_floor: 10,
+                    started_from,
+                    profile_id: "agent",
+                    profile_revision: "rev-1",
+                    if_stopped: Some(&stopped),
+                    order_ends_at_ms: 0,
+                },
+                || Ok(None),
+            );
+            assert!(matches!(admitted, Ok(HostedAdmission::Launch)));
+            let end = stopped.expires_at_ms;
+            let signer = OrderSigner {
+                trust_root: "root".into(),
+                kid: "key".into(),
+            };
+            store
+                .repeat_placement_order(&target, 5_000, Some(&signer))
+                .unwrap();
+            let due = |now, ended_by| store.unanswered_placement(id, now, ended_by).unwrap();
+            assert!(due(end - 1, 4_999).is_none());
+            assert!(due(end - 1, 5_000).is_some());
+            let (attempt, found, signed_by) = due(end, 0).unwrap();
+            assert_eq!(signed_by, Some(signer));
+            assert_eq!(found.grant, stopped.grant);
+            assert_eq!(attempt, placement_attempt(&target, "restore"));
+            assert_eq!(found.sandbox, stopped.sandbox);
+            assert_eq!(found.boot_id, stopped.boot_id);
+
+            let failed =
+                store.fail_hosted(id, "placement_interrupted", "2027-01-02T00:00:00Z".into());
+            assert!(failed.unwrap().is_some());
+            assert!(
+                store
+                    .unanswered_placement(id, end, u64::MAX >> 1)
+                    .unwrap()
+                    .is_none()
+            );
+            let due = store.due_backup_retirements(i64::MAX as u64).unwrap();
+            assert_eq!(due.len(), marks);
+            for mark in due {
+                assert_eq!((mark.sandbox_id, mark.generation), (id, 2));
+                assert!(mark.expired_at_ms.is_some());
+            }
+        }
+    }
+
     #[test]
     fn a_superseded_restore_frees_its_place_but_not_its_disk() {
         // The order that supersedes it names its generation, or a later one that
@@ -625,6 +889,8 @@ mod tests {
                         started_from: Origin::RetainedDisk,
                         profile_id: "agent",
                         profile_revision: "rev-1",
+                        if_stopped: None,
+                        order_ends_at_ms: 0,
                     },
                     || Ok(None),
                 )
@@ -662,15 +928,10 @@ mod tests {
                 ..pending.clone()
             };
             let earlier = (named != pending).then_some(&pending);
-            store
-                .supersede_placement(&named, &successor, earlier)
-                .unwrap();
-            // Until the node confirms the stop, it may still run.
             assert_eq!(usage(&store), (1, 1, 1));
-            assert!(refused(admit(&mut store, &new_target(), 2)));
             for _ in 0..2 {
                 store
-                    .confirm_placement_retirement(&named, &successor)
+                    .supersede_placement(&named, &successor, earlier)
                     .unwrap();
                 assert_eq!(usage(&store), (0, 0, 1));
             }
@@ -733,6 +994,8 @@ mod tests {
             started_from: Origin::RetainedDisk,
             profile_id: "agent",
             profile_revision: "rev-1",
+            if_stopped: None,
+            order_ends_at_ms: 0,
         };
         let admit = |store: &mut Store, fingerprint: &[u8]| {
             store.admit_hosted_placement(
@@ -800,15 +1063,21 @@ mod tests {
             generation: 3,
             ..target.clone()
         };
-        store
-            .supersede_placement(&target, &successor, None)
-            .unwrap();
-        store
-            .supersede_placement(&target, &successor, None)
-            .unwrap();
+        let confirmed = |store: &Store, successor| {
+            store
+                .placement_retirement_confirmed(&target, successor)
+                .unwrap()
+        };
+        assert!(!confirmed(&store, &successor));
+        for _ in 0..2 {
+            store
+                .supersede_placement(&target, &successor, None)
+                .unwrap();
+            assert!(confirmed(&store, &successor));
+        }
         let different = Target {
             host_id: "other".into(),
-            ..successor
+            ..successor.clone()
         };
         assert!(matches!(
             store.supersede_placement(&target, &different, None),
@@ -818,6 +1087,12 @@ mod tests {
         drop(store);
 
         let mut store = Store::open(&path, "local").unwrap();
+        // The release keeps its answer after the delete.
+        assert!(
+            store
+                .placement_retirement_confirmed(&target, &successor)
+                .unwrap()
+        );
         assert!(matches!(
             admit(&mut store, b"restore"),
             Err(StoreError::PlacementConflict)
@@ -842,6 +1117,8 @@ mod tests {
                     started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
+                    if_stopped: None,
+                    order_ends_at_ms: 0,
                 },
                 || Ok(None),
             ),
@@ -952,6 +1229,8 @@ mod tests {
                     started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
+                    if_stopped: None,
+                    order_ends_at_ms: 0,
                 },
                 || Ok(None),
             );
@@ -1105,6 +1384,8 @@ mod tests {
                     started_from: Origin::RetainedDisk,
                     profile_id: "agent",
                     profile_revision: "rev-1",
+                    if_stopped: None,
+                    order_ends_at_ms: 0,
                 },
                 || {
                     Ok(invalid_profile

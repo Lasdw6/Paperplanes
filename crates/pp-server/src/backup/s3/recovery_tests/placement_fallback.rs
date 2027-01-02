@@ -1,5 +1,11 @@
 use super::*;
-use crate::{HostedEnrollment, HostedProfile, RuntimeToken, node::NodeClient, runtime::Runtime};
+
+mod release;
+use crate::{
+    HostedEnrollment, HostedProfile, RuntimeToken,
+    node::NodeClient,
+    runtime::{Released, Runtime, disk_state},
+};
 use pp_api::{hosted as wire, placement as order};
 use pp_store::Store;
 use pp_vmm::{FakeVmm, LeaseStatus, Vmm, VmmError};
@@ -21,6 +27,23 @@ struct RvVmm {
     fenced: AtomicU64,
     capture_time: AtomicU64,
     captures: AtomicUsize,
+    /// When it fell asleep. It sleeps after each start, unless a test says otherwise.
+    parked: AtomicU64,
+    /// The sleep that it is in once the next capture is done.
+    parks_again: AtomicU64,
+    crashed: AtomicBool,
+    given_up: std::sync::Mutex<Option<pp_vmm::GivenUp>>,
+    lose_answer: AtomicBool,
+    /// The VM ends by itself after the server looked at it.
+    crashes_before_fence: AtomicBool,
+    capture_fails: AtomicBool,
+    /// For a start from the kept disk.
+    has_room: AtomicBool,
+    /// The node set it aside, because a record was damaged.
+    quarantined: AtomicBool,
+    started: AtomicBool,
+    /// The boot of the node, if it is another one than the order came to first.
+    boot: std::sync::Mutex<Option<Uuid>>,
 }
 impl Vmm for RvVmm {
     fn capabilities(&self) -> pp_vmm::Capabilities {
@@ -57,7 +80,14 @@ impl Vmm for RvVmm {
         self.vm.inventory()
     }
     fn hosted_lease_status(&self, _: Uuid) -> Result<LeaseStatus, VmmError> {
-        Ok(if self.live.load(Ordering::SeqCst) {
+        Ok(if self.quarantined.load(Ordering::SeqCst) {
+            LeaseStatus::Quarantined { expired: false }
+        } else if self.crashed.load(Ordering::SeqCst) {
+            LeaseStatus::Retired {
+                lease: None,
+                expired: false,
+            }
+        } else if self.live.load(Ordering::SeqCst) {
             LeaseStatus::Live
         } else {
             LeaseStatus::Missing
@@ -67,8 +97,66 @@ impl Vmm for RvVmm {
         self.fenced.fetch_max(generation, Ordering::SeqCst);
         Ok(())
     }
+    fn sandbox_power(&self, id: Uuid) -> Result<pp_api::power::SandboxPower, VmmError> {
+        use pp_api::power::SleepState;
+        if !self.live.load(Ordering::SeqCst) {
+            return Err(VmmError::NotFound(id));
+        }
+        let parked_at_ms = Some(self.parked.load(Ordering::SeqCst)).filter(|&at| at != 0);
+        Ok(pp_api::power::SandboxPower {
+            generation: 1,
+            boot: 1,
+            power: parked_at_ms.map_or(SleepState::Awake, |_| SleepState::Asleep),
+            wake_reason: None,
+            snapshot_bytes: 0,
+            pause_ms: 0,
+            parked_at_ms,
+            waiting_for_boot_confirmation: false,
+            on_wake: None,
+            cannot_sleep: None,
+        })
+    }
+    fn placement_given_up(&self, _: Uuid, _: u64) -> Result<Option<pp_vmm::GivenUp>, VmmError> {
+        Ok(self.given_up.lock().unwrap().clone())
+    }
+    /// The rules of the real node, without its disk.
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        release: Option<&pp_vmm::Release>,
+    ) -> Result<bool, VmmError> {
+        if self.crashes_before_fence.swap(false, Ordering::SeqCst) {
+            self.live.store(false, Ordering::SeqCst);
+            self.crashed.store(true, Ordering::SeqCst);
+        }
+        let mut given_up = self.given_up.lock().unwrap();
+        if given_up.is_none() {
+            let parked = self.parked.load(Ordering::SeqCst);
+            let live = self.live.load(Ordering::SeqCst);
+            if live && parked == 0 {
+                return Err(VmmError::PlacementAwake);
+            }
+            if release.is_some_and(|release| {
+                release.running || release.parked_at_ms != live.then_some(parked)
+            }) {
+                return Err(VmmError::SleepBusy);
+            }
+        }
+        let saved = given_up.get_or_insert_default();
+        saved.released = saved.released.take().or(release.cloned());
+        drop(given_up);
+        self.fence_placement(id, generation)?;
+        self.supersede_placement(id)?;
+        if self.lose_answer.swap(false, Ordering::SeqCst) {
+            return Err(VmmError::Driver("the answer was lost".into()));
+        }
+        Ok(true)
+    }
     fn check_placement_capture(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
-        if generation <= self.fenced.load(Ordering::SeqCst) {
+        let given_up = self.given_up.lock().unwrap();
+        let released = given_up.as_ref().is_some_and(|it| it.released.is_some());
+        if released && generation <= self.fenced.load(Ordering::SeqCst) {
             return Err(VmmError::NotFound(id));
         }
         Ok(())
@@ -77,23 +165,30 @@ impl Vmm for RvVmm {
         &self,
         _: Uuid,
     ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout, u64), VmmError> {
+        if self.capture_fails.load(Ordering::SeqCst) {
+            return Err(VmmError::Driver("the disk cannot be read".into()));
+        }
         self.captures.fetch_add(1, Ordering::SeqCst);
+        match self.parks_again.swap(0, Ordering::SeqCst) {
+            0 => {}
+            at => self.parked.store(at, Ordering::SeqCst),
+        }
         let layout = manifest().disk;
-        Ok((
-            self.stage_backup_disk(layout.bytes)?,
-            layout,
-            self.capture_time.load(Ordering::SeqCst),
-        ))
+        let at = self.capture_time.load(Ordering::SeqCst);
+        let mut disk = self.stage_backup_disk(layout.bytes)?;
+        // Each disk state is a different one.
+        std::io::Write::write_all(disk.file.as_file_mut(), &at.to_le_bytes()).unwrap();
+        Ok((disk, layout, at))
     }
     fn supersede_placement(&self, _: Uuid) -> Result<(), VmmError> {
         self.live.store(false, Ordering::SeqCst);
         Ok(())
     }
     fn confirm_hosted_disk_missing(&self, _: Uuid) -> Result<bool, VmmError> {
-        Ok(!self.live.load(Ordering::SeqCst))
+        Ok(!self.live.load(Ordering::SeqCst) && !self.crashed.load(Ordering::SeqCst))
     }
     fn placement_boot_id(&self) -> Option<Uuid> {
-        crate::machine_boot_id()
+        self.boot.lock().unwrap().or_else(crate::machine_boot_id)
     }
     fn prepare_placement(
         &self,
@@ -106,8 +201,29 @@ impl Vmm for RvVmm {
     fn retry_placement(&self, _: Uuid, _: u64) -> Result<(), VmmError> {
         Ok(())
     }
+    fn settle_placement(&self, _: Uuid, _: u64) -> Result<pp_vmm::PlacementPreparation, VmmError> {
+        Ok(if self.started.load(Ordering::SeqCst) {
+            pp_vmm::PlacementPreparation::Ready(crate::runtime::now_ms().unwrap())
+        } else {
+            pp_vmm::PlacementPreparation::Stopped
+        })
+    }
     fn finish_placement(&self, _: Uuid, _: bool) -> Result<u64, VmmError> {
         Ok(crate::runtime::now_ms().unwrap())
+    }
+    fn stage_retained_placement(
+        &self,
+        _: Uuid,
+    ) -> Result<(pp_vmm::BackupDisk, pp_vmm::DiskLayout), VmmError> {
+        if self.has_room.load(Ordering::SeqCst) {
+            let layout = manifest().disk;
+            return Ok((self.stage_backup_disk(layout.bytes)?, layout));
+        }
+        Err(VmmError::HostCapacity {
+            resource: "memory",
+            limit: 1,
+            current: 1,
+        })
     }
     fn stage_backup_disk(&self, bytes: u64) -> Result<pp_vmm::BackupDisk, VmmError> {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -125,6 +241,7 @@ impl Vmm for RvVmm {
     ) -> Result<(), VmmError> {
         self.boots.fetch_add(1, Ordering::SeqCst);
         self.live.store(true, Ordering::SeqCst);
+        self.parked.store(1_000, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -148,6 +265,10 @@ async fn host_named(store: &S3, host_id: &str) -> Host {
 }
 
 async fn host_with_backup(store: &S3, host_id: &str, backup: bool) -> Host {
+    host_at(store, host_id, backup, 500 * crate::backup::MIB).await
+}
+
+async fn host_at(store: &S3, host_id: &str, backup: bool, rate: u64) -> Host {
     use std::os::unix::fs::MetadataExt;
     let host_id = host_id.to_owned();
     let dir = tempfile::tempdir().unwrap();
@@ -155,8 +276,8 @@ async fn host_with_backup(store: &S3, host_id: &str, backup: bool) -> Host {
     let mut service = BackupService::new(
         Some(store.clone()),
         Policy::default(),
-        500 * crate::backup::MIB,
-        500 * crate::backup::MIB,
+        rate,
+        rate,
         DEFAULT_FULL_VERIFY,
         DEFAULT_COORDINATION_STALE_SECONDS,
     );
@@ -314,6 +435,7 @@ async fn place_with_budget(
                     remaining_ms: ms,
                 },
                 Instant::now() + Duration::from_millis(u64::from(ms)),
+                None,
             )
             .map_err(|error| format!("{error:?}"))
     })
@@ -432,6 +554,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Rules {
     head_delay_ms: AtomicU64,
     get_delay_ms: AtomicU64,
+    fail_chunks: AtomicBool,
     deny_list: AtomicBool,
     manifest_put: AtomicUsize,
     missing_manifest: std::sync::Mutex<Option<Uuid>>,
@@ -462,6 +585,9 @@ async fn proxy(rules: Arc<Rules>) -> String {
                         n = c.read(&mut a) => { let Ok(n) = n else { return }; if n == 0 { return }
                             let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap_or_default().to_owned();
                             if line.starts_with("PUT ") && line.contains("/manifests/") {
+                                while rules.manifest_put.load(Ordering::SeqCst) == 3 {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
                                 match rules.manifest_put.load(Ordering::SeqCst) {
                                     1 => return,
                                     2 => lose_response = true,
@@ -488,6 +614,10 @@ async fn proxy(rules: Arc<Rules>) -> String {
                                 let line = String::from_utf8_lossy(&a[..n]).lines().next().unwrap().to_owned();
                                 let list = line.contains("list-type=2") && line.contains("manifests");
                                 let head = line.starts_with("HEAD ") && line.contains("manifests");
+                                if line.contains("/chunks/") && rules.fail_chunks.load(Ordering::SeqCst) {
+                                    send_s3_error(&mut c, 503, "ServiceUnavailable").await;
+                                    return;
+                                }
                                 if head {
                                     rules.heads.fetch_add(1, Ordering::SeqCst);
                             let active = rules.concurrent_heads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -536,6 +666,283 @@ async fn via(store: &S3, account: &str, endpoint: Option<String>) -> S3 {
         config.endpoint = endpoint;
     }
     S3::new(config).await
+}
+
+/// The next order would load everything again and run out of time again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_download_that_needs_more_time_than_the_order_has_fails_for_good() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let through = via(&store, ACCOUNT, Some(proxy(rules.clone()).await)).await;
+    // The first block alone takes longer than the first orders have.
+    let h = host_at(&through, "replacement", true, crate::backup::MIB).await;
+    let order = |generation, ms| {
+        place_with_budget(&h, id, generation, "snapshot-host", (&saved, 1), None, ms)
+    };
+
+    // Another load runs. Nothing was tried, so the same order can come again.
+    let busy = h.service.transfer.try_acquire().unwrap();
+    let waits = order(2, 3_000).await.unwrap();
+    assert!(
+        matches!(waits, wire::CreateOutcome::Pending { .. }),
+        "{waits:?}"
+    );
+    drop(busy);
+
+    let late = order(2, 3_000).await.unwrap();
+    assert!(
+        matches!(&late, wire::CreateOutcome::Failed { reason, .. } if reason == "deadline_exceeded"),
+        "{late:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    assert!(pins(&store).await.is_empty());
+
+    // The answer stays, also with more time.
+    let again = order(2, 30_000).await.unwrap();
+    assert!(
+        matches!(&again, wire::CreateOutcome::Failed { reason, .. } if reason == "deadline_exceeded"),
+        "{again:?}"
+    );
+    assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+}
+
+async fn pins(store: &S3) -> Vec<String> {
+    let listed = store
+        .client
+        .list_objects_v2()
+        .bucket(&store.bucket)
+        .send()
+        .await
+        .unwrap();
+    let keys = listed.contents().iter().filter_map(|object| object.key());
+    keys.filter(|key| key.contains("retention/pins/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A backup of another sandbox can run when the order comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_start_waits_a_moment_for_its_turn() {
+    const BUSY: &str = "another backup or restore is running";
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+    let h = host(&store).await;
+    let busy = h.service.transfer.clone().try_acquire_owned().unwrap();
+    // Not longer than a quarter of its time.
+    let began = std::time::Instant::now();
+    for _ in 0..2 {
+        let order = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 4_000);
+        let waits = order.await;
+        assert!(
+            matches!(waits, Ok(wire::CreateOutcome::Pending { .. })),
+            "{waits:?}"
+        );
+    }
+    assert!(began.elapsed() >= Duration::from_millis(1_500));
+    assert!(began.elapsed() < Duration::from_millis(3_900));
+    assert_eq!(h.runtime.waiting_placements().reasons(id), [BUSY]);
+
+    let ends = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(busy);
+    };
+    let order = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 30_000);
+    let (ready, ()) = tokio::join!(order, ends);
+    assert!(
+        matches!(ready, Ok(wire::CreateOutcome::Ready { .. })),
+        "{ready:?}"
+    );
+    assert!(h.runtime.waiting_placements().reasons(id).is_empty());
+}
+
+/// The same order works as soon as the storage does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_storage_that_fails_does_not_end_an_order() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+    let rules = Arc::new(Rules::default());
+    let through = via(&store, ACCOUNT, Some(proxy(rules.clone()).await)).await;
+    let h = host(&through).await;
+    rules.fail_chunks.store(true, Ordering::SeqCst);
+    let held = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 3_000).await;
+    assert!(
+        matches!(held, Ok(wire::CreateOutcome::Pending { .. })),
+        "{held:?}"
+    );
+    rules.fail_chunks.store(false, Ordering::SeqCst);
+    let ready = place(&h, id, 2, "snapshot-host", (&saved, 1), None).await;
+    assert!(
+        matches!(ready, Ok(wire::CreateOutcome::Ready { .. })),
+        "{ready:?}"
+    );
+}
+
+/// After the lease only the status is asked for, and the order never comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_start_without_an_answer_ends_after_its_lease() {
+    let store = create_bucket().await;
+    for kept in [false, true] {
+        let id = Uuid::new_v4();
+        let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+        let mut h = host(&store).await;
+        // The lease ends in six seconds.
+        h.lease_base = crate::runtime::now_ms().unwrap() - 174_000;
+        let busy = h.service.transfer.try_acquire().unwrap();
+        let waits = place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, 2_000).await;
+        assert!(
+            matches!(waits, Ok(wire::CreateOutcome::Pending { .. })),
+            "{waits:?}"
+        );
+        drop(busy);
+        let attempt = wire::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: h.enrollment.host_id.clone(),
+            operation_id: "op-2".into(),
+            attempt_key: "op-2".into(),
+        };
+        let status = async || {
+            let runtime = h.runtime.clone();
+            tokio::task::spawn_blocking(move || runtime.reconcile_node())
+                .await
+                .unwrap()
+                .unwrap();
+            let store = h.runtime.read_store().unwrap();
+            let reserved = store.reservation_result(id).unwrap();
+            (store.hosted_attempt(&attempt).unwrap(), reserved)
+        };
+        let (early, _) = status().await;
+        assert!(
+            matches!(early, wire::CreateOutcome::Pending { .. }),
+            "{early:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        // Something is there, so its room stays taken.
+        h.vmm.live.store(true, Ordering::SeqCst);
+        let (unsure, reserved) = status().await;
+        assert!(
+            matches!(unsure, wire::CreateOutcome::Pending { .. }),
+            "{unsure:?}"
+        );
+        assert!(reserved.is_some());
+        h.vmm.live.store(false, Ordering::SeqCst);
+        h.vmm.crashed.store(kept, Ordering::SeqCst);
+        let (ended, reserved) = status().await;
+        let wire::CreateOutcome::Failed {
+            reason,
+            released_at,
+            ..
+        } = ended
+        else {
+            panic!("{ended:?}")
+        };
+        assert_eq!(reason, "placement_interrupted");
+        assert_eq!(released_at.is_none(), kept);
+        assert_eq!(reserved.is_some(), kept);
+        let record = {
+            let store = h.runtime.read_store().unwrap();
+            store.hosted_record(&target(id, 2, "replacement")).unwrap()
+        };
+        assert_eq!(
+            record.map(|record| record.sandbox.state),
+            kept.then_some(wire::SandboxState::Stopped)
+        );
+        assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A lease can last a day. The Console repeats the order once and then only asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_start_ends_when_its_order_does_not_come_again() {
+    const WAIT_MS: u64 = 10 * 60 * 1000;
+    let store = create_bucket().await;
+    for started in [false, true] {
+        let id = Uuid::new_v4();
+        let saved = snapshot(&store, &placement(id, 1), 10, true).await;
+        let h = host(&store).await;
+        let order = |ms| place_with_budget(&h, id, 2, "snapshot-host", (&saved, 1), None, ms);
+        let attempt = wire::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: h.enrollment.host_id.clone(),
+            operation_id: "op-2".into(),
+            attempt_key: "op-2".into(),
+        };
+        // As if the time of the last order had ended `ago`.
+        let after = async |ago: Option<u64>| {
+            let runtime = h.runtime.clone();
+            let target = target(id, 2, "replacement");
+            tokio::task::spawn_blocking(move || {
+                if let Some(ago) = ago {
+                    let end = crate::runtime::now_ms().unwrap() - ago;
+                    let store = runtime.store().unwrap();
+                    store.repeat_placement_order(&target, end, None).unwrap();
+                }
+                runtime.reconcile_node().unwrap();
+            })
+            .await
+            .unwrap();
+            let store = h.runtime.read_store().unwrap();
+            store.hosted_attempt(&attempt).unwrap()
+        };
+        let pending = |outcome: &wire::CreateOutcome| {
+            assert!(
+                matches!(outcome, wire::CreateOutcome::Pending { .. }),
+                "{outcome:?}"
+            );
+        };
+        let busy = h.service.transfer.try_acquire().unwrap();
+        pending(&order(2_000).await.unwrap());
+        pending(&after(None).await);
+        pending(&after(Some(WAIT_MS - 30_000)).await);
+        // The same order comes again, so the wait begins again.
+        {
+            let end = crate::runtime::now_ms().unwrap() - WAIT_MS;
+            let store = h.runtime.store().unwrap();
+            let target = target(id, 2, "replacement");
+            store.repeat_placement_order(&target, end, None).unwrap();
+        }
+        pending(&order(2_000).await.unwrap());
+        pending(&after(None).await);
+        drop(busy);
+
+        // The last repeat can start it on another boot than the order came to first.
+        let boot = Uuid::new_v4();
+        *h.vmm.boot.lock().unwrap() = Some(boot);
+        h.vmm.started.store(started, Ordering::SeqCst);
+        let ended = after(Some(WAIT_MS)).await;
+        let record = {
+            let store = h.runtime.read_store().unwrap();
+            store.hosted_record(&target(id, 2, "replacement")).unwrap()
+        };
+        let state = record.as_ref().map(|record| record.sandbox.state.clone());
+        if started {
+            assert!(
+                matches!(ended, wire::CreateOutcome::Ready { .. }),
+                "{ended:?}"
+            );
+            assert_eq!(state, Some(wire::SandboxState::Running));
+            // With the first boot, the next confirmation would stop it.
+            assert_eq!(record.unwrap().boot_id, Some(boot));
+        } else {
+            assert!(
+                matches!(&ended, wire::CreateOutcome::Failed { reason, released_at: Some(_), .. }
+                    if reason == "placement_interrupted"),
+                "{ended:?}"
+            );
+            assert_eq!(state, None);
+            // A late repeat gets the same answer and starts nothing.
+            assert_eq!(order(30_000).await.unwrap(), ended);
+        }
+        assert_eq!(h.vmm.boots.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -637,24 +1044,42 @@ async fn a_corrupt_manifest_blocks_only_when_it_could_be_newer() {
     }
 }
 
+/// A release whose owner gives up changes that are in no backup. `release` has the others.
 async fn supersede(h: &Host, id: Uuid, generation: u64, budget: Duration) -> order::FinalSnapshot {
     let runtime = h.runtime.clone();
-    tokio::task::spawn_blocking(move || {
+    let parked_at_ms = h.vmm.sandbox_power(id).ok().and_then(|it| it.parked_at_ms);
+    let released = tokio::task::spawn_blocking(move || {
+        let held = target(id, generation, "replacement");
+        // The state is the one of the copy that is here, also if the order names a later one.
+        let here = runtime.store().unwrap().hosted_target(id).unwrap();
+        let state = disk_state(here.as_ref().unwrap_or(&held), parked_at_ms);
         runtime.supersede_placement(
-            &target(id, generation, "replacement"),
+            &held,
             &target(id, generation + 1, "elsewhere"),
+            Some(state),
             Instant::now() + budget,
+            None,
         )
     })
     .await
     .unwrap()
-    .unwrap()
+    .unwrap();
+    match released {
+        Released::To(order::FinalSnapshot::Known {
+            snapshot_id,
+            generation,
+            ..
+        }) => known(snapshot_id, generation),
+        Released::To(found) => found,
+        Released::NotBackedUp(refusal) => panic!("refused: {:?}", refusal.reason),
+    }
 }
 
 fn known(snapshot_id: Uuid, generation: u64) -> order::FinalSnapshot {
     order::FinalSnapshot::Known {
         snapshot_id,
         generation,
+        disk: None,
     }
 }
 
@@ -858,7 +1283,7 @@ async fn confirm_after_a_reboot_stops_the_old_copy_even_when_storage_is_down() {
     rules.deny_list.store(true, Ordering::SeqCst);
     let runtime = h.runtime.clone();
     tokio::task::spawn_blocking(move || {
-        runtime.confirm_placement(&target, crate::machine_boot_id().unwrap())
+        runtime.confirm_placement(&target, crate::machine_boot_id().unwrap(), None)
     })
     .await
     .unwrap()
@@ -893,6 +1318,7 @@ async fn committed_capture(h: &Host, source: &Manifest, at: u64) -> Uuid {
     let crate::backup::Reply::Snapshot(queued) = capture(h, source, at).await else {
         panic!("capture was not queued");
     };
+    assert_eq!(queued.generation, Some(2));
     // Publication releases the permit only after writing the durable receipt.
     let permit = tokio::time::timeout(Duration::from_secs(30), h.service.transfer.acquire())
         .await
@@ -922,6 +1348,16 @@ async fn durable_publication_orders_snapshots_across_clock_reversal_and_fences_c
     assert_eq!(first_object.sequence().unwrap().unwrap().get(), 1);
     assert_eq!(last_object.sequence().unwrap().unwrap().get(), 2);
     assert!(last.captured_at_ms < first.captured_at_ms);
+    // The number that the next place order has to name for each backup.
+    for (backup, generation) in [(initial.id, 1), (first.id, 2), (last.id, 2)] {
+        let service = h.service.clone();
+        let found = tokio::task::spawn_blocking(move || service.lookup(backup, Some(id)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.status, pp_api::BackupStatus::Complete);
+        assert_eq!(found.generation, Some(generation));
+    }
 
     rules.deny_list.store(true, Ordering::SeqCst);
     assert_eq!(
