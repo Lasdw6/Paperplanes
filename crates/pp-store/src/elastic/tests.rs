@@ -756,7 +756,7 @@ fn a_deleted_sandbox_stops_blocking_and_markers_only_count_with_backups() {
 }
 
 #[test]
-fn an_unconfirmed_move_blocks_until_the_node_has_stopped_it() {
+fn a_move_is_finished_as_soon_as_it_is_recorded() {
     let directory = tempfile::tempdir().unwrap();
     let mut server = Server::opened(&directory.path().join("state.sqlite3"));
     let id = server.ready();
@@ -772,12 +772,17 @@ fn an_unconfirmed_move_blocks_until_the_node_has_stopped_it() {
     server.store.mark_sandbox_deleted(id).unwrap();
     server.drain_backup_markers();
     server.close().unwrap();
-    assert_eq!(server.reasons(&[]), [(BlockReason::UnfinishedMove, 1)]);
+    assert_eq!(server.reasons(&[]), []);
+    // An unconfirmed record would still block.
     server
         .store
-        .confirm_placement_retirement(&target(id), &away)
+        .db
+        .execute(
+            "UPDATE hosted_placement_orders SET retirement_confirmed=0",
+            [],
+        )
         .unwrap();
-    assert_eq!(server.reasons(&[]), []);
+    assert_eq!(server.reasons(&[]), [(BlockReason::UnfinishedMove, 1)]);
 }
 
 #[test]

@@ -55,7 +55,9 @@ fn authorize<T: DeserializeOwned>(
         return Err(denied());
     }
     // From the first valid order on, this server waits for a confirmation after each
-    // reboot. That must be on disk before the control plane can rely on an answer.
+    // reboot. That must be on disk before the control plane can rely on an answer. An
+    // order that is refused later counts too: this control plane can also start the
+    // sandboxes elsewhere because the machine was stopped, without another order here.
     let known = store.boot_confirmation_required(&enrollment.account_id, &enrollment.host_id)?;
     drop(store);
     if !known {

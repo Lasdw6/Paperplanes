@@ -407,7 +407,7 @@ impl Runtime {
         }
         let deadline = Instant::now() + Duration::from_secs(15);
         // The node may have released it while its answer was lost.
-        if self.placement_given_up(target, deadline)? {
+        if self.placement_given_up(target, deadline)?.is_some() {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
         if record.boot_id != Some(boot_id) && record.sandbox.state == wire::SandboxState::Running {
@@ -416,7 +416,7 @@ impl Runtime {
             // next request starts it. Without a disk ready here it is retired, and
             // starting it again requires a new placement order.
             if !self.keep_sleeping_placement(&record, deadline)? {
-                self.stop_placement(target, deadline)?;
+                self.stop_placement(target, None, deadline)?;
             }
         }
         if !self.store()?.confirm_placement(target, boot_id)? {
@@ -517,7 +517,7 @@ impl Runtime {
             // fence, so an answer that got lost is settled by the same order.
             // It also rules out a local VM whose placement receipt was lost or whose
             // registration was delayed.
-            self.stop_placement(target, deadline)
+            self.stop_placement(target, Some(successor), deadline)
                 .map_err(|error| match error {
                     RuntimeError::Driver(VmmError::PlacementAwake) => error,
                     error => {
@@ -528,9 +528,6 @@ impl Runtime {
             let mut store = self.store()?;
             store
                 .supersede_placement(target, successor, earlier)
-                .map_err(placement_conflict)?;
-            store
-                .confirm_placement_retirement(target, successor)
                 .map_err(placement_conflict)?;
         } else {
             drop(store);
@@ -608,13 +605,41 @@ impl Runtime {
         }
     }
 
+    /// A release whose answer got lost is known to the node only. Save it before a
+    /// delete, which removes it there. Then the same release can still be answered.
+    pub(super) fn settle_release(&self, target: &wire::Target) -> Result<(), RuntimeError> {
+        {
+            let store = self.read_store()?;
+            // Without a signed order, nothing was ever released here.
+            if !store.boot_confirmation_required(&target.account_id, &target.host_id)?
+                || store.placement_superseded(target)?
+            {
+                return Ok(());
+            }
+        }
+        let Some(pp_vmm::GivenUp {
+            released_to: Some(host_id),
+        }) = self.placement_given_up(target, Instant::now() + Duration::from_secs(5))?
+        else {
+            return Ok(());
+        };
+        let successor = wire::Target {
+            host_id,
+            generation: target.generation + 1,
+            ..target.clone()
+        };
+        self.store()?
+            .supersede_placement(target, &successor, None)
+            .map_err(placement_conflict)
+    }
+
     fn placement_given_up(
         &self,
         target: &wire::Target,
         deadline: Instant,
-    ) -> Result<bool, RuntimeError> {
+    ) -> Result<Option<pp_vmm::GivenUp>, RuntimeError> {
         let Backend::Node(node) = &self.backend else {
-            return Ok(false);
+            return Ok(None);
         };
         match node.call_with_timeout(
             NodeRequest::PlacementGivenUp {
@@ -623,7 +648,7 @@ impl Runtime {
             },
             Some(deadline.saturating_duration_since(Instant::now())),
         )? {
-            NodeReply::PlacementGivenUp(retired) => Ok(retired),
+            NodeReply::PlacementGivenUp(given_up) => Ok(given_up),
             _ => Err(RuntimeError::Conflict(
                 "node did not answer for the placement",
             )),
@@ -631,7 +656,12 @@ impl Runtime {
     }
 
     /// Refused by the node if the sandbox is awake.
-    fn stop_placement(&self, target: &wire::Target, deadline: Instant) -> Result<(), RuntimeError> {
+    fn stop_placement(
+        &self,
+        target: &wire::Target,
+        successor: Option<&wire::Target>,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
         let id = target.sandbox_id;
         if pp_vmm::retained_cutover_held() {
             return Err(RuntimeError::Driver(VmmError::SleepBusy));
@@ -648,6 +678,7 @@ impl Runtime {
                 id,
                 generation: target.generation,
                 deadline_us: pp_vmm::create_clock_us().saturating_add(timeout.as_micros() as u64),
+                successor: successor.map(|successor| successor.host_id.clone()),
             },
             Some(timeout),
         )? {

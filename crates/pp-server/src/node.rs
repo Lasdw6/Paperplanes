@@ -125,6 +125,9 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         generation: u64,
         deadline_us: u64,
+        /// The server that a release gives it to. The node saves it with its fence, so
+        /// that the release can be settled after a lost answer.
+        successor: Option<String>,
     },
     PlacementGivenUp {
         id: Uuid,
@@ -340,7 +343,7 @@ pub(crate) enum NodeReply {
     PlacementKept {
         asleep: bool,
     },
-    PlacementGivenUp(bool),
+    PlacementGivenUp(Option<pp_vmm::GivenUp>),
     PlacementFinalSnapshot(pp_api::placement::FinalSnapshot),
     Guest(GuestReply),
     GuestLimit(NonZeroUsize),
@@ -1127,8 +1130,8 @@ async fn handle_node(
                     .try_write_owned()
                     .map_err(|_| VmmError::SleepBusy)?;
                 let access = state.placement_lock(*id)?;
-                let access = if matches!(request, NodeRequest::SupersedePlacement { .. }) {
-                    lock_for_release(access)?
+                let access = if let NodeRequest::SupersedePlacement { generation, .. } = request {
+                    lock_for_release(state.vmm.as_ref(), *id, generation, access)?
                 } else {
                     access.try_write_owned().map_err(|_| VmmError::SleepBusy)?
                 };
@@ -1217,8 +1220,13 @@ async fn handle_node(
             {
                 NodeReply::SleepBusy
             }
-            NodeRequest::SupersedePlacement { id, generation, .. } => reply_for(
-                vmm.retire_placement_through(id, generation)
+            NodeRequest::SupersedePlacement {
+                id,
+                generation,
+                successor,
+                ..
+            } => reply_for(
+                vmm.retire_placement_through(id, generation, successor.as_deref())
                     .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
             ),
             NodeRequest::PlacementFinalSnapshot {
@@ -1359,12 +1367,21 @@ fn inventory(vmm: &dyn Vmm, backup: Option<&Arc<BackupService>>) -> Result<NodeR
 /// Wakes and commands share the lock of a placement, and a sandbox that one of them uses
 /// is not released. Everything else holds it alone, and how that ends is not known yet.
 fn lock_for_release(
+    vmm: &dyn Vmm,
+    id: Uuid,
+    generation: u64,
     access: Arc<RwLock<()>>,
 ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, VmmError> {
     Arc::clone(&access)
         .try_write_owned()
         .map_err(|_| match access.try_read() {
-            Ok(_) => VmmError::PlacementAwake,
+            // A server that missed the answer to an earlier release still sends wakes and
+            // commands. They fail here, and the release has to be settled, not refused.
+            Ok(_) => match vmm.placement_given_up(id, generation) {
+                Ok(None) => VmmError::PlacementAwake,
+                Ok(Some(_)) => VmmError::SleepBusy,
+                Err(error) => error,
+            },
             Err(_) => VmmError::SleepBusy,
         })
 }

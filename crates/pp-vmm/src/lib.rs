@@ -393,6 +393,14 @@ pub struct KeptPlacement {
     pub on_wake: Option<pp_profile::OnWake>,
 }
 
+/// A copy that can never run on this machine again.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GivenUp {
+    /// The server that a release gave it to. A copy that was deleted, or stopped
+    /// after a reboot, has none.
+    pub released_to: Option<String>,
+}
+
 pub enum PlacementPreparation {
     New,
     Ready(u64),
@@ -858,15 +866,21 @@ pub trait Vmm: Send + Sync {
 
     /// Fences and stops every local copy at or below `generation`. A sandbox that is
     /// awake, waking up or falling asleep runs on untouched: `PlacementAwake`.
-    fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+    /// A release names the `successor` server, which is saved together with the fence.
+    fn retire_placement_through(
+        &self,
+        id: Uuid,
+        generation: u64,
+        _successor: Option<&str>,
+    ) -> Result<bool, VmmError> {
         self.fence_placement(id, generation)?;
         self.supersede_placement(id)?;
         Ok(true)
     }
 
     /// Whether `generation` was given up here, so that it can never run here again.
-    fn placement_given_up(&self, _id: Uuid, _generation: u64) -> Result<bool, VmmError> {
-        Ok(false)
+    fn placement_given_up(&self, _id: Uuid, _generation: u64) -> Result<Option<GivenUp>, VmmError> {
+        Ok(None)
     }
 
     /// Keep a hosted sandbox that slept through a host reboot, or that was awake

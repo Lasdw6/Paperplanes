@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PlacementFailure, PlacementLease, PlacementPreparation};
+use crate::{GivenUp, PlacementFailure, PlacementLease, PlacementPreparation};
 
 const SOURCE_SUFFIX: &str = "placement-source";
 
@@ -16,6 +16,9 @@ struct Launch {
     retryable: bool,
     #[serde(default)]
     delete_after_us: Option<u64>,
+    /// The server that a release gave this copy to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    released_to: Option<String>,
 }
 
 #[cfg(test)]
@@ -89,7 +92,14 @@ impl Firecracker {
         }
     }
 
-    pub(super) fn fence_placement_launch(&self, id: Uuid, generation: u64) -> Result<(), VmmError> {
+    /// `successor` is the server that a release gives the copy to. Only a repeat of
+    /// the same release may name one again, and nothing else takes the name back.
+    pub(super) fn fence_placement_launch(
+        &self,
+        id: Uuid,
+        generation: u64,
+        successor: Option<&str>,
+    ) -> Result<(), VmmError> {
         if crate::retained_cutover_held() {
             return Err(VmmError::SleepBusy);
         }
@@ -104,11 +114,20 @@ impl Firecracker {
             });
         }
         let path = self.placement_path(id);
-        match read_json::<Launch>(&path) {
+        let released_to = match read_json::<Launch>(&path) {
             Ok(saved) if saved.generation > generation => return Err(VmmError::NotFound(id)),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(saved) if saved.generation == generation => saved.released_to,
+            Ok(_) => None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(driver_error(error)),
+        };
+        if let (Some(saved), Some(successor)) = (&released_to, successor)
+            && saved != successor
+        {
+            return Err(VmmError::InvalidState {
+                id,
+                operation: "release a placement to another server",
+            });
         }
         write_json(
             &path,
@@ -120,6 +139,7 @@ impl Firecracker {
                 fenced: true,
                 retryable: false,
                 delete_after_us: None,
+                released_to: released_to.or(successor.map(str::to_owned)),
             },
         )
         .map_err(driver_error)
@@ -144,6 +164,7 @@ impl Firecracker {
         &self,
         id: Uuid,
         generation: u64,
+        successor: Option<&str>,
     ) -> Result<bool, VmmError> {
         let fenced = match read_json::<Launch>(&self.placement_path(id)) {
             Ok(saved) if saved.generation > generation => {
@@ -170,25 +191,51 @@ impl Firecracker {
                 if machine.in_use()? {
                     return Err(VmmError::PlacementAwake);
                 }
-                self.fence_placement_launch(id, generation)?;
+                self.fence_placement_launch(id, generation, successor)?;
                 #[cfg(test)]
                 pause_placement_test(id, "release_fenced");
                 self.retire_locked(id, &machine)?;
             }
-            Ok(_) | Err(VmmError::NotFound(_)) => self.fence_placement_launch(id, generation)?,
+            Ok(_) => self.fence_placement_launch(id, generation, successor)?,
+            Err(VmmError::NotFound(_)) => {
+                // A disk that was set aside may hold the newest data. Without proof
+                // that nothing is left here, nothing is given up.
+                if !fenced {
+                    self.confirm_placement_retired(id)?;
+                }
+                self.fence_placement_launch(id, generation, successor)?;
+            }
             Err(error) => return Err(error),
         }
         self.supersede_placement(id)?;
         Ok(true)
     }
 
-    pub(super) fn placement_fenced_at(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+    pub(super) fn placement_fenced_at(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Result<Option<GivenUp>, VmmError> {
         match read_json::<Launch>(&self.placement_path(id)) {
-            Ok(saved) => {
-                Ok(saved.generation > generation || saved.generation == generation && saved.fenced)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(saved) if saved.generation > generation => Ok(Some(GivenUp::default())),
+            Ok(saved) if saved.generation == generation && saved.fenced => Ok(Some(GivenUp {
+                released_to: saved.released_to,
+            })),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(driver_error(error)),
+        }
+    }
+
+    /// No VM of this sandbox is left here, and its disk is archived or was never here.
+    pub(super) fn confirm_placement_retired(&self, id: Uuid) -> Result<(), VmmError> {
+        self.verify_no_placement_jail(id)?;
+        match self.retained_status_with_untracked_jails(id, true)? {
+            LeaseStatus::Retired { .. } | LeaseStatus::Missing => Ok(()),
+            _ => Err(VmmError::InvalidState {
+                id,
+                operation: "verify placement retirement",
+            }),
         }
     }
 
@@ -281,6 +328,7 @@ impl Firecracker {
                 fenced: false,
                 retryable: false,
                 delete_after_us: None,
+                released_to: None,
             },
         )
         .map_err(driver_error)?;
@@ -672,6 +720,54 @@ mod tests {
     }
 
     #[test]
+    fn a_release_without_proof_of_the_disk_writes_no_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = retained::hold_tests::fixture_driver(directory.path());
+        fs::create_dir_all(node.instances()).unwrap();
+        fs::create_dir_all(&node.retained_dir).unwrap();
+        let id = Uuid::new_v4();
+        // Startup set this sleeper aside, because its records could not be read.
+        let quarantine = node
+            .instances()
+            .join(format!("{id}.quarantined-{}", Uuid::new_v4()));
+        fs::create_dir_all(quarantine.join("root")).unwrap();
+        let disk = quarantine.join("root").join(rootfs::UPPER);
+        fs::write(&disk, b"newest data").unwrap();
+        for _ in 0..2 {
+            assert!(node.retire_placement_through(id, 1, Some("other")).is_err());
+            assert!(node.placement_given_up(id, 1).unwrap().is_none());
+        }
+        assert_eq!(fs::read(&disk).unwrap(), b"newest data");
+        // Once the disk was recovered elsewhere, the same release goes through.
+        fs::remove_dir_all(&quarantine).unwrap();
+        assert!(node.retire_placement_through(id, 1, Some("other")).unwrap());
+    }
+
+    #[test]
+    fn a_fence_keeps_the_server_that_a_release_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = retained::hold_tests::fixture_driver(directory.path());
+        fs::create_dir_all(node.instances()).unwrap();
+        fs::create_dir_all(&node.retained_dir).unwrap();
+        let id = Uuid::new_v4();
+        let released_to = || node.placement_given_up(id, 2).unwrap().unwrap().released_to;
+        assert!(node.placement_given_up(id, 2).unwrap().is_none());
+        // Stopped after a reboot, and released only then.
+        node.retire_placement_through(id, 2, None).unwrap();
+        assert_eq!(released_to(), None);
+        for successor in [Some("first"), Some("first"), None] {
+            node.retire_placement_through(id, 2, successor).unwrap();
+            assert_eq!(released_to().as_deref(), Some("first"));
+        }
+        assert!(
+            node.retire_placement_through(id, 2, Some("second"))
+                .is_err()
+        );
+        node.fence_placement(id, 2).unwrap();
+        assert_eq!(released_to().as_deref(), Some("first"));
+    }
+
+    #[test]
     fn terminal_placement_failures_survive_node_restart() {
         const STATE_DIR: &str = "PP_TEST_PLACEMENT_FAILURE_STATE_DIR";
         let lease = PlacementLease {
@@ -747,6 +843,7 @@ mod tests {
             fenced: true,
             retryable: false,
             delete_after_us: None,
+            released_to: None,
         };
         write_json(&path, &launch).unwrap();
         prune_deleted_journals(dir.path(), boot).unwrap();

@@ -23,7 +23,7 @@ struct NodeFixture {
     supersedes: AtomicUsize,
     stop_busy: AtomicBool,
     awake: AtomicBool,
-    given_up: AtomicBool,
+    given_up: Mutex<Option<pp_vmm::GivenUp>>,
     lose_reply: AtomicBool,
     stop_delay_ms: AtomicUsize,
     server: Mutex<Option<tokio::task::AbortHandle>>,
@@ -86,7 +86,12 @@ async fn placement_fixture() -> (
                             } else if node.awake.load(Ordering::SeqCst) {
                                 NodeReply::PlacementAwake
                             } else {
-                                node.given_up.store(true, Ordering::SeqCst);
+                                *node.given_up.lock().unwrap() = Some(pp_vmm::GivenUp {
+                                    released_to: serde_json::from_value(
+                                        request["message"]["successor"].clone(),
+                                    )
+                                    .unwrap(),
+                                });
                                 if node.lose_reply.swap(false, Ordering::SeqCst) {
                                     NodeReply::Error("the answer was lost".into())
                                 } else {
@@ -95,13 +100,15 @@ async fn placement_fixture() -> (
                             }
                         }
                         "placement_given_up" => {
-                            NodeReply::PlacementGivenUp(node.given_up.load(Ordering::SeqCst))
+                            NodeReply::PlacementGivenUp(node.given_up.lock().unwrap().clone())
                         }
                         "placement_final_snapshot" => NodeReply::PlacementFinalSnapshot(
                             pp_api::placement::FinalSnapshot::None,
                         ),
                         "delete_placement" | "delete" => {
                             node.deletes.fetch_add(1, Ordering::SeqCst);
+                            // The node forgets a deleted copy soon.
+                            *node.given_up.lock().unwrap() = None;
                             NodeReply::Ok
                         }
                         _ => NodeReply::Error("fixture has no reply for operation".into()),
@@ -1197,6 +1204,7 @@ async fn supersede_refuses_unconfirmed_retirement_before_a_successful_retry() {
 
 /// A placed sandbox, and the order that gives it up.
 async fn release_fixture() -> (
+    wire::Target,
     HostedRouters,
     Arc<NodeFixture>,
     tempfile::TempDir,
@@ -1231,12 +1239,56 @@ async fn release_fixture() -> (
         claims(&held, json!({"successor":successor})),
     );
     let confirm = order(CONFIRM, wire_placement::CONFIRM, claims(&held, json!({})));
-    (routers, node, directory, release, confirm)
+    (held, routers, node, directory, release, confirm)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_with_a_lost_answer_outlives_the_delete_of_the_copy() {
+    for state in ["ready", "pending", "unseen"] {
+        let (routers, signer, node, _directory) = placement_fixture().await;
+        let app = &routers.management;
+        node.probes.store(true, Ordering::SeqCst);
+        let held = target(2);
+        if state != "unseen" {
+            let busy = state == "pending";
+            node.restore_busy.store(busy, Ordering::SeqCst);
+            let kind = header(wire_placement::PLACE);
+            let placed = signed(app, &signer, PLACE, &kind, &place(&held)).await;
+            assert_eq!(placed.1["state"], state, "{placed:?}");
+        }
+        let release = |host: &str| {
+            let successor = wire::Target {
+                generation: 3,
+                host_id: host.into(),
+                ..held.clone()
+            };
+            let order = claims(&held, json!({"successor":successor}));
+            let (signer, kind) = (&signer, header(wire_placement::SUPERSEDE));
+            async move { signed(app, signer, SUPERSEDE, &kind, &order).await }
+        };
+        node.lose_reply.store(true, Ordering::SeqCst);
+        let lost = release("elsewhere").await;
+        assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
+        let deleted = delete_target(app, &held, "remove").await;
+        assert_eq!(deleted.1["state"], "absent", "{state}: {deleted:?}");
+        // The same order is still answered, and no other one.
+        let settled = release("elsewhere").await;
+        assert_eq!(settled.0, StatusCode::OK, "{state}: {settled:?}");
+        assert_eq!(release("elsewhere").await, settled);
+        let other = release("third").await;
+        assert_eq!(other.0, StatusCode::CONFLICT, "{state}: {other:?}");
+    }
+    // A copy that was deleted first is not released.
+    let (held, routers, _node, _directory, release, _confirm) = release_fixture().await;
+    let deleted = delete_target(&routers.management, &held, "remove").await;
+    assert_eq!(deleted.1["state"], "absent", "{deleted:?}");
+    let late = release().await;
+    assert_eq!(late.0, StatusCode::CONFLICT, "{late:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
-    let (_routers, node, _directory, release, confirm) = release_fixture().await;
+    let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
     node.awake.store(true, Ordering::SeqCst);
     for _ in 0..2 {
         let refused = release().await;
@@ -1259,7 +1311,7 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_release_with_a_lost_answer_is_settled_by_the_same_order() {
-    let (_routers, node, _directory, release, confirm) = release_fixture().await;
+    let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
     node.lose_reply.store(true, Ordering::SeqCst);
     let lost = release().await;
     assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
