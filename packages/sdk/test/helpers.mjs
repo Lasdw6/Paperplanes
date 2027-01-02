@@ -96,7 +96,7 @@ export async function tlsFixture(t) {
   execFileSync(process.env.OPENSSL ?? 'openssl', [
     'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
     '-keyout', keyPath, '-out', certPath, '-days', '1',
-    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
+    '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:extra.runtime.example.com',
   ], { stdio: 'ignore' });
   const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
   return { key, cert };

@@ -22,6 +22,19 @@ export function canonicalOrigin(value: string, plane: Plane, allowInsecureLoopba
   return url.origin;
 }
 
+/**
+ * The listed origin that allows `origin`. A server that starts for peaks has the main server's address with `extra.` in
+ * front, so listing `https://host` also allows exactly `https://extra.host` on the same port, with the same CA.
+ */
+export function pinFor(origin: string, pins: Iterable<string>): string | undefined {
+  const listed = [...pins];
+  if (listed.includes(origin)) return origin;
+  return listed.find(pin => dnsOrigin.test(pin) && origin === pin.replace('https://', 'https://extra.'));
+}
+
+// No IP address, no localhost, and no second `extra.` in front.
+const dnsOrigin = /^https:\/\/(?!extra\.)(?:[a-z0-9-]+\.)+(?!localhost(?::|$))[a-z][a-z0-9-]*(?::[0-9]+)?$/;
+
 export function retryAfterMs(response: Response): number | undefined {
   const value = response.headers.get('retry-after');
   return value && /^\d+$/.test(value) ? Math.min(Number(value) * 1000, 2_147_483_647) : undefined;

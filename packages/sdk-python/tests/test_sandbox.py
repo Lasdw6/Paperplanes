@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from paperplanes import (
-    CreateHandle, CreateRecoveryError, CreatedSandbox, DpopKey, PaperplanesError, Placement, RuntimeBinding, Sandbox,
+    CreateHandle, CreateRecoveryError, CreatedSandbox, DpopKey, PaperplanesClient, PaperplanesError, Placement, RuntimeBinding, Sandbox,
     SandboxVersion,
 )
 
@@ -149,6 +149,66 @@ class SandboxTest(unittest.TestCase):
                 Sandbox.connect("some-other-sandbox", binding=binding)
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 Sandbox.connect(SANDBOX_ID, binding=binding, key=DpopKey.generate())
+
+    def test_a_listed_address_allows_only_itself_and_its_extra_server(self):
+        main = "https://sandboxes.example.com"
+        key = DpopKey.generate()
+
+        def allowed(pin, origin, base_url="https://api.example.invalid/v1"):
+            options = {"api_key": "fixture", "base_url": base_url, "runtime_origins": {pin: None}}
+            binding = RuntimeBinding(SANDBOX_ID, origin, "fixture-grant", key)
+            answers = []
+            for connect in (lambda: PaperplanesClient(**options).open_runtime(binding),
+                            lambda: Sandbox.connect(SANDBOX_ID, binding=binding, **options)):
+                try:
+                    connect()
+                    answers.append(True)
+                except (ValueError, PaperplanesError):
+                    answers.append(False)
+            self.assertEqual(answers[0], answers[1])
+            return answers[0]
+
+        with patch.dict(os.environ, {}, clear=True):
+            for pin, origin in ((main, main), (main, "https://extra.sandboxes.example.com"),
+                                (main + ":8443", "https://extra.sandboxes.example.com:8443"),
+                                (main, main + ":443"), (main + ":443", main), (main + "/", main), (main, main + "/"),
+                                (main, "https://extra.sandboxes.example.com:443"),
+                                (main + ":443", "https://extra.sandboxes.example.com"),
+                                (main + "/", "https://extra.sandboxes.example.com"),
+                                ("https://[::1]", "https://[::1]:443")):
+                self.assertTrue(allowed(pin, origin), (pin, origin))
+            for pin, origin in (*((main, origin) for origin in (
+                "https://extra-sandboxes.example.com", "https://extrasandboxes.example.com",
+                "https://other.sandboxes.example.com", "https://extra.sandboxes.example.com.evil.com",
+                "https://evil.com/extra.sandboxes.example.com", "https://extra.sandboxes.example.com@evil.com",
+                "https://extra.sandboxes.example.com:8443", "https://extra.sandboxes.example.com//",
+                "https://extra.sandboxes.example.com:443.evil.com", "http://extra.sandboxes.example.com",
+                "https://extra.sandboxes.example.com.", "https://EXTRA.sandboxes.example.com",
+                "https://extra.Sandboxes.example.com", "https://extra.sandboxes.example.com\n",
+                "https://extra.extra.sandboxes.example.com", "https://a.extra.sandboxes.example.com",
+                "https://extra.example.com", "https://example.com", "https://extra.sandboxesxexample.com")),
+                ("https://extra.sandboxes.example.com", main),
+                ("https://extra.sandboxes.example.com", "https://extra.extra.sandboxes.example.com"),
+                ("https://127.0.0.1", "https://extra.127.0.0.1"), ("https://[::1]", "https://extra.[::1]"),
+                ("https://localhost", "https://extra.localhost"),
+                ("https://dev.localhost:8443", "https://extra.dev.localhost:8443"),
+                ("https://sandboxes.example.com.", "https://extra.sandboxes.example.com."),
+            ):
+                self.assertFalse(allowed(pin, origin), (pin, origin))
+            # The account key belongs to the control API, so that address never becomes a sandbox server.
+            extra = "https://extra.sandboxes.example.com"
+            for control, origin in ((extra, extra), (extra, extra + ":443"), (extra + ":443", extra)):
+                client = PaperplanesClient(api_key="fixture", base_url=control + "/v1", runtime_origins={main: None})
+                self.assertIsNone(client._runtime_transport(origin), (control, origin))
+            for spelling in ("", "/", ":443"):
+                with self.assertRaisesRegex(ValueError, "separate origins"):
+                    PaperplanesClient(api_key="fixture", base_url=main + "/v1", runtime_origins={main + spelling: None})
+
+            # Proofs keep the address as the server enrolled it.
+            for origin, kept in ((main + ":443", main + ":443"), (extra + "/", extra)):
+                client = PaperplanesClient(api_key="fixture", runtime_origins={main: None})
+                binding = RuntimeBinding(SANDBOX_ID, origin, "fixture-grant", key)
+                self.assertEqual(client.open_runtime(binding).binding.origin, kept)
 
     def test_connect_names_the_unpinned_origin_without_exchanging_access(self):
         self.client.get_sandbox.return_value = SandboxVersion({"data_origin": ORIGIN}, '"1"')

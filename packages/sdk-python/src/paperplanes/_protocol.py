@@ -8,6 +8,7 @@ import re
 import socket
 import ssl
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
@@ -222,6 +223,31 @@ def checked_origin(origin: str, *, insecure_loopback: bool = False) -> str:
     if parsed.scheme != "https" and not (insecure_loopback and parsed.hostname in {"127.0.0.1", "::1", "localhost"}):
         raise ValueError("HTTPS is required")
     return origin
+
+
+def canonical_origin(origin: str, *, insecure_loopback: bool = False) -> str:
+    """The checked origin in one spelling, without a final slash or the default port."""
+    parsed = urlsplit(checked_origin(origin.removesuffix("/"), insecure_loopback=insecure_loopback))
+    host = f"[{parsed.hostname}]" if ":" in (parsed.hostname or "") else parsed.hostname
+    default = parsed.port is None or parsed.port == (443 if parsed.scheme == "https" else 80)
+    return f"{parsed.scheme}://{host}" + ("" if default else f":{parsed.port}")
+
+
+# No IP address, no localhost, and no second "extra." in front.
+_DNS_ORIGIN = r"https://(?!extra\.)(?:[a-z0-9-]+\.)+(?!localhost(?::|$))[a-z][a-z0-9-]*(?::[0-9]+)?"
+
+
+def pin_for(origin: object, pins: Iterable[str]) -> str | None:
+    """The listed origin that allows this one.
+
+    A server that starts for peaks has the main server's address with "extra." in front, so listing
+    "https://host" also allows exactly "https://extra.host" on the same port, with the same CA.
+    """
+    pins = list(pins)
+    if isinstance(origin, str) and origin in pins:
+        return origin
+    return next((pin for pin in pins if matches(_DNS_ORIGIN, pin)
+                 and origin == pin.replace("https://", "https://extra.")), None)
 
 
 def unpinned_runtime_error(origin: object) -> PaperplanesError:

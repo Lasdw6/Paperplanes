@@ -10,7 +10,7 @@ import {
   MAX_RUNTIME_EXEC_BUDGET_MS, RuntimeSandbox, readCredential, validGeneration, validIdentifier, validSandboxId,
   type DataCredential, type RuntimeBinding, type RuntimePlacement,
 } from './runtime.js';
-import { Transport, canonicalOrigin, refuseBunCa, retryAfterMs, type CertificateAuthority } from './transport.js';
+import { Transport, canonicalOrigin, pinFor, refuseBunCa, retryAfterMs, type CertificateAuthority } from './transport.js';
 import type {
   CreateSandbox, CursorQuery, DataOperation, Page, Profile, RequestOptions,
   SandboxPatch, SandboxQuery, SandboxVersion,
@@ -32,7 +32,7 @@ export interface PaperplanesClientOptions {
   /** Allow a loopback HTTP control endpoint in local tests. */
   allowInsecureLoopback?: boolean;
   ca?: CertificateAuthority;
-  /** Exact customer-verified HTTPS origins. Required for direct data access. */
+  /** Customer-verified HTTPS origins. Required for direct data access. `https://host` also allows `https://extra.host`. */
   runtimeOrigins?: Readonly<Record<string, { ca?: CertificateAuthority }>>;
   /** Total lifecycle request and polling budget in milliseconds. Defaults to five minutes. */
   timeoutMs?: number;
@@ -497,7 +497,8 @@ export class PaperplanesClient {
   #runtimeTransport(value: string): Transport {
     if (this.#closed) throw new Error('Paperplanes client is closed');
     const origin = canonicalOrigin(value, 'data');
-    const settings = this.#allowedOrigins.get(origin);
+    const pin = origin === this.#baseUrl.origin ? undefined : pinFor(origin, this.#allowedOrigins.keys());
+    const settings = pin === undefined ? undefined : this.#allowedOrigins.get(pin);
     if (!settings) {
       const safeOrigin = origin.toLowerCase().includes(this.#apiKey.toLowerCase()) ? undefined : origin;
       throw new RefusedMoveError('unexpected_response',
