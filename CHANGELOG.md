@@ -47,7 +47,8 @@ Install this release on a fresh server. The database schema is now at version 16
   until someone removed it by hand.
 - If the key that signed a release, a confirmation or a start is revoked while it runs, the
   order now stops. Before, it went on to the end. Orders that another key signed go on.
-  Revoking a customer's key still stops no order. Revoking the trust root now also refuses orders from its signers.
+  Revoking a customer's key still stops no order. Revoking the trust root now also refuses
+  orders from its signers.
 - When a moved sandbox was deleted before anyone asked how its start ended, the answer now
   says `deleted`. Before, it still said `running`.
 - A complete backup now says with `restore_bytes` how much data a restore has to load.
@@ -57,7 +58,6 @@ Install this release on a fresh server. The database schema is now at version 16
 - A sandbox from the warm template that left the server for the backup storage still kept a
   link to the memory of its template. After the template was made anew, the old memory
   stayed on the disk until the sandbox was deleted. The link is removed now.
-
 - `sleepers_not_copied` no longer counts a sandbox with a finished copy that only waits to
   leave the server. It still counts one whose copy is missing a part or is damaged. If the
   last sleep or wake of a sandbox failed, the log says so.
