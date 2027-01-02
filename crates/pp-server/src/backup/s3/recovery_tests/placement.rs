@@ -31,6 +31,131 @@ fn exec(vmm: &dyn Vmm, id: Uuid, script: &str) -> String {
     reply.result.stdout
 }
 
+/// A stopped sandbox starts again with its last changes while its disk is here. After that,
+/// the order is refused.
+fn start_again_from_the_disk_that_stayed(
+    runtime: &Arc<Runtime>,
+    vmm: &Firecracker,
+    enrollment: &HostedEnrollment,
+    snapshot: Uuid,
+    source: Uuid,
+) {
+    let wait = || Instant::now() + Duration::from_secs(120);
+    let budget = || wire::Budget {
+        deadline_ms: crate::runtime::now_ms().unwrap() + 120_000,
+        remaining_ms: 120_000,
+    };
+    let ready = |outcome| match outcome {
+        wire::CreateOutcome::Ready { sandbox, .. } => sandbox,
+        other => panic!("{other:?}"),
+    };
+    let profile_id = enrollment.profiles.keys().next().unwrap().clone();
+    let create = wire::Create {
+        attempt: wire::Attempt {
+            account_id: ACCOUNT.into(),
+            host_id: "replacement".into(),
+            attempt_key: "starts-again".into(),
+            operation_id: "starts-again".into(),
+        },
+        profile_id: profile_id.clone(),
+        profile_revision: "rev-1".into(),
+        budget: budget(),
+        metadata: BTreeMap::new(),
+        timeout_seconds: None,
+        binding: None,
+    };
+    let from = crate::runtime::backup::SnapshotSource {
+        snapshot_id: snapshot,
+        sandbox_id: source,
+        profile_revision: None,
+    };
+    let first = ready(
+        runtime
+            .hosted_create(enrollment, create, Some(from), wait())
+            .unwrap(),
+    );
+    let id = first.target.sandbox_id;
+    let start = |previous: &wire::Sandbox| {
+        let now = crate::runtime::now_ms().unwrap();
+        let generation = previous.target.generation + 1;
+        let claims = order::Claims {
+            iss: "https://authority.example".into(),
+            aud: order::AUDIENCE.into(),
+            iat: now / 1000,
+            exp: now / 1000 + 180,
+            target: wire::Target {
+                generation,
+                ..previous.target.clone()
+            },
+            boot_id: crate::machine_boot_id().unwrap(),
+            order: order::Place {
+                operation_id: format!("start-{generation}"),
+                profile_id: profile_id.clone(),
+                profile_revision: "rev-1".into(),
+                source: order::Source::RetainedDisk,
+                predecessor: previous.target.clone(),
+                fence: order::Fence::LocalRetainedDisk,
+                fallback: None,
+                revision_floor: previous.revision,
+                lease_expires_at: previous.lease.expires_at.clone(),
+                lease_maximum_at: previous.lease.maximum_expires_at.clone(),
+                metadata: BTreeMap::new(),
+                binding: None,
+            },
+        };
+        runtime.place(enrollment, claims, budget(), wait(), None)
+    };
+    let stop = |target: &wire::Target| {
+        vmm.retire(id).unwrap();
+        runtime.reconcile_node().unwrap();
+        let record = runtime.read_store().unwrap().hosted_record(target).unwrap();
+        let stopped = record.unwrap().sandbox;
+        assert_eq!(stopped.state, wire::SandboxState::Stopped);
+        stopped
+    };
+    let mut previous = first;
+    for content in ["first", "second"] {
+        let write = format!("printf {content} > /root/placement-file; sync");
+        exec(vmm, id, &write);
+        let stopped = stop(&previous.target);
+        let running = ready(start(&stopped).unwrap());
+        assert_eq!(running.target.generation, stopped.target.generation + 1);
+        assert_eq!(running.state, wire::SandboxState::Running);
+        assert_eq!(running.lease.expires_at, stopped.lease.expires_at);
+        assert_eq!(exec(vmm, id, "cat /root/placement-file"), content);
+        // The same order again starts nothing. It says what became of that start.
+        assert_eq!(
+            ready(start(&stopped).unwrap()).state,
+            wire::SandboxState::Running
+        );
+        assert_eq!(exec(vmm, id, "cat /root/placement-file"), content);
+        previous = running;
+    }
+    let stopped = stop(&previous.target);
+    runtime.enable_hosted_disk_release().unwrap();
+    let until = wait();
+    loop {
+        runtime.release_finished_hosted_disks().unwrap();
+        let store = runtime.read_store().unwrap();
+        if store.hosted_disk(&stopped.target).unwrap().is_released() {
+            break;
+        }
+        drop(store);
+        assert!(Instant::now() < until, "the disk was not released");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            start(&stopped),
+            Err(crate::runtime::RuntimeError::Conflict(_))
+        ));
+    }
+    assert!(!matches!(
+        vmm.hosted_lease_status(id).unwrap(),
+        pp_vmm::LeaseStatus::Live
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires local MinIO, Firecracker, KVM and an isolated root-owned test fixture"]
 async fn minio_same_id_restore_from_committed_snapshot() {
@@ -160,13 +285,15 @@ async fn minio_same_id_restore_from_committed_snapshot() {
         let node = NodeClient::new(path, uid, "node-fixture".into()).unwrap();
         let command_config = crate::node::machine_config(vmm.as_ref(), &profile).unwrap();
         let profile_id = profile.id.clone();
-        let runtime = Runtime::new(
-            Store::open(&directory.join("db/placements.sqlite"), "local").unwrap(),
-            &[profile],
-            Some(node),
-            NonZeroU32::new(2).unwrap(),
-        )
-        .unwrap();
+        let runtime = Arc::new(
+            Runtime::new(
+                Store::open(&directory.join("db/placements.sqlite"), "local").unwrap(),
+                &[profile],
+                Some(node),
+                NonZeroU32::new(2).unwrap(),
+            )
+            .unwrap(),
+        );
         let enrollment = HostedEnrollment {
             account_id: ACCOUNT.into(),
             host_id: "replacement".into(),
@@ -496,6 +623,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 .iter()
                 .any(|(expired, _)| *expired == legacy.sandbox_id)
         );
+        start_again_from_the_disk_that_stayed(&runtime, vmm.as_ref(), &enrollment, snapshot, id);
         let command_id = Uuid::new_v4();
         vmm.create(command_id, &command_config).unwrap();
         vmm.start(command_id).unwrap();
