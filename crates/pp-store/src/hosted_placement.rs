@@ -1,7 +1,7 @@
 use super::*;
 use pp_api::{
     hosted::{Attempt, Target},
-    placement::{Origin, SnapshotFallback},
+    placement::{LastDisk, Origin, SnapshotFallback},
 };
 
 pub struct PlacementAdmission<'a> {
@@ -312,6 +312,63 @@ impl Store {
             ],
             |row| row.get(0),
         )?)
+    }
+
+    /// Saved before the release itself. Without one, nothing is known about the disk.
+    pub fn save_released_disk(&self, target: &Target, disk: LastDisk) -> Result<(), StoreError> {
+        super::hosted::save_receipt(
+            &self.db,
+            super::hosted::disk_backup_receipt(
+                target,
+                "disk-released",
+                &target.sandbox_id.to_string(),
+                &target.generation.to_string(),
+            ),
+            Some(serde_json::to_string(&disk)?),
+        )
+    }
+
+    pub fn released_disk(&self, target: &Target) -> Result<Option<LastDisk>, StoreError> {
+        Ok(
+            match self.hosted_receipt(super::hosted::disk_backup_receipt(
+                target,
+                "disk-released",
+                &target.sandbox_id.to_string(),
+                &target.generation.to_string(),
+            ))? {
+                crate::HostedReceipt::Complete(disk) => Some(disk),
+                _ => None,
+            },
+        )
+    }
+
+    /// Whether an order started this generation here from a snapshot, and never got it
+    /// ready. Nobody could use that copy.
+    pub fn placement_never_ready(&self, target: &Target) -> Result<bool, StoreError> {
+        let origin: Option<String> = self
+            .db
+            .query_row(
+                "SELECT p.started_from FROM hosted_placement_orders p
+                 JOIN hosted_attempts a ON a.account_id=p.account_id AND a.host_id=p.host_id
+                    AND a.attempt_key=p.attempt_key
+                 WHERE p.runtime_account_id=?1 AND p.account_id=?2 AND p.host_id=?3
+                   AND p.sandbox_id=?4 AND p.generation=?5
+                   AND json_extract(a.outcome,'$.state') IN ('pending','failed')",
+                params![
+                    self.account_id,
+                    target.account_id,
+                    target.host_id,
+                    target.sandbox_id,
+                    target.generation as i64
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(origin
+            .map(|origin| serde_json::from_str(&origin))
+            .transpose()?
+            .is_some_and(|origin: Origin| matches!(origin, Origin::Snapshot { .. })))
     }
 
     /// After the node gave the copy up. Everything is saved at once, so that the same

@@ -125,9 +125,9 @@ pub(crate) enum NodeRequest {
         id: Uuid,
         generation: u64,
         deadline_us: u64,
-        /// The server that a release gives it to. The node saves it with its fence, so
-        /// that the release can be settled after a lost answer.
-        successor: Option<String>,
+        /// The node saves it with its fence, so that the release can be settled after a
+        /// lost answer.
+        release: Option<pp_vmm::Release>,
     },
     PlacementGivenUp {
         id: Uuid,
@@ -339,6 +339,8 @@ pub(crate) enum NodeReply {
     },
     PlacementRetired {
         stopped_current: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<pp_vmm::Release>,
     },
     PlacementKept {
         asleep: bool,
@@ -1223,11 +1225,19 @@ async fn handle_node(
             NodeRequest::SupersedePlacement {
                 id,
                 generation,
-                successor,
+                release,
                 ..
             } => reply_for(
-                vmm.retire_placement_through(id, generation, successor.as_deref())
-                    .map(|stopped_current| NodeReply::PlacementRetired { stopped_current }),
+                vmm.retire_placement_through(id, generation, release.as_ref())
+                    .and_then(|stopped_current| {
+                        Ok(NodeReply::PlacementRetired {
+                            stopped_current,
+                            // An earlier try of this release may have saved another one.
+                            release: vmm
+                                .placement_given_up(id, generation)?
+                                .and_then(|given_up| given_up.released),
+                        })
+                    }),
             ),
             NodeRequest::PlacementFinalSnapshot {
                 id,

@@ -269,6 +269,50 @@ fn a_release_during_a_sleep_or_wake_is_refused_and_the_sandbox_runs_on() {
     }
 }
 
+/// What it did since the sleep that was backed up must not get lost.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_release_counts_only_for_the_sleep_that_was_backed_up() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let sleep = || {
+        sleep_when_ready(&vmm, id, background_sleep_policy());
+        crate::Release {
+            host_id: "elsewhere".into(),
+            disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
+            parked_at_ms: vmm.sandbox_power(id).unwrap().parked_at_ms,
+        }
+    };
+    let earlier = sleep();
+    assert!(earlier.parked_at_ms.is_some());
+    vmm.wake(id, false).unwrap();
+    let last = sleep();
+    assert_ne!(earlier.parked_at_ms, last.parked_at_ms);
+    let unknown = crate::Release {
+        parked_at_ms: None,
+        ..last.clone()
+    };
+    for release in [&earlier, &unknown] {
+        assert!(matches!(
+            vmm.retire_placement_through(id, 2, Some(release)),
+            Err(VmmError::SleepBusy)
+        ));
+        assert!(!vmm.placement_path(id).exists());
+    }
+    vmm.wake(id, false).unwrap();
+    assert_eq!(exec(&vmm, id, "cat /dev/shm/sleep-marker"), "present\n");
+    let last = sleep();
+    for release in [&last, &earlier] {
+        assert!(vmm.retire_placement_through(id, 2, Some(release)).unwrap());
+        let saved = vmm.placement_given_up(id, 2).unwrap().unwrap();
+        assert_eq!(saved.released.as_ref(), Some(&last));
+    }
+    vmm.delete(id).unwrap();
+}
+
 #[test]
 #[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
 fn placement_retires_a_lower_generation_after_a_diskless_failure() {

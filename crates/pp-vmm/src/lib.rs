@@ -398,9 +398,17 @@ pub struct KeptPlacement {
 /// A copy that can never run on this machine again.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct GivenUp {
-    /// The server that a release gave it to. A copy that was deleted, or stopped
-    /// after a reboot, has none.
-    pub released_to: Option<String>,
+    /// A copy that was deleted, or stopped after a reboot, has none.
+    pub released: Option<Release>,
+}
+
+/// A signed order gave a copy to another server.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Release {
+    pub host_id: String,
+    pub disk: pp_api::placement::LastDisk,
+    /// The sleep that `disk` is about. A sandbox that woke since then is not released.
+    pub parked_at_ms: Option<u64>,
 }
 
 pub enum PlacementPreparation {
@@ -868,12 +876,12 @@ pub trait Vmm: Send + Sync {
 
     /// Fences and stops every local copy at or below `generation`. A sandbox that is
     /// awake, waking up or falling asleep runs on untouched: `PlacementAwake`.
-    /// A release names the `successor` server, which is saved together with the fence.
+    /// The `release` is saved together with the fence.
     fn retire_placement_through(
         &self,
         id: Uuid,
         generation: u64,
-        _successor: Option<&str>,
+        _release: Option<&Release>,
     ) -> Result<bool, VmmError> {
         self.fence_placement(id, generation)?;
         self.supersede_placement(id)?;

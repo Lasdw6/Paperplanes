@@ -1407,7 +1407,7 @@ impl Runtime {
         Ok(outcome)
     }
 
-    fn get_hosted_capture(
+    pub(super) fn get_hosted_capture(
         &self,
         target: &wire::Target,
         capture: Uuid,

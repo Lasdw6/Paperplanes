@@ -315,6 +315,22 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             vmm.sandbox_power(id).unwrap().power,
             pp_api::power::SleepState::Asleep
         );
+        let released = |released| match released {
+            crate::runtime::Released::To(found) => found,
+            crate::runtime::Released::NotBackedUp(refusal) => {
+                panic!("refused: {:?}", refusal.reason)
+            }
+        };
+        // Nobody backed this sandbox up since it slept, and the owner gives that up.
+        let without_changes = order::FinalSnapshot::Known {
+            snapshot_id: snapshot,
+            generation: 2,
+            disk: Some(order::FinalDisk {
+                covered: false,
+                captured_at: Some(timestamp(saved.captured_at_ms).unwrap()),
+                reason: Some(order::DiskGap::NotBackedUp),
+            }),
+        };
         let final_snapshot = runtime
             .supersede_placement(
                 &wire::Target {
@@ -326,16 +342,11 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     generation: 6,
                     ..target.clone()
                 },
+                true,
                 Instant::now() + Duration::from_secs(30),
             )
             .unwrap();
-        assert_eq!(
-            final_snapshot,
-            order::FinalSnapshot::Known {
-                snapshot_id: snapshot,
-                generation: 2,
-            }
-        );
+        assert_eq!(released(final_snapshot), without_changes);
         assert!(matches!(
             vmm.hosted_lease_status(id).unwrap(),
             pp_vmm::LeaseStatus::Retired { .. }
@@ -354,18 +365,17 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             ..target.clone()
         };
         for _ in 0..2 {
-            assert_eq!(
-                runtime
-                    .supersede_placement(
-                        &target,
-                        &actual_successor,
-                        Instant::now() + Duration::from_secs(30),
-                    )
-                    .unwrap(),
-                order::FinalSnapshot::Known {
-                    snapshot_id: snapshot,
-                    generation: 2,
-                }
+            let found = runtime
+                .supersede_placement(
+                    &target,
+                    &actual_successor,
+                    false,
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap();
+            assert!(
+                matches!(released(found), order::FinalSnapshot::Known { snapshot_id, .. }
+                    if snapshot_id == snapshot)
             );
         }
 
@@ -430,6 +440,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     host_id: "next-host".into(),
                     ..legacy.clone()
                 },
+                false,
                 Instant::now() + Duration::from_secs(30),
             )
         };
@@ -444,7 +455,17 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             "from-snapshot"
         );
         sleep(legacy.sandbox_id);
-        release().unwrap();
+        // It has no backup of its own yet, so the release makes one.
+        let order::FinalSnapshot::Known {
+            snapshot_id,
+            disk: Some(disk),
+            ..
+        } = released(release().unwrap())
+        else {
+            panic!("the release names no backup with its disk");
+        };
+        assert_ne!(snapshot_id, snapshot);
+        assert!(disk.covered, "{disk:?}");
         assert!(matches!(runtime.hosted_delete(wire::Delete {
             target: legacy.clone(), operation_id: "delete-moved-copy".into(),
             originating_key_id: "fixture-key".into(), budget: wire::Budget {

@@ -303,7 +303,7 @@ impl Runtime {
 
     // A capture of a live sandbox makes its final backup owed, because the
     // sandbox can write again after it. A failed capture leaves it owed too.
-    fn track_hosted_capture(
+    pub(super) fn track_hosted_capture(
         &self,
         id: Uuid,
         hosted: bool,
@@ -370,7 +370,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn capture_parked(
+    pub(super) fn capture_parked(
         &self,
         sandbox: Sandbox,
         account: Option<String>,

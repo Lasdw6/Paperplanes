@@ -478,8 +478,9 @@ impl Runtime {
         &self,
         target: &wire::Target,
         successor: &wire::Target,
+        accept_disk_gap: bool,
         deadline: Instant,
-    ) -> Result<wire_placement::FinalSnapshot, RuntimeError> {
+    ) -> Result<Released, RuntimeError> {
         let lock = self.sandbox_lock(target.sandbox_id, "supersede_placement")?;
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.require_storage()?;
@@ -512,12 +513,23 @@ impl Runtime {
             }
             drop(store);
 
+            let release = match self.prepare_release(
+                target,
+                successor,
+                local.as_ref(),
+                accept_disk_gap,
+                deadline,
+            )? {
+                Ok(release) => release,
+                Err(refusal) => return Ok(Released::NotBackedUp(refusal)),
+            };
             // The node decides before anything is written here, because a wake does not
             // take this lock. It refuses a sandbox that is awake, and it keeps its own
             // fence, so an answer that got lost is settled by the same order.
             // It also rules out a local VM whose placement receipt was lost or whose
             // registration was delayed.
-            self.stop_placement(target, Some(successor), deadline)
+            let saved = self
+                .stop_placement(target, Some(&release), deadline)
                 .map_err(|error| match error {
                     RuntimeError::Driver(VmmError::PlacementAwake) => error,
                     error => {
@@ -526,6 +538,7 @@ impl Runtime {
                     }
                 })?;
             let mut store = self.store()?;
+            store.save_released_disk(target, saved.unwrap_or(release).disk)?;
             store
                 .supersede_placement(target, successor, earlier)
                 .map_err(placement_conflict)?;
@@ -533,10 +546,15 @@ impl Runtime {
             drop(store);
         }
         drop(_guard);
-        Ok(self.placement_final_snapshot(target, deadline))
+        let final_snapshot = self.placement_final_snapshot(target, deadline);
+        Ok(Released::To(self.with_last_disk(
+            target,
+            final_snapshot,
+            deadline,
+        )?))
     }
 
-    fn placement_final_snapshot(
+    pub(super) fn placement_final_snapshot(
         &self,
         target: &wire::Target,
         deadline: Instant,
@@ -618,22 +636,24 @@ impl Runtime {
             }
         }
         let Some(pp_vmm::GivenUp {
-            released_to: Some(host_id),
+            released: Some(release),
         }) = self.placement_given_up(target, Instant::now() + Duration::from_secs(5))?
         else {
             return Ok(());
         };
         let successor = wire::Target {
-            host_id,
+            host_id: release.host_id,
             generation: target.generation + 1,
             ..target.clone()
         };
-        self.store()?
+        let mut store = self.store()?;
+        store.save_released_disk(target, release.disk)?;
+        store
             .supersede_placement(target, &successor, None)
             .map_err(placement_conflict)
     }
 
-    fn placement_given_up(
+    pub(super) fn placement_given_up(
         &self,
         target: &wire::Target,
         deadline: Instant,
@@ -655,13 +675,14 @@ impl Runtime {
         }
     }
 
-    /// Refused by the node if the sandbox is awake.
+    /// Refused by the node if the sandbox is awake. Returns the release that the node has
+    /// saved, which is the first one.
     fn stop_placement(
         &self,
         target: &wire::Target,
-        successor: Option<&wire::Target>,
+        release: Option<&pp_vmm::Release>,
         deadline: Instant,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Option<pp_vmm::Release>, RuntimeError> {
         let id = target.sandbox_id;
         if pp_vmm::retained_cutover_held() {
             return Err(RuntimeError::Driver(VmmError::SleepBusy));
@@ -678,15 +699,18 @@ impl Runtime {
                 id,
                 generation: target.generation,
                 deadline_us: pp_vmm::create_clock_us().saturating_add(timeout.as_micros() as u64),
-                successor: successor.map(|successor| successor.host_id.clone()),
+                release: release.cloned(),
             },
             Some(timeout),
         )? {
-            NodeReply::PlacementRetired { stopped_current } => {
+            NodeReply::PlacementRetired {
+                stopped_current,
+                release,
+            } => {
                 if stopped_current {
                     self.mark_sandbox_dead(id)?;
                 }
-                Ok(())
+                Ok(release)
             }
             _ => Err(RuntimeError::Conflict(
                 "node did not confirm placement retirement",

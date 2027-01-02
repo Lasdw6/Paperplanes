@@ -1348,7 +1348,7 @@ pub(super) fn deserialize_column<T: DeserializeOwned>(
     })
 }
 
-fn disk_backup_receipt<'a>(
+pub(super) fn disk_backup_receipt<'a>(
     target: &'a Target,
     purpose: &'static str,
     resource: &'a str,
@@ -1365,7 +1365,7 @@ fn disk_backup_receipt<'a>(
     }
 }
 
-fn save_receipt(
+pub(super) fn save_receipt(
     db: &Connection,
     mutation: HostedMutation<'_>,
     outcome: Option<String>,

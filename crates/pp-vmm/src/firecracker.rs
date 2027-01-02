@@ -2124,9 +2124,9 @@ impl Vmm for Firecracker {
         &self,
         id: Uuid,
         generation: u64,
-        successor: Option<&str>,
+        release: Option<&crate::Release>,
     ) -> Result<bool, VmmError> {
-        self.retire_placement_at_or_below(id, generation, successor)
+        self.retire_placement_at_or_below(id, generation, release)
     }
 
     fn placement_given_up(

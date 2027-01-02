@@ -29,6 +29,54 @@ struct NodeFixture {
     server: Mutex<Option<tokio::task::AbortHandle>>,
     power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
     restore_stopped: AtomicUsize,
+    backup_fails: AtomicBool,
+    backup: Mutex<Option<pp_api::StateSnapshot>>,
+}
+
+impl NodeFixture {
+    /// The copy here sleeps, unless the test says that it is awake.
+    fn power(&self, id: Uuid) -> NodeReply {
+        use pp_api::power::SleepState::{Asleep, Awake};
+        if self.starts.load(Ordering::SeqCst) == 0 {
+            return NodeReply::VmMissing(id);
+        }
+        let awake = self.awake.load(Ordering::SeqCst);
+        NodeReply::Power(pp_api::power::SandboxPower {
+            generation: 1,
+            boot: 1,
+            power: if awake { Awake } else { Asleep },
+            wake_reason: None,
+            snapshot_bytes: 0,
+            pause_ms: 0,
+            parked_at_ms: (!awake).then_some(1_000),
+            waiting_for_boot_confirmation: false,
+            on_wake: None,
+            cannot_sleep: None,
+        })
+    }
+
+    fn backup(&self, request: &Value) -> NodeReply {
+        use crate::backup::Reply;
+        let mut backup = self.backup.lock().unwrap();
+        if request["operation"] == "capture" {
+            if self.backup_fails.load(Ordering::SeqCst) {
+                return NodeReply::Backup(Reply::Error(pp_api::BackupError::Capture));
+            }
+            *backup = Some(pp_api::StateSnapshot {
+                id: Uuid::new_v4(),
+                status: pp_api::BackupStatus::Complete,
+                source: serde_json::from_value(request["sandbox"].clone()).unwrap(),
+                captured_at_ms: 2_000,
+                checked_at_ms: None,
+                uploaded_bytes: None,
+                error: None,
+            });
+        }
+        NodeReply::Backup(match backup.clone() {
+            Some(backup) => Reply::Snapshot(backup),
+            None => Reply::Error(pp_api::BackupError::Missing),
+        })
+    }
 }
 
 async fn placement_fixture() -> (
@@ -76,7 +124,16 @@ async fn placement_fixture() -> (
                                 }
                             }
                         }
-                        "hosted_lease_status" => NodeReply::LeaseStatus(pp_vmm::LeaseStatus::Live),
+                        "hosted_lease_status" => NodeReply::LeaseStatus(
+                            match node.starts.load(Ordering::SeqCst) {
+                                0 => pp_vmm::LeaseStatus::Missing,
+                                _ => pp_vmm::LeaseStatus::Live,
+                            }
+                        ),
+                        "power" => node.power(
+                            serde_json::from_value(request["message"]["id"].clone()).unwrap(),
+                        ),
+                        "backup" => node.backup(&request["message"]["request"]),
                         "supersede_placement" => {
                             node.supersedes.fetch_add(1, Ordering::SeqCst);
                             let delay = node.stop_delay_ms.load(Ordering::SeqCst);
@@ -87,15 +144,15 @@ async fn placement_fixture() -> (
                                 NodeReply::PlacementAwake
                             } else {
                                 *node.given_up.lock().unwrap() = Some(pp_vmm::GivenUp {
-                                    released_to: serde_json::from_value(
-                                        request["message"]["successor"].clone(),
+                                    released: serde_json::from_value(
+                                        request["message"]["release"].clone(),
                                     )
                                     .unwrap(),
                                 });
                                 if node.lose_reply.swap(false, Ordering::SeqCst) {
                                     NodeReply::Error("the answer was lost".into())
                                 } else {
-                                NodeReply::PlacementRetired { stopped_current: true }
+                                NodeReply::PlacementRetired { stopped_current: true, release: None }
                                 }
                             }
                         }
@@ -103,7 +160,14 @@ async fn placement_fixture() -> (
                             NodeReply::PlacementGivenUp(node.given_up.lock().unwrap().clone())
                         }
                         "placement_final_snapshot" => NodeReply::PlacementFinalSnapshot(
-                            pp_api::placement::FinalSnapshot::None,
+                            match &*node.backup.lock().unwrap() {
+                                Some(backup) => pp_api::placement::FinalSnapshot::Known {
+                                    snapshot_id: backup.id,
+                                    generation: 2,
+                                    disk: None,
+                                },
+                                None => pp_api::placement::FinalSnapshot::None,
+                            },
                         ),
                         "delete_placement" | "delete" => {
                             node.deletes.fetch_add(1, Ordering::SeqCst);
@@ -1208,7 +1272,7 @@ async fn release_fixture() -> (
     HostedRouters,
     Arc<NodeFixture>,
     tempfile::TempDir,
-    impl AsyncFn() -> (StatusCode, Value),
+    impl AsyncFn(bool) -> (StatusCode, Value),
     impl AsyncFn() -> (StatusCode, Value),
 ) {
     let (routers, signer, node, directory) = placement_fixture().await;
@@ -1229,16 +1293,25 @@ async fn release_fixture() -> (
         ..held.clone()
     };
     let signer = Arc::new(signer);
-    let order = |path: &'static str, kind: &'static str, claims: Value| {
-        let (app, signer) = (routers.management.clone(), Arc::clone(&signer));
-        async move || signed(&app, &signer, path, &header(kind), &claims).await
+    let app = routers.management.clone();
+    let order = move |path: &'static str, kind: &'static str, claims: Value| {
+        let (app, signer) = (app.clone(), Arc::clone(&signer));
+        async move { signed(&app, &signer, path, &header(kind), &claims).await }
     };
-    let release = order(
-        SUPERSEDE,
-        wire_placement::SUPERSEDE,
-        claims(&held, json!({"successor":successor})),
-    );
-    let confirm = order(CONFIRM, wire_placement::CONFIRM, claims(&held, json!({})));
+    let (this, order) = (held.clone(), Arc::new(order));
+    let release = {
+        let order = Arc::clone(&order);
+        async move |accept_disk_gap: bool| {
+            let body = json!({"successor":successor, "accept_disk_gap":accept_disk_gap});
+            let claims = claims(&this, body);
+            order(SUPERSEDE, wire_placement::SUPERSEDE, claims).await
+        }
+    };
+    let this = held.clone();
+    let confirm = async move || {
+        let claims = claims(&this, json!({}));
+        order(CONFIRM, wire_placement::CONFIRM, claims).await
+    };
     (held, routers, node, directory, release, confirm)
 }
 
@@ -1282,7 +1355,7 @@ async fn a_release_with_a_lost_answer_outlives_the_delete_of_the_copy() {
     let (held, routers, _node, _directory, release, _confirm) = release_fixture().await;
     let deleted = delete_target(&routers.management, &held, "remove").await;
     assert_eq!(deleted.1["state"], "absent", "{deleted:?}");
-    let late = release().await;
+    let late = release(false).await;
     assert_eq!(late.0, StatusCode::CONFLICT, "{late:?}");
 }
 
@@ -1291,7 +1364,7 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
     let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
     node.awake.store(true, Ordering::SeqCst);
     for _ in 0..2 {
-        let refused = release().await;
+        let refused = release(false).await;
         assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
         assert_eq!(refused.1["code"], "sandbox_awake", "{refused:?}");
         // It still belongs here.
@@ -1299,12 +1372,12 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
         assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
     }
     node.awake.store(false, Ordering::SeqCst);
-    let released = release().await;
+    let released = release(false).await;
     assert_eq!(released.0, StatusCode::OK, "{released:?}");
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
     // Once accepted, the answer stays the same, and the node is not asked again.
     node.awake.store(true, Ordering::SeqCst);
-    assert_eq!(release().await, released);
+    assert_eq!(release(false).await, released);
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
     assert_eq!(confirm().await.0, StatusCode::CONFLICT);
 }
@@ -1313,13 +1386,57 @@ async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
 async fn a_release_with_a_lost_answer_is_settled_by_the_same_order() {
     let (_held, _routers, node, _directory, release, confirm) = release_fixture().await;
     node.lose_reply.store(true, Ordering::SeqCst);
-    let lost = release().await;
+    let lost = release(false).await;
     assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
     // Only the node knows that it is gone.
     let confirmed = confirm().await;
     assert_eq!(confirmed.0, StatusCode::CONFLICT, "{confirmed:?}");
-    let settled = release().await;
+    let settled = release(false).await;
     assert_eq!(settled.0, StatusCode::OK, "{settled:?}");
-    assert_eq!(release().await, settled);
+    assert_eq!(release(false).await, settled);
     assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_that_would_lose_changes_is_refused_until_the_owner_accepts_it() {
+    let (held, _routers, node, _directory, release, confirm) = release_fixture().await;
+    let source = json!({
+        "id": held.sandbox_id, "profile_id": "agent", "template_id": "agent", "node_id": "node",
+        "state": "running", "labels": {}, "created_at_ms": 1,
+    });
+    *node.backup.lock().unwrap() = Some(pp_api::StateSnapshot {
+        id: Uuid::new_v4(),
+        status: pp_api::BackupStatus::Complete,
+        source: serde_json::from_value(source).unwrap(),
+        captured_at_ms: 1_000,
+        checked_at_ms: None,
+        uploaded_bytes: None,
+        error: None,
+    });
+    node.backup_fails.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let refused = release(false).await;
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+        assert_eq!(refused.1["code"], "sandbox_not_backed_up", "{refused:?}");
+        assert_eq!(refused.1["reason"], "backup_failed", "{refused:?}");
+        assert_eq!(refused.1["captured_at"], "1970-01-01T00:00:01Z");
+        assert_eq!(confirm().await.0, StatusCode::OK);
+    }
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 0);
+    let accepted = release(true).await;
+    assert_eq!(accepted.0, StatusCode::OK, "{accepted:?}");
+    assert_eq!(
+        accepted.1["final_snapshot"]["disk"],
+        json!({"covered":false,"captured_at":"1970-01-01T00:00:01Z","reason":"not_backed_up"})
+    );
+    assert_eq!(release(false).await, accepted);
+
+    let (_held, _routers, node, _directory, release, _confirm) = release_fixture().await;
+    let released = release(false).await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    let backup = node.backup.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        released.1["final_snapshot"],
+        json!({"state":"known","snapshot_id":backup.id,"generation":2,"disk":{"covered":true}})
+    );
 }

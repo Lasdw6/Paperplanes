@@ -1878,6 +1878,7 @@
             "sleep_unavailable",
             "sandbox_awake",
             "sandbox_in_use",
+            "sandbox_not_backed_up",
             "lifecycle_busy",
             "backup_unavailable",
             "create_queue_full",
@@ -1897,10 +1898,65 @@
             "connections",
             "busy",
             "cpu_busy",
-            "activity_unknown"
+            "activity_unknown",
+            "in_progress",
+            "crashed",
+            "backup_failed",
+            "not_backed_up",
+            "unknown"
           ]
+        },
+        "captured_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$",
+          "description": "Only with sandbox_not_backed_up: the time of the disk state in the newest backup."
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "sandbox_not_backed_up"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "in_progress",
+                  "crashed",
+                  "backup_failed",
+                  "not_backed_up",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "else": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "background",
+                  "connections",
+                  "busy",
+                  "cpu_busy",
+                  "activity_unknown"
+                ]
+              },
+              "captured_at": false
+            }
+          }
+        }
+      ],
       "additionalProperties": false
     }
   }

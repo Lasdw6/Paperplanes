@@ -563,7 +563,11 @@ pub struct UsageEvent {
 pub struct HostedError {
     pub code: String,
     pub message: String,
-    /// What keeps the sandbox in use. Only with the code `sandbox_in_use`.
+    /// Only with the codes `sandbox_in_use` and `sandbox_not_backed_up`: what keeps the
+    /// sandbox in use, or why its last changes are in no backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<crate::power::IdleSleepRefusal>,
+    pub reason: Option<String>,
+    /// The disk state that the newest backup has. Only with `sandbox_not_backed_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
 }

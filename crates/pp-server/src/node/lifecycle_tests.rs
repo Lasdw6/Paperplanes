@@ -302,7 +302,7 @@ impl Vmm for TestVmm {
         &self,
         id: Uuid,
         generation: u64,
-        _: Option<&str>,
+        _: Option<&pp_vmm::Release>,
     ) -> Result<bool, VmmError> {
         if self.placement_steps.is_some() {
             return self.placement_step("retire").map(|()| true);
@@ -1070,6 +1070,7 @@ async fn idle_fixture_node(
         {
             return reply(NodeReply::PlacementRetired {
                 stopped_current: true,
+                release: None,
             });
         }
         Ok(NodeRequest::BeginIdleSleep) if control.fail_begin.swap(false, Ordering::AcqRel) => {
@@ -5778,7 +5779,7 @@ async fn a_release_that_arrives_after_its_deadline_does_nothing() {
                 id: Uuid::new_v4(),
                 generation: 1,
                 deadline_us,
-                successor: None,
+                release: None,
             })
         };
         let now = pp_vmm::create_clock_us();
@@ -5787,7 +5788,8 @@ async fn a_release_that_arrives_after_its_deadline_does_nothing() {
         assert!(matches!(
             release(now + 30_000_000),
             Ok(NodeReply::PlacementRetired {
-                stopped_current: true
+                stopped_current: true,
+                ..
             })
         ));
         assert_eq!(*steps.lock().unwrap(), ["retire"]);

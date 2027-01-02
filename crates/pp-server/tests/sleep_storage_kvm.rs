@@ -145,6 +145,7 @@ struct Host {
     storage: Child,
     session: Key,
     client: Key,
+    signer: Key,
     directory: PathBuf,
     work: tempfile::TempDir,
 }
@@ -215,10 +216,11 @@ impl Host {
             storage,
             session,
             client,
+            signer,
             directory,
             work,
         };
-        let set = signer_set(&root, &signer);
+        let set = signer_set(&root, &host.signer);
         host.ok("PUT", "signer-set", json!({"signed_set": set}));
         let policy = json!({"enabled": true, "idle_seconds": 3600, "allow_background": true,
             "allow_connections": false, "max_sleep_seconds": 86400});
@@ -244,7 +246,7 @@ impl Host {
             "signer-set" => "Bearer signers",
             _ => "Bearer lifecycle",
         };
-        if ["target", "attempt", "create"]
+        if ["target", "attempt", "create", "signed_order"]
             .iter()
             .all(|name| body[name].is_null())
             && method != "GET"
@@ -385,6 +387,48 @@ impl Host {
             );
             (status == 200 && answer["state"] == "absent").then_some(())
         });
+    }
+
+    /// Gives it up to another server.
+    fn release(&self, target: &Value) -> (u16, Value) {
+        let features = self.ok("GET", "features", Value::Null);
+        let mut successor = target.clone();
+        successor["host_id"] = json!("elsewhere");
+        successor["generation"] = json!(target["generation"].as_u64().unwrap() + 1);
+        let seconds = now() / 1000;
+        let order = self.signer.sign(
+            &json!({"alg": "ES256", "typ": "pp-placement-supersede+jwt", "kid": "signer"}),
+            &json!({"iss": "https://paperplanes.sh", "aud": "paperplanes-runtime-placement",
+                "iat": seconds, "exp": seconds + 120, "target": target,
+                "boot_id": features["boot_id"], "order": {"successor": successor}}),
+        );
+        let body = json!({"signed_order": order, "budget": budget()});
+        let (status, answer) = self.manage("POST", "placements/supersede", body);
+        eprintln!("release: {status} {answer}");
+        (status, answer)
+    }
+
+    /// Its last backup has everything that was on the disk.
+    fn goes_with_its_disk(&self, target: &Value, on_disk: &str) {
+        let released = until("its release", Duration::from_secs(180), || {
+            let (status, answer) = self.release(target);
+            if status != 200 {
+                assert!(
+                    status == 503 || answer["reason"] == "in_progress",
+                    "{answer}"
+                );
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            (status == 200).then_some(answer)
+        });
+        let last = &released["final_snapshot"];
+        assert_eq!(last["disk"], json!({"covered": true}), "{released}");
+        assert_eq!(self.release(target), (200, released.clone()));
+        let source =
+            json!({"sandbox_id": target["sandbox_id"], "snapshot_id": last["snapshot_id"]});
+        let restored = self.create(Some(source));
+        let found = self.run(&restored, "sha256sum /root/on-disk | cut -c1-64");
+        assert_eq!(found.trim(), on_disk);
     }
 
     fn in_storage(&self) -> Value {
@@ -716,4 +760,57 @@ fn a_sleeping_sandbox_survives_the_way_to_the_storage_and_back() {
         std::thread::sleep(Duration::from_secs(5));
         left.is_empty().then_some(())
     });
+}
+
+/// The VM of a sandbox, found without the code under test.
+fn crash(id: &str) {
+    let found = fs::read_dir("/proc").unwrap().flatten().find(|process| {
+        let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line);
+        line.contains("firecracker") && line.contains(id)
+    });
+    let pid = found.expect("its VM").file_name();
+    let killed = Command::new("kill").arg("-9").arg(pid).status().unwrap();
+    assert!(killed.success());
+}
+
+#[test]
+#[ignore = "requires KVM, the warm pool fixture, the paperplanes program and MinIO"]
+fn a_release_takes_the_last_disk_along() {
+    let mut host = Host::start();
+    let asleep = host.sleeper();
+
+    // It crashed after its last backup.
+    let crashed = host.create(None);
+    let id = crashed["sandbox_id"].as_str().unwrap();
+    host.run(&crashed, FILL);
+    let saved = host.ok("POST", "snapshots/capture", json!({"sandbox_id": id}));
+    eprintln!("backup before the crash: {saved}");
+    host.run(&crashed, FILL);
+    let contents = host.run(&crashed, PRINT);
+    let on_disk = contents.lines().nth(1).unwrap();
+    let (status, answer) = host.release(&crashed);
+    assert_eq!((status, &answer["code"]), (409, &json!("sandbox_awake")));
+    assert_eq!(host.run(&crashed, PRINT), contents);
+    crash(id);
+
+    // Without the storage nothing can be saved, so it stays here.
+    kill(&mut host.storage);
+    let refused = until("the refusal", Duration::from_secs(120), || {
+        let (status, answer) = host.release(&crashed);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_ne!(status, 200, "{answer}");
+        (status == 409 && answer["reason"] != "in_progress").then_some(answer)
+    });
+    assert_eq!(refused["code"], "sandbox_not_backed_up", "{refused}");
+    assert_eq!(refused["reason"], "backup_failed", "{refused}");
+    host.storage = start_storage(host.work.path());
+    host.goes_with_its_disk(&crashed, on_disk);
+
+    // Only the storage has this one.
+    host.has_left(&asleep);
+    let on_disk = asleep.contents.lines().nth(1).unwrap();
+    host.goes_with_its_disk(&asleep.target, on_disk);
+    assert_eq!(host.in_storage(), 0);
+    assert_ne!(host.wake(&asleep).0, 200);
 }

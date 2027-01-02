@@ -1003,7 +1003,7 @@ async fn an_order_during_the_first_confirmation_after_a_reboot_decides() {
             let mut successor = target.clone();
             successor.generation += 1;
             successor.host_id = "another-host".into();
-            let body = json!({"successor":successor});
+            let body = json!({"successor":successor, "accept_disk_gap":true});
             let (status, answer) = send(SUPERSEDE, order::SUPERSEDE, boot, body.clone()).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
             refused_everywhere(

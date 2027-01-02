@@ -3,6 +3,8 @@ pub(crate) mod elastic;
 pub(crate) mod hosted;
 mod idle_sleep;
 pub(crate) mod placement;
+mod release;
+pub(crate) use release::Released;
 pub(crate) mod sandbox_types;
 mod sleep_copies;
 

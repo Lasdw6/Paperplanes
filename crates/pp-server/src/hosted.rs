@@ -129,6 +129,7 @@ enum HostedFailureCode {
     SleepUnavailable,
     SandboxAwake,
     SandboxInUse,
+    SandboxNotBackedUp,
     LifecycleBusy,
     BackupUnavailable,
     CreateQueueFull,
@@ -148,6 +149,7 @@ impl HostedFailureCode {
             Self::SleepUnavailable => "sleep_unavailable",
             Self::SandboxAwake => "sandbox_awake",
             Self::SandboxInUse => "sandbox_in_use",
+            Self::SandboxNotBackedUp => "sandbox_not_backed_up",
             Self::LifecycleBusy => "lifecycle_busy",
             Self::BackupUnavailable => "backup_unavailable",
             Self::CreateQueueFull => "create_queue_full",
@@ -161,8 +163,13 @@ struct HostedFailure(
     StatusCode,
     HostedFailureCode,
     Cow<'static, str>,
-    Option<pp_api::power::IdleSleepRefusal>,
+    Option<Detail>,
 );
+
+struct Detail {
+    reason: &'static str,
+    captured_at: Option<String>,
+}
 
 impl HostedFailure {
     fn new(
@@ -171,6 +178,14 @@ impl HostedFailure {
         message: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self(status, code, message.into(), None)
+    }
+
+    fn because(mut self, reason: &'static str, captured_at: Option<String>) -> Self {
+        self.3 = Some(Detail {
+            reason,
+            captured_at,
+        });
+        self
     }
 
     fn invalid() -> Self {
@@ -224,12 +239,16 @@ fn wake_failure(error: HttpError) -> HostedFailure {
 
 impl IntoResponse for HostedFailure {
     fn into_response(self) -> Response {
+        let (reason, captured_at) = self.3.map_or((None, None), |detail| {
+            (Some(detail.reason.into()), detail.captured_at)
+        });
         let mut response = (
             self.0,
             Json(wire::HostedError {
                 code: self.1.as_str().into(),
                 message: self.2.into(),
-                reason: self.3,
+                reason,
+                captured_at,
             }),
         )
             .into_response();
@@ -319,6 +338,7 @@ fn hosted_error_codes_are_listed_in_the_schema() {
         HostedFailureCode::Conflict,
         HostedFailureCode::SandboxAwake,
         HostedFailureCode::SandboxInUse,
+        HostedFailureCode::SandboxNotBackedUp,
         HostedFailureCode::LifecycleBusy,
         HostedFailureCode::BackupUnavailable,
         HostedFailureCode::CreateQueueFull,
@@ -895,13 +915,13 @@ async fn sleep(
             })
             .await
             .map_err(sleep_failure)?
-            .map_err(|(reason, message)| HostedFailure {
-                3: Some(reason),
-                ..HostedFailure::new(
+            .map_err(|(reason, message)| {
+                HostedFailure::new(
                     StatusCode::CONFLICT,
                     HostedFailureCode::SandboxInUse,
                     message,
                 )
+                .because(reason.as_str(), None)
             })?,
     ))
 }

@@ -62,13 +62,27 @@ A node interruption can leave the attempt pending and the disk retained. An exac
 
 `supersede` uses `order: {"successor": …}` with the full successor target. It gives up a sandbox that is asleep, stopped or not on this server. A sandbox that is awake, waking up or falling asleep runs on, and the endpoint returns 409 with code `sandbox_awake`. That refusal is final for this request: nothing was stopped, fenced or recorded, and the sandbox still belongs to this server. The same order can be sent again once the sandbox sleeps. The node decides this under the lock that every wake needs, so a wake and a release never both succeed. A wake after an accepted release is refused.
 
+Before the release, the runtime checks that the newest backup has the last state of the disk. If it does not, the runtime makes that backup now and waits up to five seconds for it. This also works for a sleeping sandbox that is only in the backup storage, and for a stopped one whose disk is still there. If the backup is not complete by then, the endpoint returns 409 with code `sandbox_not_backed_up`, a `reason`, and `captured_at` if there is a backup. That is the time of the disk state it holds. Nothing was stopped, fenced or recorded, and the sandbox still belongs to this server.
+
+| `reason` | Meaning | What to do |
+| --- | --- | --- |
+| `in_progress` | The backup is being made now, or waits for another one | Send the order again after a few seconds |
+| `crashed` | The sandbox stopped by itself, and its last disk is gone | Ask the owner |
+| `backup_failed` | The backup failed | Try again, or ask the owner |
+| `not_backed_up` | This server has no backup storage, or it restarted and waits for a confirmation | Confirm the placement first, or ask the owner |
+| `unknown` | There is a disk, but the server does not know whose | Ask the owner |
+
+If the owner goes on without these changes, sign `"accept_disk_gap": true` into the order. It skips only this refusal. A sandbox that is awake is still refused. Sign it also to clean up an old copy that already runs elsewhere.
+
+A sandbox can wake and sleep again while its backup is made. The node compares the sleep that the backup belongs to, and the endpoint then returns a retryable 503.
+
 For an accepted order, the node durably fences the prior placement before it retires compute and discards memory. An order arriving before placement still writes a fence. Success requires the node to confirm that every local copy at or below the requested generation has stopped. If the node does not answer, the endpoint returns a retryable 503, and the placement may or may not be fenced. Repeat the same order until it returns success or `sandbox_awake`. A release that had already gone through returns success. A purged, superseded local copy allows a higher generation to return to that host. A customer deletion of the current identity remains final. The old disk stays charged for owner recovery. Dispose of these archives through the existing scoped delete flow. A valid, unexpired token with a valid, unconsumed key proof can receive `410 sandbox_moved` on the old host. The response carries no destination address. An invalid proof receives `404 not_found`.
 
 Confirm returns the target and boot ID after the runtime and node accept the action. Confirm requires local storage and node readiness. Supersede returns the target and boot ID after the runtime has durably fenced the requested placement and the node confirms it stopped. Console can count the old copy as released when it receives this acknowledgment, regardless of the snapshot state.
 
 The supersede response carries a separate `final_snapshot`.
 
-- `{"state":"known","snapshot_id":"…","generation":2}` identifies the latest committed snapshot through the acknowledged generation and names the generation that published it.
+- `{"state":"known","snapshot_id":"…","generation":2}` identifies the latest committed snapshot through the acknowledged generation and names the generation that published it. Its `disk` says whether it has the last state of the disk: `{"covered":true}`, or `{"covered":false}` with a `reason` from the table above, except `in_progress`, and with `captured_at` if known. It was decided before the release and stays the same when the order is repeated. A receipt without `disk` proves nothing. If the server knows nothing about the sandbox and has no disk of it, the reason is `unknown`. If that placement started from a snapshot and never became ready, nothing is missing.
 - `{"state":"none"}` confirms that no committed snapshot was found through that generation.
 - `{"state":"unknown","reason":"…"}` reports a lookup still outstanding. Reasons are `upload_pending`, `deadline`, `storage_unavailable`, `backups_disabled`, and `unreadable_snapshot:<snapshot-id>`. Repeat the same supersede order to refresh this field.
 

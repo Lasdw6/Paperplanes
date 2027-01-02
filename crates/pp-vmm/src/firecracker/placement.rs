@@ -1,5 +1,5 @@
 use super::*;
-use crate::{GivenUp, PlacementFailure, PlacementLease, PlacementPreparation};
+use crate::{GivenUp, PlacementFailure, PlacementLease, PlacementPreparation, Release};
 
 const SOURCE_SUFFIX: &str = "placement-source";
 
@@ -16,9 +16,8 @@ struct Launch {
     retryable: bool,
     #[serde(default)]
     delete_after_us: Option<u64>,
-    /// The server that a release gave this copy to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    released_to: Option<String>,
+    released: Option<Release>,
 }
 
 #[cfg(test)]
@@ -92,13 +91,13 @@ impl Firecracker {
         }
     }
 
-    /// `successor` is the server that a release gives the copy to. Only a repeat of
-    /// the same release may name one again, and nothing else takes the name back.
+    /// The first `release` is kept. Only a repeat may name the same server again, and
+    /// nothing else takes it back.
     pub(super) fn fence_placement_launch(
         &self,
         id: Uuid,
         generation: u64,
-        successor: Option<&str>,
+        release: Option<&Release>,
     ) -> Result<(), VmmError> {
         if crate::retained_cutover_held() {
             return Err(VmmError::SleepBusy);
@@ -114,15 +113,15 @@ impl Firecracker {
             });
         }
         let path = self.placement_path(id);
-        let released_to = match read_json::<Launch>(&path) {
+        let released = match read_json::<Launch>(&path) {
             Ok(saved) if saved.generation > generation => return Err(VmmError::NotFound(id)),
-            Ok(saved) if saved.generation == generation => saved.released_to,
+            Ok(saved) if saved.generation == generation => saved.released,
             Ok(_) => None,
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(driver_error(error)),
         };
-        if let (Some(saved), Some(successor)) = (&released_to, successor)
-            && saved != successor
+        if let (Some(saved), Some(release)) = (&released, release)
+            && saved.host_id != release.host_id
         {
             return Err(VmmError::InvalidState {
                 id,
@@ -139,7 +138,7 @@ impl Firecracker {
                 fenced: true,
                 retryable: false,
                 delete_after_us: None,
-                released_to: released_to.or(successor.map(str::to_owned)),
+                released: released.or(release.cloned()),
             },
         )
         .map_err(driver_error)
@@ -164,7 +163,7 @@ impl Firecracker {
         &self,
         id: Uuid,
         generation: u64,
-        successor: Option<&str>,
+        release: Option<&Release>,
     ) -> Result<bool, VmmError> {
         let fenced = match read_json::<Launch>(&self.placement_path(id)) {
             Ok(saved) if saved.generation > generation => {
@@ -191,19 +190,30 @@ impl Firecracker {
                 if machine.in_use()? {
                     return Err(VmmError::PlacementAwake);
                 }
-                self.fence_placement_launch(id, generation, successor)?;
+                // It may have run since the server looked at its backups. One that
+                // crashed just now has no sleep either, and is looked at again.
+                if let Some(release) = release {
+                    let parked = self.power(id)?.parked_at_ms;
+                    if parked.is_none() || parked != release.parked_at_ms {
+                        return Err(VmmError::SleepBusy);
+                    }
+                }
+                self.fence_placement_launch(id, generation, release)?;
                 #[cfg(test)]
                 pause_placement_test(id, "release_fenced");
                 self.retire_locked(id, &machine)?;
             }
-            Ok(_) => self.fence_placement_launch(id, generation, successor)?,
+            Ok(_) => self.fence_placement_launch(id, generation, release)?,
             Err(VmmError::NotFound(_)) => {
+                if !fenced && release.is_some_and(|release| release.parked_at_ms.is_some()) {
+                    return Err(VmmError::SleepBusy);
+                }
                 // A disk that was set aside may hold the newest data. Without proof
                 // that nothing is left here, nothing is given up.
                 if !fenced {
                     self.confirm_placement_retired(id)?;
                 }
-                self.fence_placement_launch(id, generation, successor)?;
+                self.fence_placement_launch(id, generation, release)?;
             }
             Err(error) => return Err(error),
         }
@@ -219,7 +229,7 @@ impl Firecracker {
         match read_json::<Launch>(&self.placement_path(id)) {
             Ok(saved) if saved.generation > generation => Ok(Some(GivenUp::default())),
             Ok(saved) if saved.generation == generation && saved.fenced => Ok(Some(GivenUp {
-                released_to: saved.released_to,
+                released: saved.released,
             })),
             Ok(_) => Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -328,7 +338,7 @@ impl Firecracker {
                 fenced: false,
                 retryable: false,
                 delete_after_us: None,
-                released_to: None,
+                released: None,
             },
         )
         .map_err(driver_error)?;
@@ -697,6 +707,7 @@ pub(super) fn prune_deleted_journal(path: &Path, boot: Uuid) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pp_api::placement::{DiskGap, LastDisk};
 
     #[test]
     fn a_fenced_placement_is_settled_when_its_failure_cannot_be_recorded() {
@@ -719,6 +730,14 @@ mod tests {
         ));
     }
 
+    fn to(host: &str, disk: LastDisk) -> Release {
+        Release {
+            host_id: host.into(),
+            disk,
+            parked_at_ms: None,
+        }
+    }
+
     #[test]
     fn a_release_without_proof_of_the_disk_writes_no_fence() {
         let directory = tempfile::tempdir().unwrap();
@@ -733,14 +752,25 @@ mod tests {
         fs::create_dir_all(quarantine.join("root")).unwrap();
         let disk = quarantine.join("root").join(rootfs::UPPER);
         fs::write(&disk, b"newest data").unwrap();
+        let other = to("other", LastDisk::Saved(None));
         for _ in 0..2 {
-            assert!(node.retire_placement_through(id, 1, Some("other")).is_err());
+            assert!(node.retire_placement_through(id, 1, Some(&other)).is_err());
             assert!(node.placement_given_up(id, 1).unwrap().is_none());
         }
         assert_eq!(fs::read(&disk).unwrap(), b"newest data");
         // Once the disk was recovered elsewhere, the same release goes through.
         fs::remove_dir_all(&quarantine).unwrap();
-        assert!(node.retire_placement_through(id, 1, Some("other")).unwrap());
+        // But not if the server still thinks that it sleeps.
+        let asleep = Release {
+            parked_at_ms: Some(1),
+            ..other.clone()
+        };
+        assert!(matches!(
+            node.retire_placement_through(id, 1, Some(&asleep)),
+            Err(VmmError::SleepBusy)
+        ));
+        assert!(node.placement_given_up(id, 1).unwrap().is_none());
+        assert!(node.retire_placement_through(id, 1, Some(&other)).unwrap());
     }
 
     #[test]
@@ -750,21 +780,22 @@ mod tests {
         fs::create_dir_all(node.instances()).unwrap();
         fs::create_dir_all(&node.retained_dir).unwrap();
         let id = Uuid::new_v4();
-        let released_to = || node.placement_given_up(id, 2).unwrap().unwrap().released_to;
+        let released = || node.placement_given_up(id, 2).unwrap().unwrap().released;
         assert!(node.placement_given_up(id, 2).unwrap().is_none());
         // Stopped after a reboot, and released only then.
         node.retire_placement_through(id, 2, None).unwrap();
-        assert_eq!(released_to(), None);
-        for successor in [Some("first"), Some("first"), None] {
-            node.retire_placement_through(id, 2, successor).unwrap();
-            assert_eq!(released_to().as_deref(), Some("first"));
+        assert_eq!(released(), None);
+        let first = to("first", LastDisk::Missing(DiskGap::Crashed));
+        // A repeat cannot say later that the disk was saved.
+        let repeat = to("first", LastDisk::Saved(None));
+        for release in [Some(&first), Some(&repeat), None] {
+            node.retire_placement_through(id, 2, release).unwrap();
+            assert_eq!(released().as_ref(), Some(&first));
         }
-        assert!(
-            node.retire_placement_through(id, 2, Some("second"))
-                .is_err()
-        );
+        let second = to("second", LastDisk::Saved(None));
+        assert!(node.retire_placement_through(id, 2, Some(&second)).is_err());
         node.fence_placement(id, 2).unwrap();
-        assert_eq!(released_to().as_deref(), Some("first"));
+        assert_eq!(released(), Some(first));
     }
 
     #[test]
@@ -843,7 +874,7 @@ mod tests {
             fenced: true,
             retryable: false,
             delete_after_us: None,
-            released_to: None,
+            released: None,
         };
         write_json(&path, &launch).unwrap();
         prune_deleted_journals(dir.path(), boot).unwrap();
