@@ -298,6 +298,38 @@ fn a_slow_save_of_another_sandbox_delays_a_large_one_only_for_a_while() {
     node.delete(id).unwrap();
 }
 
+// After a slow save, a sandbox of 1 GiB is saved by a copy as well. It ends the wait.
+#[test]
+#[ignore = "requires Firecracker, KVM, 6 GiB of memory and an isolated root-owned test fixture"]
+fn a_copy_of_another_sandbox_ends_a_slow_time_for_a_large_one() {
+    let fixture = Fixture::from_env();
+    let node = fixture_node(&fixture, DEFAULT_VOLUME, true);
+    let (large, large_vm) = sandbox(&node, 3072, true);
+    let (other, other_vm) = sandbox(&node, 1024, false);
+    let now = Instant::now();
+    node.sleep_writer
+        .lock()
+        .unwrap()
+        .failed(3088, Some(20), now);
+    let (result, _) = automatic(&node, large);
+    assert!(
+        has_refusal(&result, IdleSleepRefusal::DiskSlow),
+        "{result:?}"
+    );
+    assert_clean_after_refusal(&node, large, &large_vm);
+    for id in [other, large] {
+        let (result, capture) = automatic(&node, id);
+        result.unwrap();
+        assert_eq!(capture, Some(Capture::Copy));
+    }
+    drop((large_vm, other_vm));
+    for id in [other, large] {
+        assert!(node.wake(id, false).unwrap());
+        check_memory(&node, id);
+        node.delete(id).unwrap();
+    }
+}
+
 // Sends a request at a given place of the copy and returns how long it waits
 // until the guest answers.
 fn wait_of_a_request(node: &Firecracker, id: Uuid, phase: &'static str, from: u64) -> Duration {

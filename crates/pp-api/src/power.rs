@@ -246,7 +246,7 @@ fn idle_health_accepts_new_refusal_reasons() {
     assert_eq!(health.refusals["future_reason"], 2);
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct HostedCapacity {
     #[serde(flatten)]
     pub capacity: crate::hosted::AdmissionCapacity,

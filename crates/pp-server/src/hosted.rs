@@ -1002,35 +1002,28 @@ async fn capacity(
     ))?;
     let include_power = query_flag(query.as_deref(), "power=1");
     let include_image = query_flag(query.as_deref(), "image=1");
-    let (capacity, power, image) = state
+    let report = state
         .app
         .run(move |runtime| {
-            // First, so that a check which ends now cannot leave "0 free" as the last word.
-            let image = if include_image {
-                runtime.hosted_image_check(&profile_id)?
-            } else {
-                None
+            let Some(mut report) =
+                runtime.hosted_capacity(&state.enrollment, &profile_id, include_image)?
+            else {
+                return Ok(None);
             };
-            let capacity = runtime.hosted_capacity(&state.enrollment, &profile_id)?;
-            let power = load_opt_in_power(
+            report.power = load_opt_in_power(
                 include_power,
                 || runtime.reports_power(),
                 || runtime.power_capacity(),
             )?;
-            Ok((capacity, power, image))
+            Ok(Some(report))
         })
         .await?;
-    let capacity = capacity.ok_or(HostedFailure::new(
+    let report = report.ok_or(HostedFailure::new(
         StatusCode::SERVICE_UNAVAILABLE,
         HostedFailureCode::ServiceUnavailable,
         "host capacity unavailable",
     ))?;
-    Ok(Json(pp_api::power::HostedCapacity {
-        capacity,
-        power,
-        image,
-    })
-    .into_response())
+    Ok(Json(report).into_response())
 }
 
 fn query_flag(query: Option<&str>, flag: &str) -> bool {

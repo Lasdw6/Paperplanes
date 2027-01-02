@@ -4,7 +4,8 @@
 //!
 //! Besides the warm pool fixture it needs `PP_TEST_RUNTIME`, the `paperplanes` program, and
 //! `PP_TEST_MINIO`. A sandbox has to sleep for five minutes before it may leave, so one run
-//! takes a quarter of an hour. Only one VM runs at a time.
+//! takes almost half an hour. Every sandbox starts from the warm template, as on a real
+//! server, so its VM and its folder have another ID than the sandbox.
 #![cfg(target_os = "linux")]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -14,6 +15,7 @@ use ring::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{Read, Write},
     net::TcpStream,
@@ -187,7 +189,10 @@ impl Host {
             .unwrap();
         agent.resources.memory_mb = 256_u32.try_into().unwrap();
         agent.admission.max_per_node = 10_u32.try_into().unwrap();
-        agent.start = pp_profile::StartMode::Cold;
+        agent.start = pp_profile::StartMode::Warm {
+            pool_size: Some(1),
+            warmup: Vec::new(),
+        };
         write("profiles/agent.json", &serde_json::to_vec(&agent).unwrap());
         let config = json!({
             "management_bind": MANAGEMENT, "data_bind": DATA,
@@ -332,22 +337,36 @@ impl Host {
 
     /// Writes to its memory and its disk, and sleeps.
     fn sleeper(&self) -> Sandbox {
+        until("a warm VM", Duration::from_secs(120), || {
+            // The VM that makes the template has no such file.
+            let warm = |(folder, owner): (PathBuf, Value)| {
+                owner == "internal" && folder.join("warm-clone.json").exists()
+            };
+            self.vms().into_iter().any(warm).then_some(())
+        });
         let target = self.create(None);
         let id = target["sandbox_id"].as_str().unwrap().to_owned();
         self.run(&target, FILL);
         let contents = self.run(&target, PRINT);
         assert_eq!(contents.lines().count(), 3, "{contents}");
-        until("its sleep", Duration::from_secs(60), || {
-            let asked = self.manage("POST", "sandboxes/sleep", json!({"target": target}));
-            (asked.0 == 200).then_some(())
-        });
         let sandbox = Sandbox {
             target,
             id,
             contents,
         };
-        assert!(!self.large_files(&sandbox).is_empty());
+        let folder = self.folder(&sandbox).unwrap();
+        assert!(!folder.ends_with(&sandbox.id), "it did not start warm");
+        self.sleep(&sandbox);
         sandbox
+    }
+
+    fn sleep(&self, sandbox: &Sandbox) {
+        until("its sleep", Duration::from_secs(60), || {
+            let target = json!({"target": sandbox.target});
+            let asked = self.manage("POST", "sandboxes/sleep", target);
+            (asked.0 == 200).then_some(())
+        });
+        assert!(!self.large_files(sandbox).is_empty());
     }
 
     fn grant(&self, id: &str) -> PathBuf {
@@ -361,6 +380,11 @@ impl Host {
 
     /// Nothing of its memory or its disk was lost, and it did not start again.
     fn comes_back(&self, sandbox: &Sandbox) {
+        self.wakes(sandbox);
+        self.delete(sandbox);
+    }
+
+    fn wakes(&self, sandbox: &Sandbox) {
         let answer = until("its wake", Duration::from_secs(120), || {
             let (status, answer) = self.wake(sandbox);
             if status != 200 {
@@ -372,7 +396,6 @@ impl Host {
         eprintln!("{} woke: {answer}", sandbox.id);
         assert_eq!(self.run(&sandbox.target, PRINT), sandbox.contents);
         assert_eq!(self.stage(sandbox), None);
-        self.delete(sandbox);
     }
 
     fn delete(&self, sandbox: &Sandbox) {
@@ -392,12 +415,25 @@ impl Host {
         answer["power"]["in_storage"].clone()
     }
 
-    /// Its folder on the server, found without the code under test.
+    /// The folders of all VMs and whose they are, found without the code under test.
+    fn vms(&self) -> BTreeMap<PathBuf, Value> {
+        let jails = fs::read_dir(self.directory.join("s/jails"));
+        let builds = jails.into_iter().flatten().flatten();
+        let folders = builds.flat_map(|build| fs::read_dir(build.path()).into_iter().flatten());
+        folders
+            .filter_map(|folder| {
+                let folder = folder.ok()?.path();
+                let record = fs::read(folder.join("vm.json")).ok()?;
+                let record: Value = serde_json::from_slice(&record).ok()?;
+                Some((folder, record["owner"].clone()))
+            })
+            .collect()
+    }
+
     fn folder(&self, sandbox: &Sandbox) -> Option<PathBuf> {
-        let jails = fs::read_dir(self.directory.join("s/jails")).unwrap();
-        jails
-            .map(|build| build.unwrap().path().join(&sandbox.id))
-            .find(|folder| folder.exists())
+        let mut vms = self.vms().into_iter();
+        vms.find(|(_, owner)| owner["sandbox"] == sandbox.id)
+            .map(|(folder, _)| folder)
     }
 
     fn stage(&self, sandbox: &Sandbox) -> Option<String> {
@@ -426,14 +462,28 @@ impl Host {
         found
     }
 
-    /// The names of its files in the storage.
-    fn stored(&self, sandbox: &Sandbox) -> Vec<String> {
+    fn storage_folder(&self, sandbox: &Sandbox) -> PathBuf {
         let base = format!(
             "storage/test-bucket/paperplanes/hosted/{ACCOUNT}/v1/sleep/{}",
             sandbox.id
         );
+        self.work.path().join(base)
+    }
+
+    /// The folders of its copies in the storage.
+    fn copies(&self, sandbox: &Sandbox) -> Vec<PathBuf> {
+        let generations = fs::read_dir(self.storage_folder(sandbox));
+        let generations = generations.into_iter().flatten().flatten();
+        generations
+            .flat_map(|generation| fs::read_dir(generation.path()).into_iter().flatten())
+            .map(|copy| copy.unwrap().path())
+            .collect()
+    }
+
+    /// The names of its files in the storage.
+    fn stored(&self, sandbox: &Sandbox) -> Vec<String> {
         let mut found = Vec::new();
-        let mut folders = vec![self.work.path().join(base)];
+        let mut folders = vec![self.storage_folder(sandbox)];
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
                 if entry.file_name() == "xl.meta" {
@@ -671,6 +721,29 @@ fn a_sleeping_sandbox_survives_the_way_to_the_storage_and_back() {
     host.kill();
     host.restart();
     host.comes_back(removing);
+
+    // It sleeps again and leaves again. Its first copy is then only in the way.
+    let first = host.copies(plain);
+    assert_eq!(first.len(), 1, "{first:?}");
+    host.wakes(plain);
+    host.sleep(plain);
+    until("the mark on the first copy", LEAVES_WITHIN, || {
+        first[0].join("used.json/xl.meta").exists().then_some(())
+    });
+    until("its second copy", LEAVES_WITHIN, || {
+        (host.copies(plain).len() == 2).then_some(())
+    });
+    host.has_left(plain);
+    until(
+        "the cleanup of the first copy",
+        Duration::from_secs(300),
+        || {
+            host.clean();
+            std::thread::sleep(Duration::from_secs(5));
+            (!first[0].join("record.json/xl.meta").exists()).then_some(())
+        },
+    );
+    assert!(host.stored(plain).iter().any(|name| name == "record.json"));
     host.comes_back(plain);
 
     // The storage is gone for a while.

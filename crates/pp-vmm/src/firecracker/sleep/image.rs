@@ -20,6 +20,8 @@ struct Notes {
 }
 
 struct Source {
+    /// Of the sandbox. A VM from the warm pool keeps an ID of its own.
+    id: Uuid,
     vm: Arc<Machine>,
     parked_at_ms: u64,
     memory: Option<Memory>,
@@ -76,9 +78,13 @@ impl Firecracker {
         let vm = self.machine(id)?;
         let (journal, files) = {
             let _lifecycle = lifecycle(&vm)?;
-            let journal = current_sleep(&vm, parked_at_ms)?.ok_or(VmmError::SleepBusy)?;
+            let journal = current_sleep(&vm, id, parked_at_ms)?.ok_or_else(|| {
+                VmmError::Driver("the sandbox is not in this sleep any more".into())
+            })?;
             if vm.alive().map_err(driver_error)? {
-                return Err(VmmError::SleepBusy);
+                return Err(VmmError::Driver(
+                    "the VM of the sleeping sandbox still runs".into(),
+                ));
             }
             if parked_at_ms < read_notes(&vm)?.last_parked_at_ms {
                 return Err(VmmError::Driver(
@@ -98,6 +104,7 @@ impl Firecracker {
             boot: journal.boot,
             memory,
             source: Source {
+                id,
                 vm,
                 parked_at_ms,
                 memory: files,
@@ -168,9 +175,15 @@ impl Firecracker {
     pub(in crate::firecracker) fn notes_of_ended_sleeps(
         &self,
     ) -> Result<Vec<(Uuid, Vec<SleepCopyNote>)>, VmmError> {
-        let machines: Vec<_> = self.machines()?.values().cloned().collect();
+        let machines: Vec<_> = {
+            let machines = self.machines()?;
+            machines
+                .iter()
+                .map(|(id, vm)| (*id, Arc::clone(vm)))
+                .collect()
+        };
         let mut ended = Vec::new();
-        for vm in machines {
+        for (id, vm) in machines {
             // A sandbox that goes away at this moment is none of our business.
             let Ok(Notes { copies: notes, .. }) = read_notes(&vm) else {
                 continue;
@@ -195,7 +208,7 @@ impl Firecracker {
                 })
                 .collect();
             if !over.is_empty() {
-                ended.push((vm.record.id, over));
+                ended.push((id, over));
             }
         }
         Ok(ended)
@@ -216,7 +229,10 @@ impl Firecracker {
 
 impl SleepSource for Source {
     fn goes_on(&self) -> bool {
-        matches!(current_sleep(&self.vm, self.parked_at_ms), Ok(Some(_)))
+        matches!(
+            current_sleep(&self.vm, self.id, self.parked_at_ms),
+            Ok(Some(_))
+        )
     }
 
     fn read_memory(&self, piece: usize, reader: &mut dyn SleepReader) -> Result<(), VmmError> {
@@ -361,18 +377,26 @@ pub(super) fn lifecycle(vm: &Machine) -> Result<MutexGuard<'_, ()>, VmmError> {
     Ok(lifecycle)
 }
 
-/// The journal, if the sandbox still sleeps since then.
-pub(super) fn current_sleep(vm: &Machine, parked_at_ms: u64) -> Result<Option<Journal>, VmmError> {
+/// The journal, if the sandbox still sleeps since then. `id` is the one under which the
+/// node knows it, never the one of its VM.
+pub(super) fn current_sleep(
+    vm: &Machine,
+    id: Uuid,
+    parked_at_ms: u64,
+) -> Result<Option<Journal>, VmmError> {
     if vm.removing.load(Ordering::Acquire) || !vm.releases_compute() {
         return Ok(None);
     }
-    Ok(read_journal(&vm.directory)
-        .map_err(driver_error)?
-        .filter(|journal| {
-            journal.id == vm.record.id
-                && journal.phase == Phase::Asleep
-                && journal.parked_at_ms == Some(parked_at_ms)
-        }))
+    let Some(journal) = read_journal(&vm.directory).map_err(driver_error)? else {
+        return Ok(None);
+    };
+    if journal.id != id {
+        return Err(VmmError::Driver(
+            "the sleep journal belongs to another sandbox".into(),
+        ));
+    }
+    let current = journal.phase == Phase::Asleep && journal.parked_at_ms == Some(parked_at_ms);
+    Ok(current.then_some(journal))
 }
 
 fn read_notes(vm: &Machine) -> Result<Notes, VmmError> {
