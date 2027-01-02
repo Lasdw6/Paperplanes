@@ -674,6 +674,52 @@ async fn left_with_files(sleep: Arc<Sleep>) -> Server {
     server
 }
 
+/// The server must not count such a sandbox as copied. Its own files are all there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_says_that_the_copy_is_broken_but_not_that_it_waits() {
+    for server in [
+        copied(Sleep::new()).await,
+        left_with_files(Sleep::new()).await,
+    ] {
+        let answer = async || {
+            let Reply::SleepCopy(answer) = server.ask_for_copy().await else {
+                panic!("no answer about the copy")
+            };
+            server.copy_ended().await;
+            answer
+        };
+        // An outage is no proof.
+        server.bucket.lock().unwrap().failing_reads = usize::MAX;
+        for _ in 0..2 {
+            assert_eq!(answer().await, SleepCopied::Leaving);
+        }
+        server.bucket.lock().unwrap().failing_reads = 0;
+        let (key, lost) = {
+            let mut bucket = server.bucket.lock().unwrap();
+            let key = bucket.objects.keys().find(|key| key.contains("chunks/"));
+            let key = key.unwrap().clone();
+            let lost = bucket.objects.remove(&key).unwrap();
+            (key, lost)
+        };
+        answer().await;
+        for _ in 0..2 {
+            assert!(matches!(answer().await, SleepCopied::NotNow(_)));
+        }
+        // Another outage does not make it whole.
+        server.bucket.lock().unwrap().failing_reads = usize::MAX;
+        for _ in 0..2 {
+            assert!(matches!(answer().await, SleepCopied::NotNow(_)));
+        }
+        let mut bucket = server.bucket.lock().unwrap();
+        bucket.failing_reads = 0;
+        bucket.objects.insert(key, lost);
+        drop(bucket);
+        answer().await;
+        assert_eq!(server.vmm.sleep.stage(), Some(Removed));
+        assert_eq!(answer().await, SleepCopied::Done);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn files_stay_here_while_any_part_in_s3_is_missing() {
     for file in ["/record.json", "/memory/", "/state", "chunks/"] {

@@ -584,6 +584,8 @@ pub struct BackupService {
     /// Apart from `transfer`, so that a backup or restore never finds the slot taken by
     /// a copy of a sleeping sandbox. The copy waits for them instead.
     sleep_copy: Arc<Semaphore>,
+    /// By sandbox, a copy that its release found to be incomplete.
+    broken_copies: Mutex<HashMap<Uuid, Uuid>>,
     /// Sandboxes on their way back from the backup storage.
     sleep_returns: Mutex<HashMap<Uuid, sleep_return::Progress>>,
     sleep_return_slots: Arc<Semaphore>,
@@ -778,6 +780,7 @@ impl BackupService {
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
             sleep_copy: Arc::new(Semaphore::new(1)),
+            broken_copies: Mutex::default(),
             sleep_returns: Mutex::default(),
             sleep_return_slots: Arc::new(Semaphore::new(sleep_return::AT_ONCE)),
             disk_access: Mutex::default(),

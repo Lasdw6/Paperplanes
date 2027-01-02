@@ -7,7 +7,8 @@
   stayed on the disk until the sandbox was deleted. The link is removed now.
 
 - `sleepers_not_copied` no longer counts a sandbox with a finished copy that only waits to
-  leave the server. If the last sleep or wake of a sandbox failed, the log says so.
+  leave the server. It still counts one whose copy is missing a part or is damaged. If the
+  last sleep or wake of a sandbox failed, the log says so.
 
 ## v0.1.0-alpha.31
 
