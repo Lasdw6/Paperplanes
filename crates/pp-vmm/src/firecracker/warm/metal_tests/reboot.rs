@@ -170,6 +170,7 @@ fn an_unconfirmed_sandbox_can_be_backed_up_and_released_after_a_reboot() {
             host_id: "elsewhere".into(),
             disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
             parked_at_ms: power.parked_at_ms,
+            running: false,
         };
         assert!(power.parked_at_ms.is_some());
         assert!(vmm.retire_placement_through(id, 1, Some(&release)).unwrap());

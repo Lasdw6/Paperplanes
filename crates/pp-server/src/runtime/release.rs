@@ -34,6 +34,8 @@ struct Found {
     disk: LastDisk,
     /// The sleep that `disk` is about.
     parked_at_ms: Option<u64>,
+    /// Or between awake and asleep. Its disk was not checked.
+    running: bool,
     /// Something may still be saved here, so a gap is not final.
     here: bool,
     state: Option<Uuid>,
@@ -77,16 +79,21 @@ impl Runtime {
         accept_disk_gap: Option<Uuid>,
         deadline: Instant,
     ) -> Result<Result<Release, NotBackedUp>, RuntimeError> {
-        let release = |disk, parked_at_ms| Release {
+        let release = |disk, parked_at_ms, running| Release {
             host_id: successor.host_id.clone(),
             disk,
             parked_at_ms,
+            running,
         };
         // The answer to this release got lost. What the node saved then still counts.
         if let Some(pp_vmm::GivenUp { released: Some(_) }) =
             self.placement_given_up(target, deadline)?
         {
-            return Ok(Ok(release(LastDisk::Missing(DiskGap::Unknown), None)));
+            return Ok(Ok(release(
+                LastDisk::Missing(DiskGap::Unknown),
+                None,
+                false,
+            )));
         }
         let found = self.last_disk(target, local, accept_disk_gap, deadline)?;
         if let LastDisk::Missing(reason) = found.disk
@@ -101,11 +108,11 @@ impl Runtime {
                 "a release was refused because the last changes are not backed up");
             return Ok(Err(NotBackedUp {
                 reason,
-                captured_at: newest.as_ref().and_then(disk_time),
+                captured_at: newest.and_then(|(_, snapshot)| disk_time(&snapshot)),
                 disk_state: found.state,
             }));
         }
-        Ok(Ok(release(found.disk, found.parked_at_ms)))
+        Ok(Ok(release(found.disk, found.parked_at_ms, found.running)))
     }
 
     fn last_disk(
@@ -162,6 +169,7 @@ impl Runtime {
         let found = |disk, here| Found {
             disk,
             parked_at_ms,
+            running: matches!(local_state, LocalState::Awake),
             here,
             state,
             accepted,
@@ -184,7 +192,7 @@ impl Runtime {
             .unwrap_or_else(Instant::now)
             .min(Instant::now() + BACKUP_WAIT);
         let result = match local_state {
-            // The node refuses that.
+            // The node refuses that, also if it stops just now.
             LocalState::Awake => return Ok(found(nothing_known, false)),
             LocalState::Asleep(epoch) => {
                 self.back_up_sleeper(local, epoch, capture, until, deadline)?
@@ -276,8 +284,12 @@ impl Runtime {
             }
         };
         if disk.is_released() || status == LeaseStatus::Missing {
-            // The disk is gone. Its last backup may be there without a note about it.
-            if let Some(snapshot) = self.newest_backup(target, deadline).filter(after_stop) {
+            // The disk is gone. Its last backup may be there without a note about it. One
+            // of an earlier copy is only what this copy started from.
+            if let Some((generation, snapshot)) = self.newest_backup(target, deadline)
+                && generation == target.generation
+                && after_stop(&snapshot)
+            {
                 return Ok(Ok(snapshot));
             }
             if disk != HostedDisk::Released {
@@ -332,15 +344,23 @@ impl Runtime {
         }
     }
 
-    /// Nothing writes backups of this sandbox meanwhile, because of its lock.
-    fn newest_backup(&self, target: &wire::Target, deadline: Instant) -> Option<StateSnapshot> {
-        let FinalSnapshot::Known { snapshot_id, .. } =
-            self.placement_final_snapshot(target, deadline)
+    /// With its generation, because it may be from an earlier copy. Nothing writes backups
+    /// of this sandbox meanwhile, because of its lock.
+    fn newest_backup(
+        &self,
+        target: &wire::Target,
+        deadline: Instant,
+    ) -> Option<(u64, StateSnapshot)> {
+        let FinalSnapshot::Known {
+            snapshot_id,
+            generation,
+            ..
+        } = self.placement_final_snapshot(target, deadline)
         else {
             return None;
         };
         match self.get_hosted_capture(target, snapshot_id, deadline) {
-            Ok(Reply::Snapshot(snapshot)) => Some(snapshot),
+            Ok(Reply::Snapshot(snapshot)) => Some((generation, snapshot)),
             _ => None,
         }
     }

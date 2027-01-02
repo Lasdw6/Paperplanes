@@ -203,6 +203,17 @@ impl Firecracker {
                 pause_placement_test(id, "release_fenced");
                 self.retire_locked(id, &machine)?;
             }
+            result if release.is_some_and(|release| release.running) => {
+                match result {
+                    Ok(_) | Err(VmmError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+                // It stopped since the server looked. Nobody checked its disk.
+                if fenced {
+                    self.supersede_placement(id)?;
+                }
+                return Err(VmmError::SleepBusy);
+            }
             Ok(_) => self.fence_placement_launch(id, generation, release)?,
             Err(VmmError::NotFound(_)) => {
                 if !fenced && release.is_some_and(|release| release.parked_at_ms.is_some()) {
@@ -735,6 +746,7 @@ mod tests {
             host_id: host.into(),
             disk,
             parked_at_ms: None,
+            running: false,
         }
     }
 
@@ -770,7 +782,26 @@ mod tests {
             Err(VmmError::SleepBusy)
         ));
         assert!(node.placement_given_up(id, 1).unwrap().is_none());
+        // And not if the server saw it running, because then nobody checked the disk.
+        let running = Release {
+            running: true,
+            ..other.clone()
+        };
+        let refused = || {
+            matches!(
+                node.retire_placement_through(id, 1, Some(&running)),
+                Err(VmmError::SleepBusy)
+            )
+        };
+        assert!(refused());
+        assert!(node.placement_given_up(id, 1).unwrap().is_none());
+        // Also if it was only stopped before.
+        node.retire_placement_through(id, 1, None).unwrap();
+        assert!(refused());
+        let released = || node.placement_given_up(id, 1).unwrap().unwrap().released;
+        assert_eq!(released(), None);
         assert!(node.retire_placement_through(id, 1, Some(&other)).unwrap());
+        assert_eq!(released(), Some(other));
     }
 
     #[test]

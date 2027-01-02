@@ -409,6 +409,10 @@ pub struct Release {
     pub disk: pp_api::placement::LastDisk,
     /// The sleep that `disk` is about. A sandbox that woke since then is not released.
     pub parked_at_ms: Option<u64>,
+    /// The server saw it running and did not check its disk. The node can then only say
+    /// no. If the sandbox stopped since, the same order comes again and checks the disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
 }
 
 pub enum PlacementPreparation {

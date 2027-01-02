@@ -367,3 +367,47 @@ async fn the_late_backup_of_an_old_copy_never_replaces_one_of_the_new_server() {
         "{ready:?}"
     );
 }
+
+/// The server saw it running, so it did not ask about the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn a_sandbox_that_crashes_during_its_release_is_not_given_up_unasked() {
+    let (_, h, id, _) = sleeper(None).await;
+    h.vmm.parked.store(0, Ordering::SeqCst);
+    h.vmm.crashes_before_fence.store(true, Ordering::SeqCst);
+    let first = release(&h, id, None).await;
+    assert!(first.is_err(), "the disk was not saved");
+    assert_not_released(&h, id);
+    let (saved, disk) = receipt(release(&h, id, None).await);
+    assert_eq!(disk, covered());
+    assert_eq!(h.vmm.captures.load(Ordering::SeqCst), 1);
+    assert!(!saved.is_nil());
+}
+
+/// The backup that it started from was made after an earlier copy stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a local MinIO fixture"]
+async fn the_last_backup_of_an_earlier_copy_does_not_cover_this_one() {
+    let store = create_bucket().await;
+    let id = Uuid::new_v4();
+    let mut stopped = snapshot(&store, &placement(id, 1), 10_000, true).await;
+    stopped.id = Uuid::new_v4();
+    stopped.captured_at_ms = 11_000;
+    stopped.source.state = pp_api::SandboxState::Dead;
+    let mut guard = store.transfer().await.unwrap();
+    guard
+        .commit(&stopped, placement(id, 1).generation)
+        .await
+        .unwrap();
+    guard.release().await.unwrap();
+    let h = host(&store).await;
+    let ready = place(&h, id, 2, "a", (&stopped, 1), None).await.unwrap();
+    assert!(matches!(ready, wire::CreateOutcome::Ready { .. }));
+    // It ran, and then its disk was lost.
+    h.vmm.live.store(false, Ordering::SeqCst);
+    assert_eq!(
+        refusal(release(&h, id, None).await),
+        (DiskGap::Crashed, at(11_000))
+    );
+    assert_not_released(&h, id);
+}

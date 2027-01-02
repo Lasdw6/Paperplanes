@@ -34,6 +34,8 @@ struct RvVmm {
     crashed: AtomicBool,
     given_up: std::sync::Mutex<Option<pp_vmm::GivenUp>>,
     lose_answer: AtomicBool,
+    /// The VM ends by itself after the server looked at it.
+    crashes_before_fence: AtomicBool,
     capture_fails: AtomicBool,
 }
 impl Vmm for RvVmm {
@@ -115,6 +117,10 @@ impl Vmm for RvVmm {
         generation: u64,
         release: Option<&pp_vmm::Release>,
     ) -> Result<bool, VmmError> {
+        if self.crashes_before_fence.swap(false, Ordering::SeqCst) {
+            self.live.store(false, Ordering::SeqCst);
+            self.crashed.store(true, Ordering::SeqCst);
+        }
         let mut given_up = self.given_up.lock().unwrap();
         if given_up.is_none() {
             let parked = self.parked.load(Ordering::SeqCst);
@@ -122,7 +128,9 @@ impl Vmm for RvVmm {
             if live && parked == 0 {
                 return Err(VmmError::PlacementAwake);
             }
-            if release.is_some_and(|release| release.parked_at_ms != live.then_some(parked)) {
+            if release.is_some_and(|release| {
+                release.running || release.parked_at_ms != live.then_some(parked)
+            }) {
                 return Err(VmmError::SleepBusy);
             }
         }

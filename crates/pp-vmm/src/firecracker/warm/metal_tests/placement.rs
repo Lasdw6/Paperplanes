@@ -284,6 +284,7 @@ fn a_release_counts_only_for_the_sleep_that_was_backed_up() {
             host_id: "elsewhere".into(),
             disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
             parked_at_ms: vmm.sandbox_power(id).unwrap().parked_at_ms,
+            running: false,
         }
     };
     let earlier = sleep();
@@ -310,6 +311,49 @@ fn a_release_counts_only_for_the_sleep_that_was_backed_up() {
         let saved = vmm.placement_given_up(id, 2).unwrap().unwrap();
         assert_eq!(saved.released.as_ref(), Some(&last));
     }
+    vmm.delete(id).unwrap();
+}
+
+/// The server saw it running, and it stops before the node decides. Its disk is still there
+/// and nobody saved it.
+#[test]
+#[ignore = "requires Firecracker, KVM and an isolated root-owned test fixture"]
+fn a_sandbox_that_crashes_during_its_release_keeps_its_disk() {
+    let fixture = Fixture::from_env();
+    let vmm = sleep_enabled_fixture(&fixture);
+    let _reaper = vmm.start_exit_reaper().unwrap();
+    let id = Uuid::new_v4();
+    setup_sleep_guest(&vmm, id);
+    vmm.install_hosted_lease(id, 180, 240).unwrap();
+    let seen_running = crate::Release {
+        host_id: "elsewhere".into(),
+        disk: pp_api::placement::LastDisk::Missing(pp_api::placement::DiskGap::Unknown),
+        parked_at_ms: None,
+        running: true,
+    };
+    assert!(matches!(
+        vmm.retire_placement_through(id, 2, Some(&seen_running)),
+        Err(VmmError::PlacementAwake)
+    ));
+    vmm.machine(id).unwrap().terminate().unwrap();
+    wait_for(|| matches!(vmm.machine(id), Err(VmmError::NotFound(_))));
+    assert!(matches!(
+        vmm.retire_placement_through(id, 2, Some(&seen_running)),
+        Err(VmmError::SleepBusy)
+    ));
+    assert!(vmm.placement_given_up(id, 2).unwrap().is_none());
+    // So the same order can still back it up first.
+    let (disk, ..) = vmm.capture_disk(id).unwrap();
+    assert!(disk.file.as_file().metadata().unwrap().len() > 0);
+    drop(disk);
+    let saved = crate::Release {
+        disk: pp_api::placement::LastDisk::Saved(Some(Uuid::new_v4())),
+        running: false,
+        ..seen_running
+    };
+    assert!(vmm.retire_placement_through(id, 2, Some(&saved)).unwrap());
+    let given_up = vmm.placement_given_up(id, 2).unwrap().unwrap();
+    assert_eq!(given_up.released, Some(saved));
     vmm.delete(id).unwrap();
 }
 
