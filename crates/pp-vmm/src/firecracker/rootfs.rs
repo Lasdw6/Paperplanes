@@ -149,6 +149,7 @@ const REPEAT_RATE: u64 = 64 * host::MIB;
 
 /// The newest check of an image. It stays failed while it is repeated.
 struct BaseCheck {
+    stamp: BaseStamp,
     started: Instant,
     running: bool,
     failed: bool,
@@ -159,7 +160,7 @@ struct PinnedBase {
     stamp: BaseStamp,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct BaseStamp {
     device: u64,
     inode: u64,
@@ -223,7 +224,7 @@ impl VerifiedBases {
         digest: &str,
         limit: Duration,
     ) -> io::Result<ImageCheck> {
-        self.state_after(path, digest, limit, CHECK_AGAIN)
+        self.state_after(path, digest, limit, CHECK_AGAIN, open_base)
     }
 
     fn state_after(
@@ -232,31 +233,49 @@ impl VerifiedBases {
         digest: &str,
         limit: Duration,
         again: Duration,
+        open: fn(&Path, &str) -> io::Result<File>,
     ) -> io::Result<ImageCheck> {
+        let file = open(path, digest)?;
+        let stamp = BaseStamp::from(file.metadata()?);
         let mut checks = self.0.checks.lock().map_err(lock_io_error)?;
-        let failed = match checks.get(digest) {
-            Some(check) if !check.failed => {
-                return Ok(if !check.running {
-                    ImageCheck::Ready
+        let previous = checks.get(digest);
+        let failed = match previous {
+            Some(check) if check.running => {
+                return Ok(if check.failed {
+                    ImageCheck::Failed
                 } else if check.started.elapsed() < limit {
                     ImageCheck::Checking
                 } else {
                     ImageCheck::TimedOut
                 });
             }
-            Some(check) if check.running || check.started.elapsed() < again => {
-                return Ok(ImageCheck::Failed);
+            Some(check) if check.stamp == stamp => {
+                if !check.failed {
+                    return Ok(ImageCheck::Ready);
+                }
+                if check.started.elapsed() < again {
+                    return Ok(ImageCheck::Failed);
+                }
+                true
             }
-            check => check.is_some(),
+            _ => false,
         };
+        let rate = previous.is_some().then_some(REPEAT_RATE);
         let (bases, path, name) = (self.clone(), path.to_owned(), digest.to_owned());
         thread::Builder::new()
             .name("base-image-check".into())
             .spawn(move || {
-                let result = open_base(&path, &name).and_then(|file| {
-                    let rate = failed.then_some(REPEAT_RATE);
-                    bases.verify_open(file, &name, CreateCheck::default(), rate)
-                });
+                let result = (|| {
+                    let verified = bases.verify_open(file, &name, CreateCheck::default(), rate)?;
+                    if BaseStamp::from(verified.metadata()?) != stamp
+                        || BaseStamp::from(open(&path, &name)?.metadata()?) != stamp
+                    {
+                        return Err(io::Error::other(
+                            "shared base image changed during verification",
+                        ));
+                    }
+                    Ok(())
+                })();
                 if let Err(error) = &result {
                     tracing::error!(digest = %name, %error, "could not verify the base image");
                 }
@@ -270,6 +289,7 @@ impl VerifiedBases {
         checks.insert(
             digest.to_owned(),
             BaseCheck {
+                stamp,
                 started,
                 running: true,
                 failed,
@@ -325,12 +345,9 @@ impl VerifiedBases {
             "verified_rootfs_lock_wait",
             started.elapsed(),
         );
-        if let Some(base) = bases.get(digest) {
-            if base.stamp != stamp {
-                return Err(io::Error::other(
-                    "shared base image differs from the verified inode",
-                ));
-            }
+        if let Some(base) = bases.get(digest)
+            && base.stamp == stamp
+        {
             return base.file.try_clone();
         }
         let started = Instant::now();
@@ -541,9 +558,12 @@ mod tests {
         let reading = bases.0.pinned.lock().unwrap();
         assert!(!bases.check_is_slow(Duration::ZERO));
         fs::write(&base, b"other bytes").unwrap();
-        // Only root can own a real base, so this one fails after the start.
         let long = Duration::from_secs(300);
-        let state_within = |limit, again| bases.state_after(&base, &digest, limit, again).unwrap();
+        let state_within = |limit, again| {
+            bases
+                .state_after(&base, &digest, limit, again, |path, _| File::open(path))
+                .unwrap()
+        };
         let state = |again| state_within(long, again);
         let ended = || !bases.0.checks.lock().unwrap()[&digest].running;
         let end = Instant::now() + Duration::from_secs(10);
@@ -577,15 +597,6 @@ mod tests {
         assert!(!bases.check_is_slow(Duration::ZERO));
         wait();
         assert_eq!(state(CHECK_AGAIN), ImageCheck::Failed);
-        bases
-            .0
-            .checks
-            .lock()
-            .unwrap()
-            .get_mut(&digest)
-            .unwrap()
-            .failed = false;
-        assert_eq!(state(Duration::ZERO), ImageCheck::Ready);
     }
 
     #[test]
@@ -650,15 +661,18 @@ mod tests {
         );
         fs::remove_file(&base).unwrap();
         fs::write(&base, original).unwrap();
-        let error = bases
+        let replacement = bases
             .verify_open(
                 File::open(&base).unwrap(),
                 &digest,
                 CreateCheck::default(),
                 None,
             )
-            .unwrap_err();
-        assert!(error.to_string().contains("verified inode"));
+            .unwrap();
+        assert_ne!(
+            replacement.metadata().unwrap().ino(),
+            pin.metadata().unwrap().ino()
+        );
 
         fs::remove_file(&base).unwrap();
         symlink(&snapshot_base, &base).unwrap();
@@ -670,6 +684,69 @@ mod tests {
             fs::metadata(snapshot_base).unwrap().ino(),
             pin.metadata().unwrap().ino()
         );
+    }
+
+    #[test]
+    #[ignore = "requires root or a mapped root user namespace for managed image ownership"]
+    fn a_replaced_managed_image_must_pass_verification_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let original = b"valid base image";
+        let digest = format!("{:x}", Sha256::digest(original));
+        let base = temp.path().join(base_name(&digest).unwrap());
+        let replacement = temp.path().join("replacement");
+        let replace = |bytes: &[u8]| {
+            fs::write(&replacement, bytes).unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::rename(&replacement, &base).unwrap();
+        };
+        let bases = VerifiedBases::default();
+        let state = || {
+            bases
+                .state(&base, &digest, Duration::from_secs(10))
+                .unwrap()
+        };
+        let wait = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while bases.0.checks.lock().unwrap()[&digest].running {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let settled = || {
+            wait();
+            state()
+        };
+        replace(original);
+        assert_eq!(state(), ImageCheck::Checking);
+        assert_eq!(settled(), ImageCheck::Ready);
+        let old_image = temp.path().join("running-jail-base");
+        fs::hard_link(&base, &old_image).unwrap();
+
+        replace(b"other bytes");
+        assert_ne!(state(), ImageCheck::Ready);
+        assert_eq!(settled(), ImageCheck::Failed);
+        assert!(bases.open(&base, &digest, CreateCheck::default()).is_err());
+
+        replace(original);
+        assert_ne!(state(), ImageCheck::Ready);
+        assert_eq!(settled(), ImageCheck::Ready);
+        assert!(bases.open(&base, &digest, CreateCheck::default()).is_ok());
+        assert_eq!(fs::read(&old_image).unwrap(), original);
+        assert_ne!(
+            fs::metadata(&old_image).unwrap().ino(),
+            fs::metadata(&base).unwrap().ino()
+        );
+
+        replace(original);
+        let reading = bases.0.pinned.lock().unwrap();
+        assert_eq!(state(), ImageCheck::Checking);
+        fs::remove_file(&base).unwrap();
+        drop(reading);
+        wait();
+        assert!(bases.0.checks.lock().unwrap()[&digest].failed);
+        assert!(bases.state(&base, &digest, Duration::ZERO).is_err());
     }
 
     #[test]

@@ -1554,29 +1554,25 @@ pub(crate) fn apply(
             profile,
             include_image,
         } => {
-            let config = match machine_config(vmm, &profile) {
-                Err(VmmError::ImageNotInstalled(_)) if include_image => {
-                    let Some(mut capacity) = vmm.capacity_without_image()? else {
-                        return Ok(NodeReply::AdmissionCapacity(None));
-                    };
-                    capacity.slots = 0;
-                    return Ok(NodeReply::AdmissionCapacityWithImage {
-                        report: pp_api::hosted::AdmissionCapacity {
+            let (report, image) = match measure_admission(vmm, &profile, include_image) {
+                Err(VmmError::ImageNotInstalled(_) | VmmError::ImageUnusable) if include_image => {
+                    let report = vmm.capacity_without_image()?.map(|capacity| {
+                        pp_api::hosted::AdmissionCapacity {
                             capacity,
                             headroom: pp_api::hosted::Resources::default(),
-                        },
-                        image: ImageCheck::Failed,
+                        }
                     });
+                    (report, ImageCheck::Failed)
                 }
-                config => config?,
+                result => result?,
             };
-            let warm_profile =
-                matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
-            let image = vmm.image_check(&config);
-            let Some(mut report) = vmm.admission_capacity(&config, warm_profile)? else {
+            let Some(mut report) = report else {
                 return Ok(NodeReply::AdmissionCapacity(None));
             };
-            if image != ImageCheck::Ready {
+            if include_image && image == ImageCheck::Failed {
+                report.capacity.slots = 0;
+                report.headroom = pp_api::hosted::Resources::default();
+            } else if image != ImageCheck::Ready {
                 report.headroom.slots = 0;
             }
             return Ok(if include_image {
@@ -1587,7 +1583,7 @@ pub(crate) fn apply(
         }
         NodeRequest::ImageCheck { profile } => {
             let state = match machine_config(vmm, &profile) {
-                Err(VmmError::ImageNotInstalled(_)) => ImageCheck::Failed,
+                Err(VmmError::ImageNotInstalled(_) | VmmError::ImageUnusable) => ImageCheck::Failed,
                 config => vmm.image_check(&config?),
             };
             return Ok(NodeReply::ImageCheck(state));
@@ -1926,6 +1922,31 @@ fn placement_stopped(
         Some(DeadlineExceeded) => Some("deadline_exceeded".into()),
     };
     Ok(NodeReply::PlacementStopped { retained, reason })
+}
+
+fn measure_admission(
+    vmm: &dyn Vmm,
+    profile: &Profile,
+    include_image: bool,
+) -> Result<(Option<pp_api::hosted::AdmissionCapacity>, ImageCheck), VmmError> {
+    let config = machine_config(vmm, profile)?;
+    let warm_profile =
+        matches!(profile.start, StartMode::Warm { .. }).then_some(profile.id.as_str());
+    let mut image = vmm.image_check(&config);
+    let report = vmm.admission_capacity(&config, warm_profile)?;
+    if include_image {
+        // The warm estimate can touch the files again, while a cold estimate
+        // never looks at them. Recheck both before publishing available slots.
+        let current = machine_config(vmm, profile)?;
+        if current.image.agent_protocol != config.image.agent_protocol {
+            return Err(VmmError::ImageUnusable);
+        }
+        let latest = vmm.image_check(&current);
+        if latest != ImageCheck::Ready {
+            image = latest;
+        }
+    }
+    Ok((report, image))
 }
 
 pub(crate) fn machine_config(vmm: &dyn Vmm, profile: &Profile) -> Result<MachineConfig, VmmError> {

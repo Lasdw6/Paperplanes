@@ -207,6 +207,8 @@ struct TestVmm {
     capacity_resource: Option<&'static str>,
     type_capacity: Option<hosted::Resources>,
     capacity_unavailable: Arc<AtomicBool>,
+    launch_asset_unusable: Arc<AtomicBool>,
+    remove_image_during_measurement: Arc<Mutex<Option<bool>>>,
     fail_delete: Option<Uuid>,
     unused_pool_vm: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
@@ -241,6 +243,8 @@ impl TestVmm {
             capacity_resource: None,
             type_capacity: None,
             capacity_unavailable: Arc::default(),
+            launch_asset_unusable: Arc::default(),
+            remove_image_during_measurement: Arc::default(),
             image_unchecked: Arc::default(),
             image_damaged: Arc::default(),
             placement_steps: None,
@@ -272,6 +276,9 @@ impl Vmm for TestVmm {
     }
 
     fn prepare_image(&self, guest: &pp_profile::Guest) -> Result<PreparedImage, VmmError> {
+        if self.launch_asset_unusable.load(Ordering::Acquire) {
+            return Err(VmmError::ImageUnusable);
+        }
         if guest.image_ref == "browser-rootfs"
             && self
                 .missing_browser_image
@@ -342,6 +349,17 @@ impl Vmm for TestVmm {
         _: &MachineConfig,
         _: Option<&str>,
     ) -> Result<Option<hosted::AdmissionCapacity>, VmmError> {
+        if let Some(measurement_detects_loss) =
+            self.remove_image_during_measurement.lock().unwrap().take()
+        {
+            self.missing_browser_image
+                .as_ref()
+                .unwrap()
+                .store(true, Ordering::Release);
+            if measurement_detects_loss {
+                return Err(VmmError::ImageUnusable);
+            }
+        }
         Ok(self
             .capacity_without_image()?
             .map(|capacity| hosted::AdmissionCapacity {
@@ -1635,6 +1653,8 @@ async fn hosted_capacity_reports_a_missing_image_and_recovers_when_it_returns() 
     let checking = fixture.image_unchecked.clone();
     let damaged = fixture.image_damaged.clone();
     let unavailable = fixture.capacity_unavailable.clone();
+    let launch_asset_unusable = fixture.launch_asset_unusable.clone();
+    let remove_during_measurement = fixture.remove_image_during_measurement.clone();
     let (address, node) = serve_fixture(fixture).await;
     let routers = spawn_blocking(move || {
         let mut profiles = pp_profile::built_in_profiles().unwrap();
@@ -1689,13 +1709,21 @@ async fn hosted_capacity_reports_a_missing_image_and_recovers_when_it_returns() 
         .clone();
     let mut absent = absent_with_power.clone();
     let power = absent.as_object_mut().unwrap().remove("power").unwrap();
-    assert_eq!(read("?image=1").await, (StatusCode::OK, absent));
+    assert_eq!(read("?image=1").await, (StatusCode::OK, absent.clone()));
     assert_eq!(read("").await.0, StatusCode::SERVICE_UNAVAILABLE);
     unavailable.store(true, Ordering::Release);
     assert_eq!(read("?image=1").await.0, StatusCode::SERVICE_UNAVAILABLE);
     unavailable.store(false, Ordering::Release);
 
     missing.store(false, Ordering::Release);
+    launch_asset_unusable.store(true, Ordering::Release);
+    assert_eq!(read("?image=1").await, (StatusCode::OK, absent.clone()));
+    launch_asset_unusable.store(false, Ordering::Release);
+    for measurement_detects_loss in [false, true] {
+        *remove_during_measurement.lock().unwrap() = Some(measurement_detects_loss);
+        assert_eq!(read("?image=1").await, (StatusCode::OK, absent.clone()));
+        missing.store(false, Ordering::Release);
+    }
     checking.store(true, Ordering::Release);
     let (status, body) = read("?image=1").await;
     assert_eq!(status, StatusCode::OK);

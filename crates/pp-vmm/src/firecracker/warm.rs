@@ -1,7 +1,7 @@
 use super::{
     FIRECRACKER_VERSION, Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles,
-    VM_STATE, driver_error, lock_error, lock_for_create, read_json, retry, unix_time_ns,
-    write_json,
+    VM_STATE, driver_error, launch_asset_error, lock_error, lock_for_create, read_json, retry,
+    unix_time_ns, write_json,
 };
 use crate::{
     CreateCheck, CreatePhase, MachineConfig, PreparedImage, Snapshot, Vmm, VmmError,
@@ -234,7 +234,7 @@ impl CapacityRequest<'_> {
                     && vmm.check_warm_headroom(config).is_ok()
                     && vmm.check_warm_admission().is_ok()
                 {
-                    let signature = Signature::new(config).map_err(driver_error)?;
+                    let signature = Signature::new(config)?;
                     for (_, vm) in spare
                         .iter()
                         .filter(|(_, vm)| vm.warm_profile.as_deref() == Some(profile))
@@ -599,9 +599,9 @@ impl IdleClone {
 }
 
 impl Signature {
-    fn new(config: &MachineConfig) -> io::Result<Self> {
-        fn stamp(path: &str, shared: bool) -> io::Result<(u64, u64, i64, i64)> {
-            let file = fs::metadata(path)?;
+    fn new(config: &MachineConfig) -> Result<Self, VmmError> {
+        fn stamp(path: &str, shared: bool) -> Result<(u64, u64, i64, i64), VmmError> {
+            let file = fs::metadata(path).map_err(launch_asset_error)?;
             // Linking the immutable base into a jail updates ctime without changing its contents.
             let changed = if shared {
                 (file.mtime(), file.mtime_nsec())
@@ -611,7 +611,7 @@ impl Signature {
             Ok((file.dev(), file.ino(), changed.0, changed.1))
         }
         Ok(Self {
-            config: serde_json::to_vec(config)?,
+            config: serde_json::to_vec(config).map_err(|error| driver_error(error.into()))?,
             assets: [
                 stamp(
                     &config.image.image_ref,
@@ -857,7 +857,7 @@ impl WarmStarts {
         let mut cache = slot.lock_cache(id, check)?;
         if preparing && cache.base.is_none() {
             let adopted = if let Some(recovered) = recovered
-                && recovered.signature == Signature::new(config).map_err(driver_error)?
+                && recovered.signature == Signature::new(config)?
             {
                 cache
                     .claim(id, &vmm.machines, check, &abandon, |machines| {
@@ -1113,7 +1113,7 @@ impl WarmStarts {
             }
             let signature = vmm.prepare_image(&profile.guest).and_then(|image| {
                 let config = vmm.configure_warm_root(profile_machine_config(profile, image))?;
-                Signature::new(&config).map_err(driver_error)
+                Signature::new(&config)
             });
             let Ok(signature) = signature else {
                 // An unavailable or changed image cannot validate retained clones.
@@ -1160,8 +1160,7 @@ impl WarmStarts {
     ) -> Result<HashMap<Uuid, IdleCloneDisposition>, VmmError> {
         let signature = requested
             .map(|(_, config)| Signature::new(config))
-            .transpose()
-            .map_err(driver_error)?;
+            .transpose()?;
         let mut clones = HashMap::new();
         for (profile, slot) in self.pool_slots()? {
             let Some(cache) = slot.available_cache() else {
@@ -1417,7 +1416,7 @@ impl WarmStarts {
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
         require_clone_support(config)?;
-        let signature = Signature::new(config).map_err(driver_error)?;
+        let signature = Signature::new(config)?;
         if let Some(base) = cache.matching_base(&signature) {
             return Ok(Arc::clone(base));
         }

@@ -4,8 +4,9 @@
 
 ### Fixed
 
-- A server with a missing sandbox image reports the problem and zero free slots
-  to Pilot. It reports available capacity again when the image is restored.
+- A server with a missing or unusable sandbox launch file reports the problem
+  and zero free slots to Pilot. It reports available capacity again when the
+  files are restored and the image passes verification.
 
 ## v0.1.0-alpha.30
 

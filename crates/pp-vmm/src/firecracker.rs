@@ -102,13 +102,13 @@ pub use sleep::SLEEP_CPU_PERCENT;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Read},
     num::NonZeroUsize,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
+            fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
             process::CommandExt,
         },
     },
@@ -3796,20 +3796,48 @@ fn retry<T>(
 }
 
 fn prepare_guest_image(assets: &Path, guest: &Guest) -> Result<PreparedImage, VmmError> {
-    let image = resolve_asset(assets, &guest.image_ref, "ext4").map_err(|error| {
+    if [&guest.image_ref, &guest.kernel_ref].iter().any(|name| {
+        name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    }) {
+        return Err(VmmError::Driver(
+            "Firecracker image and kernel references must be local asset names".into(),
+        ));
+    }
+    let (image, rootfs) = resolve_asset(assets, &guest.image_ref, "ext4").map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             VmmError::ImageNotInstalled(guest.image_ref.clone())
         } else {
-            driver_error(error)
+            launch_asset_error(error)
         }
     })?;
-    let kernel = resolve_asset(assets, &guest.kernel_ref, "vmlinux").map_err(driver_error)?;
-    let agent_protocol = match fs::read_to_string(image.with_extension("pp-guest")) {
-        Ok(version) => version.trim().parse::<u32>().map_err(|_| {
-            VmmError::Driver("invalid guest protocol version in image metadata".into())
-        })?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(driver_error(error)),
+    let (kernel, _) =
+        resolve_asset(assets, &guest.kernel_ref, "vmlinux").map_err(launch_asset_error)?;
+    let sidecar = image.with_extension("pp-guest");
+    let agent_protocol = match open_launch_file(&sidecar) {
+        Ok(file) => {
+            let mut version = String::new();
+            file.take(65)
+                .read_to_string(&mut version)
+                .map_err(launch_asset_error)?;
+            if version.len() > 64 {
+                return Err(launch_asset_error("guest protocol version is too long"));
+            }
+            version.trim().parse().map_err(launch_asset_error)?
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(&sidecar)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            if is_bundled_rootfs(&rootfs).map_err(launch_asset_error)? {
+                return Err(launch_asset_error(error));
+            }
+            0
+        }
+        Err(error) => return Err(launch_asset_error(error)),
     };
     Ok(PreparedImage {
         image_ref: image.to_string_lossy().into_owned(),
@@ -3820,25 +3848,41 @@ fn prepare_guest_image(assets: &Path, guest: &Guest) -> Result<PreparedImage, Vm
     })
 }
 
-fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<PathBuf> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    {
-        return Err(io::Error::other(
-            "Firecracker image and kernel references must be local asset names",
-        ));
+fn is_bundled_rootfs(file: &File) -> io::Result<bool> {
+    // The bundled ext4 image has the fixed UUID set by images/build-rootfs.sh.
+    // Custom images that have never used the guest protocol can omit the sidecar.
+    const BUNDLED_UUID: [u8; 16] = [
+        0x00, 0xd9, 0x9c, 0x6c, 0x80, 0xfe, 0x49, 0x4a, 0xaf, 0x21, 0x37, 0xb3, 0x9d, 0xbb, 0x68,
+        0x70,
+    ];
+    let mut superblock = [0; 0x78];
+    match file.read_exact_at(&mut superblock, 1024) {
+        Ok(()) => Ok(superblock[0x38..0x3a] == [0x53, 0xef] && superblock[0x68..] == BUNDLED_UUID),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
     }
+}
+
+fn resolve_asset(directory: &Path, name: &str, extension: &str) -> io::Result<(PathBuf, File)> {
     let path = directory.join(format!("{name}.{extension}"));
-    match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => Ok(path),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("missing Firecracker asset {}", path.display()),
-        )),
+    let file = open_launch_file(&path)?;
+    Ok((path, file))
+}
+
+fn open_launch_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("launch asset must be a regular file"));
     }
+    Ok(file)
+}
+
+fn launch_asset_error(error: impl std::fmt::Display) -> VmmError {
+    tracing::debug!(%error, "could not read a sandbox launch file");
+    VmmError::ImageUnusable
 }
 
 fn stage_kernel(
@@ -4934,7 +4978,7 @@ mod tests {
         fs::write(&rootfs, []).unwrap();
         assert!(matches!(
             prepare_guest_image(assets, &guest),
-            Err(VmmError::Driver(message)) if message.contains("linux-x86_64.vmlinux")
+            Err(VmmError::ImageUnusable)
         ));
 
         guest.image_ref = "../browser-rootfs".into();
@@ -4954,7 +4998,7 @@ mod tests {
         );
         assert!(matches!(
             prepare_guest_image(assets, &guest),
-            Err(VmmError::Driver(_))
+            Err(VmmError::ImageUnusable)
         ));
 
         fs::remove_file(rootfs).unwrap();
@@ -4965,6 +5009,62 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "guest image 'browser-rootfs' is not installed",
+        );
+        guest.kernel_ref = "../vmlinux".into();
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::Driver(_))
+        ));
+    }
+
+    #[test]
+    fn bundled_image_requires_a_readable_protocol_sidecar() {
+        let assets = tempfile::tempdir().unwrap();
+        let assets = assets.path();
+        let guest = Guest {
+            image_ref: "agent-rootfs".into(),
+            kernel_ref: "linux-x86_64".into(),
+            kernel_args: Vec::new(),
+        };
+        let image = assets.join("agent-rootfs.ext4");
+        let sidecar = assets.join("agent-rootfs.pp-guest");
+        fs::write(assets.join("linux-x86_64.vmlinux"), []).unwrap();
+        fs::write(&image, []).unwrap();
+        assert_eq!(
+            prepare_guest_image(assets, &guest).unwrap().agent_protocol,
+            0
+        );
+
+        // The ext4 UUID set by images/build-rootfs.sh.
+        let file = File::create(&image).unwrap();
+        file.write_all_at(&[0x53, 0xef], 1024 + 0x38).unwrap();
+        let uuid = include_str!("../../../images/build-rootfs.sh")
+            .lines()
+            .find_map(|line| line.strip_prefix("uuid="))
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+        file.write_all_at(uuid.as_bytes(), 1024 + 0x68).unwrap();
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::ImageUnusable)
+        ));
+        fs::write(&sidecar, b"broken").unwrap();
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::ImageUnusable)
+        ));
+        fs::remove_file(&sidecar).unwrap();
+        std::os::unix::fs::symlink("absent", &sidecar).unwrap();
+        assert!(matches!(
+            prepare_guest_image(assets, &guest),
+            Err(VmmError::ImageUnusable)
+        ));
+        fs::remove_file(&sidecar).unwrap();
+        fs::write(&sidecar, b"7\n").unwrap();
+        assert_eq!(
+            prepare_guest_image(assets, &guest).unwrap().agent_protocol,
+            7
         );
     }
 

@@ -50,14 +50,14 @@ new sandboxes.
 |---|---|
 | `checking` | New sandboxes have to wait. Slot headroom is zero. |
 | `ready` | The image is good. |
-| `failed` | The image is missing, damaged or unreadable, so no new sandbox can start. A missing image is looked up on each poll. A failed read or verification is retried on the next poll after five minutes. |
+| `failed` | A required launch file is missing, damaged or unreadable, so no new sandbox can start. Files are looked up on each poll. A replacement managed image is checked again. Verification of the same failed file is retried after five minutes. |
 | `timed_out` | The check has run for five minutes, so the disk may hang. No new sandbox can start until it ends. |
 
 Sandboxes that are already on the server are not affected. The field is missing
 when the node does not know the state. It describes the image of the same profile
 as the slots.
 
-For a missing image, the opted-in response is HTTP 200 with `image: "failed"`,
+For a missing or unusable launch file, the opted-in response is HTTP 200 with `image: "failed"`,
 measured CPU, memory and disk totals, and zero slots and headroom. Restoring
 the image lets a later poll report readiness and available capacity without a
 restart. Where `power=1` is supported and requested, the response still reports
