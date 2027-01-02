@@ -29,6 +29,9 @@ fn pass(fixture: &IdleTestRuntime, time: Duration) {
     copies.settle_at = copies.settle_at.map(|at| at - time);
     for sleeper in copies.sleepers.values_mut() {
         sleeper.next -= time;
+        if let Some(trouble) = &mut sleeper.trouble {
+            trouble.since -= time;
+        }
     }
 }
 
@@ -234,7 +237,11 @@ async fn a_sandbox_in_the_storage_is_counted_again_before_it_wakes() {
     let (fixture, id) = sleeper().await;
     let whole = disk_mib(&fixture);
     assert!(whole > 0);
-    for copied in [SleepCopied::Started, SleepCopied::Done, SleepCopied::NotNow] {
+    for copied in [
+        SleepCopied::Started,
+        SleepCopied::Done,
+        SleepCopied::NotNow("no".into()),
+    ] {
         answer(&fixture, [copied]);
         tick(&fixture).await;
         assert_eq!(disk_mib(&fixture), whole);
@@ -382,8 +389,7 @@ fn the_longest_asleep_goes_first_and_failures_wait_longer_each_time() {
     let now = Instant::now();
     let sleeper = |parked_at_ms, next| Sleeper {
         parked_at_ms,
-        next,
-        tries: 0,
+        ..Sleeper::new(next)
     };
     let id = Uuid::from_u128;
     let sleepers = HashMap::from([
@@ -397,13 +403,105 @@ fn the_longest_asleep_goes_first_and_failures_wait_longer_each_time() {
     let mut failing = sleeper(Some(1), now);
     let mut last = Duration::ZERO;
     for _ in 0..20 {
-        failing.answered(SleepCopied::Started, now);
+        failing.answered(id(1), SleepCopied::Started, now);
         let pause = failing.next - now;
         assert!(pause >= last && pause <= LAST_RETRY);
         last = pause;
     }
     assert_eq!(last, LAST_RETRY);
-    failing.answered(SleepCopied::Done, now);
+    failing.answered(id(1), SleepCopied::Done, now);
     assert_eq!(failing.next - now, CHECK_AGAIN);
     assert_eq!(failing.tries, 0);
+}
+
+/// The warnings of this thread, with the sandbox and the reason.
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={value:?} ");
+            }
+        }
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+fn warned(look: impl FnOnce()) -> Vec<String> {
+    use tracing_subscriber::layer::SubscriberExt;
+    let warnings = Warnings::default();
+    let subscriber = tracing_subscriber::registry().with(warnings.clone());
+    tracing::subscriber::with_default(subscriber, look);
+    std::mem::take(&mut *warnings.0.lock().unwrap())
+}
+
+#[test]
+fn the_log_says_once_why_a_sleeping_sandbox_is_not_copied() {
+    let id = Uuid::from_u128(7);
+    let not_now = || SleepCopied::NotNow("the disk is on fire".into());
+    for (answer, reason) in [
+        (not_now as fn() -> SleepCopied, "the disk is on fire"),
+        (|| SleepCopied::Started, "never finished"),
+    ] {
+        let start = Instant::now();
+        let mut sleeper = Sleeper::new(start);
+        sleeper.sleeps_since(1);
+        // The first copy that is begun is no trouble yet.
+        sleeper.answered(id, answer(), start);
+        sleeper.answered(id, answer(), start);
+        let early = warned(|| sleeper.answered(id, answer(), start + WARN_AFTER - MINUTE));
+        assert!(early.is_empty(), "{early:?}");
+        let late = warned(|| {
+            for minutes in 0..3 {
+                sleeper.answered(id, answer(), start + WARN_AFTER + minutes * MINUTE);
+            }
+        });
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(late[0].contains(&id.to_string()) && late[0].contains(reason));
+
+        // Another sleep has its own 15 minutes, and a copy ends the trouble.
+        let later = start + 2 * WARN_AFTER;
+        sleeper.sleeps_since(2);
+        assert!(sleeper.trouble.is_none() && !sleeper.started);
+        sleeper.answered(id, answer(), later);
+        sleeper.answered(id, answer(), later);
+        sleeper.answered(id, SleepCopied::Done, later);
+        assert!(sleeper.trouble.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_health_counts_sandboxes_that_are_not_copied() {
+    let (fixture, id) = sleeper().await;
+    let count = || {
+        let health = fixture.state.runtime.recovery_health();
+        health.backup.unwrap().sleepers_not_copied
+    };
+    let maintain = || {
+        let runtime = Arc::clone(&fixture.state.runtime);
+        tokio::task::spawn_blocking(move || runtime.maintain(false))
+    };
+    maintain().await.unwrap().unwrap();
+    for minutes in [0, 14] {
+        pass(&fixture, minutes * MINUTE);
+        answer(&fixture, [SleepCopied::NotNow("no".into())]);
+        tick(&fixture).await;
+        assert_eq!(asked(&fixture).len(), 1);
+        assert_eq!(count(), 0);
+    }
+    pass(&fixture, 2 * MINUTE);
+    answer(&fixture, [SleepCopied::NotNow("no".into())]);
+    tick(&fixture).await;
+    assert_eq!(asked(&fixture), [(id, 1)]);
+    assert_eq!(count(), 1);
+    wake(&fixture, id).await.unwrap();
+    tick(&fixture).await;
+    assert_eq!(count(), 0);
 }

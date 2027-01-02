@@ -206,7 +206,11 @@ struct TestVmm {
     guest_disconnect: Option<Arc<GuestDisconnect>>,
     missing_browser_image: Option<Arc<AtomicBool>>,
     capacity_resource: Option<&'static str>,
+    room_busy: Arc<AtomicBool>,
     type_capacity: Option<hosted::Resources>,
+    capacity_unavailable: Arc<AtomicBool>,
+    launch_asset_unusable: Arc<AtomicBool>,
+    remove_image_during_measurement: Arc<Mutex<Option<bool>>>,
     fail_delete: Option<Uuid>,
     unused_pool_vm: Option<Uuid>,
     delete_gate: Option<Arc<DeleteGate>>,
@@ -240,7 +244,11 @@ impl TestVmm {
             guest_disconnect: None,
             missing_browser_image: None,
             capacity_resource: None,
+            room_busy: Arc::default(),
             type_capacity: None,
+            capacity_unavailable: Arc::default(),
+            launch_asset_unusable: Arc::default(),
+            remove_image_during_measurement: Arc::default(),
             image_unchecked: Arc::default(),
             image_damaged: Arc::default(),
             placement_steps: None,
@@ -273,6 +281,9 @@ impl Vmm for TestVmm {
     }
 
     fn prepare_image(&self, guest: &pp_profile::Guest) -> Result<PreparedImage, VmmError> {
+        if self.launch_asset_unusable.load(Ordering::Acquire) {
+            return Err(VmmError::ImageUnusable);
+        }
         if guest.image_ref == "browser-rootfs"
             && self
                 .missing_browser_image
@@ -359,16 +370,36 @@ impl Vmm for TestVmm {
         _: &MachineConfig,
         _: Option<&str>,
     ) -> Result<Option<hosted::AdmissionCapacity>, VmmError> {
+        if let Some(measurement_detects_loss) =
+            self.remove_image_during_measurement.lock().unwrap().take()
+        {
+            self.missing_browser_image
+                .as_ref()
+                .unwrap()
+                .store(true, Ordering::Release);
+            if measurement_detects_loss {
+                return Err(VmmError::ImageUnusable);
+            }
+        }
         Ok(self
-            .type_capacity
-            .as_ref()
+            .capacity_without_image()?
             .map(|capacity| hosted::AdmissionCapacity {
-                capacity: capacity.clone(),
                 headroom: capacity.clone(),
+                capacity,
             }))
     }
 
+    fn capacity_without_image(&self) -> Result<Option<hosted::Resources>, VmmError> {
+        if self.capacity_unavailable.load(Ordering::Acquire) {
+            return Err(driver_error("capacity measurement failed"));
+        }
+        Ok(self.type_capacity.clone())
+    }
+
     fn create(&self, id: Uuid, config: &MachineConfig) -> Result<(), VmmError> {
+        if self.room_busy.load(Ordering::Acquire) {
+            return Err(VmmError::RoomBusy);
+        }
         if let Some(resource) = self.capacity_resource {
             return Err(VmmError::HostCapacity {
                 resource,
@@ -1630,6 +1661,149 @@ async fn missing_profile_image_hosted_keeps_refusal_without_reservation() {
     check_missing_profile_image(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_capacity_reports_a_missing_image_and_recovers_when_it_returns() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    const MANAGEMENT: &str = "hosted-management-fixture-token";
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    let missing = Arc::new(AtomicBool::new(true));
+    fixture.missing_browser_image = Some(missing.clone());
+    fixture.allow_hosted_leases = true;
+    fixture.idle_sleep = Some(Arc::new(IdleSleepFixture::default()));
+    let totals = hosted::Resources {
+        slots: 4,
+        cpu_millis: 8000,
+        memory_bytes: 16_000_000_000,
+        disk_bytes: 120_000_000_000,
+    };
+    fixture.type_capacity = Some(totals);
+    let checking = fixture.image_unchecked.clone();
+    let damaged = fixture.image_damaged.clone();
+    let unavailable = fixture.capacity_unavailable.clone();
+    let launch_asset_unusable = fixture.launch_asset_unusable.clone();
+    let remove_during_measurement = fixture.remove_image_during_measurement.clone();
+    let (address, node) = serve_fixture(fixture).await;
+    let routers = spawn_blocking(move || {
+        let mut profiles = pp_profile::built_in_profiles().unwrap();
+        profiles
+            .iter_mut()
+            .find(|profile| profile.id == "browser")
+            .unwrap()
+            .start = StartMode::Cold;
+        crate::hosted_lifecycle(
+            Store::in_memory("image-capacity").unwrap(),
+            RuntimeToken::new(TOKEN).unwrap(),
+            &profiles,
+            Some(client(address)),
+            NonZeroU32::new(4).unwrap(),
+            idle_enrollment("browser"),
+            crate::HostedManagementCredentials {
+                lifecycle: RuntimeToken::new(MANAGEMENT).unwrap(),
+                customer_delete: RuntimeToken::new("customer-delete-fixture-token").unwrap(),
+            },
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let get = |query: &str| {
+        routers.management.clone().oneshot(
+            Request::get(format!("/hosted/v1/capacity{query}"))
+                .header("authorization", format!("Bearer {MANAGEMENT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let read = |query| {
+        let response = get(query);
+        async move {
+            let response = response.await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        }
+    };
+    let examples: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/runtime-api/hosted-v1/conformance.json"
+    ))
+    .unwrap();
+    let absent_with_power = examples["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sample| sample["schema"] == "HostedCapacity" && sample["value"]["image"] == "failed")
+        .unwrap()["value"]
+        .clone();
+    let mut absent = absent_with_power.clone();
+    let power = absent.as_object_mut().unwrap().remove("power").unwrap();
+    assert_eq!(read("?image=1").await, (StatusCode::OK, absent.clone()));
+    assert_eq!(read("").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    unavailable.store(true, Ordering::Release);
+    assert_eq!(read("?image=1").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    unavailable.store(false, Ordering::Release);
+
+    missing.store(false, Ordering::Release);
+    launch_asset_unusable.store(true, Ordering::Release);
+    assert_eq!(read("?image=1").await, (StatusCode::OK, absent.clone()));
+    launch_asset_unusable.store(false, Ordering::Release);
+    for measurement_detects_loss in [false, true] {
+        *remove_during_measurement.lock().unwrap() = Some(measurement_detects_loss);
+        assert_eq!(read("?image=1").await, (StatusCode::OK, absent.clone()));
+        missing.store(false, Ordering::Release);
+    }
+    checking.store(true, Ordering::Release);
+    let (status, body) = read("?image=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["image"], "checking");
+    assert_eq!(body["headroom"]["slots"], 0);
+    checking.store(false, Ordering::Release);
+    let (status, body) = read("?image=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["image"], "ready");
+    assert!(body["headroom"]["slots"].as_u64().unwrap() > 0);
+
+    damaged.store(true, Ordering::Release);
+    let (status, body) = read("?image=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["image"], "failed");
+    assert_eq!(body["headroom"]["slots"], 0);
+    unavailable.store(true, Ordering::Release);
+    assert_eq!(read("?image=1").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    unavailable.store(false, Ordering::Release);
+    damaged.store(false, Ordering::Release);
+
+    let create = routers
+        .standalone
+        .clone()
+        .oneshot(
+            Request::post("/v0/sandboxes")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"profile_id":"browser"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let (status, before) = read("?power=1&image=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["power"], power);
+    assert!(before["headroom"]["slots"].as_u64().unwrap() > 0);
+
+    missing.store(true, Ordering::Release);
+    assert_eq!(
+        read("?power=1&image=1").await,
+        (StatusCode::OK, absent_with_power)
+    );
+    missing.store(false, Ordering::Release);
+    assert_eq!(read("?power=1&image=1").await, (StatusCode::OK, before));
+    node.abort();
+}
+
 async fn check_missing_profile_image(hosted: bool) {
     use axum::{
         body::{Body, to_bytes},
@@ -1861,6 +2035,112 @@ async fn host_capacity_resource_reaches_the_create_response() {
             "details": {"scope": "host", "limit": 118, "current": 118, "resource": "file descriptors"}
         }})
     );
+    node.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_that_got_its_room_too_late_can_be_sent_again() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut fixture = TestVmm::new(artifacts.path().to_owned());
+    fixture.allow_hosted_leases = true;
+    let busy = Arc::clone(&fixture.room_busy);
+    busy.store(true, Ordering::Release);
+    let (address, node) = serve_fixture(fixture).await;
+    let mut profile = pp_profile::built_in_profiles().unwrap().remove(0);
+    profile.start = StartMode::Cold;
+    let state = spawn_blocking({
+        let profile = profile.clone();
+        move || {
+            crate::runtime_state(
+                Store::in_memory("room-busy").unwrap(),
+                &[profile],
+                Some(client(address)),
+                // One place, so a refused create that kept it would block the next one.
+                NonZeroU32::MIN,
+            )
+            .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let app = crate::v0_router(state.clone(), RuntimeToken::new(TOKEN).unwrap());
+    let create = || {
+        let request = Request::post("/v0/sandboxes")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "room")
+            .body(Body::from(format!(r#"{{"profile_id":"{}"}}"#, profile.id)))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+    for _ in 0..2 {
+        let response = create().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "2");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"error": {
+                "code": "lifecycle_busy",
+                "message": "the server is still making room for the sandbox; try again shortly",
+            }})
+        );
+    }
+
+    let hosted = {
+        let state = state.clone();
+        let busy = Arc::clone(&busy);
+        let profile = profile.clone();
+        move || {
+            let runtime = &state.runtime;
+            let enrollment = idle_enrollment(&profile.id);
+            runtime.pin_hosted(&enrollment).unwrap();
+            let attempt = hosted::Attempt {
+                account_id: "acct".into(),
+                host_id: "host".into(),
+                operation_id: "op".into(),
+                attempt_key: "key".into(),
+            };
+            let create = || {
+                let request = hosted::Create {
+                    attempt: attempt.clone(),
+                    budget: idle_request_budget(),
+                    profile_id: profile.id.clone(),
+                    profile_revision: "1".into(),
+                    metadata: BTreeMap::new(),
+                    timeout_seconds: None,
+                    binding: None,
+                };
+                let deadline = Instant::now() + Duration::from_secs(10);
+                runtime.hosted_create(&enrollment, request, None, deadline)
+            };
+            for _ in 0..2 {
+                let error = crate::HttpError::from(create().unwrap_err()).api_error();
+                assert_eq!(error.code, pp_api::ErrorCode::LifecycleBusy);
+                // Neither a failed attempt nor a used place stays behind.
+                let store = runtime.read_store().unwrap();
+                assert!(matches!(
+                    store.hosted_attempt(&attempt).unwrap(),
+                    hosted::CreateOutcome::Unknown { .. }
+                ));
+                assert!(store.sandboxes().unwrap().is_empty());
+                assert!(store.pending_sandboxes().unwrap().is_empty());
+            }
+            busy.store(false, Ordering::Release);
+            let hosted::CreateOutcome::Ready { sandbox, .. } = create().unwrap() else {
+                panic!("the same attempt did not work once there was room");
+            };
+            runtime.delete(sandbox.target.sandbox_id).unwrap();
+        }
+    };
+    spawn_blocking(hosted).await.unwrap();
+    assert_eq!(create().await.unwrap().status(), StatusCode::CREATED);
     node.abort();
 }
 
@@ -5503,8 +5783,10 @@ async fn a_create_before_the_image_is_checked_can_be_sent_again() {
             runtime.hosted_create(&enrollment, request, None, deadline)
         };
         let slots = || {
-            let report = runtime.hosted_capacity(&enrollment, &profile.id).unwrap();
-            report.unwrap().headroom.slots
+            let report = runtime
+                .hosted_capacity(&enrollment, &profile.id, false)
+                .unwrap();
+            report.unwrap().capacity.headroom.slots
         };
         let image = || runtime.hosted_image_check(&profile.id).unwrap().unwrap();
         assert_eq!((slots(), image()), (0, hosted::ImageCheck::Checking));

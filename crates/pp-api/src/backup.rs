@@ -93,6 +93,10 @@ pub struct BackupHealth {
     /// Deleted sandboxes whose last backup could not be made, in the last seven days.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub final_backups_lost: u32,
+    /// Sleeping sandboxes that could not be copied to the backup storage for 15 minutes.
+    /// The server tries again, and its log has the reason.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sleepers_not_copied: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, ToSchema)]

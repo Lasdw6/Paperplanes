@@ -395,6 +395,7 @@ fi
 work="$(mktemp -d)"
 staged_rootfs=
 trap finish_install EXIT
+trap 'echo "The installer stopped at line $LINENO." >&2 || :' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -644,7 +645,7 @@ fi
 
 if [[ -n "$token_config" ]]; then
     jq -e 'type == "array" and length > 0 and all(.[]; (keys == ["scope","sha256"]) and (.scope | IN("read","operate","admin")) and (.sha256 | test("^[[:xdigit:]]{64}$"))) and ([.[].sha256 | ascii_downcase] | length == (unique | length))' \
-        "$token_config" >/dev/null
+        "$token_config" >/dev/null || { echo "The token file is not a valid list of scopes and hashes." >&2; exit 2; }
     durable_install 0640 "$token_config" "$config/runtime-tokens.json" -g paperplanes
 fi
 if [[ ! -f "$config/node.token" ]]; then

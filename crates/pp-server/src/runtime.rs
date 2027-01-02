@@ -472,6 +472,9 @@ impl Runtime {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         health.idle_sleep = self.idle_sleep.health();
+        if let Some(backup) = &mut health.backup {
+            backup.sleepers_not_copied = self.sleepers_not_copied();
+        }
         health.degraded = health.reconciliation.degraded
             || health.unexpected_paused_sandboxes > 0
             || health.missing_sandbox_records > 0

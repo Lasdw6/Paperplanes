@@ -42,19 +42,26 @@ charge live warm clones until eviction. Hosted disk quota still applies to
 the new reservation. During a hosted drain or teardown fence, slot headroom
 is zero while the capacity totals remain measured.
 
-With `?image=1` the response also has `image`, the state of the sandbox image.
-After a start, a server reads that image once before it takes new sandboxes.
+With `?image=1` the `HostedCapacity` response also has `image`, the state of the
+sandbox image. After a start, a server reads that image once before it takes
+new sandboxes.
 
 | `image` | Meaning |
 |---|---|
 | `checking` | New sandboxes have to wait. Slot headroom is zero. |
 | `ready` | The image is good. |
-| `failed` | The image is missing, damaged or unreadable, so no new sandbox can start. The check is repeated after five minutes, when somebody asks again. |
+| `failed` | A required launch file is missing, damaged or unreadable, so no new sandbox can start. Files are looked up on each poll. A replacement managed image is checked again. Verification of the same failed file is retried after five minutes. |
 | `timed_out` | The check has run for five minutes, so the disk may hang. No new sandbox can start until it ends. |
 
 Sandboxes that are already on the server are not affected. The field is missing
 when the node does not know the state. It describes the image of the same profile
 as the slots.
+
+For a missing or unusable launch file, the opted-in response is HTTP 200 with `image: "failed"`,
+measured CPU, memory and disk totals, and zero slots and headroom. Restoring
+the image lets a later poll report readiness and available capacity without a
+restart. Where `power=1` is supported and requested, the response still reports
+the power counts of existing sandboxes.
 
 Measurements reflect a point in time. Admission can change while a request
 is in flight, and idle pool eviction can free additional capacity. The

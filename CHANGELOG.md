@@ -10,10 +10,50 @@
   that woke just before the order lost everything since its last backup. A sleeping,
   stopped or absent sandbox is given up as before.
 
+## v0.1.0-alpha.31
+
+Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping
+sandbox to S3 if it had started from the warm template, and that is how most sandboxes
+start. The database schema stays at version 15. See the
+[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+
+### Fixed
+
+- With `PP_BACKUP_SLEEP_COPIES`, sleeping sandboxes that started from the warm template
+  were never copied to the backup storage, and that is how most sandboxes start. With
+  `PP_BACKUP_SLEEP_RELEASE` they also kept their disk and memory on the server. They are
+  copied now, also the ones that are asleep already.
+
+- When a sleeping sandbox cannot be copied for 15 minutes, the log now has one warning with
+  the reason. Backup health counts these sandboxes in `sleepers_not_copied`.
+
+- A server without room for more warm VMs wrote a log line four times a second. Now it
+  says so once.
+
+- After a save ran out of time, large sandboxes waited 15 minutes for their next
+  try, even when the disk was fast again. With `PP_NODE_SLEEP_COPY_MEMORY`, other
+  large saves were then copies, and those did not count as proof. Now they do.
+
+- A new sandbox no longer waits for a template that the server prepares in the
+  background, for example right after a reboot. If that template has the last free room,
+  the server stops preparing it, starts the sandbox and prepares the template later.
+  Before, the create could use up its whole time and then fail as if the server were full.
+  If room comes too late anyway, the answer is 503 `lifecycle_busy` with `Retry-After`,
+  and the same request can be sent again.
+
+- When the setup of an AWS server fails, its log now says why. The last line names the
+  step and the script line, and above it are the free disk space and memory and the state
+  of the services. Checks that stopped the setup without a word now have a message. The
+  report never has text from the service logs, as that could hold a secret.
+
+- A server with a missing or unusable sandbox launch file reports the problem
+  and zero free slots to Pilot. It reports available capacity again when the
+  files are restored and the image passes verification.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database
-schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.30.md).
+schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.31.md).
 
 ### Fixed
 
@@ -27,7 +67,7 @@ schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alp
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
 or snapshots from 1.14.1. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.30.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
 
 ### Sleep and wake
 

@@ -1,7 +1,7 @@
 use super::{
     FIRECRACKER_VERSION, Firecracker, GuestTiming, MAX_SLOTS, MEMORY, Machine, SnapshotFiles,
-    VM_STATE, driver_error, lock_error, lock_for_create, read_json, retry, unix_time_ns,
-    write_json,
+    VM_STATE, driver_error, launch_asset_error, lock_error, lock_for_create, read_json, retry,
+    unix_time_ns, write_json,
 };
 use crate::{
     CreateCheck, CreatePhase, MachineConfig, PreparedImage, Snapshot, Vmm, VmmError,
@@ -50,6 +50,7 @@ struct ProfileSlot {
     #[cfg(test)]
     before_refill_publish: TestHook,
 }
+const REFILL: &str = "warm refill";
 const REFILL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 const BACKGROUND_WAIT: Duration = Duration::from_secs(20);
@@ -62,6 +63,8 @@ const IDLE_CLONE_COMPATIBILITY_VERSION: u32 = 2;
 struct WarmRetry {
     next: Instant,
     failures: u32,
+    /// Said once, until there is room again.
+    no_room: bool,
 }
 
 impl WarmRetry {
@@ -69,7 +72,13 @@ impl WarmRetry {
         Self {
             next: now,
             failures: 0,
+            no_room: false,
         }
+    }
+
+    /// Whether that is news.
+    fn found_no_room(&mut self) -> bool {
+        !std::mem::replace(&mut self.no_room, true)
     }
 
     fn failed(&mut self, now: Instant, random: u64) {
@@ -234,7 +243,7 @@ impl CapacityRequest<'_> {
                     && vmm.check_warm_headroom(config).is_ok()
                     && vmm.check_warm_admission().is_ok()
                 {
-                    let signature = Signature::new(config).map_err(driver_error)?;
+                    let signature = Signature::new(config)?;
                     for (_, vm) in spare
                         .iter()
                         .filter(|(_, vm)| vm.warm_profile.as_deref() == Some(profile))
@@ -599,9 +608,9 @@ impl IdleClone {
 }
 
 impl Signature {
-    fn new(config: &MachineConfig) -> io::Result<Self> {
-        fn stamp(path: &str, shared: bool) -> io::Result<(u64, u64, i64, i64)> {
-            let file = fs::metadata(path)?;
+    fn new(config: &MachineConfig) -> Result<Self, VmmError> {
+        fn stamp(path: &str, shared: bool) -> Result<(u64, u64, i64, i64), VmmError> {
+            let file = fs::metadata(path).map_err(launch_asset_error)?;
             // Linking the immutable base into a jail updates ctime without changing its contents.
             let changed = if shared {
                 (file.mtime(), file.mtime_nsec())
@@ -611,7 +620,7 @@ impl Signature {
             Ok((file.dev(), file.ino(), changed.0, changed.1))
         }
         Ok(Self {
-            config: serde_json::to_vec(config)?,
+            config: serde_json::to_vec(config).map_err(|error| driver_error(error.into()))?,
             assets: [
                 stamp(
                     &config.image.image_ref,
@@ -671,7 +680,7 @@ impl WarmStarts {
     pub(super) fn check_refill_admission(&self) -> Result<(), VmmError> {
         if self.demand.load(Ordering::Acquire) != 0 {
             return Err(VmmError::HostCapacity {
-                resource: "warm refill",
+                resource: REFILL,
                 limit: 0,
                 current: 0,
             });
@@ -707,14 +716,29 @@ impl WarmStarts {
             demand: &self.demand,
             pending: Cell::new(false),
         };
+        // For a customer, room that comes too late must never look like a full server.
+        let customer = matches!(
+            request,
+            CapacityRequest::Create {
+                template: false,
+                ..
+            }
+        );
+        let late = |original: Option<VmmError>, error| {
+            if customer {
+                VmmError::RoomBusy
+            } else {
+                original.unwrap_or(error)
+            }
+        };
         let mut wait_limit = None;
         let mut original = None;
         loop {
             if let Err(error) = check.check() {
-                return Err(if check.is_cancelled() {
+                return Err(if check.is_cancelled() || original.is_none() {
                     error
                 } else {
-                    original.unwrap_or(error)
+                    late(original, error)
                 });
             }
             let releases = self.releases.load(Ordering::Acquire);
@@ -751,7 +775,7 @@ impl WarmStarts {
                     if check.is_cancelled() {
                         check.check()?;
                     }
-                    return Err(original.unwrap_or(error));
+                    return Err(late(original, error));
                 }
                 result => result?,
             };
@@ -760,9 +784,13 @@ impl WarmStarts {
                 Recovery::Full => return Err(error),
                 Recovery::Wait(id) => {
                     let timeout = match request {
-                        CapacityRequest::Wake(_) | CapacityRequest::Return { .. } => {
-                            // Wakes have few slots, so none waits for a
-                            // template. The build starts again later.
+                        CapacityRequest::Wake(_)
+                        | CapacityRequest::Return { .. }
+                        | CapacityRequest::Create {
+                            template: false, ..
+                        } => {
+                            // Neither a wake nor a customer's new sandbox waits
+                            // for a template. The build starts again later.
                             let background = self.background.lock().map_err(lock_error)?;
                             let current = background.machine == Some(id);
                             if current {
@@ -772,7 +800,14 @@ impl WarmStarts {
                             if current {
                                 vmm.stop_template(id)?;
                             }
-                            WAKE_BACKGROUND_WAIT
+                            if customer {
+                                // A spare is left to finish, as it may serve this
+                                // request. Keep half of the time for the start.
+                                let left = check.limit(BACKGROUND_WAIT * 2).unwrap_or_default();
+                                left / 2
+                            } else {
+                                WAKE_BACKGROUND_WAIT
+                            }
                         }
                         _ => BACKGROUND_WAIT,
                     };
@@ -787,7 +822,7 @@ impl WarmStarts {
                             ..check
                         },
                     )? {
-                        return Err(original.unwrap_or(error));
+                        return Err(late(original, error));
                     }
                 }
             }
@@ -857,7 +892,7 @@ impl WarmStarts {
         let mut cache = slot.lock_cache(id, check)?;
         if preparing && cache.base.is_none() {
             let adopted = if let Some(recovered) = recovered
-                && recovered.signature == Signature::new(config).map_err(driver_error)?
+                && recovered.signature == Signature::new(config)?
             {
                 cache
                     .claim(id, &vmm.machines, check, &abandon, |machines| {
@@ -1038,11 +1073,11 @@ impl WarmStarts {
                                     if vmm.warm.template_cancelled.load(Ordering::Acquire)
                                         && !vmm.warm.stopping.load(Ordering::Acquire) =>
                                 {
-                                    tracing::info!(profile = %pool.id, %error, "a wake took the room of a warm template");
+                                    tracing::info!(profile = %pool.id, %error, "a wake or a new sandbox took the room of a warm template");
                                     *gave_way = true;
                                     continue;
                                 }
-                                // The guest that woke still uses that room. From the
+                                // That sandbox still uses the room. From the
                                 // next try on, pool health shows that it is missing.
                                 Err(VmmError::HostCapacity { .. }) if *gave_way => {
                                     *gave_way = false;
@@ -1070,6 +1105,11 @@ impl WarmStarts {
                             match &result {
                                 Err(_) => retry.failed(Instant::now(), Uuid::new_v4().as_u128() as u64),
                                 Ok(Refill::Added | Refill::Satisfied) => *retry = WarmRetry::new(Instant::now()),
+                                Ok(Refill::NoRoom(error)) => {
+                                    if retry.found_no_room() {
+                                        tracing::info!(profile = %pool.id, %error, "no room for more warm VMs");
+                                    }
+                                }
                                 Ok(Refill::Deferred) => {}
                             }
                             filled |= vmm.warm.record_refill(&pool.id, result);
@@ -1113,7 +1153,7 @@ impl WarmStarts {
             }
             let signature = vmm.prepare_image(&profile.guest).and_then(|image| {
                 let config = vmm.configure_warm_root(profile_machine_config(profile, image))?;
-                Signature::new(&config).map_err(driver_error)
+                Signature::new(&config)
             });
             let Ok(signature) = signature else {
                 // An unavailable or changed image cannot validate retained clones.
@@ -1160,8 +1200,7 @@ impl WarmStarts {
     ) -> Result<HashMap<Uuid, IdleCloneDisposition>, VmmError> {
         let signature = requested
             .map(|(_, config)| Signature::new(config))
-            .transpose()
-            .map_err(driver_error)?;
+            .transpose()?;
         let mut clones = HashMap::new();
         for (profile, slot) in self.pool_slots()? {
             let Some(cache) = slot.available_cache() else {
@@ -1228,7 +1267,7 @@ impl WarmStarts {
                 }
                 false
             }
-            Ok(Refill::Deferred) => false,
+            Ok(Refill::Deferred | Refill::NoRoom(_)) => false,
             Err(error) => {
                 self.record_health(profile, Err(RecoveryErrorClass::WarmRefill));
                 tracing::warn!(%profile, %error, "warm pool refill failed");
@@ -1417,7 +1456,7 @@ impl WarmStarts {
         check: CreateCheck<'_>,
     ) -> Result<Arc<Base>, VmmError> {
         require_clone_support(config)?;
-        let signature = Signature::new(config).map_err(driver_error)?;
+        let signature = Signature::new(config)?;
         if let Some(base) = cache.matching_base(&signature) {
             return Ok(Arc::clone(base));
         }
@@ -1583,6 +1622,7 @@ enum Refill {
     Added,
     Satisfied,
     Deferred,
+    NoRoom(VmmError),
 }
 
 fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result<Refill, VmmError> {
@@ -1653,7 +1693,11 @@ fn refill_one(vmm: &Firecracker, pool: &PoolProfile, background: bool) -> Result
     let mut cache = pool.slot.cache.lock().map_err(lock_error)?;
     let machine = match restored {
         Ok(machine) => machine,
-        Err(VmmError::HostCapacity { .. }) => return Ok(Refill::Deferred),
+        // Only for as long as a create or a wake takes the room.
+        Err(VmmError::HostCapacity {
+            resource: REFILL, ..
+        }) => return Ok(Refill::Deferred),
+        Err(error @ VmmError::HostCapacity { .. }) => return Ok(Refill::NoRoom(error)),
         Err(error) => return Err(error),
     };
     if !vmm.warm.stopping.load(Ordering::Acquire)
@@ -2091,6 +2135,16 @@ mod tests {
     }
 
     #[test]
+    fn a_full_server_is_news_only_once() {
+        let mut retry = WarmRetry::new(Instant::now());
+        assert!(retry.found_no_room());
+        assert!(!retry.found_no_room());
+        // There was room in between.
+        retry = WarmRetry::new(Instant::now());
+        assert!(retry.found_no_room());
+    }
+
+    #[test]
     fn a_guest_that_refuses_the_start_request_is_given_up_at_once() {
         let started = Instant::now();
         let (result, sent) =
@@ -2312,6 +2366,103 @@ mod tests {
 
     fn ignore_abandon(_: Uuid, _: &Arc<Machine>) -> Result<(), VmmError> {
         panic!("unexpected adoption cleanup")
+    }
+
+    // The admission, the projection and the wait are real. Only the VMs are missing.
+    #[test]
+    fn a_create_gets_the_room_of_a_template_or_hears_that_the_server_is_busy() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Holder {
+            Template,
+            StuckTemplate,
+            Customer,
+        }
+        for (holder, snapshot) in [
+            (Holder::Template, false),
+            (Holder::StuckTemplate, false),
+            (Holder::StuckTemplate, true),
+            (Holder::Customer, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let vmm = super::super::retained::hold_tests::fixture_driver(directory.path());
+            fs::create_dir(&vmm.jails).unwrap();
+            let id = Uuid::new_v4();
+            let mut machine = pooled_machine(id, directory.path());
+            let config = machine.record.config.clone();
+            let vm = Arc::get_mut(&mut machine).unwrap();
+            vm.warm_profile = None;
+            vm.idle_warm = AtomicBool::new(false);
+            vm.internal = AtomicBool::new(holder != Holder::Customer);
+            vmm.machines().unwrap().insert(id, machine);
+            let request = if snapshot {
+                CapacityRequest::Snapshot {
+                    disk: 1,
+                    internal: false,
+                }
+            } else {
+                CapacityRequest::Create {
+                    config: &config,
+                    profile: None,
+                    disk: 1,
+                    template: false,
+                }
+            };
+            let cancelled = AtomicBool::new(false);
+            let started = Instant::now();
+            let expires = create_clock_us() + 2_000_000;
+            let (began, begun) = std::sync::mpsc::channel();
+            let (result, ended) = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let work = (holder != Holder::Customer)
+                        .then(|| vmm.warm.background_work(id).unwrap().unwrap());
+                    began.send(()).unwrap();
+                    if holder == Holder::Template {
+                        while !vmm.warm.template_cancelled.load(Ordering::Acquire) {
+                            assert!(started.elapsed() < Duration::from_secs(10));
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        vmm.machines().unwrap().remove(&id);
+                    } else {
+                        thread::sleep(Duration::from_millis(2_500));
+                    }
+                    drop(work);
+                });
+                begun.recv().unwrap();
+                let result = vmm.warm.prioritize(
+                    &vmm,
+                    CreateCheck::new(&cancelled, expires),
+                    request,
+                    |_, _| {
+                        if vmm.machines()?.is_empty() {
+                            return Ok(());
+                        }
+                        Err(VmmError::HostCapacity {
+                            resource: "vCPU",
+                            limit: 1,
+                            current: 1,
+                        })
+                    },
+                );
+                (result, create_clock_us())
+            });
+            let told_to_stop = vmm.warm.template_cancelled.load(Ordering::Acquire);
+            match (holder, snapshot) {
+                (Holder::Template, _) => result.unwrap(),
+                (Holder::StuckTemplate, false) => {
+                    assert!(matches!(result, Err(VmmError::RoomBusy)), "{result:?}");
+                    // Early enough for the caller to hear it and ask again.
+                    assert!(ended < expires - 500_000);
+                    assert!(told_to_stop);
+                }
+                _ => {
+                    assert!(
+                        matches!(result, Err(VmmError::HostCapacity { .. })),
+                        "{holder:?}: {result:?}"
+                    );
+                    assert!(!told_to_stop);
+                }
+            }
+        }
     }
 
     #[test]
