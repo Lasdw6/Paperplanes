@@ -46,6 +46,8 @@ const SAVE_RATE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const MIN_SAVE_SAMPLE_MIB: u64 = 512;
 // The most of the disk's limit that a copy by the node uses.
 const COPY_SHARE: f64 = 0.75;
+// Saving the state and the last sync come on top of the pace of a copy.
+const COPY_PACE_TOLERANCE: f64 = 1.1;
 const SMALL_SAVE_FIXED_COST: Duration = Duration::from_secs(1);
 const SAVE_RATE_SAMPLES: usize = 8;
 const DISK_SPEED_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -134,11 +136,22 @@ impl SaveRates {
         self.end_slow_time(mib, speed, volume_limit);
     }
 
-    // A copy holds itself back, so count the share it left to others, as its plan
-    // does. With a lower limit of its own it cannot show a normal speed.
-    fn copied(&mut self, own_limit: u32, volume_limit: u32, mib: u64, elapsed: Duration) {
-        let speed = Self::speed(mib, elapsed, COPY_SHARE).min(own_limit.into());
-        if u64::from(own_limit) >= Self::normal(volume_limit) {
+    // A copy that kept close to its pace held itself back, so count the share it left
+    // to others, as its plan does. Otherwise the disk or others slowed it down, and
+    // only what it reached counts. With a lower limit of its own it cannot show a
+    // normal speed.
+    fn copied(
+        &mut self,
+        own: DiskLimit,
+        volume_limit: u32,
+        work: copy::CopyWork,
+        elapsed: Duration,
+    ) {
+        let kept_pace = elapsed <= own.copy_time(work, (0, 0)).mul_f64(COPY_PACE_TOLERANCE);
+        let share = if kept_pace { COPY_SHARE } else { 1.0 };
+        let mib = work.bytes / MIB;
+        let speed = Self::speed(mib, elapsed, share).min(own.mib_per_sec.into());
+        if u64::from(own.mib_per_sec) >= Self::normal(volume_limit) {
             self.end_slow_time(mib, speed, volume_limit);
         }
     }
@@ -3818,8 +3831,7 @@ impl Firecracker {
                                 writer.failed(save_mib, Some(reached as u64), Instant::now());
                             }
                         })?;
-                    let mib = written.bytes / MIB;
-                    writer.copied(copy_limit.mib_per_sec, write_limit, mib, started.elapsed());
+                    writer.copied(copy_limit, write_limit, written, started.elapsed());
                     #[cfg(test)]
                     checkpoint_test_fault("copied");
                 }
@@ -5880,16 +5892,18 @@ mod tests {
     fn a_large_copy_at_its_own_pace_ends_a_slow_time() {
         let now = Instant::now();
         // The least time that a copy may take.
-        let pace = |limit, mib| {
-            let bytes = mib * MIB;
-            DiskLimit::new(limit, None).copy_time(copy::CopyWork { bytes, runs: 1 }, (0, 0))
+        let work = |mib| copy::CopyWork {
+            bytes: mib * MIB,
+            runs: 1,
         };
+        let pace = |limit, mib| DiskLimit::new(limit, None).copy_time(work(mib), (0, 0));
         let slowed = |own, volume, mib, elapsed| {
+            let (own, work) = (DiskLimit::new(own, None), work(mib));
             let mut rates = SaveRates::default();
-            rates.copied(own, volume, mib, elapsed);
+            rates.copied(own, volume, work, elapsed);
             assert!(rates.failure.is_none() && rates.recent.is_empty());
             rates.failed(3088, Some(20), now);
-            rates.copied(own, volume, mib, elapsed);
+            rates.copied(own, volume, work, elapsed);
             rates.slowed(volume, now)
         };
         // Saving the state and the last sync take a moment too.
@@ -5899,6 +5913,14 @@ mod tests {
         // A small copy, or one that the disk or other sandboxes held up, does not.
         assert_eq!(slowed(100, 100, 500, pace(100, 500)), 20);
         assert_eq!(slowed(100, 100, 900, pace(100, 900) * 3 / 2), 20);
+        assert_eq!(slowed(100, 100, 900, pace(100, 900) * 9 / 8), 20);
+        // The disk did 60 MiB/s. With the share of others that looked like 80.
+        assert_eq!(
+            slowed(100, 100, 1024, Duration::from_secs_f64(1024.0 / 60.0)),
+            20
+        );
+        // A disk that is fast enough without that share still does.
+        assert_eq!(slowed(500, 500, 900, pace(500, 900) * 2), 187);
         // Nor does one at the lower limit of its own sandbox.
         assert_eq!(slowed(40, 500, 900, pace(40, 900)), 20);
         // It shows no more than what it was allowed to use.
