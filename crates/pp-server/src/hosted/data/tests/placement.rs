@@ -29,7 +29,13 @@ struct NodeFixture {
     server: Mutex<Option<tokio::task::AbortHandle>>,
     power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
     restore_stopped: AtomicUsize,
+    start_runs: AtomicBool,
+    lease_ended: AtomicBool,
+    withdrawals: AtomicUsize,
+    withdrawn: tokio::sync::Notify,
     backup_fails: AtomicBool,
+    backup_delay_ms: AtomicUsize,
+    captures: AtomicUsize,
     backup: Mutex<Option<pp_api::StateSnapshot>>,
 }
 
@@ -69,6 +75,8 @@ impl NodeFixture {
                 captured_at_ms: 2_000,
                 checked_at_ms: None,
                 uploaded_bytes: None,
+                restore_bytes: None,
+                generation: None,
                 error: None,
             });
         }
@@ -111,7 +119,13 @@ async fn placement_fixture() -> (
                         "cancel_idle_sleep" => NodeReply::Ok,
                         "start_placement" => {
                             node.starts.fetch_add(1, Ordering::SeqCst);
-                            if node.restore_busy.load(Ordering::SeqCst) {
+                            if node.start_runs.load(Ordering::SeqCst) {
+                                node.withdrawn.notified().await;
+                                NodeReply::PlacementStopped {
+                                    retained: false,
+                                    reason: Some("order_withdrawn".into()),
+                                }
+                            } else if node.restore_busy.load(Ordering::SeqCst) {
                                 NodeReply::SleepBusy
                             } else {
                                 match node.restore_stopped.load(Ordering::SeqCst) {
@@ -124,16 +138,32 @@ async fn placement_fixture() -> (
                                 }
                             }
                         }
+                        "withdraw_start" => {
+                            node.withdrawals.fetch_add(1, Ordering::SeqCst);
+                            node.withdrawn.notify_one();
+                            NodeReply::Ok
+                        }
                         "hosted_lease_status" => NodeReply::LeaseStatus(
-                            match node.starts.load(Ordering::SeqCst) {
-                                0 => pp_vmm::LeaseStatus::Missing,
-                                _ => pp_vmm::LeaseStatus::Live,
-                            }
+                            if node.lease_ended.load(Ordering::SeqCst) {
+                                pp_vmm::LeaseStatus::Retired { lease: None, expired: true }
+                            } else if node.starts.load(Ordering::SeqCst) == 0 {
+                                pp_vmm::LeaseStatus::Missing
+                            } else {
+                                pp_vmm::LeaseStatus::Live
+                            },
                         ),
                         "power" => node.power(
                             serde_json::from_value(request["message"]["id"].clone()).unwrap(),
                         ),
-                        "backup" => node.backup(&request["message"]["request"]),
+                        "backup" => {
+                            let request = &request["message"]["request"];
+                            if request["operation"] == "capture" {
+                                node.captures.fetch_add(1, Ordering::SeqCst);
+                                let delay = node.backup_delay_ms.load(Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                            }
+                            node.backup(request)
+                        }
                         "supersede_placement" => {
                             node.supersedes.fetch_add(1, Ordering::SeqCst);
                             let delay = node.stop_delay_ms.load(Ordering::SeqCst);
@@ -188,7 +218,7 @@ async fn placement_fixture() -> (
     let hosted = tokio::task::spawn_blocking(move || {
         let set = wire::SignerSetClaims {
             account_id: "fixture".into(), root_id: "root-1".into(), version: 1,
-            signers: ["key", "!bad"].into_iter().map(|kid| wire::Signer {
+            signers: ["key", "next", "!bad"].into_iter().map(|kid| wire::Signer {
                 kid: kid.into(), public_jwk: jwk.clone(),
             }).collect(),
         };
@@ -776,6 +806,74 @@ async fn placement_http_delete_cancels_a_pending_restore_and_replays_absence() {
     );
     assert_eq!(node.starts.load(Ordering::SeqCst), 1);
     assert_eq!(node.deletes.load(Ordering::SeqCst), 1);
+}
+
+/// The answer of a start can get lost, and the sandbox can end before anyone asks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_keeps_its_answer_after_the_sandbox_ended() {
+    for deleted in [false, true] {
+        let (routers, signer, node, _directory) = placement_fixture().await;
+        let app = &routers.management;
+        node.probes.store(true, Ordering::SeqCst);
+        let target = target(2);
+        let mut order = place(&target);
+        order["order"]["lease_expires_at"] = json!(from_ms(now_ms().unwrap() + 3_000).unwrap());
+        let (_, started) =
+            signed(app, &signer, PLACE, &header(wire_placement::PLACE), &order).await;
+        assert_eq!(started["state"], "ready", "{started}");
+        assert_eq!(started["sandbox"]["state"], "running");
+
+        node.lease_ended.store(true, Ordering::SeqCst);
+        let get = || async {
+            post_json(
+                app,
+                "/hosted/v1/sandboxes/get",
+                "lifecycle",
+                json!({"target": target}),
+            )
+            .await
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (status, current) = get().await;
+                assert_eq!(status, StatusCode::OK, "{current}");
+                if current["state"] == "expired" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ended["revision"].as_u64() > started["sandbox"]["revision"].as_u64());
+
+        if deleted {
+            let (_, receipt) = delete_target(app, &target, "delete-after-the-end").await;
+            assert_eq!(receipt["state"], "absent", "{receipt}");
+            assert_eq!(get().await.0, StatusCode::NOT_FOUND);
+        }
+        for fence in [false, true] {
+            let (status, answer) = post_json(
+                app,
+                "/hosted/v1/create-status",
+                "lifecycle",
+                json!({"attempt": started["attempt"], "fence_if_missing": fence}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["state"], "ready", "{answer}");
+            assert_eq!(answer["attempt"], started["attempt"]);
+            assert_eq!(answer["sandbox"]["target"], started["sandbox"]["target"]);
+            if deleted {
+                assert_eq!(answer["sandbox"]["state"], "deleted", "{answer}");
+                assert!(answer["sandbox"]["revision"].as_u64() > ended["revision"].as_u64());
+            } else {
+                // `get` gives the current state of a copy that is still there.
+                assert_eq!(answer, started);
+            }
+        }
+        assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1414,6 +1512,8 @@ async fn a_release_that_would_lose_changes_is_refused_until_the_owner_accepts_it
         captured_at_ms: 1_000,
         checked_at_ms: None,
         uploaded_bytes: None,
+        restore_bytes: None,
+        generation: None,
         error: None,
     });
     node.backup_fails.store(true, Ordering::SeqCst);
@@ -1446,4 +1546,196 @@ async fn a_release_that_would_lose_changes_is_refused_until_the_owner_accepts_it
         released.1["final_snapshot"],
         json!({"state":"known","snapshot_id":backup.id,"generation":2,"disk":{"covered":true}})
     );
+}
+
+async fn revoke(app: &Router, sequence: u64, kind: &str, subject: &str) -> StatusCode {
+    let body = json!({
+        "account_id":"fixture", "host_id":"destination", "sequence":sequence,
+        "kind":kind, "subject_id":subject,
+    });
+    let path = "/hosted/v1/revocations";
+    // Less than the release or the start that runs meanwhile.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        post_json(app, path, "lifecycle", body),
+    )
+    .await
+    .expect("a revocation does not wait for an order")
+    .0
+}
+
+async fn until(counter: &AtomicUsize, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counter.load(Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the node gets the request");
+}
+
+fn signed_by(kid: &str, kind: &str) -> Value {
+    let mut header = header(kind);
+    header["kid"] = json!(kid);
+    header
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_customer_key_is_revoked_while_a_release_runs() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    let old = target(2);
+    let place_header = header(wire_placement::PLACE);
+    let placed = signed(app, &signer, PLACE, &place_header, &place(&old)).await;
+    assert_eq!(placed.1["state"], "ready");
+    node.stop_delay_ms.store(4_000, Ordering::SeqCst);
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..old.clone()
+    };
+    let order = claims(&old, json!({"successor":successor}));
+    let order_header = header(wire_placement::SUPERSEDE);
+    let release = signed(app, &signer, SUPERSEDE, &order_header, &order);
+    let revocation = async {
+        until(&node.supersedes, 1).await;
+        assert_eq!(
+            revoke(app, 1, "account_key", "customer").await,
+            StatusCode::OK
+        );
+        // The release has taken effect by now, so it also ends if its signer goes.
+        assert_eq!(revoke(app, 2, "signer", "key").await, StatusCode::OK);
+    };
+    let (released, ()) = tokio::join!(release, revocation);
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    assert_eq!(node.withdrawals.load(Ordering::SeqCst), 0);
+}
+
+/// The last backup can take minutes, and the sandbox is still here until it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signer_revoked_during_the_last_backup_gives_nothing_up() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    let held = target(2);
+    let place_header = header(wire_placement::PLACE);
+    let placed = signed(app, &signer, PLACE, &place_header, &place(&held)).await;
+    assert_eq!(placed.1["state"], "ready", "{placed:?}");
+    node.backup_delay_ms.store(2_000, Ordering::SeqCst);
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..held.clone()
+    };
+    let order = claims(&held, json!({"successor":successor}));
+    let old = header(wire_placement::SUPERSEDE);
+    let release = signed(app, &signer, SUPERSEDE, &old, &order);
+    let revocation = async {
+        until(&node.captures, 1).await;
+        assert_eq!(revoke(app, 1, "signer", "key").await, StatusCode::OK);
+    };
+    let (refused, ()) = tokio::join!(release, revocation);
+    assert_eq!(refused.0, StatusCode::FORBIDDEN, "{refused:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 0);
+    // It still belongs here, and another signer can give it up.
+    let confirm = signed_by("next", wire_placement::CONFIRM);
+    let kept = signed(app, &signer, CONFIRM, &confirm, &claims(&held, json!({}))).await;
+    assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
+    let new = signed_by("next", wire_placement::SUPERSEDE);
+    let released = signed(app, &signer, SUPERSEDE, &new, &order).await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_signer_finishes_neither_its_start_nor_its_release() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.start_runs.store(true, Ordering::SeqCst);
+    let started = target(2);
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..started.clone()
+    };
+    let order = claims(&started, json!({"successor":successor}));
+    let (start, old, new) = (
+        place(&started),
+        header(wire_placement::SUPERSEDE),
+        signed_by("next", wire_placement::SUPERSEDE),
+    );
+    let place_header = header(wire_placement::PLACE);
+    let start = signed(app, &signer, PLACE, &place_header, &start);
+    let release = async {
+        until(&node.starts, 1).await;
+        // It waits for the start, which has the sandbox.
+        signed(app, &signer, SUPERSEDE, &old, &order).await
+    };
+    let revocation = async {
+        until(&node.starts, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A customer's key does not stop the start.
+        assert_eq!(
+            revoke(app, 1, "account_key", "customer").await,
+            StatusCode::OK
+        );
+        assert_eq!(node.withdrawals.load(Ordering::SeqCst), 0);
+        assert_eq!(revoke(app, 2, "signer", "key").await, StatusCode::OK);
+        assert_eq!(node.withdrawals.load(Ordering::SeqCst), 1);
+    };
+    let (start, release, ()) = tokio::join!(start, release, revocation);
+    assert_eq!(start.1["state"], "failed", "{start:?}");
+    assert_eq!(start.1["reason"], "order_withdrawn");
+    assert!(start.1["released_at"].is_string());
+    assert_eq!(release.0, StatusCode::FORBIDDEN, "{release:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 0);
+    // Nothing of the refused order is left, so another signer can send it.
+    let released = signed(app, &signer, SUPERSEDE, &new, &order).await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_signer_stops_its_own_start_only() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.start_runs.store(true, Ordering::SeqCst);
+    let order = place(&target(2));
+    let (valid, revoked) = (
+        signed_by("next", wire_placement::PLACE),
+        header(wire_placement::PLACE),
+    );
+    let first = signed(app, &signer, PLACE, &valid, &order);
+    let second = async {
+        until(&node.starts, 1).await;
+        // It waits for the first one, which has the sandbox.
+        signed(app, &signer, PLACE, &revoked, &order).await
+    };
+    let revocation = async {
+        until(&node.starts, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(revoke(app, 1, "signer", "key").await, StatusCode::OK);
+        assert_eq!(node.withdrawals.load(Ordering::SeqCst), 0);
+        assert_eq!(revoke(app, 2, "signer", "next").await, StatusCode::OK);
+        assert_eq!(node.withdrawals.load(Ordering::SeqCst), 1);
+    };
+    let (first, _, ()) = tokio::join!(first, second, revocation);
+    assert_eq!(first.1["reason"], "order_withdrawn", "{first:?}");
+    assert_eq!(node.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_without_an_answer_can_still_be_withdrawn() {
+    let (routers, signer, node, _dir) = placement_fixture().await;
+    let app = &routers.management;
+    node.probes.store(true, Ordering::SeqCst);
+    node.restore_busy.store(true, Ordering::SeqCst);
+    let order = place(&target(2));
+    let place_header = header(wire_placement::PLACE);
+    let start = signed(app, &signer, PLACE, &place_header, &order).await;
+    assert_eq!(start.1["state"], "pending", "{start:?}");
+    assert_eq!(revoke(app, 1, "signer", "key").await, StatusCode::OK);
+    assert_eq!(node.withdrawals.load(Ordering::SeqCst), 1);
 }

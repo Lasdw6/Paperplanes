@@ -294,7 +294,14 @@ restart. Missing retirement evidence keeps the snapshot.
 A hosted restore pins its exact source snapshot before releasing its
 transfer registration. That snapshot stays eligible for restore even if
 its source sandbox is deleted. Deleting the restored sandbox's generation
-releases the pin. An interrupted restore can leave a conservative pin.
+releases the pin. So does a placement that failed for good. An interrupted restore can
+leave a conservative pin. If the node restarts after a crash, or the server after a reboot,
+the node ends the transfer registrations of its earlier process by itself after 15 minutes.
+After a reboot it only does so for registrations under the enrollment host ID of this
+server, and if the hardware ID of the server and <code>/etc/machine-id</code> are also the
+same. So a copy of a virtual machine that is enrolled as another server never ends the
+transfers of the original. Never run two copies with the same enrollment. On a server without
+an enrollment, or if the hardware has no usable ID, clear them by hand after a reboot.
 Restores that predate pinning have no recorded source pin.
 
 The generation is S3 user metadata on the manifest object. Missing metadata

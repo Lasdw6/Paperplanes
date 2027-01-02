@@ -430,6 +430,7 @@ pub struct Release {
     pub running: bool,
 }
 
+#[derive(Debug)]
 pub enum PlacementPreparation {
     New,
     Ready(u64),
@@ -445,6 +446,8 @@ pub enum PlacementFailure {
     ImageUnusable,
     ReadinessFailed,
     DeadlineExceeded,
+    /// The key that signed the order was revoked, or the sandbox was deleted.
+    Withdrawn,
     NewerSnapshot(Uuid),
     UnreadableSnapshot(Uuid),
 }
@@ -883,6 +886,18 @@ pub trait Vmm: Send + Sync {
         _failure: PlacementFailure,
     ) -> Result<(), VmmError> {
         self.finish_placement(id, false).map(drop)
+    }
+
+    /// Ends a start that nobody asks for any more, so that it can never run later. Says if
+    /// its sandbox runs after all, or why the start had failed before. It can only run if
+    /// the boot of `placement_boot_id` started it.
+    fn settle_placement(
+        &self,
+        id: Uuid,
+        _generation: u64,
+    ) -> Result<PlacementPreparation, VmmError> {
+        self.finish_placement(id, false)
+            .map(|_| PlacementPreparation::Stopped)
     }
 
     fn finish_placement(&self, _id: Uuid, _ready: bool) -> Result<u64, VmmError> {

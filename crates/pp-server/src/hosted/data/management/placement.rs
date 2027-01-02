@@ -4,6 +4,7 @@ use crate::{
     runtime::Released,
 };
 use pp_api::placement;
+use pp_store::OrderSigner;
 use serde::de::DeserializeOwned;
 
 pub(super) fn router() -> Router<DataState> {
@@ -13,12 +14,14 @@ pub(super) fn router() -> Router<DataState> {
         .route("/hosted/v1/placements/supersede", post(supersede))
 }
 
+/// The signer can lose its rights after this, so the order is checked again where it takes
+/// effect.
 fn authorize<T: DeserializeOwned>(
     runtime: &Runtime,
     state: &DataState,
     raw: &str,
     kind: &str,
-) -> Result<placement::Claims<T>, RuntimeError> {
+) -> Result<(placement::Claims<T>, OrderSigner), RuntimeError> {
     let denied = || RuntimeError::Forbidden("placement order denied");
     if !state.host.placements {
         return Err(denied());
@@ -31,16 +34,13 @@ fn authorize<T: DeserializeOwned>(
     }
     let enrollment = &state.host.enrollment;
     let store = runtime.read_store()?;
-    if store.hosted_subject_revoked(
-        &enrollment.account_id,
-        &enrollment.host_id,
-        "signer",
-        &header.kid,
-    )? {
-        return Err(denied());
-    }
     let jwk = store
-        .hosted_signer(&enrollment.account_id, &enrollment.host_id, &header.kid)?
+        .active_hosted_signer(
+            &enrollment.account_id,
+            &enrollment.host_id,
+            &enrollment.trust_root_id,
+            &header.kid,
+        )?
         .ok_or_else(denied)?;
     let key = jws::point(&jwk).ok_or_else(denied)?;
     let claims: placement::Claims<T> = signed.verify(&key).ok_or_else(denied)?;
@@ -74,7 +74,11 @@ fn authorize<T: DeserializeOwned>(
     if boot_id != claims.boot_id {
         return Err(VmmError::BootConfirmationRequired.into());
     }
-    Ok(claims)
+    let signer = OrderSigner {
+        trust_root: enrollment.trust_root_id.clone(),
+        kid: header.kid,
+    };
+    Ok((claims, signer))
 }
 
 fn placement_failure(error: HttpError) -> HostedFailure {
@@ -98,8 +102,15 @@ async fn place(
             .app
             .clone()
             .backup(move |runtime| {
-                let claims = authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
-                runtime.place(&state.host.enrollment, claims, request.budget, deadline)
+                let (claims, signer) =
+                    authorize(runtime, &state, &request.signed_order, placement::PLACE)?;
+                runtime.place(
+                    &state.host.enrollment,
+                    claims,
+                    request.budget,
+                    deadline,
+                    Some(signer),
+                )
             })
             .await
             .map_err(placement_failure)?,
@@ -119,12 +130,12 @@ async fn confirm(
             .app
             .clone()
             .mutate(move |runtime| {
-                let claims: placement::Claims<placement::Confirm> =
+                let (claims, signer): (placement::Claims<placement::Confirm>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::CONFIRM)?;
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                runtime.confirm_placement(&claims.target, claims.boot_id)?;
+                runtime.confirm_placement(&claims.target, claims.boot_id, Some(&signer))?;
                 Ok(placement::Acknowledged {
                     target: claims.target,
                     boot_id: claims.boot_id,
@@ -148,7 +159,7 @@ async fn supersede(
             .app
             .clone()
             .mutate(move |runtime| {
-                let claims: placement::Claims<placement::Supersede> =
+                let (claims, signer): (placement::Claims<placement::Supersede>, _) =
                     authorize(runtime, &state, &request.signed_order, placement::SUPERSEDE)?;
                 let placement::Supersede {
                     successor,
@@ -169,6 +180,7 @@ async fn supersede(
                     &successor,
                     accept_disk_gap,
                     deadline,
+                    Some(&signer),
                 ) {
                     Ok(Released::To(final_snapshot)) => Ok(Ok(placement::Superseded {
                         final_snapshot,

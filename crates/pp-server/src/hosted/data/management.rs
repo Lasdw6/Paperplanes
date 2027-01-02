@@ -95,12 +95,16 @@ async fn install(
                     digest.as_bytes(),
                     &now,
                 )? {
-                    JournalUpdate::Applied(applied_at) => Ok(wire::SignerSetApplied {
-                        account_id: request.account_id,
-                        host_id: request.host_id,
-                        version: set.version,
-                        applied_at,
-                    }),
+                    JournalUpdate::Applied(applied_at) => {
+                        drop(store);
+                        runtime.withdraw_orders()?;
+                        Ok(wire::SignerSetApplied {
+                            account_id: request.account_id,
+                            host_id: request.host_id,
+                            version: set.version,
+                            applied_at,
+                        })
+                    }
                     JournalUpdate::Conflict => Err(RuntimeError::Conflict(
                         "signer set update conflicts with the local trust journal",
                     )),
@@ -218,6 +222,15 @@ async fn apply(
                 session.cancel.send_replace(true);
                 sessions.push(session.cancel.clone());
             }
+        }
+        drop(store);
+        drop(active);
+        if matches!(
+            kind,
+            wire::RevocationKind::Signer | wire::RevocationKind::TrustRoot
+        ) {
+            // A repeated revocation comes here again, also if this fails.
+            runtime.withdraw_orders().map_err(|_| unavailable())?;
         }
         Ok((at, sessions))
     })

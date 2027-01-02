@@ -16,6 +16,7 @@ async fn release(
             &target(id, 3, "elsewhere"),
             accept_disk_gap,
             Instant::now() + Duration::from_secs(30),
+            None,
         )
     })
     .await
@@ -436,7 +437,7 @@ async fn a_release_can_skip_a_generation_that_was_never_sent() {
         let (runtime, unused) = (h.runtime.clone(), target(id, 3, "replacement"));
         let released = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
-            runtime.supersede_placement(&unused, &target(id, 4, "next"), None, deadline)
+            runtime.supersede_placement(&unused, &target(id, 4, "next"), None, deadline, None)
         })
         .await
         .unwrap();
@@ -517,7 +518,7 @@ async fn start_again(h: &Host, id: Uuid) -> wire::CreateOutcome {
             remaining_ms: 20_000,
         };
         let deadline = Instant::now() + Duration::from_secs(20);
-        runtime.place(&enrollment, claims, budget, deadline)
+        runtime.place(&enrollment, claims, budget, deadline, None)
     })
     .await
     .unwrap()
@@ -532,6 +533,7 @@ async fn release_third(h: &Host, id: Uuid, accept: Option<Uuid>) -> Result<Relea
             &target(id, 4, "elsewhere"),
             accept,
             Instant::now() + Duration::from_secs(20),
+            None,
         )
     })
     .await

@@ -68,6 +68,7 @@ fn kind(request: &NodeRequest) -> Kind {
         } => Kind::None,
         Delete { .. }
         | DeletePlacement { .. }
+        | SettlePlacement { .. }
         | SupersedePlacement { .. }
         | Retire { .. }
         | ReleaseHostedDisk { .. } => Kind::Remove,
@@ -84,6 +85,7 @@ fn kind(request: &NodeRequest) -> Kind {
         | ImageCheck { .. }
         | PlacementGivenUp { .. }
         | PlacementFinalSnapshot { .. }
+        | WithdrawStart { .. }
         | Backup { .. }
         | SleepSupported
         | BeginIdleSleep

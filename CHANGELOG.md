@@ -29,6 +29,26 @@
 - Deleting a stopped sandbox no longer takes the last backup of an earlier copy, from before
   the sandbox was started again, for its own last backup. Before, the delete could then skip
   the last backup.
+- Moving a sandbox to another server now ends with `deadline_exceeded` if its data could
+  not be loaded in the time that the order gives. Before, every repeated order started the
+  same load again, and no final answer ever came.
+- A move without an answer now ends by itself if its order does not come again for 10
+  minutes, or when its lease ends. Before, the sandbox and its room stayed taken for good.
+- A start order now waits a moment if a backup or another load is running, at most a minute.
+  Before, it gave up at once and nothing happened until the order came again. The log of the
+  server now says why an order has no final answer yet.
+- If a server crashes or is restarted during a backup or a restore, it now removes what that
+  left in the backup storage after 15 minutes. Before, no cleanup of old backups could run
+  until someone removed it by hand.
+- If the key that signed a release, a confirmation or a start is revoked while it runs, the
+  order now stops. Before, it went on to the end. Orders that another key signed go on.
+  Revoking a customer's key still stops no order. Revoking the trust root now also refuses orders from its signers.
+- When a moved sandbox was deleted before anyone asked how its start ended, the answer now
+  says `deleted`. Before, it still said `running`.
+- A complete backup now says with `restore_bytes` how much data a restore has to load.
+  `uploaded_bytes` only counts what that backup added to the storage.
+- A hosted backup now says with `generation` which generation of the sandbox made it. An
+  order to place the backup has to name that number.
 
 ## v0.1.0-alpha.31
 

@@ -13,6 +13,13 @@ pub struct NonceUse<'a> {
     pub nonce: &'a str,
 }
 
+/// Names the key that signed an order, so that it can be checked again later.
+#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+pub struct OrderSigner {
+    pub trust_root: String,
+    pub kid: String,
+}
+
 #[derive(Debug)]
 pub enum JournalUpdate {
     Applied(String),
@@ -50,6 +57,38 @@ impl Store {
             params![account, host, kid], |row| row.get(0),
         ).optional()?;
         Ok(jwk.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    /// The key of a signer that may sign orders now.
+    pub fn active_hosted_signer(
+        &self,
+        account: &str,
+        host: &str,
+        trust_root: &str,
+        kid: &str,
+    ) -> Result<Option<PublicJwk>, StoreError> {
+        for (kind, subject) in [("signer", kid), ("trust_root", trust_root)] {
+            if revoked(&self.db, account, host, kind, subject)? {
+                return Ok(None);
+            }
+        }
+        self.hosted_signer(account, host, kid)
+    }
+
+    /// Whether the signer of an order may still sign orders for its target. Ask the store
+    /// that also records what the order does, and keep it until then.
+    pub fn order_signer_active(
+        &self,
+        target: &Target,
+        signer: &OrderSigner,
+    ) -> Result<bool, StoreError> {
+        let key = self.active_hosted_signer(
+            &target.account_id,
+            &target.host_id,
+            &signer.trust_root,
+            &signer.kid,
+        )?;
+        Ok(key.is_some())
     }
 
     pub fn install_hosted_signers(

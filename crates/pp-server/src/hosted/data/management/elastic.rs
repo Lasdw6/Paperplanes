@@ -38,15 +38,10 @@ fn authorize<T: DeserializeOwned>(
     }
     let enrollment = &state.host.enrollment;
     let (account, host) = (&enrollment.account_id, &enrollment.host_id);
-    let jwk = {
-        let store = runtime.read_store()?;
-        if store.hosted_subject_revoked(account, host, "signer", &header.kid)? {
-            return Err(denied());
-        }
-        store
-            .hosted_signer(account, host, &header.kid)?
-            .ok_or_else(denied)?
-    };
+    let jwk = runtime
+        .read_store()?
+        .active_hosted_signer(account, host, &enrollment.trust_root_id, &header.kid)?
+        .ok_or_else(denied)?;
     let key = jws::point(&jwk).ok_or_else(denied)?;
     let claims: elastic::Claims<T> = signed.verify(&key).ok_or_else(denied)?;
     let now = now_ms()? / 1000;

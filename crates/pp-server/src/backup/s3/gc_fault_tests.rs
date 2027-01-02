@@ -1882,7 +1882,7 @@ async fn a_type_snapshot_restores_on_either_host_and_checks_the_saved_public_rev
             sandbox_type: Some(sandbox_type.clone()),
         };
         let id = Uuid::new_v4();
-        let summary = snapshot.clone().summary();
+        let summary = snapshot.clone().summary(INITIAL_GENERATION);
         assert_eq!(summary.source.profile_id, "browser");
         assert_eq!(summary.source.template_id, "browser");
         let perform = |source: &HostedSource| {

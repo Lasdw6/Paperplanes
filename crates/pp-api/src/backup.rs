@@ -167,6 +167,15 @@ pub struct StateSnapshot {
     pub checked_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploaded_bytes: Option<u64>,
+    /// What a restore has to load. Unlike `uploaded_bytes`, it also counts data that an
+    /// earlier backup had already stored. Only a complete backup has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_bytes: Option<u64>,
+    /// The generation of the sandbox that made this backup. An order to place the backup on
+    /// another server has to name it. Only hosted backups have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<BackupError>,
 }

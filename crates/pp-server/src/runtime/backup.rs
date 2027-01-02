@@ -54,6 +54,9 @@ pub(super) struct Schedule {
     restore_first_since: Option<Instant>,
     /// Sandboxes with a failed backup of the disk state that is to be released.
     failed_releases: HashMap<Uuid, Uuid>,
+    /// The account and the name of this server at the control plane.
+    enrolled: Option<(String, String)>,
+    tell_enrolled_at: Option<Instant>,
 }
 
 struct StopRetry {
@@ -89,6 +92,36 @@ pub(super) enum Purpose {
 }
 
 impl Runtime {
+    pub(super) fn set_enrolled(&self, account: &str, host: &str) {
+        self.backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .enrolled = Some((account.to_owned(), host.to_owned()));
+    }
+
+    /// The node needs it to know its own transfers after a reboot, and forgets it when it
+    /// restarts.
+    pub(crate) fn tell_enrolled_host(&self) {
+        let (account, host_id) = {
+            let mut schedule = self
+                .backup
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            if schedule.tell_enrolled_at.is_some_and(|at| now < at) {
+                return;
+            }
+            let Some(enrolled) = schedule.enrolled.clone() else {
+                return;
+            };
+            schedule.tell_enrolled_at = Some(now + Duration::from_secs(60));
+            enrolled
+        };
+        if let Err(error) = self.backup_call(Request::Enrolled { account, host_id }) {
+            tracing::debug!(%error, "the node does not know its server yet");
+        }
+    }
+
     pub(super) fn update_backup_policy(&self, policy: Option<Policy>) {
         let mut schedule = self
             .backup

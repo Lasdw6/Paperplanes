@@ -2113,9 +2113,27 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/BackupError'
+        generation:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            The generation of the sandbox that made this backup. An order to place the backup on
+            another server has to name it. Only hosted backups have it.
+          minimum: 1
         id:
           type: string
           format: uuid
+        restore_bytes:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            What a restore has to load. Unlike `uploaded_bytes`, it also counts data that an
+            earlier backup had already stored. Only a complete backup has it.
+          minimum: 0
         source:
           $ref: '#/components/schemas/Sandbox'
         status:

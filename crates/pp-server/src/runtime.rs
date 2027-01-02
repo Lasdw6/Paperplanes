@@ -138,6 +138,8 @@ pub(crate) struct Runtime {
     sandbox_locks: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     // Sandboxes with a requested sleep in progress.
     requested_sleeps: Mutex<HashSet<Uuid>>,
+    waiting_placements: Mutex<placement::WaitingPlacements>,
+    sent_starts: Mutex<placement::SentStarts>,
     reservations_changed: watch::Sender<()>,
     reconciliation_errors: Mutex<HashMap<Uuid, Instant>>,
     recovery: Mutex<RecoveryHealth>,
@@ -380,6 +382,8 @@ impl Runtime {
             max_sandboxes,
             sandbox_locks: Mutex::new(HashMap::new()),
             requested_sleeps: Mutex::default(),
+            waiting_placements: Mutex::default(),
+            sent_starts: Mutex::default(),
             reservations_changed: watch::Sender::new(()),
             reconciliation_errors: Mutex::new(HashMap::new()),
             recovery: Mutex::new(RecoveryHealth::default()),
@@ -806,7 +810,7 @@ impl Runtime {
             if self.read_store()?.pending_placement(sandbox.id)?.is_some() {
                 // A repeated signed order can recover the node's result. Generic
                 // create cleanup would discard the kept placement disk.
-                return Ok(());
+                return self.settle_unanswered_placement(sandbox.id);
             }
             self.backend.delete(sandbox.id)?;
             self.cancel_pending_after_cleanup(sandbox.id)

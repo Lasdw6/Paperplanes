@@ -14,7 +14,7 @@ pub use hosted::{
     BackupRetirement, HostedAdmission, HostedCapacityUsage, HostedDisk, HostedLeaseChange,
     HostedLimits, HostedMutation, HostedReceipt, HostedRecord,
 };
-pub use hosted_data::{JournalUpdate, NonceUse, ProofUse};
+pub use hosted_data::{JournalUpdate, NonceUse, OrderSigner, ProofUse};
 pub use hosted_types::{HostedTypeAdmission, HostedTypeState, HostedTypeUpdate, HostedTypeVersion};
 pub use teardown_fence::{
     TEARDOWN_FENCE_MAX_LEASE_MS, TEARDOWN_FENCE_MIN_LEASE_MS, TeardownFence, TeardownFenceInventory,
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 15;
+pub const SCHEMA_VERSION: u32 = 16;
 
 pub struct IdleSleepCandidate {
     pub policy: pp_profile::SleepPolicy,
@@ -332,7 +332,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0..=14 => {
+            0..=15 => {
                 let tx = db.transaction()?;
                 if version == 0 {
                     tx.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
@@ -390,7 +390,10 @@ impl Store {
                 if version < 14 {
                     tx.execute_batch(include_str!("../migrations/0014_sandbox_types.sql"))?;
                 }
-                tx.execute_batch(include_str!("../migrations/0015_hosted_placements.sql"))?;
+                if version < 15 {
+                    tx.execute_batch(include_str!("../migrations/0015_hosted_placements.sql"))?;
+                }
+                tx.execute_batch(include_str!("../migrations/0016_placement_lease_end.sql"))?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }

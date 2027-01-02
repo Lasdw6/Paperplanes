@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub(crate) use sleep_upload::{CopySleep, SleepCopied};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -44,7 +44,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::Semaphore, task::JoinSet};
+use tokio::{
+    runtime::Handle,
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 const MIB: u64 = 1024 * 1024;
@@ -66,6 +70,8 @@ fn restore_retry(previous_ms: u64, random: u64) -> (u64, Duration) {
 const MAX_DISK_BYTES: u64 = 64 * 1024 * MIB;
 const MANIFEST_LIMIT: usize = 4 * MIB as usize;
 const MAX_TRANSFER: Duration = Duration::from_secs(7200);
+/// How long a placement waits for its turn. Most of its time has to stay for the download.
+const MAX_TURN_WAIT: Duration = Duration::from_secs(60);
 const COORDINATION_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_COORDINATION_STALE_SECONDS: NonZeroU32 = NonZeroU32::new(6 * 60 * 60).unwrap();
 const DEFAULT_FULL_VERIFY: Duration = Duration::from_secs(3600);
@@ -293,6 +299,12 @@ pub(crate) enum Request {
     CopySleep(Box<CopySleep>),
     /// Tells the storage which copies are not needed, because the sandbox ran again.
     SettleSleepCopies,
+    /// Which server this is for the control plane. It says so again and again, because the
+    /// node does not keep it.
+    Enrolled {
+        account: String,
+        host_id: String,
+    },
     /// Shows the last backups of deleted sandboxes that are not stored yet, or lost.
     FinalBackups {
         /// Only theirs. Without this, all that this server has.
@@ -468,7 +480,8 @@ impl Manifest {
         Ok(())
     }
 
-    fn summary(&self) -> StateSnapshot {
+    /// `generation` is the one that made the backup. The manifest does not contain it.
+    fn summary(&self, generation: NonZeroU64) -> StateSnapshot {
         let source = match &self.sandbox_type {
             Some(sandbox_type) => sandbox_type.public_source(self.source.clone()),
             None => self.source.clone(),
@@ -480,9 +493,23 @@ impl Manifest {
             captured_at_ms: self.captured_at_ms,
             checked_at_ms: None,
             uploaded_bytes: Some(self.uploaded_bytes),
+            restore_bytes: Some(self.restore_bytes()),
+            generation: self.account_id.as_ref().map(|_| generation.get()),
             error: None,
         }
     }
+
+    /// The length of all blocks. Only the last one of the disk can be shorter.
+    fn restore_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .map(|chunk| (self.disk.bytes - chunk.index * CHUNK).min(CHUNK))
+            .sum()
+    }
+}
+
+fn generation(placement: Option<&CapturePlacement>) -> NonZeroU64 {
+    placement.map_or(INITIAL_GENERATION, |placement| placement.generation)
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -584,6 +611,10 @@ pub struct BackupService {
     /// Apart from `transfer`, so that a backup or restore never finds the slot taken by
     /// a copy of a sleeping sandbox. The copy waits for them instead.
     sleep_copy: Arc<Semaphore>,
+    /// Since when this process knows that the process of a transfer has exited.
+    dead_transfers: Mutex<HashMap<Uuid, Instant>>,
+    /// The name of this server at the control plane, once the runtime has said it.
+    enrolled_host: Mutex<Option<String>>,
     /// Sandboxes on their way back from the backup storage.
     sleep_returns: Mutex<HashMap<Uuid, sleep_return::Progress>>,
     sleep_return_slots: Arc<Semaphore>,
@@ -778,6 +809,8 @@ impl BackupService {
             full_verify,
             transfer: Arc::new(Semaphore::new(1)),
             sleep_copy: Arc::new(Semaphore::new(1)),
+            dead_transfers: Mutex::default(),
+            enrolled_host: Mutex::default(),
             sleep_returns: Mutex::default(),
             sleep_return_slots: Arc::new(Semaphore::new(sleep_return::AT_ONCE)),
             disk_access: Mutex::default(),
@@ -836,6 +869,12 @@ impl BackupService {
         self.bases.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn enrolled_host(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.enrolled_host
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     async fn end_dead_cleanups(&self, store: &S3) {
         let next = |next: Option<Instant>| {
             let mut slot = self
@@ -860,10 +899,47 @@ impl BackupService {
         }
     }
 
+    /// A node that crashed or a server that was restarted during a backup or a restore left
+    /// a registration, and no cleanup can run until it is gone. The last request of the
+    /// earlier process may still arrive for a while.
+    async fn end_dead_transfers(&self, store: &S3, wait: Duration) {
+        let enrolled = self.enrolled_host().clone();
+        let enrolled = enrolled.as_deref();
+        let dead = match store.dead_local_transfers(enrolled).await {
+            Ok(dead) => dead,
+            Err(error) => {
+                tracing::debug!(?error, "could not look for transfers of an earlier process");
+                return;
+            }
+        };
+        let due: Vec<_> = {
+            let mut seen = self
+                .dead_transfers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            seen.retain(|holder, _| dead.contains(holder));
+            dead.into_iter()
+                .filter(|holder| {
+                    let since = seen.entry(*holder).or_insert_with(Instant::now);
+                    since.elapsed() >= wait
+                })
+                .collect()
+        };
+        for holder in due {
+            let cleared = store
+                .clear_local_holder(holder, false, enrolled, std::future::ready(()))
+                .await;
+            if let Err(error) = cleared {
+                tracing::debug!(%holder, ?error, "could not end a transfer of an earlier process");
+            }
+        }
+    }
+
     async fn poll_coordination(&self) {
         let result = async {
             let store = self.store()?;
             self.end_dead_cleanups(store).await;
+            self.end_dead_transfers(store, fence::FENCE_WAIT).await;
             let registrations = store.registrations().await?;
             Ok(BackupCoordination {
                 gc_blocks_transfers: registrations.gc.is_some(),
@@ -1129,6 +1205,12 @@ impl BackupService {
             Request::SettleSleepCopies => self
                 .settle_sleep_copies(vmm)
                 .map(|()| Reply::SleepCopy(SleepCopied::Done)),
+            Request::Enrolled { account, host_id } => {
+                self.check_account(Some(&account)).map(|()| {
+                    *self.enrolled_host() = Some(host_id);
+                    Reply::Checked(true)
+                })
+            }
             Request::FinalBackups { owner, give_up } => self
                 .list_final_backups(vmm, owner.as_ref(), give_up.as_ref())
                 .map(Reply::FinalBackups),
@@ -1278,6 +1360,10 @@ impl BackupService {
             captured_at_ms,
             checked_at_ms: None,
             uploaded_bytes: None,
+            restore_bytes: None,
+            generation: account
+                .as_ref()
+                .map(|_| generation(placement.as_ref()).get()),
             error: None,
         };
         if options.remember {
@@ -1677,11 +1763,12 @@ impl BackupService {
     ) -> Result<Instant, BackupError> {
         let attempt = manifest.id;
         let at = manifest.captured_at_ms;
+        let generation = generation(placement);
         if reuse_unchanged {
             let checked =
                 self.confirm_unchanged(may_go_on, &mut disk, manifest, base, placement)?;
             if let Some((canonical, verified_at, verified_at_ms)) = checked {
-                self.save_check(attempt, &canonical, at, verified_at_ms)?;
+                self.save_check(attempt, &canonical, generation, at, verified_at_ms)?;
                 *manifest = canonical;
                 tracing::info!(%attempt, snapshot = %manifest.id, checked_at_ms = at, "backup checked unchanged");
                 return Ok(verified_at);
@@ -1694,7 +1781,7 @@ impl BackupService {
         let verified_at_ms = pp_vmm::unix_millis()
             .unwrap_or(at)
             .saturating_sub(verified_at.elapsed().as_millis() as u64);
-        if let Err(error) = self.save_check(attempt, manifest, at, verified_at_ms) {
+        if let Err(error) = self.save_check(attempt, manifest, generation, at, verified_at_ms) {
             // Snapshot publication is already durable. A missing index forces a
             // normal export next time instead of guessing that data is unchanged.
             tracing::warn!(snapshot = %manifest.id, ?error, "could not save backup check index");
@@ -1706,11 +1793,12 @@ impl BackupService {
         &self,
         attempt: Uuid,
         manifest: &Manifest,
+        generation: NonZeroU64,
         at: u64,
         verified_at_ms: u64,
     ) -> Result<(), BackupError> {
         self.checks_dir.as_deref().map_or(Ok(()), |dir| {
-            Checked::save(dir, attempt, manifest, at, verified_at_ms)
+            Checked::save(dir, attempt, manifest, generation, at, verified_at_ms)
         })
     }
 
@@ -1726,7 +1814,7 @@ impl BackupService {
             return Ok(None);
         };
         let source = request.account_id.as_ref().map(|_| request.source.id);
-        let generation = placement.map_or(INITIAL_GENERATION, |p| p.generation);
+        let generation = generation(placement);
         let Ok((previous, modified_ms)) = Handle::current().block_on(
             self.store()?
                 .manifest_for_generation(last.snapshot, source, generation),
@@ -1876,10 +1964,10 @@ impl BackupService {
             .filter(|check| check.attempt == id)
             .map_or(id, |check| check.snapshot);
         let result = Handle::current()
-            .block_on(self.store()?.manifest(id_to_fetch, source))
-            .map(|manifest| {
+            .block_on(self.store()?.manifest_and_generation(id_to_fetch, source))
+            .map(|(manifest, generation)| {
                 let checked = checked.or_else(|| self.checked(manifest.source.id));
-                let mut summary = manifest.summary();
+                let mut summary = manifest.summary(generation);
                 summary.checked_at_ms = checked
                     .filter(|check| check.snapshot == summary.id)
                     .map(|check| check.at_ms);
@@ -1997,7 +2085,7 @@ impl BackupService {
             };
             let publication_result = handle.block_on(guard.commit_sequenced(
                 manifest,
-                placement.map_or(INITIAL_GENERATION, |p| p.generation),
+                generation(placement),
                 publication.as_ref().map(|(_, _, record)| record.sequence),
             ));
             if let Some((dir, key, record)) = &mut publication {
@@ -2133,10 +2221,16 @@ impl BackupService {
         placement: Option<PlacementRestore>,
     ) -> Result<(), RestoreError> {
         self.check_source(hosted)?;
-        let _permit = self
-            .transfer
-            .try_acquire()
-            .map_err(|_| RestoreError::NotStarted)?;
+        let _permit = match self.transfer.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => placement
+                .is_some()
+                .then(|| self.wait_for_turn(check))
+                .flatten()
+                .ok_or(RestoreError::NotStarted(
+                    "another backup or restore is running",
+                ))?,
+        };
         let result = self.restore_inner(vmm, id, snapshot, hosted, profile, check, placement);
         match &result {
             Ok(()) => self.record(Ok(()), RecoveryErrorClass::Backup),
@@ -2145,9 +2239,37 @@ impl BackupService {
             )) => {
                 self.record(Err(*error), RecoveryErrorClass::Backup);
             }
+            Err(RestoreError::TooSlow) => {
+                self.record(Err(BackupError::Unavailable), RecoveryErrorClass::Backup);
+            }
             _ => {}
         }
         result
+    }
+
+    /// It gets the next turn. An ordinary backup does not queue, so it comes after this.
+    fn wait_for_turn(&self, check: CreateCheck<'_>) -> Option<SemaphorePermit<'_>> {
+        let wait = check.limit(MAX_TURN_WAIT * 4).ok()? / 4;
+        let end = Instant::now() + wait;
+        Handle::current().block_on(async {
+            let turn = self.transfer.acquire();
+            tokio::pin!(turn);
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                let turn =
+                    tokio::time::timeout(left.min(Duration::from_millis(100)), &mut turn).await;
+                // A turn that comes too late is given back.
+                if Instant::now() >= end
+                    || check.check().is_err()
+                    || self.stopping.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                if let Ok(permit) = turn {
+                    return permit.ok();
+                }
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2167,7 +2289,9 @@ impl BackupService {
             .block_on(store.transfer_as(hosted.and_then(|host| host.host_id.as_deref())))
             .map_err(|error| match error {
                 // The store registered nothing, for example during a cleanup.
-                BackupError::Busy => RestoreError::NotStarted,
+                BackupError::Busy => {
+                    RestoreError::NotStarted("the backup storage is being cleaned up")
+                }
                 error => error.into(),
             })?;
         let source = hosted.map(|host| host.sandbox_id);
@@ -2245,7 +2369,13 @@ impl BackupService {
             let config = crate::node::machine_config(vmm, &profile)?;
             check.check().map_err(|_| BackupError::Unavailable)?;
             let mut disk = vmm.stage_backup_disk(manifest.disk.bytes)?;
-            self.download(&guard, disk.file.as_file_mut(), &manifest, check)?;
+            let loaded = self.download(&guard, disk.file.as_file_mut(), &manifest, check);
+            loaded.map_err(|error| match error {
+                DownloadError::TooSlow if placement.is_some() => RestoreError::TooSlow,
+                DownloadError::TooSlow => BackupError::Unavailable.into(),
+                DownloadError::Backup(error) => error.into(),
+            })?;
+            // The time was checked just now. An order that ends for good leaves no pin.
             if let Some(source) = source {
                 handle.block_on(guard.pin_source(
                     &Placement {
@@ -2262,8 +2392,14 @@ impl BackupService {
             Ok((config, disk, manifest.disk))
         })();
         let release = handle.block_on(guard.release());
+        // "For good" also promises that nothing is left in the storage. Otherwise the same
+        // order comes again.
+        if release.is_err() && matches!(staged, Err(RestoreError::TooSlow)) {
+            return Err(BackupError::Unavailable.into());
+        }
         let (config, disk, layout) = staged?;
         release?;
+        // The data is here. It was the storage that took too long after that.
         check.check().map_err(|_| BackupError::Unavailable)?;
         match placement {
             Some(order) => vmm.boot_placement_disk(id, &config, disk, &layout, order.lease, check),
@@ -2281,7 +2417,7 @@ impl BackupService {
         file: &mut File,
         manifest: &Manifest,
         check: CreateCheck<'_>,
-    ) -> Result<(), BackupError> {
+    ) -> Result<(), DownloadError> {
         let _priority = DiskPriority::idle();
         let handle = Handle::current();
         let mut io = Pacer::new(self.restore_rate, check);
@@ -2293,6 +2429,7 @@ impl BackupService {
         let started = Instant::now();
         let mut bytes = 0;
         let mut retries = 0_u32;
+        let mut failing = HashSet::new();
         let read = |offset: u64, len: usize, digest: String, base_ms: u64, pause: Duration| {
             let download = transfer.download_chunk(digest.clone(), len);
             async move {
@@ -2300,19 +2437,26 @@ impl BackupService {
                 (offset, len, digest, base_ms, download.await)
             }
         };
-        let result = (|| {
+        let timed = |error: BackupError| {
+            if check.check().is_err() && !check.is_cancelled() {
+                DownloadError::TooSlow
+            } else {
+                error.into()
+            }
+        };
+        let result = (|| -> Result<(), DownloadError> {
             loop {
                 if self.stopping.load(Ordering::Acquire) {
-                    return Err(BackupError::Unavailable);
+                    return Err(BackupError::Unavailable.into());
                 }
-                io.check()?;
+                io.check().map_err(timed)?;
                 while downloads.len() < RESTORE_DOWNLOADS {
                     let Some(chunk) = chunks.next() else {
                         break;
                     };
                     let offset = chunk.index * CHUNK;
                     let len = (manifest.disk.bytes - offset).min(CHUNK) as usize;
-                    network.charge(len)?;
+                    network.charge(len).map_err(timed)?;
                     downloads.spawn(read(offset, len, chunk.sha256.clone(), 0, Duration::ZERO));
                 }
                 if downloads.is_empty() {
@@ -2328,42 +2472,54 @@ impl BackupService {
                     completed.map_err(|_| BackupError::Unavailable)?;
                 let data = match data {
                     Ok(data) => data,
-                    Err(s3::ReadFailure::Final(error)) => return Err(error),
+                    Err(s3::ReadFailure::Final(error)) => return Err(error.into()),
                     // The storage was away for a moment. The time of the restore
                     // itself limits how often the same chunk is read again.
                     Err(s3::ReadFailure::Interrupted) => {
                         let (base_ms, pause) =
                             restore_retry(base_ms, Uuid::new_v4().as_u128() as u64);
                         retries += 1;
+                        failing.insert(offset);
                         tracing::warn!(
                             snapshot = %manifest.id,
                             offset,
                             pause_ms = pause.as_millis() as u64,
                             "state backup storage did not answer; the restore will read this part again"
                         );
-                        network.charge(len)?;
+                        network.charge(len).map_err(timed)?;
                         downloads.spawn(read(offset, len, digest, base_ms, pause));
                         continue;
                     }
                 };
                 verify_chunk(&data, len, &digest)?;
+                failing.remove(&offset);
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|_| BackupError::Capture)?;
                 for block in data.chunks(IO_BLOCK) {
-                    io.charge(block.len())?;
+                    io.charge(block.len()).map_err(timed)?;
                     file.write_all(block).map_err(|_| BackupError::Capture)?;
                 }
                 file.sync_data().map_err(|_| BackupError::Capture)?;
                 release_cache(file, offset, len);
                 bytes += len;
             }
-            file.sync_all().map_err(|_| BackupError::Capture)
+            file.sync_all().map_err(|_| BackupError::Capture)?;
+            io.check().map_err(timed)
         })();
+        // A fault that is not over yet can be over when the same order comes again. So the
+        // time was not the reason. That also counts for one that came during the last write.
+        let fault = match &result {
+            Err(DownloadError::TooSlow) if !failing.is_empty() => Some(BackupError::Unavailable),
+            Err(DownloadError::TooSlow) => failed_read(&mut downloads),
+            _ => None,
+        };
         // The coordination registration must outlive every download, including
         // when staging fails or the caller cancels.
         handle.block_on(downloads.shutdown());
+        if let Some(fault) = fault {
+            return Err(fault.into());
+        }
         result?;
-        io.check()?;
         tracing::info!(
             snapshot = %manifest.id,
             bytes,
@@ -2410,10 +2566,41 @@ fn verify_chunk(data: &[u8], len: usize, digest: &str) -> Result<(), BackupError
     Ok(())
 }
 
+type ChunkRead = (u64, usize, String, u64, Result<Vec<u8>, s3::ReadFailure>);
+
+/// A failure among the reads that have ended but were not looked at yet.
+fn failed_read(downloads: &mut JoinSet<ChunkRead>) -> Option<BackupError> {
+    while let Some(read) = downloads.try_join_next() {
+        match read {
+            Ok((.., Ok(_))) => {}
+            Ok((.., Err(s3::ReadFailure::Final(error)))) => return Some(error),
+            _ => return Some(BackupError::Unavailable),
+        }
+    }
+    None
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum DownloadError {
+    /// The time was up, and no fault of the storage or the disk was left then. A storage
+    /// that gives no answer looks the same as a slow one.
+    TooSlow,
+    Backup(BackupError),
+}
+
+impl From<BackupError> for DownloadError {
+    fn from(error: BackupError) -> Self {
+        Self::Backup(error)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum RestoreError {
-    /// Another transfer has the slot. No download, disk or reservation exists yet.
-    NotStarted,
+    /// Something else has to end first. No download, disk or reservation exists yet.
+    NotStarted(&'static str),
+    /// The download used up the time of a placement order without any error. The same
+    /// order would start it again and run out of time again. The unfinished disk is gone.
+    TooSlow,
     DiskSizeMismatch,
     NewerPlacementSnapshot(Uuid),
     UnreadablePlacementSnapshot(Uuid),
@@ -2867,7 +3054,7 @@ mod tests {
             let id = backup.source.id;
             let job = StateSnapshot {
                 status,
-                ..backup.summary()
+                ..backup.summary(INITIAL_GENERATION)
             };
             service.jobs().push_back(job);
             assert_eq!(
@@ -2897,15 +3084,17 @@ mod tests {
             revision: format!("sha256:{}", "a".repeat(64)),
         });
         let id = backup.source.id;
-        Checked::save(dir.path(), Uuid::new_v4(), &backup, 3, 2).unwrap();
+        let generation = NonZeroU64::new(3).unwrap();
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, generation, 3, 2).unwrap();
         assert!(service.disk_capture_for_release(id, true).is_none());
 
         backup.source.state = pp_api::SandboxState::Dead;
-        Checked::save(dir.path(), Uuid::new_v4(), &backup, 4, 3).unwrap();
+        Checked::save(dir.path(), Uuid::new_v4(), &backup, generation, 4, 3).unwrap();
         assert!(service.disk_capture_for_release(id, false).is_none());
         let completed = service.disk_capture_for_release(id, true).unwrap();
         assert_eq!(completed.id, backup.id);
         assert_eq!(completed.status, BackupStatus::Complete);
+        assert_eq!(completed.generation, Some(3));
         assert_eq!(completed.source.profile_id, "backup-alias");
         assert_eq!(completed.source.template_id, "backup-alias");
     }

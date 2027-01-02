@@ -73,6 +73,11 @@ fn same_id_survives_retained_and_portable_placement() {
     assert!(
         matches!(vmm.prepare_placement(id, lease, true).unwrap(), PlacementPreparation::Ready(saved) if saved == ready)
     );
+    // Nobody got the answer. It goes on running.
+    assert!(
+        matches!(vmm.settle_placement(id, 2).unwrap(), PlacementPreparation::Ready(saved) if saved == ready)
+    );
+    assert_eq!(exec(&vmm, id, "cat /root/placement-file"), "original");
     assert!(vmm.check_placement_guest(id, 1).is_err());
     assert!(vmm.check_placement_guest(id, 2).is_ok());
     Arc::get_mut(&mut vmm).unwrap().limits.disk_reserve_mib = 0;
@@ -538,4 +543,47 @@ fn a_release_and_a_wake_or_sleep_at_the_same_time_never_both_win() {
     eprintln!("ran on {ran_on:?}, given up {given_up:?} (falling asleep, waking)");
     assert!(ran_on[1] > 0 && given_up[0] > 0 && given_up[1] > 0);
     vmm.delete(id).unwrap();
+}
+
+/// Nobody asks for it any more. So its start must not run later either.
+#[test]
+#[ignore = "requires an isolated root-owned XFS fixture"]
+fn a_start_that_was_settled_never_runs() {
+    let fixture = Fixture::from_env();
+    let vmm = fixture.open();
+    let fresh = Uuid::new_v4();
+    let kept = Uuid::new_v4();
+    original(&vmm, kept);
+    for (id, retained) in [(fresh, false), (kept, true)] {
+        let start = order(&vmm, id, 2);
+        assert!(matches!(
+            vmm.prepare_placement(id, start, retained).unwrap(),
+            PlacementPreparation::New
+        ));
+        vmm.retry_placement(id, 2).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                vmm.settle_placement(id, 2).unwrap(),
+                PlacementPreparation::Stopped
+            ));
+        }
+        // Never one that follows it.
+        assert!(vmm.settle_placement(id, 1).is_err());
+        assert!(matches!(
+            vmm.prepare_placement(id, start, retained).unwrap(),
+            PlacementPreparation::Stopped
+        ));
+    }
+    drop(vmm);
+    let vmm = fixture.open();
+    assert!(vmm.confirm_hosted_disk_missing(fresh).unwrap());
+    assert!(matches!(
+        vmm.hosted_lease_status(kept).unwrap(),
+        LeaseStatus::Retired { .. }
+    ));
+    assert!(matches!(
+        vmm.prepare_placement(fresh, order(&vmm, fresh, 2), false)
+            .unwrap(),
+        PlacementPreparation::Stopped
+    ));
 }

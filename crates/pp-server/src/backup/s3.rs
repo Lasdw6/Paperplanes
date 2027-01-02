@@ -1,6 +1,6 @@
 use super::{
     Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
-    fence::{Evidence, FenceError, local_process, require_local_exit},
+    fence::{Evidence, FenceError, local_machine, local_process, require_local_exit},
 };
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_s3::{
@@ -418,6 +418,16 @@ impl S3 {
     }
 
     async fn read_object(&self, key: &str, limit: usize) -> Result<Object, ReadFailure> {
+        self.read_object_with(key, limit, aws_sdk_s3::config::Builder::new())
+            .await
+    }
+
+    async fn read_object_with(
+        &self,
+        key: &str,
+        limit: usize,
+        config: aws_sdk_s3::config::Builder,
+    ) -> Result<Object, ReadFailure> {
         tokio::time::timeout(OP_TIMEOUT, async {
             let date = S3Date::default();
             let object = self
@@ -426,6 +436,7 @@ impl S3 {
                 .bucket(&self.bucket)
                 .key(key)
                 .customize()
+                .config_override(config)
                 .interceptor(date.clone())
                 .send()
                 .await
@@ -575,10 +586,28 @@ impl S3 {
         Ok(())
     }
 
+    /// Transfers of processes on this server that have exited, also because the server was
+    /// started again. Nobody else ends them. From before a restart, only those that this
+    /// server made under its `enrolled` name count.
+    pub(super) async fn dead_local_transfers(
+        &self,
+        enrolled: Option<&str>,
+    ) -> Result<Vec<Uuid>, BackupError> {
+        let key = format!("{}{COORDINATION}", self.prefix);
+        let (state, _) = self.read_coordination(&key).await?;
+        let dead = state.transfers.iter().filter(|entry| {
+            entry
+                .owner()
+                .is_some_and(|owner| require_local_exit(owner, enrolled).is_ok())
+        });
+        Ok(dead.map(Registration::holder).collect())
+    }
+
     pub(super) async fn clear_local_holder(
         &self,
         holder: Uuid,
         cleanup: bool,
+        enrolled: Option<&str>,
         wait: impl Future<Output = ()>,
     ) -> Result<(), FenceError> {
         let key = format!("{}{COORDINATION}", self.prefix);
@@ -589,16 +618,16 @@ impl S3 {
             .find(|entry| entry.holder() == holder)
             .and_then(Registration::owner)
             .ok_or(FenceError::Mismatch)?;
-        require_local_exit(owner)?;
+        require_local_exit(owner, enrolled)?;
         wait.await;
         self.clear_holder(holder, cleanup, |entry| {
             if entry.owner() != Some(owner) {
                 return Err(FenceError::Mismatch);
             }
-            require_local_exit(owner)
+            require_local_exit(owner, enrolled)
         })
         .await?;
-        tracing::warn!(host = %owner.host_id, registration = %holder, cleanup, "cleared registration of exited local process");
+        tracing::warn!(host = %owner.host_id, registration = %holder, cleanup, "cleared registration of a local process that ended");
         Ok(())
     }
 
@@ -682,11 +711,14 @@ impl S3 {
             owner: Some(Owner {
                 host_id: host_id.unwrap_or(&self.host_id).to_owned(),
                 boot_id: crate::machine_boot_id(),
-                extra: local_process()
-                    .map(|process| {
-                        BTreeMap::from([("process".to_owned(), serde_json::json!(process))])
-                    })
-                    .unwrap_or_default(),
+                extra: [
+                    local_process().map(|process| ("process", serde_json::json!(process))),
+                    local_machine().map(|name| ("machine", serde_json::json!(name))),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
             }),
             extra: BTreeMap::new(),
         };
@@ -919,7 +951,8 @@ impl S3 {
     }
 
     async fn read_chunk(&self, digest: &str, len: usize) -> Result<Vec<u8>, ReadFailure> {
-        self.read_object(&self.chunk_key(digest), len)
+        // The restore repeats it by itself. A repeat in the client would hide the fault.
+        self.read_object_with(&self.chunk_key(digest), len, single_attempt())
             .await
             .map(|object| object.data)
             .map_err(|failure| match failure {
@@ -936,6 +969,15 @@ impl S3 {
         source: Option<Uuid>,
     ) -> Result<Manifest, BackupError> {
         self.read_manifest(id, source).await.map(|(m, _)| m)
+    }
+
+    pub(super) async fn manifest_and_generation(
+        &self,
+        id: Uuid,
+        source: Option<Uuid>,
+    ) -> Result<(Manifest, NonZeroU64), BackupError> {
+        let (manifest, object) = self.read_manifest(id, source).await?;
+        Ok((manifest, object.generation()?))
     }
 
     pub(super) async fn manifest_for_generation(
@@ -1919,6 +1961,7 @@ pub(super) mod tests {
     use pp_vmm::CreateCheck;
     use serde_json::json;
     use std::{
+        fs::File,
         io::{Read, Seek, SeekFrom, Write},
         sync::{Arc, Mutex},
     };
@@ -2259,6 +2302,8 @@ pub(super) mod tests {
         /// Ends the connection halfway through the data.
         CutOff,
         WrongData,
+        /// No answer and no error.
+        Nothing,
         Data,
     }
 
@@ -2283,7 +2328,16 @@ pub(super) mod tests {
     async fn download_with(
         answers: Vec<Answer>,
         window: Duration,
-    ) -> (Result<(), BackupError>, usize, Duration) {
+    ) -> (Result<(), DownloadError>, usize, Duration) {
+        download_at(tempfile::tempfile().unwrap(), 1024 * MIB, answers, window).await
+    }
+
+    async fn download_at(
+        mut file: File,
+        rate: u64,
+        answers: Vec<Answer>,
+        window: Duration,
+    ) -> (Result<(), DownloadError>, usize, Duration) {
         use axum::body::{Body, Bytes};
 
         let data = [vec![41_u8; CHUNK as usize], vec![73_u8; MIB as usize]];
@@ -2297,16 +2351,7 @@ pub(super) mod tests {
             })
             .collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut store = test_store(listener.local_addr().unwrap());
-        // Count every request, without the repeats of the client itself.
-        store.client = Client::from_conf(
-            store
-                .client
-                .config()
-                .to_builder()
-                .retry_config(RetryConfig::disabled())
-                .build(),
-        );
+        let store = test_store(listener.local_addr().unwrap());
         let key = |index: usize| {
             format!(
                 "/backups/{}",
@@ -2336,6 +2381,7 @@ pub(super) mod tests {
                                 Body::new(CutOffBody(Some(Bytes::from(half))))
                             }
                             Answer::WrongData => Body::from(vec![74_u8; second.len()]),
+                            Answer::Nothing => std::future::pending().await,
                             Answer::Data => Body::from(second),
                         };
                         answer.body(body).unwrap()
@@ -2347,8 +2393,8 @@ pub(super) mod tests {
             let service = BackupService::new(
                 Some(store),
                 Policy::default(),
-                1024 * MIB,
-                1024 * MIB,
+                rate,
+                rate,
                 DEFAULT_FULL_VERIFY,
                 DEFAULT_COORDINATION_STALE_SECONDS,
             );
@@ -2362,7 +2408,6 @@ pub(super) mod tests {
                 pending_deletes: PendingDeletes::default(),
                 change: None,
             };
-            let mut file = tempfile::tempfile().unwrap();
             let cancelled = std::sync::atomic::AtomicBool::new(false);
             let expires = pp_vmm::create_clock_us() + window.as_micros() as u64;
             let started = std::time::Instant::now();
@@ -2420,7 +2465,7 @@ pub(super) mod tests {
         ] {
             let (result, requests, _) =
                 download_with(vec![answer, Answer::Data], Duration::from_secs(60)).await;
-            assert_eq!((result, requests), (Err(expected), 1), "{answer:?}");
+            assert_eq!((result, requests), (Err(expected.into()), 1), "{answer:?}");
         }
     }
 
@@ -2428,10 +2473,63 @@ pub(super) mod tests {
     async fn a_restore_ends_with_its_own_time_while_the_storage_is_away() {
         let away = Answer::Status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
         let (result, requests, took) = download_with(vec![away], Duration::from_secs(2)).await;
-        assert_eq!(result, Err(BackupError::Unavailable));
+        assert_eq!(result, Err(BackupError::Unavailable.into()));
         assert!(requests >= 2);
         // Not after the pause of two seconds that had just begun.
         assert!(took < Duration::from_millis(2900), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_restore_without_an_open_fault_was_too_slow() {
+        let slow = async |answers, ms| {
+            let file = tempfile::tempfile().unwrap();
+            let window = Duration::from_millis(ms);
+            download_at(file, 2 * MIB, answers, window).await.0
+        };
+        // Its own speed limit is the only reason.
+        assert_eq!(
+            slow(vec![Answer::Data], 3_500).await,
+            Err(DownloadError::TooSlow)
+        );
+        // No answer looks the same as a slow storage.
+        let (result, ..) = download_with(vec![Answer::Nothing], Duration::from_secs(3)).await;
+        assert_eq!(result, Err(DownloadError::TooSlow));
+        // The time ends while the first part is written, and the other one has failed by
+        // then. Or it ends after that, in the pause before the next try.
+        let away = Answer::Status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+        for ms in [3_500, 5_000] {
+            assert_eq!(
+                slow(vec![away, Answer::Data], ms).await,
+                Err(BackupError::Unavailable.into()),
+                "{ms}"
+            );
+        }
+        // It was away, but the time was also too short without that.
+        let file = tempfile::tempfile().unwrap();
+        let window = Duration::from_millis(19_400);
+        let (result, ..) = download_at(file, MIB / 2, vec![away, Answer::Data], window).await;
+        assert_eq!(result, Err(DownloadError::TooSlow));
+        assert_eq!(
+            slow(vec![Answer::WrongData], 10_000).await,
+            Err(BackupError::Corrupt.into())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_disk_that_cannot_be_written_is_not_a_slow_restore() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let fd = unsafe { libc::memfd_create(c"full".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0);
+        let file = unsafe { File::from_raw_fd(fd) };
+        // It can still grow, but every write fails.
+        let sealed =
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
+        assert_eq!(sealed, 0);
+        let answers = vec![Answer::Nothing];
+        let window = Duration::from_secs(60);
+        let (result, ..) = download_at(file, 1024 * MIB, answers, window).await;
+        assert_eq!(result, Err(BackupError::Capture.into()));
     }
 
     #[tokio::test]
@@ -2688,6 +2786,11 @@ pub(super) mod tests {
                 .unwrap();
             assert_eq!(repeat.uploaded_bytes, 0);
             assert_eq!(repeat.chunks, first.chunks);
+            // Nothing new was stored, but a restore still loads both blocks.
+            let found = service.lookup(repeat.id, None).unwrap();
+            assert_eq!(found.uploaded_bytes, Some(0));
+            assert_eq!(found.restore_bytes, Some(CHUNK + MIB));
+            assert_eq!(found.generation, None);
             assert_eq!(service.list(None, None).unwrap().items.len(), 2);
             let encrypted = handle
                 .block_on(
@@ -2746,8 +2849,8 @@ pub(super) mod tests {
             let restore = handle.block_on(maintenance.transfer()).unwrap();
             let failed = service.download(&restore, &mut rejected, &first, CreateCheck::default());
             handle.block_on(restore.release()).unwrap();
-            assert_eq!(failed, Err(BackupError::Corrupt));
-            service.record(failed, RecoveryErrorClass::Backup);
+            assert_eq!(failed, Err(BackupError::Corrupt.into()));
+            service.record(Err(BackupError::Corrupt), RecoveryErrorClass::Backup);
             assert!(service.status(false).1.check.degraded);
             let policy = gc::CleanupPolicy {
                 retention_days: std::num::NonZeroU16::MIN,
@@ -2895,7 +2998,13 @@ pub(super) mod tests {
             service.checks_dir = Some(checks.path().into());
             let checked_at = pp_vmm::unix_millis().unwrap();
             service
-                .save_check(first.manifest.id, &first.manifest, checked_at, checked_at)
+                .save_check(
+                    first.manifest.id,
+                    &first.manifest,
+                    INITIAL_GENERATION,
+                    checked_at,
+                    checked_at,
+                )
                 .unwrap();
             let mut still_shared = tempfile::tempfile_in(&directory).unwrap();
             assert_eq!(

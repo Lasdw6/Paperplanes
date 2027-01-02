@@ -290,6 +290,7 @@ impl Runtime {
         self.hosted_disk_limit_mib
             .store(enrollment.retained_disk_limit_mib.get(), Ordering::Release);
         self.hosted_enabled.store(true, Ordering::Release);
+        self.set_enrolled(&enrollment.account_id, &enrollment.host_id);
         Ok(())
     }
 
@@ -530,6 +531,14 @@ impl Runtime {
             };
             Ok(reason)
         };
+        let order_ends_at_ms = now.saturating_add(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        );
+        let if_stopped = placement
+            .map(|placement| placement.stopped(enrollment, &request))
+            .transpose()?;
         let admission = match placement {
             Some(placement) => store
                 .admit_hosted_placement(
@@ -538,7 +547,7 @@ impl Runtime {
                     &local,
                     limits,
                     sandbox_type,
-                    placement.admission(),
+                    placement.admission(if_stopped.as_ref(), order_ends_at_ms),
                     reject,
                 )
                 .map_err(super::placement::placement_conflict)?,

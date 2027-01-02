@@ -256,6 +256,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                         remaining_ms: 120_000,
                     },
                     Instant::now() + Duration::from_secs(120),
+                    None,
                 )
                 .unwrap()
         };
@@ -346,6 +347,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 },
                 Some(crate::runtime::disk_state(&superseded, parked_at_ms)),
                 Instant::now() + Duration::from_secs(30),
+                None,
             )
             .unwrap();
         assert_eq!(released(final_snapshot), without_changes);
@@ -373,6 +375,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                     &actual_successor,
                     None,
                     Instant::now() + Duration::from_secs(30),
+                    None,
                 )
                 .unwrap();
             assert!(
@@ -444,6 +447,7 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 },
                 None,
                 Instant::now() + Duration::from_secs(30),
+                None,
             )
         };
         assert!(matches!(
