@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- Preparing a sandbox type, or saving a sandbox for sleep, no longer holds up
+  the other sandboxes on servers with sandbox disk limits. The saved memory
+  went to the disk in one write of up to its whole size, and every other write
+  waited behind it. With 1 GiB that took about 17 seconds on a default gp3 volume,
+  and creates during that time could fail. It now goes out in steps of 4 MiB.
+
 ## v0.1.0-alpha.29
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes

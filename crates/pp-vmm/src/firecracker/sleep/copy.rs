@@ -5,19 +5,18 @@
 //! small pieces. Firecracker handles no device events while a guest is paused, and
 //! its devices are idle once it has saved their state, so memory stays still.
 use super::{MIB, changed::next_data, extents::PIECE};
+use crate::firecracker::write_out::{STEP, finish_writing, start_writing};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io,
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::unix::fs::FileExt,
     time::Duration,
 };
 
 const PAGE: u64 = 4096;
 const BUFFER: u64 = 256 * 1024;
-// How much may be on its way to the disk when a request stops the copy.
-const WINDOW: u64 = 4 * MIB;
 const PRESENT_OR_SWAPPED: u64 = 3 << 62;
 // Above this, Firecracker gives an x86 guest a second region. The kernel can join
 // the two, which hides their order.
@@ -198,18 +197,11 @@ impl PausedMemory {
                 written.runs += u64::from(end != Some(at));
                 end = Some(at + piece.len() as u64);
             }
-            if offset + size - unsynced.end >= WINDOW {
+            if offset + size - unsynced.end >= STEP {
                 // Start writing this window and wait for the one before it.
                 let next = unsynced.end..offset + size;
-                flush(image, &next, libc::SYNC_FILE_RANGE_WRITE).map_err(map_error)?;
-                flush(
-                    image,
-                    &unsynced,
-                    libc::SYNC_FILE_RANGE_WAIT_BEFORE
-                        | libc::SYNC_FILE_RANGE_WRITE
-                        | libc::SYNC_FILE_RANGE_WAIT_AFTER,
-                )
-                .map_err(map_error)?;
+                start_writing(image, &next).map_err(map_error)?;
+                finish_writing(image, &unsynced).map_err(map_error)?;
                 unsynced = next;
             }
             loop {
@@ -266,27 +258,6 @@ impl PausedMemory {
     }
 }
 
-fn flush(file: &File, range: &std::ops::Range<u64>, flags: libc::c_uint) -> io::Result<()> {
-    // A length of zero would mean the rest of the file.
-    if range.is_empty() {
-        return Ok(());
-    }
-    // SAFETY: the descriptor stays open for this call.
-    let result = unsafe {
-        libc::sync_file_range(
-            file.as_raw_fd(),
-            range.start as i64,
-            (range.end - range.start) as i64,
-            flags,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 #[cfg(test)]
 type StepHook = Box<dyn FnMut(&str, u64) -> io::Result<()>>;
 
@@ -310,6 +281,7 @@ fn step(_phase: &str, _offset: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     const LEN: u64 = 8 * MIB;
 
