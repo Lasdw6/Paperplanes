@@ -1,2 +1,4 @@
 /target/
 /paperplanes.sqlite3*
+# Left by tests of the backup cleanup.
+.paperplanes-backup-cache/
