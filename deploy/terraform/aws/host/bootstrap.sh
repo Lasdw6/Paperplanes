@@ -2,8 +2,12 @@
 set -eEuo pipefail
 umask 077
 
+config=/etc/paperplanes-bootstrap.json
+credentials=/var/lib/paperplanes-bootstrap
+mountpoint=/var/lib/paperplanes-sandboxes
+
 # Explain a failed setup in the log. Cloud-init itself only says that a script failed.
-step='prepare the setup' failed_line='' finished='' stage=''
+step='prepare the setup' failed_line='' reason='' finished='' stage=''
 trap 'note_line "$LINENO"' ERR
 trap explain_exit EXIT
 
@@ -16,50 +20,41 @@ note_line() {
 
 fail() {
     note_line 0
-    printf '%s\n' "$1" >&2
+    reason="$1"
     exit 1
 }
 
-# Service logs can hold text from elsewhere, so hide anything that looks like a secret.
-hide_secrets() {
-    LC_ALL=C sed -E \
-        -e 's/[[:cntrl:]]/ /g' \
-        -e '/-----BEGIN /,/-----END /c\[hidden]' \
-        -e 's#(https?://)[^/@[:space:]]+@#\1[hidden]@#Ig' \
-        -e 's#(https?://[^?[:space:]"]+)\?[^[:space:]"]+#\1?[hidden]#Ig' \
-        -e 's/\b(bearer|basic)[[:space:]]+[^[:space:]"]+/\1 [hidden]/Ig' \
-        -e 's/((token|secret|passw(or)?d|credentials?|signature|api_?-?key|access_?-?key(_?id)?|private_?-?key)[^[:space:]:=]{0,20}[:=][[:space:]]*)("[^"]*"|[^[:space:],]+)/\1[hidden]/Ig' \
-        -e 's/\b(AKIA|ASIA)[A-Z0-9]{12,}|\beyJ[A-Za-z0-9_.-]{20,}|[A-Za-z0-9+=_-]{48,}|[A-Za-z0-9+/=_-]{100,}/[hidden]/g' \
-        -e 's#(^|[[:space:]"])[A-Za-z0-9+/]{40,}={0,2}($|[[:space:]",])#\1[hidden]\2#g'
-}
-
+# Print only values that cannot hold a secret. Service logs can, so they stay in the
+# journal. The fleet manager copies these lines by their shape: change both together.
 explain_exit() {
-    local status=$? unit units='paperplanes-node paperplanes-server'
+    local status=$? unit path
     trap - EXIT ERR
     set +eE
     [[ -z "$stage" ]] || rm -rf -- "$stage"
     [[ -z "$finished" ]] || exit "$status"
-    # Inside this service the same lines are already in this log.
-    grep -qs cloud-final /proc/self/cgroup || units+=' cloud-final'
+    # A run that failed at its very end must not look ready.
+    rm -f -- "$credentials/ready"
+    (( status )) || reason='The setup was stopped before it finished.'
     {
-        echo '--- Setup failed. State of this server:'
-        timeout 1 df -h -x tmpfs -x devtmpfs -x squashfs
-        free -m
-        timeout 1 systemctl --failed --plain --no-legend --no-pager
-        for unit in $units; do
-            echo "--- Last log lines of $unit:"
-            timeout 2 journalctl -b -u "$unit" -n 200 --no-pager -q | hide_secrets | tail -n 15 | cut -c 1-250
+        echo '--- Setup report ---'
+        [[ -z "$reason" ]] || echo "Reason: $reason"
+        for path in / "$mountpoint"; do
+            timeout 1 df -BM --output=avail,size "$path" |
+                awk -v path="$path" 'NR == 2 {print "Disk " path ": " $1 " free of " $2}'
         done
-        (( status )) || echo 'The setup was stopped before it finished.'
-        # Keep this line last. The fleet manager reads the step from it.
+        free -m | awk '$1 == "Mem:" {print "Memory: " $7 "M free of " $2 "M"}'
+        for unit in paperplanes-node paperplanes-server; do
+            timeout 1 systemctl show -p ActiveState -p Result -p ExecMainStatus -p NRestarts "$unit" |
+                awk -F= -v unit="$unit" '{v[$1] = $2} END {print "Service " unit ": " v["ActiveState"] \
+                    ", result " v["Result"] ", exit " v["ExecMainStatus"] ", restarts " v["NRestarts"]}'
+        done
+        timeout 1 systemctl --failed --plain --no-legend --no-pager | awk '{print "Failed unit: " $1}'
+        echo 'For the service logs, run: sudo journalctl -b -u paperplanes-node -u paperplanes-server'
         printf 'Setup failed at step "%s" (line %s, exit %s).\n' "$step" "${failed_line:-unknown}" "$status"
-    } >&2
+    } >&2 2>/dev/null
     exit "$(( status ? status : 1 ))"
 }
 
-config=/etc/paperplanes-bootstrap.json
-credentials=/var/lib/paperplanes-bootstrap
-mountpoint=/var/lib/paperplanes-sandboxes
 # shellcheck source=deploy/terraform/aws/host/durable_files.sh
 source /usr/local/lib/paperplanes/durable_files.sh
 # shellcheck source=deploy/terraform/aws/host/ebs-device.sh

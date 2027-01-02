@@ -19,19 +19,17 @@ MODULE = Path(__file__).resolve().parents[1]
 COMMIT = "a" * 40
 LAST = re.compile(r'^Setup failed at step "([^"]+)" \(line (\d+|unknown), exit (\d+)\)\.$')
 
-HEX = "0123456789abcdef" * 4
-SECRETS = {
-    HEX: f"runtime said {HEX} twice",
-    "hunter2secret": 'config {"api_token": "hunter2secret", "port": 8080}',
-    "s3cr3tvalue": "PP_ADMIN_PASSWORD=s3cr3tvalue",
-    "shortbearer": "sent Authorization: Bearer shortbearer",
-    "X-Amz-Signature": "GET https://bucket.example.com/key?X-Amz-Credential=abc&X-Amz-Signature=0011",
-    "user:pass": "fetch https://user:pass@example.com/file",
-    "AKIAIOSFODNN7EXAMPLE": "using AKIAIOSFODNN7EXAMPLE now",
-    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": "value wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-    "eyJhbGciOiJIUzI1NiJ9": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
-    "MIIEowIBAAKCAQEA": "-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END PRIVATE KEY-----",
-}
+SECRET = "correct horse battery staple"
+# Every line of the report has one of these shapes, so nothing else can get into it.
+SHAPES = re.compile("|".join((
+    r"Reason: [A-Za-z0-9 ,.'/-]{1,160}",
+    r"Disk /[A-Za-z0-9/._-]{0,80}: [0-9]+M free of [0-9]+M",
+    r"Memory: [0-9]+M free of [0-9]+M",
+    r"Service paperplanes-(node|server): [a-z-]*, result [a-z-]*, exit [0-9]*, restarts [0-9]*",
+    r"Failed unit: [A-Za-z0-9@_.\\:-]{1,100}",
+    r"For the service logs, run: sudo journalctl -b -u paperplanes-node -u paperplanes-server",
+    r'Setup failed at step "[A-Za-z ]{1,60}" \((line ([0-9]{1,5}|unknown), exit [0-9]{1,3})\)\.',
+)))
 
 
 def program(path, text):
@@ -50,12 +48,17 @@ def prepare(root, **settings):
     (root / "etc/apt/sources.list.d/ubuntu.sources").write_text("URIs: http://archive.ubuntu.com/ubuntu/\n")
     for name in ("durable_files.sh", "ebs-device.sh"):
         shutil.copy(MODULE / "host" / name, root / "usr/local/lib/paperplanes")
-    for name in ("apt-get", "systemctl", "mountpoint", "sleep", "sync"):
+    for name in ("apt-get", "mountpoint", "sleep", "sync"):
         program(tools / name, "exit 0\n")
-    # The journal holds an ordinary line, every secret, and another ordinary line.
-    (files / "journal").parent.mkdir()
-    (files / "journal").write_text("\n".join(["node started", *SECRETS.values(), "the node could not open /dev/kvm"]) + "\n")
-    program(tools / "journalctl", f'echo "log of $3"\ncat {files}/journal\n')
+    program(tools / "systemctl", """
+case "$*" in
+    show*paperplanes-node) printf 'Result=exit-code\\nNRestarts=5\\nExecMainStatus=1\\nActiveState=failed\\n' ;;
+    show*) printf 'Result=success\\nNRestarts=0\\nExecMainStatus=0\\nActiveState=active\\n' ;;
+    --failed*) echo "paperplanes-node.service loaded failed failed Paperplanes node" ;;
+esac
+""")
+    # A service log can hold anything. The report must not read it.
+    program(tools / "journalctl", f"echo '{SECRET}'\n")
     program(files / "pilot-linux-x86_64/pilot", "echo --hosted-enrollment-sha256\n")
     subprocess.run(["tar", "-C", files, "-czf", files / "pilot.tar.gz", "pilot-linux-x86_64"], check=True)
     program(tools / "curl", f'cp {files}/pilot.tar.gz "${{!#}}"\n')
@@ -109,16 +112,18 @@ def check_failure(name, step, source, *, message="", status=1, change=None, stop
             lines = (MODULE / "host/bootstrap.sh").read_text(encoding="utf-8").splitlines()
             assert lines[int(found[2]) - 1].strip().startswith(source), (name, found[0], lines[int(found[2]) - 1])
             assert int(found[3]) == status, (name, found[0])
-        for unit in ("paperplanes-node", "paperplanes-server", "cloud-final"):
-            assert f"--- Last log lines of {unit}:\n" in log, (name, log)
-        assert log.count("the node could not open /dev/kvm") == 3, (name, log)
-        assert "Filesystem" in log and "Mem:" in log, (name, log)
-        for secret in (*SECRETS, "b" * 64):
-            assert secret not in log, (name, secret)
+        before, _, report = log.partition("--- Setup report ---\n")
+        for line in report.splitlines():
+            assert SHAPES.fullmatch(line), (name, line)
+        for line in ("Service paperplanes-node: failed, result exit-code, exit 1, restarts 5",
+                     "Service paperplanes-server: active, result success, exit 0, restarts 0",
+                     "Failed unit: paperplanes-node.service"):
+            assert line in report, (name, report)
+        assert "Disk /: " in report and "Memory: " in report, (name, report)
+        assert SECRET not in log and "b" * 64 not in log, (name, log)
         for token in (root / "var/lib/paperplanes-bootstrap").glob("*"):
             assert token.read_text().strip() not in log, (name, token.name)
-        # Pilot keeps the last 16 KiB, so this report must fit.
-        assert len(log[log.index("--- Setup failed"):].encode()) < 14_000, name
+        assert len(report) < 2_000, name
         assert not (root / "var/lib/paperplanes-bootstrap/ready").exists()
         assert not list(root.glob("tmp.*")), (name, "the temporary folder is still there")
     print(f"Explained: {name}")
@@ -166,7 +171,7 @@ def main():
     check_failure("clone", "download the runtime", "git -c", status=128,
                   message="could not resolve host",
                   change=replace("git", "echo 'fatal: could not resolve host' >&2\nexit 128\n"))
-    check_failure("moved tag", "download the runtime", "fail ", message="does not point to its pinned commit",
+    check_failure("moved tag", "download the runtime", "fail ", message="Reason: The runtime tag does not point to its pinned commit.",
                   runtime={"tag": "v0.0.1", "commit": "c" * 40, "checksums_sha256": "b" * 64})
     check_failure("egress mode", "download the runtime", "*) fail", message="Unknown sandbox egress mode.",
                   guest_egress="other")
@@ -177,6 +182,11 @@ def main():
                   message="has no hosted mode",
                   change=lambda root, tools, files: program(tools / "paperplanes", "exit 0\n") or
                   program(files / "installer", "exit 0\n"))
+    # The marker is renamed into place before its folder is synced. Without that sync the
+    # setup failed, so the marker must not stay.
+    check_failure("late sync", "finish the setup", "durable_write preserve", message="",
+                  change=lambda root, tools, files: program(
+                      tools / "sync", f'[[ "$*" != *paperplanes-bootstrap || ! -e {root}/var/lib/paperplanes-bootstrap/ready ]]\n'))
     check_failure("stopped", "install the runtime", None, stop=True,
                   change=lambda root, tools, files: program(
                       files / "installer", f"touch {root}/waiting\nexec /bin/sleep 30\n"))

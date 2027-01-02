@@ -395,7 +395,7 @@ fi
 work="$(mktemp -d)"
 staged_rootfs=
 trap finish_install EXIT
-trap 'echo "The installer stopped at line $LINENO." >&2' ERR
+trap 'echo "The installer stopped at line $LINENO." >&2 || :' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
