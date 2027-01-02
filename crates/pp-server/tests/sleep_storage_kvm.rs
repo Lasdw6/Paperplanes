@@ -142,14 +142,20 @@ const FILL: &str = "dd if=/dev/urandom of=/dev/shm/only-memory bs=1M count=64 2>
                     dd if=/dev/urandom of=/root/on-disk bs=1M count=64 2>&1 && sync";
 
 struct Host {
+    name: &'static str,
     node: Child,
     server: Child,
     storage: Child,
     session: Key,
     client: Key,
     signer: Key,
+    root: Key,
+    /// The key that new sandboxes belong to.
+    customer: &'static str,
     directory: PathBuf,
     work: tempfile::TempDir,
+    /// The files of servers that are off. The storage has its files in the first one.
+    off: Vec<tempfile::TempDir>,
 }
 
 impl Drop for Host {
@@ -162,6 +168,49 @@ impl Drop for Host {
     }
 }
 
+/// The files that an install makes.
+fn prepare(path: &Path, name: &str, root: &Key, session: &Key) {
+    for folder in ["db", "state", "profiles"] {
+        fs::create_dir_all(path.join(folder)).unwrap();
+    }
+    let write = |file: &str, bytes: &[u8]| fs::write(path.join(file), bytes).unwrap();
+    for token in ["standalone", "lifecycle", "delete", "signers", "operator"] {
+        let hash = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+        let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let scope = json!([{"sha256": hash, "scope": "admin"}]).to_string();
+        write(token, scope.as_bytes());
+    }
+    write("node", b"kvm-sleep-storage-node");
+    write("session", &session.1);
+    let mut agent = pp_profile::built_in_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "agent")
+        .unwrap();
+    agent.resources.memory_mb = 256_u32.try_into().unwrap();
+    agent.admission.max_per_node = 10_u32.try_into().unwrap();
+    agent.start = pp_profile::StartMode::Warm {
+        pool_size: Some(1),
+        warmup: Vec::new(),
+    };
+    write("profiles/agent.json", &serde_json::to_vec(&agent).unwrap());
+    let config = json!({
+        "management_bind": MANAGEMENT, "data_bind": DATA,
+        "enrollment": {
+            "account_id": ACCOUNT, "host_id": name, "data_origin": ORIGIN,
+            "trust_root_id": "root",
+            "profiles": {"agent": {"revision": "rev-1",
+                "lease": {"default_seconds": 7200, "maximum_seconds": 86400}}}
+        },
+        "bootstrap_issuer": "https://paperplanes.sh", "root_public_jwk": root.jwk(),
+        "session_issuer": ORIGIN, "session_kid": "local-session",
+        "session_key_file": "session", "lifecycle_token_file": "lifecycle",
+        "customer_delete_token_file": "delete", "trust_admin_token_file": "signers",
+        "local_operator_token_file": "operator"
+    });
+    write("hosted.json", config.to_string().as_bytes());
+}
+
 impl Host {
     fn start() -> Self {
         let directory = required("PP_WARM_POOL_TEST_DIR");
@@ -169,69 +218,103 @@ impl Host {
             .prefix("ss-")
             .tempdir_in(&directory)
             .unwrap();
-        let (path, root, signer) = (work.path(), Key::new(), Key::new());
-        let (session, client) = (Key::new(), Key::new());
-        for name in ["db", "state", "profiles", "storage/test-bucket"] {
-            fs::create_dir_all(path.join(name)).unwrap();
-        }
-        let write = |name: &str, bytes: &[u8]| fs::write(path.join(name), bytes).unwrap();
-        for name in ["standalone", "lifecycle", "delete", "signers", "operator"] {
-            let hash = ring::digest::digest(&ring::digest::SHA256, name.as_bytes());
-            let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-            let token = json!([{"sha256": hash, "scope": "admin"}]).to_string();
-            write(name, token.as_bytes());
-        }
-        write("node", b"kvm-sleep-storage-node");
-        write("session", &session.1);
-        let mut agent = pp_profile::built_in_profiles()
-            .unwrap()
-            .into_iter()
-            .find(|profile| profile.id == "agent")
-            .unwrap();
-        agent.resources.memory_mb = 256_u32.try_into().unwrap();
-        agent.admission.max_per_node = 10_u32.try_into().unwrap();
-        agent.start = pp_profile::StartMode::Warm {
-            pool_size: Some(1),
-            warmup: Vec::new(),
-        };
-        write("profiles/agent.json", &serde_json::to_vec(&agent).unwrap());
-        let config = json!({
-            "management_bind": MANAGEMENT, "data_bind": DATA,
-            "enrollment": {
-                "account_id": ACCOUNT, "host_id": "host", "data_origin": ORIGIN,
-                "trust_root_id": "root",
-                "profiles": {"agent": {"revision": "rev-1",
-                    "lease": {"default_seconds": 7200, "maximum_seconds": 86400}}}
-            },
-            "bootstrap_issuer": "https://paperplanes.sh", "root_public_jwk": root.jwk(),
-            "session_issuer": ORIGIN, "session_kid": "local-session",
-            "session_key_file": "session", "lifecycle_token_file": "lifecycle",
-            "customer_delete_token_file": "delete", "trust_admin_token_file": "signers",
-            "local_operator_token_file": "operator"
-        });
-        write("hosted.json", config.to_string().as_bytes());
+        let path = work.path();
+        let (root, session) = (Key::new(), Key::new());
+        fs::create_dir_all(path.join("storage/test-bucket")).unwrap();
         let key = B64.encode([7; 32]).replace('-', "+").replace('_', "/") + "=";
-        write("storage-key", format!("paperplanes-test:{key}").as_bytes());
-
+        fs::write(
+            path.join("storage-key"),
+            format!("paperplanes-test:{key}").as_bytes(),
+        )
+        .unwrap();
+        prepare(path, "host", &root, &session);
         let storage = start_storage(path);
-        let node = start_node(&directory, path);
+        let node = start_node(&directory, path, "host");
         let host = Self {
+            name: "host",
             server: start_server(path),
             node,
             storage,
             session,
-            client,
-            signer,
+            client: Key::new(),
+            signer: Key::new(),
+            root,
+            customer: "customer",
             directory,
             work,
+            off: Vec::new(),
         };
-        let set = signer_set(&root, &host.signer);
-        host.ok("PUT", "signer-set", json!({"signed_set": set}));
+        host.enroll();
+        host
+    }
+
+    fn enroll(&self) {
+        let set = signer_set(&self.root, &self.signer);
+        self.ok("PUT", "signer-set", json!({"signed_set": set}));
         let policy = json!({"enabled": true, "idle_seconds": 3600, "allow_background": true,
             "allow_connections": false, "max_sleep_seconds": 86400});
         let policy = json!({"profile_id": "agent", "policy": policy});
-        host.ok("PUT", "sleep-policy", policy);
-        host
+        self.ok("PUT", "sleep-policy", policy);
+    }
+
+    /// Goes on as another server with an empty disk, which only shares the storage. Two
+    /// nodes can't run on one machine, so the first server is off from now on.
+    fn becomes(&mut self, name: &'static str) {
+        self.power_off();
+        let first = self.directory.clone();
+        self.directory = first.join("2");
+        let (assets, images) = (
+            self.directory.join("assets"),
+            self.directory.join("s/base-images"),
+        );
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&images).unwrap();
+        let image = fs::canonicalize(first.join("assets/agent-rootfs.ext4")).unwrap();
+        let copy = images.join(image.file_name().unwrap());
+        fs::copy(&image, &copy).unwrap();
+        std::os::unix::fs::symlink(&copy, assets.join("agent-rootfs.ext4")).unwrap();
+        for file in ["agent-rootfs.pp-guest", "linux-x86_64.vmlinux"] {
+            fs::copy(first.join("assets").join(file), assets.join(file)).unwrap();
+        }
+        let work = tempfile::Builder::new()
+            .prefix("ss-")
+            .tempdir_in(&self.directory)
+            .unwrap();
+        prepare(work.path(), name, &self.root, &self.session);
+        self.name = name;
+        self.off.push(std::mem::replace(&mut self.work, work));
+        self.restart();
+        self.enroll();
+    }
+
+    /// No process, network or lock of the program outlives this, and the next start sees
+    /// another boot.
+    fn power_off(&mut self) {
+        kill(&mut self.server);
+        kill(&mut self.node);
+        let vms = Path::new("/sys/fs/cgroup/paperplanes-vms");
+        for vm in fs::read_dir(vms).into_iter().flatten().flatten() {
+            if vm.path().is_dir() {
+                fs::write(vm.path().join("cgroup.kill"), "1").unwrap();
+                until("the end of a VM", Duration::from_secs(30), || {
+                    fs::remove_dir(vm.path()).ok()
+                });
+            }
+        }
+        let run = |command: &str| {
+            let done = Command::new("sh").args(["-c", command]).status().unwrap();
+            assert!(done.success(), "{command}");
+        };
+        run("nft flush ruleset");
+        run("for n in $(ip netns list | cut -d' ' -f1 | grep -v ^peer); do ip netns del $n; done");
+        run("rm -rf /run/paperplanes*");
+        // Only the program in this mount namespace sees it.
+        let boot = self.work.path().join("boot-id");
+        fs::write(&boot, format!("{}\n", Uuid::new_v4())).unwrap();
+        run(&format!(
+            "mount --bind {} /proc/sys/kernel/random/boot_id",
+            boot.display()
+        ));
     }
 
     /// As after a crash of the whole program. No VM runs at that time.
@@ -241,7 +324,7 @@ impl Host {
     }
 
     fn restart(&mut self) {
-        self.node = start_node(&self.directory, self.work.path());
+        self.node = start_node(&self.directory, self.work.path(), self.name);
         self.server = start_server(self.work.path());
     }
 
@@ -257,7 +340,7 @@ impl Host {
             && method != "GET"
         {
             body["account_id"] = json!(ACCOUNT);
-            body["host_id"] = json!("host");
+            body["host_id"] = json!(self.name);
         }
         let path = format!("/hosted/v1/{path}");
         call(
@@ -276,12 +359,19 @@ impl Host {
     }
 
     fn run(&self, sandbox: &Value, command: &str) -> String {
+        let (status, answer) = self.exec(sandbox, command);
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["exit_code"], 0, "{answer}");
+        answer["stdout"].as_str().unwrap().to_owned()
+    }
+
+    fn exec(&self, sandbox: &Value, command: &str) -> (u16, Value) {
         let id = sandbox["sandbox_id"].as_str().unwrap();
         let seconds = now() / 1000;
         let token = self.session.sign(
             &json!({"alg": "ES256", "typ": "pp-session+jwt", "kid": "local-session"}),
             &json!({"iss": ORIGIN, "aud": "paperplanes.runtime.data.v1", "account_id": ACCOUNT,
-                "host_id": "host", "sub": id, "generation": sandbox["generation"],
+                "host_id": self.name, "sub": id, "generation": sandbox["generation"],
                 "operations": ["exec"], "cnf": {"jkt": self.client.thumbprint()},
                 "grant_id": fs::read_to_string(self.grant(id)).unwrap(), "jti": Uuid::new_v4(), "iat": seconds,
                 "nbf": seconds, "exp": seconds + 60}),
@@ -292,7 +382,7 @@ impl Host {
             &json!({"jti": Uuid::new_v4(), "htm": "POST", "htu": format!("{ORIGIN}{path}"),
                 "iat": seconds, "ath": digest(&token)}),
         );
-        let (status, answer) = call(
+        call(
             DATA,
             "POST",
             &path,
@@ -301,10 +391,7 @@ impl Host {
                 ("dpop", &proof),
             ],
             &json!({"argv": ["bash", "-c", command], "timeout_ms": 60_000}),
-        );
-        assert_eq!(status, 200, "{answer}");
-        assert_eq!(answer["exit_code"], 0, "{answer}");
-        answer["stdout"].as_str().unwrap().to_owned()
+        )
     }
 
     /// A new sandbox, or one with the disk of a backup.
@@ -312,10 +399,10 @@ impl Host {
         // The image is still being checked right after a start.
         until("a new sandbox", Duration::from_secs(90), || {
             let (id, grant) = (Uuid::new_v4(), Uuid::new_v4());
-            let binding = json!({"grant_id": grant, "originating_key_id": "signer",
+            let binding = json!({"grant_id": grant, "originating_key_id": self.customer,
                 "client_key_thumbprint": self.client.thumbprint(), "operations": ["exec"]});
             let create = json!({
-                "attempt": {"account_id": ACCOUNT, "host_id": "host", "attempt_key": id,
+                "attempt": {"account_id": ACCOUNT, "host_id": self.name, "attempt_key": id,
                     "operation_id": id}, "budget": budget(), "profile_id": "agent",
                 "profile_revision": "rev-1", "metadata": {}, "binding": binding});
             let (_, answer) = match &backup {
@@ -406,15 +493,34 @@ impl Host {
                 "POST",
                 "sandboxes/delete",
                 json!({"target": sandbox.target, "operation_id": format!("delete-{}", sandbox.id),
-                    "originating_key_id": "signer", "budget": budget()}),
+                    "originating_key_id": self.customer, "budget": budget()}),
             );
             (status == 200 && answer["state"] == "absent").then_some(())
         });
     }
 
+    /// Signs an order for this boot and sends it.
+    fn order(&self, kind: &str, target: &Value, order: &Value) -> (u16, Value) {
+        let features = self.ok("GET", "features", Value::Null);
+        let seconds = now() / 1000;
+        let order = self.signer.sign(
+            &json!({"alg": "ES256", "typ": format!("pp-placement-{kind}+jwt"), "kid": "signer"}),
+            &json!({"iss": "https://paperplanes.sh", "aud": "paperplanes-runtime-placement",
+                "iat": seconds, "exp": seconds + 120, "target": target,
+                "boot_id": features["boot_id"], "order": order}),
+        );
+        let path = match kind {
+            "place" => "placements",
+            "confirm" => "placements/confirm",
+            "supersede" => "placements/supersede",
+            _ => panic!("{kind}"),
+        };
+        let body = json!({"signed_order": order, "budget": budget()});
+        self.manage("POST", path, body)
+    }
+
     /// Gives it up to another server.
     fn release(&self, target: &Value, accept_disk_gap: Option<&Value>) -> (u16, Value) {
-        let features = self.ok("GET", "features", Value::Null);
         let mut successor = target.clone();
         successor["host_id"] = json!("elsewhere");
         successor["generation"] = json!(target["generation"].as_u64().unwrap() + 1);
@@ -422,15 +528,7 @@ impl Host {
         if let Some(state) = accept_disk_gap {
             order["accept_disk_gap"] = state.clone();
         }
-        let seconds = now() / 1000;
-        let order = self.signer.sign(
-            &json!({"alg": "ES256", "typ": "pp-placement-supersede+jwt", "kid": "signer"}),
-            &json!({"iss": "https://paperplanes.sh", "aud": "paperplanes-runtime-placement",
-                "iat": seconds, "exp": seconds + 120, "target": target,
-                "boot_id": features["boot_id"], "order": order}),
-        );
-        let body = json!({"signed_order": order, "budget": budget()});
-        let (status, answer) = self.manage("POST", "placements/supersede", body);
+        let (status, answer) = self.order("supersede", target, &order);
         eprintln!("release: {status} {answer}");
         (status, answer)
     }
@@ -560,7 +658,7 @@ impl Host {
             if apply {
                 command.args(["--apply", "--preview"]).arg(&preview);
             }
-            let result = with_storage(&mut command).output().unwrap();
+            let result = with_storage(&mut command, self.name).output().unwrap();
             let answer = String::from_utf8_lossy(&result.stdout);
             if apply {
                 eprintln!("cleanup: {answer}");
@@ -619,12 +717,12 @@ fn start_storage(work: &Path) -> Child {
     child
 }
 
-fn with_storage(command: &mut Command) -> &mut Command {
+fn with_storage<'a>(command: &'a mut Command, host: &str) -> &'a mut Command {
     command
         .env("PP_BACKUP_BUCKET", "test-bucket")
         .env("PP_BACKUP_ENDPOINT", format!("http://{STORAGE}"))
         .env("PP_BACKUP_HOSTED_ACCOUNT", ACCOUNT)
-        .env("PP_BACKUP_HOST_ID", "host")
+        .env("PP_BACKUP_HOST_ID", host)
         .env("PP_BACKUP_PREFIX", "paperplanes")
         .env("PP_BACKUP_SLEEP_COPIES", "true")
         .env("PP_BACKUP_SLEEP_RELEASE", "true")
@@ -633,7 +731,7 @@ fn with_storage(command: &mut Command) -> &mut Command {
         .env("AWS_EC2_METADATA_DISABLED", "true")
 }
 
-fn start_node(directory: &Path, work: &Path) -> Child {
+fn start_node(directory: &Path, work: &Path, host: &str) -> Child {
     // A network command of a killed node can hold this lock for a moment.
     until("the host lock", Duration::from_secs(30), || {
         let Ok(lock) = fs::File::open("/run/paperplanes-host") else {
@@ -675,7 +773,7 @@ fn start_node(directory: &Path, work: &Path) -> Child {
         .env("LISTEN_FDNAMES", "node")
         .env("NOTIFY_SOCKET", &ready)
         .stdin(Stdio::from(OwnedFd::from(listener)));
-    let mut child = with_storage(&mut command).spawn().unwrap();
+    let mut child = with_storage(&mut command, host).spawn().unwrap();
     notified.set_nonblocking(true).unwrap();
     until("the node", Duration::from_secs(120), || {
         assert!(child.try_wait().unwrap().is_none(), "the node stopped");
@@ -952,4 +1050,209 @@ fn a_release_takes_the_last_disk_along() {
     host.goes_with_its_disk(&asleep.target, on_disk);
     assert_eq!(host.in_storage(), 0);
     assert_ne!(host.wake(&asleep).0, 200);
+}
+
+fn signal(child: &Child, name: &str) {
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args([name, &pid]).status().unwrap();
+    assert!(sent.success());
+}
+
+/// A server loses its power while it loads a moved sandbox. After that the sandbox starts,
+/// but nobody gets the answer, and the order does not come again. It takes ten minutes
+/// until the server settles that by itself.
+#[test]
+#[ignore = "requires KVM, the warm pool fixture, the paperplanes program and MinIO"]
+fn a_moved_sandbox_outlives_two_reboots_and_a_lost_answer() {
+    const ALIVE: &str = "cat /proc/sys/kernel/random/boot_id /dev/shm/here";
+    let mut host = Host::start();
+    let old = host.create(None);
+    host.run(&old, FILL);
+    let on_disk = host.run(&old, "sha256sum /root/on-disk | cut -c1-64");
+    until("its sleep", Duration::from_secs(60), || {
+        let asked = host.manage("POST", "sandboxes/sleep", json!({"target": old}));
+        (asked.0 == 200).then_some(())
+    });
+    let released = until("its release", Duration::from_secs(180), || {
+        let (status, answer) = host.release(&old, None);
+        std::thread::sleep(Duration::from_secs(1));
+        (status == 200).then_some(answer)
+    });
+    let last = &released["final_snapshot"];
+    assert_eq!(last["disk"], json!({"covered": true}), "{released}");
+
+    host.becomes("elsewhere");
+    let id = old["sandbox_id"].as_str().unwrap();
+    let mut moved = old.clone();
+    moved["host_id"] = json!("elsewhere");
+    moved["generation"] = json!(old["generation"].as_u64().unwrap() + 1);
+    let grant = Uuid::new_v4().to_string();
+    fs::write(host.grant(id), &grant).unwrap();
+    let date = |seconds: u64| {
+        let at = format!("@{}", now() / 1000 + seconds);
+        let date = Command::new("date")
+            .args(["-u", "-d", &at, "+%Y-%m-%dT%H:%M:%SZ"])
+            .output()
+            .unwrap();
+        String::from_utf8(date.stdout).unwrap().trim().to_owned()
+    };
+    let order = json!({
+        "operation_id": "the-move", "profile_id": "agent", "profile_revision": "rev-1",
+        "predecessor": old, "revision_floor": 100, "metadata": {},
+        "source": {"kind": "snapshot", "snapshot_id": last["snapshot_id"],
+            "generation": last["generation"]},
+        "fence": {"kind": "runtime_released", "evidence_id": "the-release"},
+        "lease_expires_at": date(7200), "lease_maximum_at": date(86400),
+        "binding": {"grant_id": grant, "originating_key_id": "customer",
+            "client_key_thumbprint": host.client.thumbprint(), "operations": ["exec"]}});
+    let saved = |host: &Host| {
+        let file = host.work.path().join(format!("state/placement-{id}.json"));
+        serde_json::from_slice::<Value>(&fs::read(file).ok()?).ok()
+    };
+    let status = |host: &Host| {
+        let attempt = json!({"account_id": ACCOUNT, "host_id": "elsewhere",
+            "operation_id": "the-move", "attempt_key": "the-move"});
+        let (status, answer) = host.manage("POST", "create-status", json!({"attempt": attempt}));
+        assert_eq!(status, 200, "{answer}");
+        answer
+    };
+
+    // The image is still being checked right after the start, and the order is refused.
+    until("an image", Duration::from_secs(120), || {
+        let features = host.ok("GET", "capacity", Value::Null);
+        let copy = host.create(Some(
+            json!({"sandbox_id": id, "snapshot_id": last["snapshot_id"]}),
+        ));
+        eprintln!("ready for the move: {features}");
+        let copy = Sandbox {
+            id: copy["sandbox_id"].as_str().unwrap().to_owned(),
+            target: copy,
+            contents: String::new(),
+        };
+        host.delete(&copy);
+        Some(())
+    });
+
+    // The power goes while the backup loads.
+    signal(&host.storage, "-STOP");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| host.order("place", &moved, &order));
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!first.is_finished(), "{:?}", first.join());
+        signal(&host.server, "-KILL");
+        assert_eq!(first.join().unwrap().0, 0);
+    });
+    host.power_off();
+    signal(&host.storage, "-CONT");
+    assert_eq!(
+        saved(&host).and_then(|order| order["ready_at_ms"].as_u64()),
+        None
+    );
+    host.restart();
+    assert_eq!(status(&host)["state"], "pending");
+
+    // The same order starts it in this boot. The server is gone before it can answer.
+    let sent = Instant::now();
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| host.order("place", &moved, &order));
+        until("the start", Duration::from_secs(60), || {
+            assert!(!second.is_finished(), "the order was refused");
+            let started = saved(&host)?["generation"] == moved["generation"];
+            started.then_some(())
+        });
+        // The node goes on without it.
+        signal(&host.server, "-STOP");
+        until("a running guest", Duration::from_secs(60), || {
+            saved(&host)?["ready_at_ms"].as_u64()
+        });
+        signal(&host.server, "-KILL");
+        assert_eq!(second.join().unwrap().0, 0);
+    });
+    host.server.wait().unwrap();
+    host.server = start_server(host.work.path());
+    assert_eq!(status(&host)["state"], "pending");
+    let settled = until("an answer", Duration::from_secs(15 * 60), || {
+        std::thread::sleep(Duration::from_secs(2));
+        let answer = status(&host);
+        (answer["state"] != "pending").then_some(answer)
+    });
+    eprintln!("settled after {:?}: {settled}", sent.elapsed());
+    assert_eq!(settled["state"], "ready", "{settled}");
+    assert_eq!(settled["sandbox"]["target"], moved);
+
+    // The confirmation leaves the sandbox alone, which runs since this boot.
+    host.run(
+        &moved,
+        "echo here > /dev/shm/here; echo second > /root/boot; sync",
+    );
+    let alive = host.run(&moved, ALIVE);
+    let (confirmed, answer) = host.order("confirm", &moved, &json!({}));
+    assert_eq!(confirmed, 200, "{answer}");
+    assert_eq!(host.run(&moved, ALIVE), alive);
+
+    // Another reboot. It waits for the next confirmation, and then starts from its disk.
+    host.power_off();
+    host.restart();
+    let waits = host.ok("GET", "features?placement=1", Value::Null);
+    assert_eq!(
+        waits["placement"]["waits_for_confirmation"], true,
+        "{waits}"
+    );
+    let (refused, answer) = host.exec(&moved, "true");
+    assert_eq!(refused, 503, "{answer}");
+    assert_eq!(status(&host)["state"], "ready");
+    let (repeated, answer) = host.order("place", &moved, &order);
+    assert_eq!(
+        (repeated, &answer["state"]),
+        (200, &json!("ready")),
+        "{answer}"
+    );
+    assert_eq!(host.exec(&moved, "true").0, 503, "an old order started it");
+    until("the confirmation", Duration::from_secs(60), || {
+        let (confirmed, answer) = host.order("confirm", &moved, &json!({}));
+        eprintln!("confirm: {confirmed} {answer}");
+        (confirmed == 200).then_some(())
+    });
+    let found = "sha256sum /root/on-disk | cut -c1-64; cat /root/boot; ls /dev/shm";
+    assert_eq!(host.run(&moved, found), format!("{on_disk}second\n"));
+}
+
+/// The sandbox still goes, because the owner of the servers ordered that. The customer has
+/// no access any more from the moment of the revocation.
+#[test]
+#[ignore = "requires KVM, the warm pool fixture, the paperplanes program and MinIO"]
+fn a_customer_key_revoked_during_a_slow_release_does_not_stop_it() {
+    let mut host = Host::start();
+    let target = host.create(None);
+    host.run(&target, FILL);
+    let on_disk = host.run(&target, "sha256sum /root/on-disk | cut -c1-64");
+    // The release has to make the last backup, and the storage takes its time for it.
+    signal(&host.storage, "-STOP");
+    until("its sleep", Duration::from_secs(60), || {
+        let asked = host.manage("POST", "sandboxes/sleep", json!({"target": target}));
+        (asked.0 == 200).then_some(())
+    });
+    std::thread::scope(|scope| {
+        let release = scope.spawn(|| host.release(&target, None));
+        std::thread::sleep(Duration::from_secs(1));
+        let asked = Instant::now();
+        let revoked = host.ok(
+            "POST",
+            "revocations",
+            json!({"sequence": 1, "kind": "account_key", "subject_id": "customer"}),
+        );
+        assert!(asked.elapsed() < Duration::from_secs(2), "{revoked}");
+        assert!(!release.is_finished(), "{:?}", release.join());
+        let (refused, answer) = host.exec(&target, "true");
+        assert!(matches!(refused, 401 | 403 | 404), "{refused} {answer}");
+        signal(&host.storage, "-CONT");
+        let (status, answer) = release.join().unwrap();
+        assert!(
+            status == 200 || answer["reason"] == "in_progress",
+            "{status} {answer}"
+        );
+    });
+    host.customer = "another-customer";
+    host.goes_with_its_disk(&target, on_disk.trim());
+    assert_ne!(host.exec(&target, "true").0, 200);
 }
