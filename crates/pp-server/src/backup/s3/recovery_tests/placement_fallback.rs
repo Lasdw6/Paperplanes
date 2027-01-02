@@ -818,7 +818,7 @@ async fn a_start_ends_when_its_order_does_not_come_again() {
             let store = h.runtime.read_store().unwrap();
             store.hosted_record(&target(id, 2, "replacement")).unwrap()
         };
-        let state = record.as_ref().map(|record| record.sandbox.state);
+        let state = record.as_ref().map(|record| record.sandbox.state.clone());
         if started {
             assert!(
                 matches!(ended, wire::CreateOutcome::Ready { .. }),
