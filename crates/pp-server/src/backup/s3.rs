@@ -1,6 +1,6 @@
 use super::{
     Config, INITIAL_GENERATION, MANIFEST_LIMIT, Manifest, Placement,
-    fence::{Evidence, FenceError, local_process, require_local_exit},
+    fence::{Evidence, FenceError, local_machine, local_process, require_local_exit},
 };
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_s3::{
@@ -586,7 +586,8 @@ impl S3 {
         Ok(())
     }
 
-    /// Transfers of processes on this server that have exited. Nobody else ends them.
+    /// Transfers of processes on this server that have exited, also because the server was
+    /// started again. Nobody else ends them.
     pub(super) async fn dead_local_transfers(&self) -> Result<Vec<Uuid>, BackupError> {
         let key = format!("{}{COORDINATION}", self.prefix);
         let (state, _) = self.read_coordination(&key).await?;
@@ -621,7 +622,7 @@ impl S3 {
             require_local_exit(owner)
         })
         .await?;
-        tracing::warn!(host = %owner.host_id, registration = %holder, cleanup, "cleared registration of exited local process");
+        tracing::warn!(host = %owner.host_id, registration = %holder, cleanup, "cleared registration of a local process that ended");
         Ok(())
     }
 
@@ -705,11 +706,14 @@ impl S3 {
             owner: Some(Owner {
                 host_id: host_id.unwrap_or(&self.host_id).to_owned(),
                 boot_id: crate::machine_boot_id(),
-                extra: local_process()
-                    .map(|process| {
-                        BTreeMap::from([("process".to_owned(), serde_json::json!(process))])
-                    })
-                    .unwrap_or_default(),
+                extra: [
+                    local_process().map(|process| ("process", serde_json::json!(process))),
+                    local_machine().map(|name| ("machine", serde_json::json!(name))),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
             }),
             extra: BTreeMap::new(),
         };

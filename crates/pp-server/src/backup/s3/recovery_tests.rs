@@ -623,6 +623,53 @@ fn signed_evidence(
 
 #[tokio::test]
 #[ignore = "requires MinIO and PP_BACKUP_* settings"]
+async fn a_reboot_ends_the_transfers_of_this_server_only() {
+    let store = create_bucket().await;
+    let owned = |machine: Option<String>| {
+        let mut owner = json!({"host_id": DEAD_HOST, "boot_id": Uuid::new_v4()});
+        if let Some(machine) = machine {
+            owner["machine"] = json!(machine);
+        }
+        let entry = json!({"holder": Uuid::new_v4(), "started_at_ms": 1, "owner": owner});
+        serde_json::from_value::<Registration>(entry).unwrap()
+    };
+    let former = owned(super::super::fence::local_machine());
+    let others = [owned(Some("another server".into())), owned(None)];
+    store
+        .update_coordination::<BackupError>(|state| {
+            state.transfers.push(former.clone());
+            state.transfers.extend(others.iter().cloned());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let running = store.transfer().await.unwrap();
+    let service = BackupService::new(
+        Some(store.clone()),
+        Policy::default(),
+        super::super::MIB,
+        super::super::MIB,
+        DEFAULT_FULL_VERIFY,
+        DEFAULT_COORDINATION_STALE_SECONDS,
+    );
+    // A request from before the reboot may still arrive.
+    service
+        .end_dead_transfers(&store, Duration::from_secs(60))
+        .await;
+    assert_eq!(
+        store.dead_local_transfers().await.unwrap(),
+        [former.holder()]
+    );
+    service.end_dead_transfers(&store, Duration::ZERO).await;
+    let left = store.registrations().await.unwrap().transfers;
+    let left: HashSet<_> = left.into_iter().map(|entry| entry.holder).collect();
+    let expected = others.iter().map(Registration::holder);
+    assert_eq!(left, expected.chain([running.id]).collect());
+    running.release().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO and PP_BACKUP_* settings"]
 async fn minio_state_backup_round_trip_recovers_killed_workers() {
     let store = create_bucket().await;
     let sandbox = placement(Uuid::new_v4(), 1);

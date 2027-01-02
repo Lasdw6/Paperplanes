@@ -295,9 +295,11 @@ A hosted restore pins its exact source snapshot before releasing its
 transfer registration. That snapshot stays eligible for restore even if
 its source sandbox is deleted. Deleting the restored sandbox's generation
 releases the pin. So does a placement that failed for good. An interrupted restore can
-leave a conservative pin. If the node restarts after a crash, it ends the registrations of
-its earlier process by itself after 15 minutes. After a reboot of the server, they still
-have to be cleared by hand.
+leave a conservative pin. If the node restarts after a crash, or the server after a reboot,
+the node ends the transfer registrations of its earlier process by itself after 15 minutes.
+It knows its own registrations after a reboot by the hardware ID of the server together
+with <code>/etc/machine-id</code>. If the hardware has no usable ID, they have to be cleared
+by hand.
 Restores that predate pinning have no recorded source pin.
 
 The generation is S3 user metadata on the manifest object. Missing metadata

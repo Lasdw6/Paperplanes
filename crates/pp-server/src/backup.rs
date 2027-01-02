@@ -884,8 +884,9 @@ impl BackupService {
         }
     }
 
-    /// A node that crashed during a backup or a restore left its registration, and no
-    /// cleanup can run until it is gone. Its last request may still arrive for a while.
+    /// A node that crashed or a server that was restarted during a backup or a restore left
+    /// a registration, and no cleanup can run until it is gone. The last request of the
+    /// earlier process may still arrive for a while.
     async fn end_dead_transfers(&self, store: &S3, wait: Duration) {
         let dead = match store.dead_local_transfers().await {
             Ok(dead) => dead,

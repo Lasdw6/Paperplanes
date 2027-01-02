@@ -10,6 +10,9 @@
 - A start order now waits a moment if a backup or another load is running, at most a minute.
   Before, it gave up at once and nothing happened until the order came again. The log of the
   server now says why an order has no final answer yet.
+- If a server crashes or is restarted during a backup or a restore, it now removes what that
+  left in the backup storage after 15 minutes. Before, no cleanup of old backups could run
+  until someone removed it by hand.
 - A complete backup now says with `restore_bytes` how much data a restore has to load.
   `uploaded_bytes` only counts what that backup added to the storage.
 - A hosted backup now says with `generation` which generation of the sandbox made it. An
