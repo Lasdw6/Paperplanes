@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.1.0-alpha.32
+
+Install this release on a fresh server. The database schema is now at version 16. See the
+[open AWS checks](docs/validation/v0.1.0-alpha.32.md).
+
 ### Changed
 
 - Giving up a sandbox (`runtime.hosted.supersede`) no longer stops one that is awake,
@@ -71,7 +76,7 @@
 Install this release on a fresh server and skip alpha.30. Alpha.30 never copied a sleeping
 sandbox to S3 if it had started from the warm template, and that is how most sandboxes
 start. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.32.md).
 
 ### Fixed
 
@@ -109,7 +114,7 @@ start. The database schema stays at version 15. See the
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database
-schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alpha.32.md).
 
 ### Fixed
 
@@ -123,7 +128,7 @@ schema stays at version 15. See the [open AWS checks](docs/validation/v0.1.0-alp
 
 Install this release on a fresh server. Firecracker 1.19.0 cannot take over sandboxes
 or snapshots from 1.14.1. The database schema stays at version 15. See the
-[open AWS checks](docs/validation/v0.1.0-alpha.31.md).
+[open AWS checks](docs/validation/v0.1.0-alpha.32.md).
 
 ### Sleep and wake
 
