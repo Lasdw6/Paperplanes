@@ -286,26 +286,29 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             "from-snapshot"
         );
         assert!(vmm.check_placement_guest(id, 2).is_err());
-        let sleep_deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let result = vmm.sleep(
-                id,
-                pp_profile::SleepPolicy {
-                    enabled: true,
-                    idle_seconds: NonZeroU32::MIN,
-                    allow_background: false,
-                    allow_connections: false,
-                    max_sleep_seconds: NonZeroU32::new(900).unwrap(),
-                },
-            );
-            match result {
-                Ok(()) => break,
-                Err(pp_vmm::VmmError::SleepBusy) if Instant::now() < sleep_deadline => {
-                    std::thread::sleep(Duration::from_millis(200));
+        let sleep = |id| {
+            let sleep_deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let result = vmm.sleep(
+                    id,
+                    pp_profile::SleepPolicy {
+                        enabled: true,
+                        idle_seconds: NonZeroU32::MIN,
+                        allow_background: false,
+                        allow_connections: false,
+                        max_sleep_seconds: NonZeroU32::new(900).unwrap(),
+                    },
+                );
+                match result {
+                    Ok(()) => break,
+                    Err(pp_vmm::VmmError::SleepBusy) if Instant::now() < sleep_deadline => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    error => panic!("could not sleep restored sandbox: {error:?}"),
                 }
-                error => panic!("could not sleep restored sandbox: {error:?}"),
             }
-        }
+        };
+        sleep(id);
         assert_eq!(
             vmm.sandbox_power(id).unwrap().power,
             pp_api::power::SleepState::Asleep
@@ -417,8 +420,8 @@ async fn minio_same_id_restore_from_committed_snapshot() {
             "from-snapshot"
         );
         let legacy = sandbox.target;
-        runtime
-            .supersede_placement(
+        let release = || {
+            runtime.supersede_placement(
                 &legacy,
                 &wire::Target {
                     generation: 2,
@@ -427,7 +430,19 @@ async fn minio_same_id_restore_from_committed_snapshot() {
                 },
                 Instant::now() + Duration::from_secs(30),
             )
-            .unwrap();
+        };
+        assert!(matches!(
+            release(),
+            Err(crate::runtime::RuntimeError::Driver(
+                pp_vmm::VmmError::PlacementAwake
+            ))
+        ));
+        assert_eq!(
+            exec(vmm.as_ref(), legacy.sandbox_id, "cat /root/placement-file"),
+            "from-snapshot"
+        );
+        sleep(legacy.sandbox_id);
+        release().unwrap();
         assert!(matches!(runtime.hosted_delete(wire::Delete {
             target: legacy.clone(), operation_id: "delete-moved-copy".into(),
             originating_key_id: "fixture-key".into(), budget: wire::Budget {

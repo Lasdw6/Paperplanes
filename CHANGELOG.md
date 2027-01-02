@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Giving up a sandbox (`runtime.hosted.supersede`) no longer stops one that is awake,
+  waking up or falling asleep. The server answers 409 with the new code
+  `sandbox_awake`, records nothing, and the sandbox runs on. Before this, a sandbox
+  that woke just before the order lost everything since its last backup. A sleeping,
+  stopped or absent sandbox is given up as before.
+
 ## v0.1.0-alpha.30
 
 Install this release on a fresh server. Use it instead of alpha.29. The database

@@ -156,15 +156,24 @@ async fn supersede(
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Driver(VmmError::GuestQueueTimeout));
                 }
-                let final_snapshot =
-                    runtime.supersede_placement(&claims.target, &successor, deadline)?;
-                Ok(placement::Superseded {
-                    final_snapshot,
-                    target: claims.target,
-                    boot_id: claims.boot_id,
-                })
+                match runtime.supersede_placement(&claims.target, &successor, deadline) {
+                    Ok(final_snapshot) => Ok(Some(placement::Superseded {
+                        final_snapshot,
+                        target: claims.target,
+                        boot_id: claims.boot_id,
+                    })),
+                    Err(RuntimeError::Driver(VmmError::PlacementAwake)) => Ok(None),
+                    Err(error) => Err(error),
+                }
             })
             .await
-            .map_err(placement_failure)?,
+            .map_err(placement_failure)?
+            .ok_or_else(|| {
+                HostedFailure::new(
+                    StatusCode::CONFLICT,
+                    HostedFailureCode::SandboxAwake,
+                    "the sandbox is awake, so it was not released",
+                )
+            })?,
     ))
 }

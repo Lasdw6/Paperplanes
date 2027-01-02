@@ -1876,6 +1876,7 @@
             "unavailable",
             "capacity",
             "sleep_unavailable",
+            "sandbox_awake",
             "lifecycle_busy",
             "backup_unavailable",
             "create_queue_full",

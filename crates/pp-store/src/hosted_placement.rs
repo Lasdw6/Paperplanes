@@ -290,6 +290,30 @@ impl Store {
         Ok(())
     }
 
+    /// The check of `supersede_placement` on its own, before the node is asked.
+    pub fn placement_can_be_superseded(
+        &self,
+        target: &Target,
+        successor: &Target,
+    ) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM hosted_placement_orders
+               WHERE runtime_account_id=?1 AND account_id=?2 AND host_id=?3
+                 AND sandbox_id=?4 AND generation=?5
+                 AND NOT (disposition='placed' OR (disposition='superseded'
+                   AND (successor_host_id IS NULL OR successor_host_id=?6))))",
+            params![
+                self.account_id,
+                target.account_id,
+                target.host_id,
+                target.sandbox_id,
+                target.generation as i64,
+                successor.host_id,
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn supersede_placement(
         &mut self,
         target: &Target,

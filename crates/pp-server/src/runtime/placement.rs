@@ -405,12 +405,16 @@ impl Runtime {
         if self.read_store()?.placement_fenced(target)? {
             return Err(RuntimeError::Conflict("placement is fenced"));
         }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        // The node may have released it while its answer was lost.
+        if self.placement_given_up(target, deadline)? {
+            return Err(RuntimeError::Conflict("placement is fenced"));
+        }
         if record.boot_id != Some(boot_id) && record.sandbox.state == wire::SandboxState::Running {
             // A previous boot's memory can never be used, but its disk can. The
             // sandbox stays asleep, or counts as asleep if it was awake, and its
             // next request starts it. Without a disk ready here it is retired, and
             // starting it again requires a new placement order.
-            let deadline = Instant::now() + Duration::from_secs(15);
             if !self.keep_sleeping_placement(&record, deadline)? {
                 self.stop_placement(target, deadline)?;
             }
@@ -480,7 +484,7 @@ impl Runtime {
         let _guard = lock.lock().map_err(|_| RuntimeError::Poisoned)?;
         self.require_storage()?;
         let id = target.sandbox_id;
-        let mut store = self.store()?;
+        let store = self.store()?;
         if !store.placement_retirement_confirmed(target, successor)? {
             let local = store.hosted_target(id)?.or(store.pending_placement(id)?);
             if local.as_ref().is_some_and(|current| {
@@ -503,18 +507,29 @@ impl Runtime {
             let earlier = local
                 .as_ref()
                 .filter(|current| current.generation < target.generation);
+            if !store.placement_can_be_superseded(target, successor)? {
+                return Err(placement_conflict(StoreError::PlacementConflict));
+            }
+            drop(store);
+
+            // The node decides before anything is written here, because a wake does not
+            // take this lock. It refuses a sandbox that is awake, and it keeps its own
+            // fence, so an answer that got lost is settled by the same order.
+            // It also rules out a local VM whose placement receipt was lost or whose
+            // registration was delayed.
+            self.stop_placement(target, deadline)
+                .map_err(|error| match error {
+                    RuntimeError::Driver(VmmError::PlacementAwake) => error,
+                    error => {
+                        tracing::warn!(sandbox=%id, ?error, "placement retirement was not confirmed");
+                        RuntimeError::Backup(pp_api::BackupError::Busy)
+                    }
+                })?;
+            let mut store = self.store()?;
             store
                 .supersede_placement(target, successor, earlier)
                 .map_err(placement_conflict)?;
-            drop(store);
-
-            // Only the node can rule out a local VM, including one whose
-            // placement receipt was lost or whose registration was delayed.
-            self.stop_placement(target, deadline).map_err(|error| {
-                tracing::warn!(sandbox=%id, ?error, "placement retirement was not confirmed");
-                RuntimeError::Backup(pp_api::BackupError::Busy)
-            })?;
-            self.store()?
+            store
                 .confirm_placement_retirement(target, successor)
                 .map_err(placement_conflict)?;
         } else {
@@ -593,6 +608,29 @@ impl Runtime {
         }
     }
 
+    fn placement_given_up(
+        &self,
+        target: &wire::Target,
+        deadline: Instant,
+    ) -> Result<bool, RuntimeError> {
+        let Backend::Node(node) = &self.backend else {
+            return Ok(false);
+        };
+        match node.call_with_timeout(
+            NodeRequest::PlacementGivenUp {
+                id: target.sandbox_id,
+                generation: target.generation,
+            },
+            Some(deadline.saturating_duration_since(Instant::now())),
+        )? {
+            NodeReply::PlacementGivenUp(retired) => Ok(retired),
+            _ => Err(RuntimeError::Conflict(
+                "node did not answer for the placement",
+            )),
+        }
+    }
+
+    /// Refused by the node if the sandbox is awake.
     fn stop_placement(&self, target: &wire::Target, deadline: Instant) -> Result<(), RuntimeError> {
         let id = target.sandbox_id;
         if pp_vmm::retained_cutover_held() {
@@ -609,6 +647,7 @@ impl Runtime {
             NodeRequest::SupersedePlacement {
                 id,
                 generation: target.generation,
+                deadline_us: pp_vmm::create_clock_us().saturating_add(timeout.as_micros() as u64),
             },
             Some(timeout),
         )? {

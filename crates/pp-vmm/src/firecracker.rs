@@ -2124,6 +2124,10 @@ impl Vmm for Firecracker {
         self.retire_placement_at_or_below(id, generation)
     }
 
+    fn placement_given_up(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        self.placement_fenced_at(id, generation)
+    }
+
     fn keep_sleeping_placement(
         &self,
         id: Uuid,

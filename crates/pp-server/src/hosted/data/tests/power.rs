@@ -998,14 +998,22 @@ async fn an_order_during_the_first_confirmation_after_a_reboot_decides() {
             assert_eq!(recorded_boot(), Some(boot));
             check_wake(&client.send("wake").await.unwrap(), 1, false, false);
         } else {
-            // The same sandbox runs elsewhere from here on. This node cannot stop its
-            // copy yet, and that copy still never starts.
+            // The sandbox is given up, but the node does not answer for its copy yet.
+            // That copy still waits for its confirmation, so it never starts.
             let mut successor = target.clone();
             successor.generation += 1;
             successor.host_id = "another-host".into();
             let body = json!({"successor":successor});
-            let (status, body) = send(SUPERSEDE, order::SUPERSEDE, boot, body).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            let (status, answer) = send(SUPERSEDE, order::SUPERSEDE, boot, body.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            refused_everywhere(
+                &[StatusCode::SERVICE_UNAVAILABLE],
+                Some("waiting_for_boot_confirmation"),
+            )
+            .await;
+            control.can_release.store(true, Ordering::Release);
+            let (status, answer) = send(SUPERSEDE, order::SUPERSEDE, boot, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
             refused_everywhere(&[StatusCode::GONE, StatusCode::NOT_FOUND], None).await;
         }
     }

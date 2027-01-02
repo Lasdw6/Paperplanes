@@ -22,6 +22,9 @@ struct NodeFixture {
     deletes: AtomicUsize,
     supersedes: AtomicUsize,
     stop_busy: AtomicBool,
+    awake: AtomicBool,
+    given_up: AtomicBool,
+    lose_reply: AtomicBool,
     stop_delay_ms: AtomicUsize,
     server: Mutex<Option<tokio::task::AbortHandle>>,
     power: Mutex<Option<(Uuid, pp_api::power::SleepState)>>,
@@ -80,9 +83,19 @@ async fn placement_fixture() -> (
                             if delay != 0 { tokio::time::sleep(Duration::from_millis(delay as u64)).await; }
                             if node.stop_busy.load(Ordering::SeqCst) {
                                 NodeReply::SleepBusy
+                            } else if node.awake.load(Ordering::SeqCst) {
+                                NodeReply::PlacementAwake
                             } else {
+                                node.given_up.store(true, Ordering::SeqCst);
+                                if node.lose_reply.swap(false, Ordering::SeqCst) {
+                                    NodeReply::Error("the answer was lost".into())
+                                } else {
                                 NodeReply::PlacementRetired { stopped_current: true }
+                                }
                             }
+                        }
+                        "placement_given_up" => {
+                            NodeReply::PlacementGivenUp(node.given_up.load(Ordering::SeqCst))
                         }
                         "placement_final_snapshot" => NodeReply::PlacementFinalSnapshot(
                             pp_api::placement::FinalSnapshot::None,
@@ -738,7 +751,8 @@ async fn superseding_an_unseen_generation_requires_the_node_to_stop_the_older_co
         &claims(&running, json!({})),
     )
     .await;
-    assert_eq!(reply.0, StatusCode::CONFLICT, "{reply:?}");
+    // Nothing is given up before the node has answered.
+    assert_eq!(reply.0, StatusCode::OK, "{reply:?}");
     node.stop_busy.store(false, Ordering::SeqCst);
     let reply = signed(
         app,
@@ -1179,4 +1193,81 @@ async fn supersede_refuses_unconfirmed_retirement_before_a_successful_retry() {
             );
         }
     }
+}
+
+/// A placed sandbox, and the order that gives it up.
+async fn release_fixture() -> (
+    HostedRouters,
+    Arc<NodeFixture>,
+    tempfile::TempDir,
+    impl AsyncFn() -> (StatusCode, Value),
+    impl AsyncFn() -> (StatusCode, Value),
+) {
+    let (routers, signer, node, directory) = placement_fixture().await;
+    node.probes.store(true, Ordering::SeqCst);
+    let held = target(2);
+    let reply = signed(
+        &routers.management,
+        &signer,
+        PLACE,
+        &header(wire_placement::PLACE),
+        &place(&held),
+    )
+    .await;
+    assert_eq!(reply.1["state"], "ready", "{reply:?}");
+    let successor = wire::Target {
+        generation: 3,
+        host_id: "elsewhere".into(),
+        ..held.clone()
+    };
+    let signer = Arc::new(signer);
+    let order = |path: &'static str, kind: &'static str, claims: Value| {
+        let (app, signer) = (routers.management.clone(), Arc::clone(&signer));
+        async move || signed(&app, &signer, path, &header(kind), &claims).await
+    };
+    let release = order(
+        SUPERSEDE,
+        wire_placement::SUPERSEDE,
+        claims(&held, json!({"successor":successor})),
+    );
+    let confirm = order(CONFIRM, wire_placement::CONFIRM, claims(&held, json!({})));
+    (routers, node, directory, release, confirm)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_of_an_awake_sandbox_is_refused_and_records_nothing() {
+    let (_routers, node, _directory, release, confirm) = release_fixture().await;
+    node.awake.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        let refused = release().await;
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+        assert_eq!(refused.1["code"], "sandbox_awake", "{refused:?}");
+        // It still belongs here.
+        let kept = confirm().await;
+        assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
+    }
+    node.awake.store(false, Ordering::SeqCst);
+    let released = release().await;
+    assert_eq!(released.0, StatusCode::OK, "{released:?}");
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
+    // Once accepted, the answer stays the same, and the node is not asked again.
+    node.awake.store(true, Ordering::SeqCst);
+    assert_eq!(release().await, released);
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 3);
+    assert_eq!(confirm().await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_with_a_lost_answer_is_settled_by_the_same_order() {
+    let (_routers, node, _directory, release, confirm) = release_fixture().await;
+    node.lose_reply.store(true, Ordering::SeqCst);
+    let lost = release().await;
+    assert_eq!(lost.0, StatusCode::SERVICE_UNAVAILABLE, "{lost:?}");
+    // Only the node knows that it is gone.
+    let confirmed = confirm().await;
+    assert_eq!(confirmed.0, StatusCode::CONFLICT, "{confirmed:?}");
+    let settled = release().await;
+    assert_eq!(settled.0, StatusCode::OK, "{settled:?}");
+    assert_eq!(release().await, settled);
+    assert_eq!(node.supersedes.load(Ordering::SeqCst), 2);
 }

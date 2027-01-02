@@ -303,6 +303,8 @@ pub enum VmmError {
     SleepTooSlow { mib: u64 },
     #[error("sandbox has active guest work")]
     SleepBusy,
+    #[error("the sandbox is awake, so it was not released")]
+    PlacementAwake,
     #[error("checkpoint storage did not respond in time; retry sleep")]
     SleepStorageBusy,
     #[error("the node did not confirm whether disk capture finished")]
@@ -854,10 +856,17 @@ pub trait Vmm: Send + Sync {
         Ok(())
     }
 
+    /// Fences and stops every local copy at or below `generation`. A sandbox that is
+    /// awake, waking up or falling asleep runs on untouched: `PlacementAwake`.
     fn retire_placement_through(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
         self.fence_placement(id, generation)?;
         self.supersede_placement(id)?;
         Ok(true)
+    }
+
+    /// Whether `generation` was given up here, so that it can never run here again.
+    fn placement_given_up(&self, _id: Uuid, _generation: u64) -> Result<bool, VmmError> {
+        Ok(false)
     }
 
     /// Keep a hosted sandbox that slept through a host reboot, or that was awake

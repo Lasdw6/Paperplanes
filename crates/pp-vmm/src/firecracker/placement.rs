@@ -30,6 +30,15 @@ pub(super) fn pause_placement_test(id: Uuid, step: &str) {
     }
 }
 
+impl Machine {
+    /// Awake, waking up or falling asleep. Its memory or its next write would be lost.
+    fn in_use(&self) -> Result<bool, VmmError> {
+        use pp_api::power::SleepState::{Sleeping, Waking};
+        Ok(matches!(self.sleep_state(), Some(Sleeping | Waking))
+            || self.alive().map_err(driver_error)?)
+    }
+}
+
 impl Firecracker {
     pub(super) fn placement_path(&self, id: Uuid) -> PathBuf {
         self.upgrade_state.join(format!("placement-{id}.json"))
@@ -136,20 +145,51 @@ impl Firecracker {
         id: Uuid,
         generation: u64,
     ) -> Result<bool, VmmError> {
-        match read_json::<Launch>(&self.placement_path(id)) {
+        let fenced = match read_json::<Launch>(&self.placement_path(id)) {
             Ok(saved) if saved.generation > generation => {
                 // Never overwrite a later intent or stop its VM. With no
                 // local compute or ambiguous jail, the lower copy is stopped.
                 self.verify_no_placement_jail(id)?;
                 return Ok(false);
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(saved) => saved.fenced,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(driver_error(error)),
+        };
+        match self.machine(id) {
+            // Nobody can use a fenced copy. An interrupted retirement goes on.
+            Ok(machine) if !fenced => {
+                // Without the lock, so that a refusal never waits for a wake or a sleep.
+                if machine.in_use()? {
+                    return Err(VmmError::PlacementAwake);
+                }
+                machine.signal_sleep_demand();
+                // Every wake holds this lock. One that comes first is seen here, and one
+                // that comes later finds the fence and no machine.
+                let _lifecycle = machine.lifecycle.lock().map_err(lock_error)?;
+                if machine.in_use()? {
+                    return Err(VmmError::PlacementAwake);
+                }
+                self.fence_placement_launch(id, generation)?;
+                #[cfg(test)]
+                pause_placement_test(id, "release_fenced");
+                self.retire_locked(id, &machine)?;
+            }
+            Ok(_) | Err(VmmError::NotFound(_)) => self.fence_placement_launch(id, generation)?,
+            Err(error) => return Err(error),
         }
-        self.fence_placement_launch(id, generation)?;
         self.supersede_placement(id)?;
         Ok(true)
+    }
+
+    pub(super) fn placement_fenced_at(&self, id: Uuid, generation: u64) -> Result<bool, VmmError> {
+        match read_json::<Launch>(&self.placement_path(id)) {
+            Ok(saved) => {
+                Ok(saved.generation > generation || saved.generation == generation && saved.fenced)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(driver_error(error)),
+        }
     }
 
     pub(super) fn claim_placement(
